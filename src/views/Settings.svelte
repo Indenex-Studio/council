@@ -1,0 +1,185 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { api, backendLabel, type BackendKind, type Settings } from "../lib/api";
+  import BackendMark from "../lib/BackendMark.svelte";
+
+  // Local editable copy; saved with the Save button.
+  let draft = $state<Settings | null>(null);
+  let allowText = $state("");
+  let saveMsg = $state<string | null>(null);
+  let saveErr = $state<string | null>(null);
+
+  $effect(() => {
+    if (!draft && app.settings) {
+      draft = structuredClone($state.snapshot(app.settings));
+      allowText = draft.command_allowlist.join("\n");
+    }
+  });
+
+  async function save() {
+    if (!draft) return;
+    saveErr = saveMsg = null;
+    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean) };
+    try {
+      await app.saveSettings(s);
+      saveMsg = "Saved.";
+      void app.refreshStatus();
+    } catch (e) {
+      saveErr = String(e);
+    }
+  }
+
+  // ---- accounts ----
+  let newKind = $state<BackendKind>("claude");
+  let newName = $state("");
+  let newFolder = $state("");
+  let acctErr = $state<string | null>(null);
+  let editing = $state<string | null>(null);
+  let editName = $state("");
+
+  async function addAccount() {
+    acctErr = null;
+    try {
+      await api.accountAdd(newKind, newName, newFolder);
+      newName = newFolder = "";
+      await app.refreshAccounts();
+      void app.refreshStatus();
+    } catch (e) {
+      acctErr = String(e);
+    }
+  }
+  async function rename(id: string) {
+    acctErr = null;
+    try {
+      await api.accountRename(id, editName);
+      editing = null;
+      await app.refreshAccounts();
+    } catch (e) {
+      acctErr = String(e);
+    }
+  }
+  async function remove(id: string, name: string) {
+    if (!confirm(`Remove the account "${name}" from Council? Nothing in its folder is touched.`)) return;
+    acctErr = null;
+    try {
+      await api.accountRemove(id);
+      await app.refreshAccounts();
+    } catch (e) {
+      acctErr = String(e);
+    }
+  }
+</script>
+
+<div class="page">
+  <h1>Settings</h1>
+  <p class="muted small">Saved in <span class="mono">~/.config/council/settings.toml</span>. Accounts are saved in Council’s database.</p>
+
+  <h2>Accounts</h2>
+  <p class="small muted">
+    Each account is one CLI config folder. Leave the folder empty for the CLI’s default
+    (<span class="mono">~/.claude</span> or <span class="mono">~/.codex</span>). To add a second Claude account, sign in once in a terminal with
+    <code>CLAUDE_CONFIG_DIR=~/.claude-new claude</code>, then add <span class="mono">~/.claude-new</span> here.
+  </p>
+  <div class="list">
+    {#each app.accounts as a (a.id)}
+      <div class="card row">
+        <BackendMark kind={a.kind} size={20} />
+        {#if editing === a.id}
+          <input type="text" class="grow" bind:value={editName} aria-label="Account name"
+            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); if (e.key === "Escape") editing = null; }} />
+          <button class="primary" onclick={() => rename(a.id)}>Save</button>
+          <button onclick={() => (editing = null)}>Cancel</button>
+        {:else}
+          <div class="grow">
+            <strong>{a.name}</strong>
+            <div class="small muted">{backendLabel(a.kind)} · <span class="mono">{a.folder ?? "default folder"}</span></div>
+          </div>
+          <button class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
+          <button class="ghost danger" onclick={() => remove(a.id, a.name)}>Remove</button>
+        {/if}
+      </div>
+    {/each}
+  </div>
+  <div class="card add">
+    <div class="row wrap">
+      <select bind:value={newKind} aria-label="Kind" class="kind">
+        <option value="claude">Claude</option>
+        <option value="codex">ChatGPT (Codex)</option>
+      </select>
+      <input type="text" class="grow" placeholder="Name, e.g. Claude work" bind:value={newName} aria-label="Name" />
+      <input type="text" class="grow" placeholder="Folder (empty = default), e.g. ~/.claude-new" bind:value={newFolder} aria-label="Folder" />
+      <button class="primary" onclick={addAccount} disabled={!newName.trim()}>Add account</button>
+    </div>
+  </div>
+  {#if acctErr}<div class="error-box small">{acctErr}</div>{/if}
+
+  {#if draft}
+    <h2>Programs</h2>
+    <div class="grid">
+      <label for="cp">Claude Code path</label>
+      <input id="cp" type="text" placeholder="Empty = find claude on PATH" bind:value={draft.claude_path} />
+      <label for="xp">Codex path</label>
+      <input id="xp" type="text" placeholder="Empty = find codex on PATH" bind:value={draft.codex_path} />
+      <label for="cm">Claude model</label>
+      <input id="cm" type="text" placeholder="Empty = Claude Code’s default (e.g. opus, sonnet)" bind:value={draft.claude_model} />
+      <label for="xm">Codex model</label>
+      <input id="xm" type="text" placeholder="Empty = Codex’s default" bind:value={draft.codex_model} />
+    </div>
+
+    <h2>Workers</h2>
+    <div class="grid">
+      <label for="mw">Workers at once</label>
+      <input id="mw" type="number" min="1" max="16" bind:value={draft.max_workers} class="narrow" />
+      <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
+      <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
+      <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
+      <input id="un" type="text" bind:value={draft.user_name} />
+    </div>
+
+    <h2>Git and GitHub</h2>
+    <div class="grid">
+      <label for="cb">Claude branch pattern</label>
+      <input id="cb" type="text" class="mono" bind:value={draft.claude_branch_pattern} />
+      <label for="xb">Codex branch pattern</label>
+      <input id="xb" type="text" class="mono" bind:value={draft.codex_branch_pattern} />
+      <span>GitHub features</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.github_enabled} /> Use my signed-in <code>gh</code> to claim issues and open PRs</label>
+    </div>
+
+    <h2>Appearance and notifications</h2>
+    <div class="grid">
+      <label for="th">Theme</label>
+      <select id="th" bind:value={draft.theme} class="narrow">
+        <option value="system">Follow system</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+      <span>Notifications</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
+    </div>
+
+    <div class="row save">
+      <button class="primary" onclick={save}>Save settings</button>
+      {#if saveMsg}<span class="small ok-text">{saveMsg}</span>{/if}
+    </div>
+    {#if saveErr}<div class="error-box small">{saveErr}</div>{/if}
+  {/if}
+
+  <h2>Privacy</h2>
+  <p class="small muted">Council makes no network connections of its own: no telemetry, analytics, crash reports or update checks. Only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+</div>
+
+<style>
+  .list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .add { padding: 10px; }
+  .wrap { flex-wrap: wrap; }
+  .kind { width: auto; }
+  .grid { display: grid; grid-template-columns: 210px 1fr; gap: 10px 16px; align-items: start; }
+  .grid > label, .grid > span { padding-top: 6px; }
+  .block { display: block; }
+  .narrow { max-width: 200px; }
+  .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
+  .save { margin-top: 24px; }
+  .ok-text { color: var(--ok); }
+  .error-box { margin-top: 8px; }
+</style>

@@ -1,0 +1,86 @@
+// App-wide state (Svelte 5 runes). One instance, imported where needed.
+import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api";
+
+export type View =
+  | { kind: "ask" }
+  | { kind: "settings" }
+  | { kind: "setup" }
+  | { kind: "project"; id: string; section: "chat" | "threads" | "files" | "artifacts" };
+
+export type RightTab = "workers" | "artifact" | "file";
+
+class AppState {
+  view = $state<View>({ kind: "ask" });
+  rightTab = $state<RightTab>("workers");
+  rightOpen = $state(true);
+  switcherOpen = $state(false);
+
+  settings = $state<Settings | null>(null);
+  accounts = $state<Account[]>([]);
+  clis = $state<CliStatus[]>([]);
+  accountStatus = $state<Record<string, AccountStatus>>({});
+  tests = $state<Record<string, TestResult | "running">>({});
+  checking = $state(false);
+  error = $state<string | null>(null);
+
+  async load() {
+    try {
+      const [settings, accounts] = await Promise.all([api.settingsGet(), api.accountsList()]);
+      this.settings = settings;
+      this.accounts = accounts;
+      applyTheme(settings.theme);
+    } catch (e) {
+      this.error = String(e);
+    }
+    // Status commands only (no model call), so it is fine to run on every start.
+    void this.refreshStatus();
+  }
+
+  async refreshAccounts() {
+    this.accounts = await api.accountsList();
+  }
+
+  async refreshStatus() {
+    this.checking = true;
+    try {
+      const r = await api.setupStatus();
+      this.clis = r.clis;
+      this.accountStatus = Object.fromEntries(r.accounts.map((a) => [a.id, a]));
+    } catch (e) {
+      this.error = String(e);
+    } finally {
+      this.checking = false;
+    }
+  }
+
+  async runTest(id: string) {
+    this.tests[id] = "running";
+    try {
+      this.tests[id] = await api.setupTestPrompt(id);
+    } catch (e) {
+      this.tests[id] = { id, ok: false, reply: "", elapsed_ms: 0, error: "other", message: String(e), fix: null };
+    }
+  }
+
+  async saveSettings(s: Settings) {
+    this.settings = await api.settingsSet(s);
+    applyTheme(this.settings.theme);
+  }
+
+  /** "limited" wins over "ok" when a test said so; "unknown" until checked. */
+  accountHealth(id: string): "ok" | "signed_out" | "limited" | "unknown" {
+    const t = this.tests[id];
+    if (t && t !== "running" && t.error === "usage_limit") return "limited";
+    const s = this.accountStatus[id];
+    if (!s) return "unknown";
+    return s.signed_in ? "ok" : "signed_out";
+  }
+}
+
+export function applyTheme(theme: string) {
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+  else delete root.dataset.theme;
+}
+
+export const app = new AppState();
