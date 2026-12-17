@@ -28,6 +28,8 @@ dirs = "6"
 toml = "0.9"
 tokio-util = "0.7"
 libc = "0.2"
+similar = "3"
+tauri-plugin-dialog = "2"
 
 [dev-dependencies]
 tempfile = "3"

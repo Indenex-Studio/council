@@ -80,6 +80,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE seats ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX messages_chat ON messages(chat_id);
     "#,
+    // 3: artifact details
+    r#"
+    ALTER TABLE artifacts ADD COLUMN author_label TEXT NOT NULL DEFAULT '';
+    ALTER TABLE artifacts ADD COLUMN chat_id TEXT;
+    ALTER TABLE artifacts ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
