@@ -84,7 +84,11 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         a.extend(["--model".into(), m.clone()]);
     }
 
-    let (env_set, env_remove) = account_env(&spec.account);
+    let (mut env_set, env_remove) = account_env(&spec.account);
+    if spec.mcp.is_some() {
+        // ask_user may wait minutes for the user.
+        env_set.push(("MCP_TOOL_TIMEOUT".into(), "900000".into()));
+    }
     CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone() }
 }
 

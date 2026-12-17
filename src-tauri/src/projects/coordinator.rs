@@ -1,0 +1,347 @@
+//! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
+//! the worker cap and its queue, and desktop notifications.
+
+use super::{status, worker::{emit, emit_item}};
+use crate::backends::{Account, BackendKind};
+use crate::chats::Sink;
+use crate::state::AppState;
+use crate::store::{Item, Project, Thread};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const DEFAULT_PROMPT: &str = r#"You are the coordinator for the project "{project}" in Council. You talk with the user in the project chat. The actual work is done by workers: Claude Code or Codex sessions that each run in their own git worktree and branch.
+
+{instructions}
+
+How to work:
+- Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker, with a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done.
+- Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
+- Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
+- Keep the user updated in short messages that lead with results.
+- Use ask_user for design choices and anything that needs the user's decision (2 to 4 options, one recommended).
+- You get "[Council]" notes when workers finish, fail, or need the user. Then use read_worker to check, message_worker to follow up, and stop_worker when needed. Don't poll.
+- At most {cap} workers run at once; extra ones wait in a queue.
+{repo_rules}"#;
+
+pub const REVIEWER_PROMPT: &str = r#"You are the second seat ("reviewer") in the project chat for "{project}" in Council, next to the coordinator. You answer when the user mentions you or asks both seats to reply. You can read the repository, list and read workers, and read artifacts and files, but you don't start or steer workers.
+
+{instructions}
+
+Be a critical, concise second opinion: check the coordinator's plans and the workers' results, point out risks and mistakes, and say when you agree. Lead with your conclusion.
+{repo_rules}"#;
+
+/// Repo rules files shown to the coordinator (first 20,000 characters).
+fn repo_rules(project: &Project) -> String {
+    let Some(repo) = &project.repo_path else { return String::new() };
+    let mut out = String::new();
+    for f in ["COORDINATION.md", "AGENTS.md", "CLAUDE.md"] {
+        if let Ok(t) = std::fs::read_to_string(Path::new(repo).join(f)) {
+            out.push_str(&format!("\nThe repository's {f} (follow it):\n{}\n", t.chars().take(20_000).collect::<String>()));
+        }
+    }
+    out
+}
+
+pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
+    let template = match kind {
+        "reviewer" => REVIEWER_PROMPT,
+        _ if !project.coordinator_prompt.trim().is_empty() => project.coordinator_prompt.as_str(),
+        _ => DEFAULT_PROMPT,
+    };
+    let instructions = if project.instructions.trim().is_empty() { String::new() } else { format!("Project instructions:\n{}", project.instructions.trim()) };
+    template
+        .replace("{project}", &project.name)
+        .replace("{instructions}", &instructions)
+        .replace("{cap}", &st.settings().max_workers.to_string())
+        .replace("{repo_rules}", &repo_rules(project))
+}
+
+/// The account for a new worker: the one named, else the project's default for that backend, else
+/// any account of that backend that isn't at its usage limit.
+pub fn pick_account(st: &AppState, project: &Project, backend: &str, named: Option<&str>) -> Result<Account> {
+    let accounts = st.store.accounts()?;
+    let kind = BackendKind::parse(backend)?;
+    let limited = |a: &Account| crate::chats::limits(st).iter().any(|l| l.account_id == a.id && l.limited);
+    if let Some(n) = named.filter(|n| !n.trim().is_empty()) {
+        return accounts.into_iter().find(|a| (a.id == n || a.name.eq_ignore_ascii_case(n)) && a.kind == kind).with_context(|| format!("No {backend} account named {n:?}"));
+    }
+    let defaults: Vec<&Account> = project.default_worker_accounts.iter().filter_map(|id| accounts.iter().find(|a| &a.id == id && a.kind == kind)).collect();
+    defaults
+        .iter()
+        .find(|a| !limited(a))
+        .copied()
+        .or_else(|| accounts.iter().find(|a| a.kind == kind && !limited(a)))
+        .or_else(|| defaults.first().copied())
+        .cloned()
+        .with_context(|| format!("There is no {backend} account. Add one in Settings."))
+}
+
+pub fn notify_desktop(st: &AppState, title: &str, body: &str) {
+    if !st.settings().notifications {
+        return;
+    }
+    let body: String = body.chars().take(200).collect();
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "Council", title, &body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The coordinator or reviewer thread for a project, created on first use.
+pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
+    if let Some(t) = st.store.seat_thread(&project.id, kind)? {
+        let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
+        if want.is_some() && t.account_id != want {
+            // The project setting changed: move the seat to the new account (a fresh session).
+            let a = st.store.account(want.as_deref().unwrap_or(""))?;
+            st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
+            st.store.set_thread_session(&t.id, None)?;
+        }
+        return st.store.thread(&t.id);
+    }
+    let account_id = match kind {
+        "reviewer" => project.reviewer_account_id.clone().context("Pick a second seat in the project chat first")?,
+        _ => project.coordinator_account_id.clone().context("Pick the coordinator's account in the project chat first")?,
+    };
+    let a = st.store.account(&account_id)?;
+    let title = if kind == "reviewer" { "Reviewer" } else { "Coordinator" };
+    let t = st.store.create_thread_kind(&project.id, title, "Project chat", a.kind.as_str(), &a.id, None, "read_only", "user", kind)?;
+    // Read-only, in the repo (or the files folder when there is no repo).
+    let dir = match &project.repo_path {
+        Some(r) => std::path::PathBuf::from(r),
+        None => super::files::dir(&st.paths.data, &project.id),
+    };
+    crate::paths::private_dir(&super::files::dir(&st.paths.data, &project.id))?;
+    st.store.set_thread_worktree(&t.id, &dir.to_string_lossy(), None, None)?;
+    st.store.set_thread_status(&t.id, "stopped", None)?;
+    st.store.thread(&t.id)
+}
+
+/// Put an item on a thread's timeline and send text to its session, starting it if needed.
+pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+    let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
+    emit_item(sink, &it);
+    if super::is_running(st, thread_id).await {
+        super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+    } else {
+        let t = st.store.thread(thread_id)?;
+        let spec = super::worker_spec(st, &t).await?;
+        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+    }
+}
+
+fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
+    let t = text.to_lowercase();
+    t.contains("@reviewer") || reviewer_name.map(|n| t.contains(&format!("@{}", n.to_lowercase()))).unwrap_or(false)
+}
+
+/// A message from the user in the project chat.
+pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
+    crate::chats::validate_prompt(text)?;
+    let project = st.store.project(project_id)?;
+    let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
+    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
+    let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
+    let chat = json!({"chat": uuid::Uuid::new_v4().to_string()});
+    let me = st.settings().user_name;
+    if to_coordinator {
+        let c = seat(&st, &project, "coordinator")?;
+        let notes = take_notes(&st, project_id);
+        let sent = if notes.is_empty() { text.to_string() } else { format!("{}\n\n{text}", notes.join("\n")) };
+        for n in &notes {
+            let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
+            emit_item(&sink, &it);
+        }
+        deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await?;
+    }
+    if to_reviewer {
+        let r = seat(&st, &project, "reviewer")?;
+        // The reviewer sees what the coordinator said since the reviewer last spoke.
+        let mut context = String::new();
+        if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
+            let last_r = st.store.items(&r.id, None)?.iter().filter(|i| i.kind == "assistant").map(|i| i.created_at).max().unwrap_or(0);
+            for i in st.store.items(&c.id, Some(last_r + 1))?.iter().filter(|i| i.kind == "assistant") {
+                context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
+            }
+        }
+        let sent = format!("{context}[{me}]: {text}");
+        deliver(&st, &sink, &r.id, "user", &me, text, &sent, Some(chat)).await?;
+    }
+    Ok(())
+}
+
+fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default()
+}
+
+/// Tell the coordinator something happened. Delivered now if it is idle, otherwise held until it is.
+pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: String) {
+    let Ok(Some(c)) = st.store.seat_thread(project_id, "coordinator") else { return };
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().push(text);
+    if c.status == "idle" && super::is_running(st, &c.id).await {
+        flush_notes(st, sink, &c).await;
+    }
+}
+
+async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
+    let notes = take_notes(st, &coordinator.project_id);
+    if notes.is_empty() {
+        return;
+    }
+    for n in &notes {
+        if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
+            emit_item(sink, &it);
+        }
+    }
+    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n"))).await;
+}
+
+fn last_said(st: &AppState, thread_id: &str) -> String {
+    st.store
+        .items(thread_id, None)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|i| i.kind == "assistant")
+        .map(|i| {
+            let t: String = i.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.chars().count() > 400 { format!("{}…", t.chars().take(400).collect::<String>()) } else { t }
+        })
+        .unwrap_or_default()
+}
+
+/// The supervisor: reacts to every thread status change.
+pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
+    let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    let was_running = status::RUNNING.contains(&ch.old.as_str());
+    let is_running = status::RUNNING.contains(&ch.new.as_str());
+    match t.kind.as_str() {
+        "worker" => {
+            if was_running && !is_running {
+                start_queued(st, sink).await;
+            }
+            let what = match ch.new.as_str() {
+                "idle" if was_running => Some(format!("finished: {}", last_said(st, &t.id))),
+                "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
+                "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
+                "waiting_for_you" if ch.old != "waiting_for_you" => {
+                    let q = st.store.items(&t.id, None).unwrap_or_default().iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).map(|i| i.text.clone());
+                    Some(format!("is waiting for the user{}", q.map(|q| format!(": {q}")).unwrap_or_default()))
+                }
+                "stopped" if was_running => Some("was stopped.".into()),
+                _ => None,
+            };
+            if let Some(w) = what {
+                note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                if matches!(ch.new.as_str(), "idle" | "failed" | "waiting_for_you" | "usage_limit") {
+                    let head = match ch.new.as_str() {
+                        "idle" => "Worker finished",
+                        "waiting_for_you" => "Worker needs you",
+                        "usage_limit" => "Worker hit a usage limit",
+                        _ => "Worker failed",
+                    };
+                    notify_desktop(st, head, &format!("{}: {}", t.title, t.last_activity.clone().unwrap_or_default()));
+                }
+            }
+        }
+        "coordinator" if ch.new == "idle" => flush_notes(st, sink, &t).await,
+        _ => {}
+    }
+}
+
+/// Workers using a slot under the cap (not counting `except`, the one being started).
+pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
+    st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
+}
+
+/// Start queued workers while there is room under the cap.
+pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
+    let _guard = st.queue_lock.lock().await;
+    loop {
+        if running_workers(st, None) >= st.settings().max_workers as usize {
+            return;
+        }
+        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
+        let started = async {
+            let spec = super::worker_spec(st, &t).await?;
+            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
+        }
+        .await;
+        if let Err(e) = started {
+            let msg = format!("Couldn't start from the queue: {e:#}");
+            let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
+            emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ChatView {
+    pub coordinator: Option<Thread>,
+    pub reviewer: Option<Thread>,
+    pub coordinator_running: bool,
+    pub reviewer_running: bool,
+    /// Both seats' timelines merged in time order; a user message sent to both appears once.
+    pub items: Vec<Item>,
+    pub decisions: Vec<crate::store::Decision>,
+}
+
+pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
+    let coordinator = st.store.seat_thread(project_id, "coordinator")?;
+    let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+    let mut items: Vec<Item> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for t in [&coordinator, &reviewer].into_iter().flatten() {
+        for i in st.store.items(&t.id, None)? {
+            if let Some(cid) = i.data.as_ref().and_then(|d| d["chat"].as_str()) {
+                if !seen.insert(cid.to_string()) {
+                    continue;
+                }
+            }
+            items.push(i);
+        }
+    }
+    items.sort_by_key(|i| i.created_at);
+    Ok(ChatView {
+        coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
+        reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
+        coordinator,
+        reviewer,
+        items,
+        decisions: st.store.decisions(project_id)?,
+    })
+}
+
+/// The user's answer to an `ask_user` question.
+pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &str) -> Result<()> {
+    let answer = answer.trim();
+    if answer.is_empty() || answer.len() > 4000 {
+        bail!("Give an answer (up to 4,000 characters)");
+    }
+    let d = st.store.answer_decision(id, answer)?;
+    sink("decision", json!({"decision": d}));
+    if let Some(tx) = st.decision_waiters.lock().await.remove(id) {
+        let _ = tx.send(answer.to_string());
+        return Ok(());
+    }
+    // Nobody is waiting any more (timed out or restarted): send it as a message.
+    let msg = format!("[Council] The user answered your earlier question \"{}\": {answer}", d.question.chars().take(200).collect::<String>());
+    deliver(&st, &sink, &d.thread_id, "note", "Council", &msg, &msg, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions() {
+        assert!(mentions_reviewer("hey @Reviewer what do you think", None));
+        assert!(mentions_reviewer("@chatgpt thoughts?", Some("ChatGPT")));
+        assert!(!mentions_reviewer("no mention", Some("ChatGPT")));
+    }
+}

@@ -57,14 +57,19 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
     }
+    let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
     st.store.set_thread_status(&thread_id, "starting", None)?;
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
+    super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
         st.workers.lock().await.remove(&thread_id);
+        st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
+            let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
             let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
+            super::status_changed(&st, &thread_id, &old, "failed");
             if let Ok(it) = st.store.add_item(&thread_id, "error", "Council", &msg, None, None, None) {
                 emit_item(&sink, &it);
             }
@@ -103,7 +108,8 @@ impl Ctx {
         if self.status == s && error.is_none() {
             return;
         }
-        self.status = s.to_string();
+        let old = std::mem::replace(&mut self.status, s.to_string());
+        super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }

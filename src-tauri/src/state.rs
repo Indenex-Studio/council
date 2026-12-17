@@ -27,6 +27,20 @@ pub struct AppState {
     pub workers: crate::projects::worker::Workers,
     /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
     pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
+    /// MCP session tokens → what each session may do.
+    pub grants: crate::mcp::Grants,
+    /// The `council` binary the CLIs start as their MCP helper (None: no Council tools, e.g. unit tests).
+    pub mcp_helper: Option<PathBuf>,
+    /// Open `ask_user` questions waiting for the user.
+    pub decision_waiters: tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// Where events go (the window, or a collector in tests). Set once at start-up.
+    pub sink_cell: std::sync::OnceLock<crate::chats::Sink>,
+    /// Worker status changes for the supervisor (notes, queue, notifications).
+    pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
+    /// Notes for each project's coordinator, held until it can take them.
+    pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Serializes starting queued workers.
+    pub queue_lock: tokio::sync::Mutex<()>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -46,12 +60,23 @@ impl AppState {
             tokens: Default::default(),
             workers: Default::default(),
             codex_worker_env: Default::default(),
+            grants: Default::default(),
+            mcp_helper: None,
+            decision_waiters: Default::default(),
+            sink_cell: Default::default(),
+            status_tx: Default::default(),
+            pending_notes: Default::default(),
+            queue_lock: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }
 
     pub fn artifacts(&self) -> crate::artifacts::Artifacts<'_> {
         crate::artifacts::Artifacts { store: &self.store, data: &self.paths.data }
+    }
+
+    pub fn sink(&self) -> crate::chats::Sink {
+        self.sink_cell.get().cloned().unwrap_or_else(|| std::sync::Arc::new(|_, _| {}))
     }
 
     pub fn settings(&self) -> Settings {

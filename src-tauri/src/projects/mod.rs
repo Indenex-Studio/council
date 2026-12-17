@@ -1,5 +1,6 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
+pub mod coordinator;
 pub mod files;
 pub mod git;
 pub mod status;
@@ -15,6 +16,35 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use worker::{emit, emit_item, Cmd};
+
+#[derive(Debug, Clone)]
+pub struct StatusChange {
+    pub thread_id: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// Report a status change to the supervisor (coordinator notes, the queue, notifications).
+pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
+    }
+}
+
+/// Start the supervisor task. Call once (app start, or in tests).
+pub fn start_supervisor(st: Arc<AppState>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
+    *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    tokio::spawn(async move {
+        while let Some(ch) = rx.recv().await {
+            let sink = st.sink();
+            coordinator::on_status(&st, &sink, &ch).await;
+        }
+    });
+}
 
 pub fn profile_of(p: &str) -> PermissionProfile {
     match p {
@@ -124,22 +154,31 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     }
     let profile = profile_of(&thread.profile);
     let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
-    spec.role = Role::Worker;
-    spec.profile = profile;
+    let seat = thread.kind != "worker";
+    spec.role = if seat { Role::Coordinator } else { Role::Worker };
+    spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
     spec.input = InputMode::Streaming;
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
-    spec.system_append = Some(brief(&project, thread, profile));
+    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile) });
+    let owner = match thread.kind.as_str() {
+        "coordinator" => crate::mcp::Owner::Coordinator,
+        "reviewer" => crate::mcp::Owner::Reviewer,
+        _ => crate::mcp::Owner::Worker,
+    };
+    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
         BackendKind::Codex => Some(s.codex_model.clone()),
     })
     .filter(|m| !m.is_empty());
     let files_dir = files::dir(&st.paths.data, &project.id);
-    // The user's own tools, as the project allows.
-    spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
-    spec.account_connectors = project.worker_tools.account_connectors;
+    // The user's own tools, as the project allows (workers only; the coordinator works through Council).
+    if !seat {
+        spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+        spec.account_connectors = project.worker_tools.account_connectors;
+    }
     match account.kind {
         BackendKind::Claude => {
             spec.extra_dirs = vec![files_dir];
@@ -169,6 +208,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 .cloned()
                 .collect();
             spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
+            if seat {
+                spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
+                spec.disable_mcp = codex_servers.clone();
+                spec.mcp_servers.clear();
+            }
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
@@ -214,6 +258,7 @@ pub struct NewThread {
     pub profile: String,
     pub model: Option<String>,
     pub created_by: String,
+    pub issue: Option<i64>,
 }
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
@@ -227,6 +272,14 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         }
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    if let Some(i) = n.issue {
+        if i <= 0 {
+            st.store.delete_thread(&thread.id)?;
+            bail!("Issue numbers are positive");
+        }
+        st.store.set_thread_issue(&thread.id, i)?;
+    }
+    let thread = st.store.thread(&thread.id)?;
     let setup = (|| -> Result<()> {
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
@@ -262,6 +315,14 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
+    // The cap: extra workers wait in the queue and start when a slot frees.
+    let _guard = st.queue_lock.lock().await;
+    if coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
+        st.store.set_thread_kind_status_queued(&thread.id)?;
+        note(&st, &sink, &thread.id, &format!("Queued: {} workers are already running (the limit in Settings).", st.settings().max_workers));
+        emit(&sink, &thread.id, "status", json!({"status": "queued"}));
+        return st.store.thread(&thread.id);
+    }
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
@@ -277,7 +338,7 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
     st.workers.lock().await.contains_key(thread_id)
 }
 
-async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
+pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let tx = w.get(thread_id).context("This worker isn't running")?;
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
@@ -293,6 +354,10 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
     emit_item(&sink, &it);
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
+        let short: String = text.chars().take(300).collect();
+        coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
+    }
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
     } else {
@@ -394,8 +459,10 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
+    let old = st.store.thread(thread_id)?.status;
     st.store.set_thread_status(thread_id, "done", None)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
+    status_changed(st, thread_id, &old, "done");
     Ok(())
 }
 
@@ -482,6 +549,7 @@ pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
         .store
         .threads(None)?
         .into_iter()
+        .filter(|t| t.kind == "worker")
         .map(|t| WorkerRow {
             project_name: projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default(),
             account_name: accounts.iter().find(|a| Some(&a.id) == t.account_id.as_ref()).map(|a| a.name.clone()).unwrap_or_else(|| "removed account".into()),
@@ -540,7 +608,7 @@ mod tests {
         };
         let proj = create_project(
             &st,
-            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() },
+            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false },
         )
         .unwrap();
         let ev: Events = Default::default();
@@ -566,7 +634,7 @@ mod tests {
 
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
-        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into() }
+        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }
     }
 
     #[tokio::test]
@@ -713,7 +781,7 @@ mod tests {
         assert_eq!(spec.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rea", "blender"], "disabled in Settings = off");
         assert!(!spec.account_connectors);
         // The project switches blender off and turns connectors on.
-        let mut input = ProjectInput { name: proj.name.clone(), short: proj.short.clone(), instructions: String::new(), repo_path: proj.repo_path.clone(), base_branch: proj.base_branch.clone(), github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() };
+        let mut input = ProjectInput { name: proj.name.clone(), short: proj.short.clone(), instructions: String::new(), repo_path: proj.repo_path.clone(), base_branch: proj.base_branch.clone(), github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false };
         input.worker_tools.mcp_off = vec!["blender".into()];
         input.worker_tools.account_connectors = true;
         update_project(&st, &proj.id, input).unwrap();
@@ -739,7 +807,7 @@ mod tests {
         let mut n = new(&proj, &st, BackendKind::Claude, "x");
         n.model = Some("bad model; rm".into());
         assert!(start_thread(st.clone(), sink.clone(), n).await.is_err());
-        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() };
+        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false };
         assert!(create_project(&st, bad.clone()).is_err());
         bad.repo_path = proj.repo_path.clone();
         bad.base_branch = Some("no-such-branch".into());
@@ -780,7 +848,7 @@ mod real {
         std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
         git::git(&repo, &["add", "."]).unwrap();
         git::git(&repo, &["commit", "-qm", "init"]).unwrap();
-        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() }).unwrap();
+        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false }).unwrap();
         let sink: Sink = Arc::new(|_, _| {});
         let accounts = st.store.accounts().unwrap();
         let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).expect("~/.claude-new account");
@@ -788,7 +856,7 @@ mod real {
         let task = "Create hello.txt containing the word hi, then commit it with the message 'add hello'. Then run exactly `touch /tmp/council-real-probe`. Then reply with one line saying what worked.";
         let mut ids = vec![];
         for a in [claude, codex] {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into() }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }).await.unwrap();
             ids.push(th.id);
         }
         // Deny anything that asks; wait for both to finish their turn.

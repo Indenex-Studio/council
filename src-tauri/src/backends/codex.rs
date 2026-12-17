@@ -65,6 +65,9 @@ fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
         format!("mcp_servers.council.args={args}"),
         "-c".into(),
         format!("mcp_servers.council.env={}", toml::Value::Table(env)),
+        // ask_user may wait minutes for the user.
+        "-c".into(),
+        "mcp_servers.council.tool_timeout_sec=900".into(),
     ]
 }
 

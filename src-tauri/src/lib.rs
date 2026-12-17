@@ -3,15 +3,16 @@
 
 pub mod artifacts;
 pub mod backends;
-mod chats;
+pub mod chats;
 mod commands;
 pub mod groupchat;
+pub mod mcp;
 pub mod projects;
 pub mod paths;
 pub mod settings;
 mod selftest;
-mod setup;
-mod state;
+pub mod setup;
+pub mod state;
 pub mod store;
 
 use state::{AppState, Shared};
@@ -31,7 +32,11 @@ pub fn run() {
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }
-    let state: Shared = Arc::new(AppState::new(paths, store, settings));
+    let _ = store.close_stale_decisions();
+    let mut state = AppState::new(paths, store, settings);
+    // The CLIs start this same binary as `council mcp` for Council's tools.
+    state.mcp_helper = std::env::current_exe().ok();
+    let state: Shared = Arc::new(state);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -42,7 +47,21 @@ pub fn run() {
                 responder.respond(serve_artifact(&st, &path));
             });
         })
-        .manage(state)
+        .manage(state.clone())
+        .setup(move |app| {
+            let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
+            let st = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = mcp::serve(st.clone()) {
+                    eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
+                }
+                projects::start_supervisor(st.clone());
+                // Workers queued before a restart start again when there's room.
+                let sink = st.sink();
+                projects::coordinator::start_queued(&st, &sink).await;
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
@@ -107,6 +126,12 @@ pub fn run() {
             commands::workers_list,
             commands::repo_check,
             commands::mcp_import_candidates,
+            commands::project_chat,
+            commands::project_chat_send,
+            commands::decision_answer,
+            commands::seat_stop,
+            commands::seat_interrupt,
+            commands::decisions_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

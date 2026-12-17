@@ -1,0 +1,316 @@
+//! End to end: a coordinator (fake CLI) uses Council's tools through the real `council mcp` helper
+//! and the app's Unix socket; it spawns a fake Claude worker and a fake Codex worker, messages one,
+//! asks the user something, creates an artifact; we check statuses, the cap queue and the notes the
+//! coordinator receives.
+
+use council_lib::backends::BackendKind;
+use council_lib::chats::Sink;
+use council_lib::paths::Paths;
+use council_lib::projects;
+use council_lib::settings::Settings;
+use council_lib::state::AppState;
+use council_lib::store::{ProjectInput, Store};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn fake(name: &str) -> String {
+    format!("{}/tests/fakes/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+struct Helper {
+    _child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+    next: u64,
+}
+
+impl Helper {
+    fn start(env: &[(String, String)]) -> Self {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_council"));
+        c.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let mut child = c.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Helper { _child: child, stdin, out, next: 0 }
+    }
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params})).unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn tool(&mut self, name: &str, args: Value) -> (bool, String) {
+        let r = self.call("tools/call", json!({"name": name, "arguments": args}));
+        let res = &r["result"];
+        (res["isError"].as_bool().unwrap_or(true), res["content"][0]["text"].as_str().unwrap_or("").to_string())
+    }
+}
+
+async fn wait_for(st: &AppState, id: &str, want: &[&str]) -> String {
+    for _ in 0..300 {
+        let s = st.store.thread(id).unwrap().status;
+        if want.contains(&s.as_str()) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{id} never reached {want:?} (now {})", st.store.thread(id).unwrap().status);
+}
+
+async fn approve_all(st: &AppState, id: &str) {
+    for i in st.store.items(id, None).unwrap() {
+        if i.kind == "approval" && i.status.as_deref() == Some("open") {
+            projects::answer(st, id, &i.id, true, false).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_runs_workers_through_mcp() {
+    let t = tempfile::tempdir().unwrap();
+    let p = Paths::under(t.path());
+    p.ensure().unwrap();
+    let mut s = Settings::default();
+    s.claude_path = fake("fake_claude_worker.sh");
+    s.codex_path = fake("fake_codex_appserver.py");
+    s.max_workers = 1;
+    s.notifications = false;
+    let store = Store::open(&t.path().join("council.db")).unwrap();
+    let claude = store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+    let coord_acct = store.add_account(BackendKind::Claude, "Claude coordinator", Some(t.path())).unwrap();
+    store.add_account(BackendKind::Codex, "ChatGPT", None).unwrap();
+    let mut state = AppState::new(p, store, s);
+    state.mcp_helper = Some(env!("CARGO_BIN_EXE_council").into());
+    let st = Arc::new(state);
+    let events: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+    let e2 = events.clone();
+    let sink: Sink = Arc::new(move |n: &str, v| e2.lock().unwrap().push((n.to_string(), v)));
+    let _ = st.sink_cell.set(sink.clone());
+    council_lib::mcp::serve(st.clone()).unwrap();
+    projects::start_supervisor(st.clone());
+
+    // A repo for the workers.
+    let repo = t.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "t"]] {
+        projects::git::git(&repo, a).unwrap();
+    }
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    projects::git::git(&repo, &["add", "."]).unwrap();
+    projects::git::git(&repo, &["commit", "-qm", "init"]).unwrap();
+    let project = projects::create_project(
+        &st,
+        ProjectInput {
+            name: "Demo".into(),
+            short: "dm".into(),
+            instructions: "Be brief.".into(),
+            repo_path: Some(repo.to_string_lossy().into()),
+            base_branch: None,
+            github_repo: None,
+            coordinator_backend: Some("claude".into()),
+            coordinator_account_id: Some(coord_acct.id.clone()),
+            default_worker_accounts: vec![claude.id.clone()],
+            worker_tools: Default::default(),
+            coordinator_prompt: String::new(),
+            reviewer_account_id: None,
+            both_reply: false,
+        },
+    )
+    .unwrap();
+    // The coordinator account uses the coordinator fake.
+    {
+        let mut s = st.settings.write().unwrap();
+        s.claude_path = fake("fake_claude_coordinator.sh");
+    }
+
+    // The user talks in the project chat: the coordinator starts and answers.
+    projects::coordinator::chat_send(st.clone(), sink.clone(), &project.id, "Please build the thing").await.unwrap();
+    let coord = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
+    wait_for(&st, &coord.id, &["idle"]).await;
+    assert!(st.store.items(&coord.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text == "Noted."));
+    {
+        let mut s = st.settings.write().unwrap();
+        s.claude_path = fake("fake_claude_worker.sh");
+    }
+
+    // The coordinator's tools, through the real helper binary and socket.
+    let spec = projects::worker_spec(&st, &st.store.thread(&coord.id).unwrap()).await.unwrap();
+    let launch = spec.mcp.clone().expect("coordinator has Council's tools");
+    assert_eq!(launch.args, ["mcp"]);
+    let mut h = Helper::start(&launch.env);
+    let init = h.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "council");
+    let tools = h.call("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"spawn_worker") && names.contains(&"ask_user"));
+
+    let (err, out) = h.tool("spawn_worker", json!({"title": "Fix login", "task": "Fix it", "backend": "claude"}));
+    assert!(!err, "{out}");
+    let w1: Value = serde_json::from_str(&out).unwrap();
+    let (err, out) = h.tool("spawn_worker", json!({"title": "Write docs", "task": "Docs", "backend": "codex", "issue": 42}));
+    assert!(!err, "{out}");
+    let w2: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(w2["status"], "queued", "cap of 1: the second worker waits");
+    assert_eq!(w2["branch"], "codex/dm-42-write-docs", "issue number in the branch");
+    let w1id = w1["id"].as_str().unwrap().to_string();
+    let w2id = w2["id"].as_str().unwrap().to_string();
+
+    // Worker 1 asks for approval → the coordinator is told it's waiting for the user.
+    wait_for(&st, &w1id, &["waiting_for_you"]).await;
+    approve_all(&st, &w1id).await;
+    wait_for(&st, &w1id, &["idle"]).await;
+    // When worker 1 stops running, the queued worker starts.
+    wait_for(&st, &w2id, &["starting", "working", "waiting_for_you"]).await;
+
+    // message_worker by number, read_worker, list_workers.
+    let (err, out) = h.tool("message_worker", json!({"id": "1", "text": "One more thing"}));
+    assert!(!err, "{out}");
+    assert!(st.store.items(&w1id, None).unwrap().iter().any(|i| i.kind == "user" && i.label == "Coordinator" && i.text == "One more thing"));
+    wait_for(&st, &w1id, &["waiting_for_you"]).await;
+    approve_all(&st, &w1id).await;
+    let (_, out) = h.tool("read_worker", json!({"id": w1id}));
+    assert!(out.contains("Finished: allowed."), "{out}");
+    let (_, out) = h.tool("list_workers", json!({}));
+    assert!(out.contains("Fix login") && out.contains("Write docs"));
+
+    // Worker 2 (Codex) finishes too.
+    wait_for(&st, &w2id, &["waiting_for_you"]).await;
+    approve_all(&st, &w2id).await;
+    wait_for(&st, &w2id, &["idle"]).await;
+    wait_for(&st, &w1id, &["idle"]).await;
+
+    // Artifacts.
+    let (err, out) = h.tool("create_artifact", json!({"title": "Plan", "kind": "md", "content": "# Plan"}));
+    assert!(!err, "{out}");
+    let aid = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+    let (err, _) = h.tool("update_artifact", json!({"id": aid, "content": "# Plan v2"}));
+    assert!(!err);
+    let (_, out) = h.tool("read_artifact", json!({"id": aid}));
+    assert_eq!(out, "# Plan v2");
+    assert_eq!(st.artifacts().list(Some(&project.id)).unwrap()[0].author_label, "Coordinator");
+
+    // ask_user blocks until the user answers.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let env = launch.env.clone();
+    std::thread::spawn(move || {
+        let mut h2 = Helper::start(&env);
+        h2.call("initialize", json!({}));
+        tx.send(h2.tool("ask_user", json!({"question": "Tabs or spaces?", "options": ["Tabs", "Spaces"], "recommended": 1}))).unwrap();
+    });
+    let d = loop {
+        if let Some(d) = st.store.decisions(&project.id).unwrap().into_iter().find(|d| d.answer.is_none()) {
+            break d;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(d.options, ["Tabs", "Spaces"]);
+    assert_eq!(st.store.thread(&coord.id).unwrap().status, "waiting_for_you");
+    projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Spaces").await.unwrap();
+    let (err, out) = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).unwrap()).await.unwrap();
+    assert!(!err && out.contains("Spaces"), "{out}");
+
+    // The coordinator got notes about its workers (delivered while it was idle).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let notes: Vec<String> = st.store.items(&coord.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
+    assert!(notes.iter().any(|n| n.contains("Thread 1 \"Fix login\" is waiting for the user")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("Thread 1 \"Fix login\" finished: Finished: allowed.")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("Thread 2 \"Write docs\" finished")), "{notes:?}");
+
+    // Security: unknown token, and a worker's token can't spawn workers.
+    let mut bad = Helper::start(&[("COUNCIL_SOCKET".into(), launch.env[0].1.clone()), ("COUNCIL_TOKEN".into(), "nope".into())]);
+    let r = bad.call("tools/list", json!({}));
+    assert_eq!(r["error"]["code"], -32001);
+    let wspec = projects::worker_spec(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let mut wh = Helper::start(&wspec.mcp.unwrap().env);
+    let (err, out) = wh.tool("spawn_worker", json!({"title": "x", "task": "y"}));
+    assert!(err && out.contains("isn't available"), "{out}");
+    let (err, _) = wh.tool("create_artifact", json!({"title": "W", "kind": "md", "content": "w"}));
+    assert!(!err, "workers may create artifacts");
+    let (err, out) = h.tool("read_worker", json!({"id": "99"}));
+    assert!(err && out.contains("No worker"));
+
+    for id in [&w1id, &w2id, &coord.id] {
+        projects::stop(&st, id).await.ok();
+    }
+}
+
+/// Real CLIs: a Claude coordinator (~/.claude-new) starts a Codex worker through Council's tools, the
+/// worker commits, and the coordinator hears about it. `cargo test --test integration real -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn real_coordinator() {
+    let cache = dirs::cache_dir().unwrap();
+    let t = tempfile::tempdir_in(&cache).unwrap();
+    let mut p = Paths::under(t.path());
+    p.home = dirs::home_dir().unwrap();
+    p.ensure().unwrap();
+    let store = Store::open(&t.path().join("council.db")).unwrap();
+    store.seed_accounts(&p.home).unwrap();
+    let mut s = Settings::default();
+    s.notifications = false;
+    let accounts = store.accounts().unwrap();
+    let coord = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).unwrap().clone();
+    let codex = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap().clone();
+    let mut state = AppState::new(p, store, s);
+    state.mcp_helper = Some(env!("CARGO_BIN_EXE_council").into());
+    let st = Arc::new(state);
+    let sink: Sink = Arc::new(|_, _| {});
+    let _ = st.sink_cell.set(sink.clone());
+    council_lib::mcp::serve(st.clone()).unwrap();
+    projects::start_supervisor(st.clone());
+    let repo = t.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "t"]] {
+        projects::git::git(&repo, a).unwrap();
+    }
+    std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    projects::git::git(&repo, &["add", "."]).unwrap();
+    projects::git::git(&repo, &["commit", "-qm", "init"]).unwrap();
+    let project = projects::create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep everything tiny.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: Some("claude".into()), coordinator_account_id: Some(coord.id.clone()), default_worker_accounts: vec![codex.id.clone()], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false }).unwrap();
+
+    projects::coordinator::chat_send(st.clone(), sink.clone(), &project.id, "Start exactly one codex worker with spawn_worker: it should create hello.txt containing hi and commit it. Then reply in one line. When you get a note that it finished, reply in one line confirming.").await.unwrap();
+    let c = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
+    let mut worker: Option<String> = None;
+    for _ in 0..1200 {
+        if worker.is_none() {
+            worker = st.store.threads(Some(&project.id)).unwrap().into_iter().find(|t| t.kind == "worker").map(|t| t.id);
+        }
+        if let Some(w) = &worker {
+            for i in st.store.items(w, None).unwrap() {
+                if i.kind == "approval" && i.status.as_deref() == Some("open") {
+                    println!("APPROVE {}", i.text);
+                    projects::answer(&st, w, &i.id, true, true).await.ok();
+                }
+            }
+            let ws = st.store.thread(w).unwrap().status;
+            let notes = st.store.items(&c.id, None).unwrap().iter().filter(|i| i.kind == "note").count();
+            let cs = st.store.thread(&c.id).unwrap().status;
+            if ws == "idle" && notes > 0 && cs == "idle" && st.store.items(&c.id, None).unwrap().iter().filter(|i| i.kind == "assistant").count() >= 2 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("== coordinator ({})", st.store.thread(&c.id).unwrap().status);
+    for i in st.store.items(&c.id, None).unwrap() {
+        println!("  [{}] {}", i.kind, i.text.replace('\n', " ").chars().take(160).collect::<String>());
+    }
+    let w = worker.expect("the coordinator started a worker");
+    let wt = st.store.thread(&w).unwrap();
+    println!("== worker {} {} on {:?}", wt.backend, wt.status, wt.branch);
+    println!("  log: {}", projects::git::git(std::path::Path::new(wt.worktree_path.as_deref().unwrap()), &["log", "--oneline", "-2"]).unwrap().replace('\n', " | "));
+    assert_eq!(wt.backend, "codex");
+    assert_eq!(wt.created_by, "coordinator");
+    assert!(st.store.items(&c.id, None).unwrap().iter().any(|i| i.kind == "tool" && i.text.contains("spawn_worker")));
+    assert!(st.store.items(&c.id, None).unwrap().iter().any(|i| i.kind == "note" && i.text.contains("finished")));
+    for id in [&w, &c.id] {
+        projects::stop(&st, id).await.ok();
+    }
+}

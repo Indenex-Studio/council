@@ -501,7 +501,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     projects::start_thread(
         st.inner().clone(),
         chats::tauri_sink(app),
-        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into() },
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: None },
     )
     .await
     .map_err(err)
@@ -726,4 +726,42 @@ mod real_tools {
         println!("REPLY {:?} {:?}", o.status, o.text);
         let _ = backends::plan(&spec);
     }
+}
+
+// ---- project chat ---------------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn project_chat(st: State<'_, Shared>, project_id: String) -> R<projects::coordinator::ChatView> {
+    st.store.project(&project_id).map_err(err)?;
+    projects::coordinator::chat_view(&st, &project_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String) -> R<()> {
+    let sink = st.sink();
+    projects::coordinator::chat_send(st.inner().clone(), sink, &project_id, &text).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn decision_answer(st: State<'_, Shared>, id: String, answer: String) -> R<()> {
+    let sink = st.sink();
+    projects::coordinator::answer_decision(st.inner().clone(), sink, &id, &answer).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
+    st.store.open_decisions().map_err(err)
+}
+
+/// Stop the coordinator or reviewer process (kind = "coordinator" | "reviewer").
+#[tauri::command]
+pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
+    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to stop")?;
+    projects::stop(&st, &t.id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
+    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to interrupt")?;
+    projects::interrupt(&st, &t.id).await.map_err(err)
 }
