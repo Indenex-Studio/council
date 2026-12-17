@@ -1,0 +1,95 @@
+//! Schema migrations. Each entry runs once, in order, inside a transaction.
+//! Tables for later milestones are created now so the data model is fixed early (see docs/PLAN.md §5).
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+const MIGRATIONS: &[&str] = &[
+    // 1: everything in the plan
+    r#"
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE accounts(
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('claude','codex')),
+        name TEXT NOT NULL,
+        folder TEXT,
+        sort INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE projects(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '',
+        repo_path TEXT, github_repo TEXT,
+        coordinator_backend TEXT NOT NULL DEFAULT 'claude', coordinator_account_id TEXT,
+        default_worker_accounts TEXT NOT NULL DEFAULT '{}', coordinator_prompt TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE chats(
+        id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('ask','group','project')), title TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE seats(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        account_id TEXT, backend TEXT NOT NULL, label TEXT NOT NULL, session_id TEXT,
+        role TEXT NOT NULL DEFAULT 'seat'
+    );
+    CREATE TABLE messages(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        seat_id TEXT, speaker TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL,
+        trimmed_from_context INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE threads(
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL, task TEXT NOT NULL, backend TEXT NOT NULL, account_id TEXT,
+        profile TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT,
+        worktree_path TEXT, branch TEXT, base TEXT, issue INTEGER, pr_url TEXT,
+        started_at INTEGER, updated_at INTEGER, last_activity TEXT, created_by TEXT NOT NULL
+    );
+    CREATE TABLE events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+        seq INTEGER NOT NULL, ts INTEGER NOT NULL, raw TEXT NOT NULL, parsed TEXT
+    );
+    CREATE INDEX events_owner ON events(owner_kind, owner_id, seq);
+    CREATE TABLE approvals(
+        id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, backend_request_id TEXT NOT NULL,
+        summary TEXT NOT NULL, detail TEXT NOT NULL, state TEXT NOT NULL, ts INTEGER NOT NULL
+    );
+    CREATE TABLE decisions(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, thread_id TEXT, question TEXT NOT NULL,
+        options TEXT NOT NULL, recommended INTEGER, answer TEXT, ts INTEGER NOT NULL
+    );
+    CREATE TABLE artifacts(
+        id TEXT PRIMARY KEY, project_id TEXT, title TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('html','md','code','svg','mermaid','csv')), lang TEXT,
+        source_kind TEXT NOT NULL, source_id TEXT, author_backend TEXT, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE artifact_versions(
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE, n INTEGER NOT NULL,
+        path TEXT NOT NULL, note TEXT, author TEXT, created_at INTEGER NOT NULL,
+        PRIMARY KEY(artifact_id, n)
+    );
+    "#,
+];
+
+pub fn migrate(conn: &Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn migrations_are_idempotent() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        super::migrate(&c).unwrap();
+        super::migrate(&c).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v as usize, super::MIGRATIONS.len());
+    }
+}
