@@ -37,6 +37,9 @@
 
   <div class="spacer"></div>
 
+  <button class="item" class:active={app.view.kind === "artifacts"} onclick={() => (app.view = { kind: "artifacts" })}>
+    <span class="icon" aria-hidden="true">◫</span> Artifacts
+  </button>
   <button class="item" class:active={app.view.kind === "setup"} onclick={() => (app.view = { kind: "setup" })}>
     <span class="icon" aria-hidden="true">✓</span> Check setup
   </button>

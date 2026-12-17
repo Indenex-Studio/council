@@ -150,6 +150,31 @@ export interface AccountLimit {
   resets_at: number | null;
 }
 
+export type ArtifactKind = "html" | "md" | "code" | "svg" | "mermaid" | "csv";
+
+export interface Artifact {
+  id: string;
+  project_id: string | null;
+  title: string;
+  kind: ArtifactKind;
+  lang: string | null;
+  source_kind: "message" | "user" | "thread";
+  source_id: string | null;
+  chat_id: string | null;
+  author_backend: "claude" | "codex" | "user" | null;
+  author_label: string;
+  created_at: number;
+  updated_at: number;
+  latest: number;
+}
+
+export interface ArtifactVersion {
+  n: number;
+  note: string | null;
+  author: string | null;
+  created_at: number;
+}
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -175,6 +200,22 @@ export const api = {
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
   accountLimits: () => invoke<AccountLimit[]>("account_limits"),
+  artifactsList: (projectId: string | null = null) => invoke<Artifact[]>("artifacts_list", { projectId }),
+  artifactGet: (id: string) => invoke<{ artifact: Artifact; versions: ArtifactVersion[] }>("artifact_get", { id }),
+  artifactRead: (id: string, n: number) => invoke<string>("artifact_read", { id, n }),
+  artifactCreate: (req: { title: string; kind: ArtifactKind; lang: string | null; content: string; message_id: string | null }) =>
+    invoke<Artifact>("artifact_create", { req }),
+  artifactSave: (id: string, content: string, note: string | null, author: string | null = null) =>
+    invoke<number>("artifact_save", { id, content, note, author }),
+  artifactRename: (id: string, title: string) => invoke<void>("artifact_rename", { id, title }),
+  artifactDiff: (id: string, a: number, b: number) => invoke<string>("artifact_diff", { id, a, b }),
+  artifactPreviewUrl: (id: string, n: number) => invoke<string>("artifact_preview_url", { id, n }),
+  artifactExport: (id: string, n: number, path: string) => invoke<void>("artifact_export", { id, n, path }),
+  artifactOpenExternal: (id: string, n: number) => invoke<void>("artifact_open_external", { id, n }),
+  panePopout: (id: string) => invoke<void>("pane_popout", { id }),
+  selftestMode: () => invoke<string | null>("selftest_mode"),
+  selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
+  selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),
 };
 
 export function backendLabel(k: BackendKind): string {

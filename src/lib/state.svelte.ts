@@ -6,6 +6,7 @@ export type View =
   | { kind: "ask" }
   | { kind: "settings" }
   | { kind: "setup" }
+  | { kind: "artifacts" }
   | { kind: "project"; id: string; section: "chat" | "threads" | "files" | "artifacts" };
 
 export type RightTab = "workers" | "artifact" | "file";

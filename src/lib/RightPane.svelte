@@ -1,5 +1,7 @@
 <script lang="ts">
   import { app, type RightTab } from "./state.svelte";
+  import { artifacts } from "./artifacts.svelte";
+  import ArtifactPreview from "./ArtifactPreview.svelte";
 
   const MIN = 260, MAX = 900;
   function loadWidth(): number {
@@ -67,7 +69,11 @@
       <p class="muted small">Workers started in a project show up here with their status and last activity.</p>
       <p class="muted small">Projects and workers arrive in milestone 5.</p>
     {:else if app.rightTab === "artifact"}
-      <p class="muted small">Open an artifact to preview it here. Artifacts arrive in milestone 4.</p>
+      {#if artifacts.openId}
+        <ArtifactPreview id={artifacts.openId} />
+      {:else}
+        <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
+      {/if}
     {:else}
       <p class="muted small">Open a project file to preview it here.</p>
     {/if}
@@ -82,5 +88,5 @@
   .tab { border-radius: 6px 6px 0 0; padding: 6px 12px; border-bottom: 2px solid transparent; }
   .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
   .close { font-size: 18px; padding: 0 8px; }
-  .body { padding: 14px 16px; overflow: auto; flex: 1; }
+  .body { padding: 12px 14px; overflow: auto; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 </style>

@@ -12,6 +12,8 @@ class ChatStore {
   limits = $state<Record<string, AccountLimit>>({});
   error = $state<string | null>(null);
   now = $state(Date.now());
+  /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
+  onFinished: ((messageId: string) => void) | null = null;
   private started = false;
 
   async init() {
@@ -63,7 +65,8 @@ class ChatStore {
       if (e.kind === "changed") void this.loadRecent();
       return;
     }
-    if (e.kind === "finished" || e.kind === "changed") void this.reload();
+    if (e.kind === "finished") void this.reload().then(() => this.onFinished?.(e.message_id));
+    else if (e.kind === "changed") void this.reload();
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {

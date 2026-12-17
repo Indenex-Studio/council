@@ -1,6 +1,12 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Chat, Message, Seat, Settings, SetupReport, TestResult } from "./api";
+import type { Account, Artifact, Chat, Message, Seat, Settings, SetupReport, TestResult } from "./api";
+
+let arts: (Artifact & { contents: string[] })[] = [];
+function artView(a: Artifact & { contents: string[] }): Artifact {
+  const { contents, ...rest } = a;
+  return { ...rest, latest: contents.length };
+}
 
 // ---- fake event bus and chat engine --------------------------------------------------------------
 const listeners = new Map<string, Set<(p: unknown) => void>>();
@@ -18,6 +24,8 @@ let messages: Message[] = [];
 const timers = new Map<string, number>();
 const SAMPLE = [
   "Here's a short answer with some **Markdown**.\n\n",
+  "```html\n<!doctype html><h1 style=\"color:#b8572f\">Hello</h1><button onclick=\"this.textContent='Clicked'\">Click</button>\n```\n\n",
+  "```csv\nname,score\nAda,10\nBob,9\nCy,12\n```\n\n",
   "- First point\n- Second point\n\n",
   "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n",
   "That should cover it.",
@@ -136,6 +144,25 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
       case "chat_rename": return null;
       case "account_limits": return [];
+      case "artifacts_list": return arts.map(artView).sort((a, b) => b.updated_at - a.updated_at);
+      case "artifact_create": {
+        const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null };
+        const m = messages.find((x) => x.id === r.message_id);
+        const seat = seats.find((s) => s.id === m?.seat_id);
+        const a = { id: crypto.randomUUID(), project_id: null, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
+        arts.push(a);
+        return artView(a);
+      }
+      case "artifact_get": {
+        const a = arts.find((x) => x.id === args.id)!;
+        return { artifact: artView(a), versions: a.contents.map((_, i) => ({ n: i + 1, note: i ? "Edited by hand" : "Created", author: "You", created_at: Date.now() })) };
+      }
+      case "artifact_read": return arts.find((x) => x.id === args.id)!.contents[Number(args.n) - 1];
+      case "artifact_save": { const a = arts.find((x) => x.id === args.id)!; a.contents.push(String(args.content)); a.updated_at = Date.now(); return a.contents.length; }
+      case "artifact_diff": { const a = arts.find((x) => x.id === args.id)!; const x = a.contents[Number(args.a) - 1].split("\n"), y = a.contents[Number(args.b) - 1].split("\n"); return [`--- v${args.a}`, `+++ v${args.b}`, "@@ mock @@", ...x.filter((l) => !y.includes(l)).map((l) => "-" + l), ...y.filter((l) => !x.includes(l)).map((l) => "+" + l)].join("\n"); }
+      case "artifact_preview_url": { const a = arts.find((x) => x.id === args.id)!; const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
+      case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
+      case "selftest_mode": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {

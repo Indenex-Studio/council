@@ -7,9 +7,24 @@
   import Ask from "./views/Ask.svelte";
   import Settings from "./views/Settings.svelte";
   import CheckSetup from "./views/CheckSetup.svelte";
+  import Artifacts from "./views/Artifacts.svelte";
+  import ArtifactPreview from "./lib/ArtifactPreview.svelte";
+  import SandboxSelfTest from "./lib/SandboxSelfTest.svelte";
+  import { artifacts } from "./lib/artifacts.svelte";
+  import { api } from "./lib/api";
+
+  // A pop-out window shows only one artifact.
+  const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
+  let selftest = $state<string | null>(null);
 
   onMount(() => {
+    if (popoutId) {
+      void app.load();
+      return;
+    }
     void app.load();
+    void artifacts.load();
+    void api.selftestMode().then((m) => (selftest = m)).catch(() => {});
   });
 
   function onKey(e: KeyboardEvent) {
@@ -22,6 +37,10 @@
 
 <svelte:window onkeydown={onKey} />
 
+{#if popoutId}
+  <div class="popout"><ArtifactPreview id={popoutId} popout /></div>
+{:else}
+{#if selftest}<SandboxSelfTest control={selftest === "sandbox-control"} />{/if}
 <div class="shell" class:no-right={!app.rightOpen}>
   <Sidebar />
   <main class="centre">
@@ -37,6 +56,8 @@
       <Settings />
     {:else if app.view.kind === "setup"}
       <CheckSetup />
+    {:else if app.view.kind === "artifacts"}
+      <Artifacts />
     {/if}
   </main>
   {#if app.rightOpen}
@@ -47,8 +68,10 @@
 {#if app.switcherOpen}
   <QuickSwitcher />
 {/if}
+{/if}
 
 <style>
+  .popout { height: 100vh; padding: 12px 16px; }
   .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; height: 100vh; }
   .centre { position: relative; min-width: 0; overflow: hidden; }
   .banner { margin: 8px 12px 0; }

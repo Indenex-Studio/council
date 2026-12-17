@@ -4,6 +4,8 @@
   import { chat, fmtSecs, statusLabel } from "./chat.svelte";
   import BackendMark from "./BackendMark.svelte";
   import Markdown from "./Markdown.svelte";
+  import { codeBlocks } from "./markdown";
+  import { artifacts } from "./artifacts.svelte";
 
   let { m, kind, account, compact = false, retry = true }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean } = $props();
 
@@ -11,6 +13,33 @@
   const text = $derived(running ? (chat.live[m.id] ?? "") : m.text);
   const elapsed = $derived(running ? chat.now - m.created_at : (m.elapsed_ms ?? 0));
   let copied = $state(false);
+  let menu = $state(false);
+  const blocks = $derived(running ? [] : codeBlocks(text));
+
+  const kindOf = (lang: string): { kind: "html" | "md" | "code" | "svg" | "mermaid" | "csv"; lang: string | null } => {
+    const l = lang.toLowerCase();
+    if (["html", "htm"].includes(l)) return { kind: "html", lang: null };
+    if (l === "svg") return { kind: "svg", lang: null };
+    if (["mermaid", "mmd"].includes(l)) return { kind: "mermaid", lang: null };
+    if (l === "csv") return { kind: "csv", lang: null };
+    if (["md", "markdown"].includes(l)) return { kind: "md", lang: null };
+    return { kind: "code", lang: l || null };
+  };
+  async function openAs(i: number | null) {
+    menu = false;
+    try {
+      if (i === null) {
+        const first = text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 80) || "Reply";
+        await artifacts.create(`${m.label}: ${first}`, "md", null, text, m.id);
+      } else {
+        const b = blocks[i];
+        const k = kindOf(b.lang);
+        await artifacts.create(`${m.label}: ${b.lang || "code"} ${blocks.length > 1 ? `#${i + 1}` : ""}`.trim(), k.kind, k.lang, b.code, m.id);
+      }
+    } catch (e) {
+      chat.error = String(e);
+    }
+  }
 
   async function copy() {
     await navigator.clipboard?.writeText(text);
@@ -53,6 +82,19 @@
     {:else}
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
       {#if retry}<button class="ghost" onclick={() => chat.run(() => api.replyRetry(m.id))}>Retry</button>{/if}
+      {#if text}
+        <span class="menu-wrap">
+          <button class="ghost" onclick={() => (blocks.length ? (menu = !menu) : openAs(null))} aria-expanded={menu}>Open as artifact{blocks.length ? " ▾" : ""}</button>
+          {#if menu}
+            <div class="menu card" role="menu">
+              {#each blocks as b, i (i)}
+                <button class="ghost" role="menuitem" onclick={() => openAs(i)}>{b.lang || "code"} block{blocks.length > 1 ? ` ${i + 1}` : ""} <span class="muted">· {b.code.split("\n").length - 1} lines</span></button>
+              {/each}
+              <button class="ghost" role="menuitem" onclick={() => openAs(null)}>Whole reply as a document</button>
+            </div>
+          {/if}
+        </span>
+      {/if}
     {/if}
   </footer>
 </article>
@@ -75,4 +117,7 @@
   footer { padding: 2px 6px 6px; gap: 2px; }
   footer button { padding: 2px 8px; }
   .error-box { margin-top: 8px; }
+  .menu-wrap { position: relative; }
+  .menu { position: absolute; bottom: 100%; left: 0; z-index: 10; display: flex; flex-direction: column; padding: 4px; min-width: 220px; box-shadow: 0 6px 20px rgba(0,0,0,0.15); }
+  .menu button { text-align: left; border: none; padding: 5px 8px; }
 </style>
