@@ -88,8 +88,15 @@ with its status.
 
 Anything outside the profile stops the worker with an **Approve / Allow for this thread / Deny** card.
 Codex keeps `.git` read-only in its sandbox, so a Codex worker asks before each commit unless you choose
-"Allow for this thread". Your own Codex MCP servers, ChatGPT connectors, browser and computer-use
-features are switched off for workers; Claude workers run with `--strict-mcp-config` and no user settings.
+"Allow for this thread".
+
+**Worker tools.** Settings → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
+Claude-in-Firefox…); **Import from Codex** fills it from `codex mcp list --json`. Every worker gets them,
+on any account and either CLI, so a Claude worker on an account that never had Blender set up still
+gets it. Claude workers may use these tools without asking. Each project can switch servers off, and has
+switches for Codex's built-in browser (on), Codex computer use (off) and account connectors (off:
+claude.ai's Slack/Docs and ChatGPT's GitHub/Spotify/wallet apps, which can post, spend or merge). Ask
+and group-chat seats never get tools.
 
 ## Artifacts
 

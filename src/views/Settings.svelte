@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
-  import { api, backendLabel, type BackendKind, type Settings } from "../lib/api";
+  import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api";
   import BackendMark from "../lib/BackendMark.svelte";
 
   // Local editable copy; saved with the Save button.
@@ -27,6 +27,34 @@
     } catch (e) {
       saveErr = String(e);
     }
+  }
+
+  // ---- shared tools (MCP servers) ----
+  let candidates = $state<McpServer[] | null>(null);
+  let toolErr = $state<string | null>(null);
+  let newTool = $state({ name: "", where: "" });
+
+  async function importFromCodex() {
+    toolErr = null;
+    try {
+      const have = new Set(draft?.mcp_servers.map((m) => m.name));
+      candidates = (await api.mcpImportCandidates()).filter((c) => !have.has(c.name));
+      if (candidates.length === 0) toolErr = "Nothing new to import from Codex.";
+    } catch (e) {
+      toolErr = String(e);
+    }
+  }
+  function addTool(m: McpServer) {
+    if (!draft) return;
+    draft.mcp_servers = [...draft.mcp_servers, m];
+    candidates = candidates?.filter((c) => c.name !== m.name) ?? null;
+  }
+  function addManual() {
+    const w = newTool.where.trim();
+    const isUrl = /^https?:\/\//.test(w);
+    const parts = w.split(/\s+/).filter(Boolean);
+    addTool({ name: newTool.name.trim(), command: isUrl ? null : (parts[0] ?? null), args: isUrl ? [] : parts.slice(1), env: {}, url: isUrl ? w : null, enabled: true });
+    newTool = { name: "", where: "" };
   }
 
   // ---- accounts ----
@@ -126,6 +154,43 @@
       <input id="xm" type="text" placeholder="Empty = Codex’s default" bind:value={draft.codex_model} />
     </div>
 
+    <h2>Shared tools</h2>
+    <p class="small muted">
+      MCP servers every worker gets, on any account and either CLI (projects can switch some off). Claude workers may use their
+      tools without asking. Ask and group-chat seats never get tools. Saved in settings.toml, environment values included.
+    </p>
+    <div class="list">
+      {#each draft.mcp_servers as m, i (m.name)}
+        <div class="card row tool">
+          <input type="checkbox" bind:checked={draft.mcp_servers[i].enabled} aria-label="Enabled" />
+          <div class="grow">
+            <strong>{m.name}</strong>
+            <div class="small muted mono ell">{m.url ?? [m.command, ...m.args].join(" ")}{Object.keys(m.env).length ? ` · env: ${Object.keys(m.env).join(", ")}` : ""}</div>
+          </div>
+          <button class="ghost danger" onclick={() => (draft!.mcp_servers = draft!.mcp_servers.filter((x) => x.name !== m.name))}>Remove</button>
+        </div>
+      {:else}
+        <p class="small muted">No shared tools yet.</p>
+      {/each}
+    </div>
+    <div class="row wrap">
+      <button onclick={importFromCodex}>Import from Codex…</button>
+      <input type="text" class="tname" placeholder="name" bind:value={newTool.name} aria-label="Tool name" />
+      <input type="text" class="grow mono" placeholder="command and arguments, or http://… URL" bind:value={newTool.where} aria-label="Tool command or URL" />
+      <button onclick={addManual} disabled={!newTool.name.trim() || !newTool.where.trim()}>Add</button>
+    </div>
+    {#if candidates?.length}
+      <div class="card cands">
+        <div class="small muted">Found in your Codex setup:</div>
+        {#each candidates as c (c.name)}
+          <div class="row"><strong class="grow">{c.name} <span class="small muted mono">{c.url ?? c.command}</span></strong><button onclick={() => addTool(c)}>Add</button></div>
+        {/each}
+        <button class="ghost small" onclick={() => candidates!.forEach(addTool)}>Add all</button>
+      </div>
+    {/if}
+    {#if toolErr}<div class="small muted">{toolErr}</div>{/if}
+    <p class="small muted">Remember to press Save settings below.</p>
+
     <h2>Workers</h2>
     <div class="grid">
       <label for="mw">Workers at once</label>
@@ -180,6 +245,10 @@
   .narrow { max-width: 200px; }
   .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
   .save { margin-top: 24px; }
+  .tool { padding: 8px 12px; }
+  .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tname { width: 140px; }
+  .cands { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px; }
   .ok-text { color: var(--ok); }
   .error-box { margin-top: 8px; }
 </style>

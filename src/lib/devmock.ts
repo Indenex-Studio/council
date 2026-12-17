@@ -3,7 +3,7 @@
 import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api";
 
 let arts: (Artifact & { contents: string[] })[] = [];
-const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: null, default_worker_accounts: ["a1"], created_at: 0, updated_at: 0 }];
+const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: null, default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false }, created_at: 0, updated_at: 0 }];
 const baseThread = { project_id: "p1", model: null, session_id: "s", base: "main", issue: null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
@@ -112,7 +112,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You",
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -182,6 +182,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "projects_list": return mockProjects;
       case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
       case "project_update": return mockProjects[0];
+      case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true }; }

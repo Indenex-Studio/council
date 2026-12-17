@@ -273,6 +273,9 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
 * **Worker brief** (system prompt): project instructions, its folder and branch, commit as you go, don't
   push (unless Edit and push; never merge), follow the repo's COORDINATION/AGENTS/CLAUDE.md, keep a
   checklist, one command at a time, ask one question when a decision is needed, end with a summary.
+* **Worker tools** (changed after review): workers get the user's MCP servers from Settings → Shared tools
+  on every account and CLI; per project: servers on/off, Codex browser (on), Codex computer use (off),
+  account connectors (off). Chat seats stay tool-free.
 * Deferred to milestone 6: the worker cap and queue, coordinator notes, desktop notifications, group chat
   inside a project.
 

@@ -18,7 +18,12 @@
     coordinator_backend: start?.coordinator_backend ?? "claude",
     coordinator_account_id: start?.coordinator_account_id ?? null,
     default_worker_accounts: [...(start?.default_worker_accounts ?? [])],
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false }),
   });
+  function toggleTool(name: string) {
+    const off = f.worker_tools.mcp_off;
+    f.worker_tools.mcp_off = off.includes(name) ? off.filter((x) => x !== name) : [...off, name];
+  }
   let repoNote = $state<string | null>(null);
   let repoErr = $state<string | null>(null);
   let err = $state<string | null>(null);
@@ -94,6 +99,17 @@
       {#each app.accounts as a (a.id)}
         <label class="check"><input type="checkbox" checked={f.default_worker_accounts.includes(a.id)} onchange={() => toggleWorker(a.id)} /><BackendMark kind={a.kind} size={14} /> {a.name}</label>
       {/each}
+    </div>
+    <span>Worker tools<span class="small muted block">On top of each worker's permission profile.</span></span>
+    <div class="accts">
+      {#each app.settings?.mcp_servers.filter((m) => m.enabled) ?? [] as m (m.name)}
+        <label class="check"><input type="checkbox" checked={!f.worker_tools.mcp_off.includes(m.name)} onchange={() => toggleTool(m.name)} /> {m.name}</label>
+      {:else}
+        <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Shared tools.</span>
+      {/each}
+      <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_browser} /> Codex built-in browser</label>
+      <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
+      <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>
     </div>
     <label for="pc">Coordinator<span class="small muted block">Answers in the project chat (milestone 6).</span></label>
     <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">

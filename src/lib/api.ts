@@ -30,6 +30,22 @@ export interface Account {
   folder: string | null;
 }
 
+export interface McpServer {
+  name: string;
+  command: string | null;
+  args: string[];
+  env: Record<string, string>;
+  url: string | null;
+  enabled: boolean;
+}
+
+export interface WorkerTools {
+  mcp_off: string[];
+  account_connectors: boolean;
+  codex_browser: boolean;
+  codex_computer_use: boolean;
+}
+
 export interface Settings {
   claude_path: string;
   codex_path: string;
@@ -43,6 +59,7 @@ export interface Settings {
   claude_model: string;
   codex_model: string;
   user_name: string;
+  mcp_servers: McpServer[];
 }
 
 export interface CliStatus {
@@ -186,6 +203,7 @@ export interface Project {
   coordinator_backend: BackendKind;
   coordinator_account_id: string | null;
   default_worker_accounts: string[];
+  worker_tools: WorkerTools;
   created_at: number;
   updated_at: number;
 }
@@ -200,6 +218,7 @@ export interface ProjectInput {
   coordinator_backend: BackendKind | null;
   coordinator_account_id: string | null;
   default_worker_accounts: string[];
+  worker_tools: WorkerTools;
 }
 
 export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
@@ -321,6 +340,7 @@ export const api = {
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
+  mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
   filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
   fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),

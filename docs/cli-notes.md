@@ -86,6 +86,14 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
       `browser_use_external`, `computer_use`, `image_generation`, `pets`, `in_app_browser`, `tool_suggest`,
       `hooks`, `skill_mcp_dependency_install`, `multi_agent`, `goals` (shell and editing stay on).
 
+12. **MCP servers belong to an account, not to the machine.** `claude mcp list` shows Blender, Gaea,
+    Cascadeur, REA and Claude-in-Firefox for the default account but only claude.ai connectors for
+    `~/.claude-new`. So Council keeps its own list (Settings → Shared tools, imported from
+    `codex mcp list --json`) and passes it to every worker: Claude via `--mcp-config` (with
+    `--strict-mcp-config` unless the project allows account connectors) plus allow rules `mcp__<name>`;
+    Codex via `-c mcp_servers.<name>.…` for servers its own config lacks. Verified: a `~/.claude-new` worker
+    connected to all five imported servers (335 tools).
+
 ### Current account state (no credentials were read; only the CLIs' own status commands)
 
 | Account | Folder | Status command | Result |
