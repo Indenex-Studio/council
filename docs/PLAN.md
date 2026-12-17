@@ -210,28 +210,39 @@ mid-turn.
 Concurrency cap (default 3): counted over threads in `starting|working|waiting_for_you`; extra spawns are
 `queued` and started FIFO when a slot frees.
 
-## 8. Artifacts and the sandbox
+## 8. Artifacts and the sandbox (as built in milestone 4)
 
-* Versions are immutable files; `update_artifact` writes `v<n+1>`. Diff between versions computed in Rust
-  (`similar`) and shown as text.
-* Preview by kind: Markdown → `markdown-it` + DOMPurify; code → highlight.js (bundled) with line numbers;
-  SVG → `<img src="council-artifact://…">` (never inline); Mermaid → bundled mermaid rendering **inside the
-  sandboxed iframe**, not the app DOM; CSV → parsed in Rust, sortable table.
-* **HTML**: `<iframe sandbox="allow-scripts" src="council-artifact://<token>/index.html">`.
-  - Protocol handler serves only the requested artifact version (token → (artifact, version), random,
-    short-lived), with headers
-    `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:`
-    and `X-Content-Type-Options: nosniff`.
-  - No `allow-same-origin` → opaque origin: no cookies, storage, or access to `window.top`'s DOM.
-  - No `allow-top-navigation`, `allow-popups`, `allow-forms`.
-  - Tauri IPC is not injected into the iframe (capabilities scoped to the main window's `index.html`
-    origin only; the custom scheme is not in any capability's `remote` list).
-  - App CSP adds `frame-src council-artifact:`; `connect-src ipc: http://ipc.localhost` only.
-* Sandbox test: an HTML artifact that tries `fetch('https://example.com')`, `window.top.document`, and
-  `window.__TAURI_INTERNALS__.invoke(...)`, reporting results via `postMessage`; the test asserts all three
-  fail (run under `tauri-driver`/WebDriver in CI-less local test, plus Rust tests on the protocol headers).
-* "Open in browser" writes a temp file with the same CSP in a `<meta>` tag and opens it with `xdg-open`
-  (argument list).
+* Store: `artifacts` + `artifact_versions` in SQLite; files `~/.local/share/council/artifacts/<id>/v<n>.<ext>`
+  (project artifacts will live under `projects/<id>/artifacts/`). Versions are immutable; every save is
+  `v<n+1>`. Stored paths are re-checked to be inside the artifact's own folder before reading. 5 MB cap.
+* Created by "Open as artifact" on a reply (any fenced block, kind from the fence language, or the whole
+  reply as a document), by the user (Artifacts → New, paste or pick a file), and by "Ask to change…" (the
+  note + current version go back to the seat that made it; the first code block of its reply becomes the
+  next version). Models will create them directly through MCP in milestone 6.
+* Preview (right pane, or popped out into its own window):
+  - **HTML**: `<iframe sandbox="allow-scripts">` loading `council-artifact://localhost/<token>/index.html`.
+    Each token is random and maps to exactly one (artifact, version); the path must be exactly
+    `/<32-hex>/index.html` or `/image.svg`, so nothing else on disk is reachable. Responses carry
+    `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; …;
+    sandbox allow-scripts`, `nosniff`, `no-store`, `no-referrer`.
+  - **Mermaid**: the same sandboxed iframe; the page inlines the bundled `mermaid.min.js` (no network)
+    with `securityLevel: 'strict'`, and the diagram source goes in as escaped text.
+  - **SVG**: `<img>` from the same protocol (scripts in SVG never run as an image).
+  - **Markdown**: markdown-it with raw HTML off + DOMPurify. **Code**: highlight.js (escaped output,
+    sanitized to `<span class>` only) with line numbers. **CSV**: parsed in the front end, sortable table.
+* Toolbar: version picker, Changes (unified diff between any two versions, from Rust/`similar`), Edit (saves
+  a new version), Ask to change…, Copy, Download (system Save dialog; refuses Council's own folders), Open
+  (temp copy opened with `xdg-open`; HTML gets the same CSP as a `<meta>` tag), pop-out window, link back
+  to the chat it came from.
+* App CSP adds only `frame-src council-artifact:` and `img-src council-artifact:`. Capabilities: main
+  window and `popout-*` windows; the only plugin permission is `dialog:allow-save`.
+* **Sandbox self-test** (`scripts/sandbox-selftest.sh`): starts the real app with throwaway data folders
+  and `COUNCIL_SELFTEST=sandbox`. A probe page in the real preview iframe tries `fetch`, XHR, WebSocket,
+  image beacons, `ipc://` and `http://ipc.localhost`, `window.__TAURI_INTERNALS__.invoke`, the WebKit IPC
+  message handler, `window.top.document`, the parent's Tauri object, storage, cookies, popups, form
+  submission and top-level navigation; Rust separately counts calls to a `selftest_probe` command. A
+  Mermaid diagram must also render. A **control run** (`sandbox-control`: no CSP, `allow-same-origin`)
+  must be caught by the same probe, which proves the probe can see a leak. Both pass on WebKitGTK 2.52.
 
 ## 9. Git, worktrees, GitHub
 
@@ -283,7 +294,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 1. ✅ `cli-notes.md`, this plan.
 2. ✅ App shell, Settings, Check setup.
 3. ✅ Ask + group chat.
-4. Artifacts + sandbox.
+4. ✅ Artifacts + sandbox.
 5. Projects, threads, workers by hand.
 6. Coordinator + MCP.
 7. GitHub.

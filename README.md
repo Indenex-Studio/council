@@ -8,7 +8,7 @@ with your own subscriptions. No API keys, no API credits.
 checks. The only traffic comes from `claude` and `codex`, plus `git` and `gh` when you turn on GitHub
 features.
 
-Status: milestone 3 of 8 (Ask side by side and group chat). See [docs/PLAN.md](docs/PLAN.md).
+Status: milestone 4 of 8 (artifacts with a sandboxed preview). See [docs/PLAN.md](docs/PLAN.md).
 
 ## Building on Bazzite
 
@@ -34,6 +34,7 @@ Run tests:
 (cd src-tauri && cargo test real_setup -- --ignored --nocapture) # real CLIs: one tiny prompt per account
 (cd src-tauri && cargo test real_chat -- --ignored --nocapture)  # real Ask + one group round (a few short prompts)
 npx vitest run
+./scripts/sandbox-selftest.sh   # artifact sandbox, inside the real app window (needs a desktop session)
 npx svelte-check --tsconfig ./tsconfig.json
 ```
 
@@ -66,9 +67,22 @@ in these folders; it only runs `claude auth status` and `codex login status`, an
 * Claude chat sessions live in the account's own folder (`~/.claude*/projects/…council-data-seats…`) and
   Codex threads in `~/.codex/sessions`, as for any CLI session.
 
+## Artifacts
+
+Pages, documents, code, SVG, Mermaid diagrams and CSV tables, each with every version kept. Use
+**Open as artifact** on any reply (pick a code block, or the whole reply), or **Artifacts → New**.
+The preview pane has a version picker, a diff between versions, Edit (saves a new version), Ask to
+change… (the model that made it updates it), Copy, Download, Open (in your browser) and a pop-out window.
+
+**The artifact sandbox.** HTML and Mermaid artifacts run in an iframe with `sandbox="allow-scripts"` and
+no same-origin access, served from Council's own `council-artifact://` scheme with a policy that allows
+no network at all. An artifact's scripts can draw and animate, but can't reach the internet, the app,
+Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
+`docs/PLAN.md` §8).
+
 ## Where data lives
 
-* `~/.local/share/council/` (mode 0700): `council.db` (SQLite), `projects/`, and `seats/` (one empty working folder per chat seat).
+* `~/.local/share/council/` (mode 0700): `council.db` (SQLite), `artifacts/<id>/v<n>.<ext>`, `projects/`, and `seats/` (one empty working folder per chat seat).
 * `~/.config/council/settings.toml` (mode 0700 folder).
 * `$XDG_RUNTIME_DIR/council/` (mode 0700): empty temp folders for setup checks.
 
@@ -88,6 +102,8 @@ Rust crates:
 | `toml` | `settings.toml`, and `-c key=value` overrides for Codex |
 | `tokio-util` | Cancellation tokens for Stop |
 | `libc` | Ending a CLI's whole process group on Stop |
+| `similar` | Diffs between artifact versions |
+| `tauri-plugin-dialog` | The Save dialog for Download (only `dialog:allow-save` is granted) |
 | `tempfile` (tests only) | Temp folders in tests |
 
 npm packages:
@@ -101,6 +117,9 @@ npm packages:
 | `@tauri-apps/cli` | `tauri build` |
 | `markdown-it` | Rendering model replies as Markdown (raw HTML off) |
 | `dompurify` | Sanitizing rendered replies before they reach the page |
-| `vitest`, `jsdom` | Front-end unit tests (sanitizer) |
+| `highlight.js` | Syntax highlighting in code artifacts (bundled, common languages) |
+| `mermaid` | Drawing Mermaid diagrams; inlined into the sandboxed preview, never loaded from the web |
+| `@tauri-apps/plugin-dialog` | Opening the Save dialog |
+| `vitest`, `jsdom` | Front-end unit tests (sanitizer, CSV) |
 
 No crate or package makes network calls at run time. There is no HTTP client in the app.
