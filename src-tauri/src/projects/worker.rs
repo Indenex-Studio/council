@@ -1,0 +1,523 @@
+//! One long-running CLI process per worker.
+//!
+//! * Claude: `claude -p --input-format stream-json …`; messages are lines on stdin, approvals are
+//!   `control_request`/`control_response`, Interrupt is a `control_request {subtype: interrupt}`.
+//! * Codex: `codex app-server --listen stdio://` (JSON-RPC); `thread/start` or `thread/resume`, then
+//!   `turn/start` (idle) or `turn/steer` (mid-turn); approvals are server requests we answer.
+//!
+//! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
+
+use super::status;
+use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
+use crate::chats::Sink;
+use crate::state::AppState;
+use crate::store::{Item, Thread};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+#[derive(Debug)]
+pub enum Cmd {
+    Send(String),
+    /// `remember`: also allow the same thing for the rest of this thread.
+    Answer { item_id: String, allow: bool, remember: bool },
+    Interrupt,
+    Stop,
+}
+
+pub type Workers = tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>;
+
+pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
+    let mut v = json!({"thread_id": thread_id, "kind": kind});
+    if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    sink("thread-event", v);
+}
+
+pub fn emit_item(sink: &Sink, item: &Item) {
+    emit(sink, &item.thread_id, "item", json!({"item": item}));
+}
+
+/// Start the worker's process. `first` is sent as the first message once the session is ready.
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    let has_first = first.is_some();
+    let (tx, rx) = mpsc::unbounded_channel();
+    {
+        let mut w = st.workers.lock().await;
+        if w.contains_key(&thread_id) {
+            bail!("This worker is already running");
+        }
+        w.insert(thread_id.clone(), tx.clone());
+    }
+    if let Some(m) = first {
+        let _ = tx.send(Cmd::Send(m));
+    }
+    st.store.set_thread_status(&thread_id, "starting", None)?;
+    emit(&sink, &thread_id, "status", json!({"status": "starting"}));
+    tokio::spawn(async move {
+        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
+        st.workers.lock().await.remove(&thread_id);
+        if let Err(e) = r {
+            let msg = format!("{e:#}");
+            let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
+            if let Ok(it) = st.store.add_item(&thread_id, "error", "Council", &msg, None, None, None) {
+                emit_item(&sink, &it);
+            }
+            emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
+        }
+    });
+    Ok(())
+}
+
+struct Ctx {
+    st: Arc<AppState>,
+    sink: Sink,
+    thread_id: String,
+    kind: BackendKind,
+    account_id: String,
+    label: String,
+    status: String,
+    interrupting: bool,
+    stopping: bool,
+    raw: Vec<String>,
+    /// approval item id → (CLI request id, tool input)
+    approvals: HashMap<String, (Value, Value)>,
+    /// Codex protocol state
+    rpc_next: u64,
+    init_id: u64,
+    thread_req_id: u64,
+    resuming: bool,
+    codex_thread: Option<String>,
+    codex_turn: Option<String>,
+    queued: Vec<String>,
+    spec: LaunchSpec,
+}
+
+impl Ctx {
+    fn set_status(&mut self, s: &str, error: Option<&str>) {
+        if self.status == s && error.is_none() {
+            return;
+        }
+        self.status = s.to_string();
+        let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
+    }
+
+    fn add(&self, kind: &str, label: &str, text: &str, data: Option<Value>, status: Option<&str>, ref_: Option<&str>) -> Option<Item> {
+        let it = self.st.store.add_item(&self.thread_id, kind, label, text, data.as_ref(), status, ref_).ok()?;
+        emit_item(&self.sink, &it);
+        Some(it)
+    }
+
+    fn activity(&self, text: &str) {
+        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if !line.is_empty() {
+            let _ = self.st.store.set_thread_activity(&self.thread_id, line);
+            emit(&self.sink, &self.thread_id, "activity", json!({"text": line.chars().take(200).collect::<String>()}));
+        }
+    }
+
+    fn flush_raw(&mut self) {
+        if !self.raw.is_empty() {
+            let _ = self.st.store.add_events("thread", &self.thread_id, &self.raw);
+            self.raw.clear();
+        }
+    }
+
+    fn apply(&mut self, e: BackendEvent) {
+        if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
+            // An approval answer, not a later event, moves us out of "waiting for you".
+            if !(self.status == "waiting_for_you" && s == "working") {
+                self.set_status(s, None);
+            }
+        }
+        match e {
+            BackendEvent::Started { session_id, .. } => {
+                if self.kind == BackendKind::Claude && !session_id.is_empty() {
+                    let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
+                }
+            }
+            BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text})),
+            BackendEvent::AssistantText { text, final_answer } => {
+                if !text.trim().is_empty() {
+                    self.activity(&text);
+                    self.add("assistant", &self.label.clone(), &text, Some(json!({"final": final_answer})), None, None);
+                }
+            }
+            BackendEvent::ToolCall { id, kind, title, input } => {
+                if matches!(kind, crate::backends::ToolKind::Todo) {
+                    return; // shown as the progress checklist instead
+                }
+                self.activity(&title);
+                let k = serde_json::to_value(&kind).unwrap_or(Value::Null);
+                self.add("tool", k.as_str().unwrap_or("other"), &title, Some(json!({"input": input})), Some("running"), Some(&id));
+            }
+            BackendEvent::ToolResult { id, output, is_error } => {
+                if let Ok(Some(it)) = self.st.store.item_by_ref(&self.thread_id, "tool", &id) {
+                    let mut data = it.data.clone().unwrap_or(json!({}));
+                    let out: String = output.chars().take(20_000).collect();
+                    data["output"] = json!(out);
+                    if let Ok(it) = self.st.store.update_item(&it.id, None, Some(&data), Some(if is_error { "error" } else { "ok" })) {
+                        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+                    }
+                }
+            }
+            BackendEvent::ApprovalNeeded { id, tool, summary, input } => {
+                let req_id: Value = match self.kind {
+                    BackendKind::Claude => json!(id),
+                    // Codex: the JSON-RPC id, kept in its original type.
+                    BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
+                };
+                if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
+                    self.approvals.insert(it.id.clone(), (req_id, input));
+                    self.activity(&format!("Waiting for you: {summary}"));
+                }
+            }
+            BackendEvent::Denied { tool, input } => {
+                // Skip denials the user made themselves in an approval card.
+                let mine = self.st.store.items(&self.thread_id, None).unwrap_or_default().iter().any(|i| {
+                    i.kind == "approval" && i.status.as_deref() == Some("denied") && i.data.as_ref().map(|d| d["input"] == input).unwrap_or(false)
+                });
+                if !mine {
+                    let what = input["command"].as_str().map(String::from).unwrap_or_else(|| tool.clone());
+                    self.add("denied", &tool, &what, Some(json!({"tool": tool, "input": input})), Some("denied"), None);
+                }
+            }
+            BackendEvent::Plan { items } => {
+                let v = serde_json::to_value(&items).unwrap_or(json!([]));
+                let _ = self.st.store.set_thread_plan(&self.thread_id, &v);
+                emit(&self.sink, &self.thread_id, "plan", json!({"plan": v}));
+            }
+            BackendEvent::RateLimit { limited, resets_at, .. } => {
+                if limited {
+                    crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, resets_at);
+                }
+            }
+            BackendEvent::Activity { text } => self.activity(&text),
+            BackendEvent::Error { message, .. } => {
+                self.add("error", &self.label.clone(), &message, None, None, None);
+            }
+            BackendEvent::TurnDone { ok, message, error, .. } => {
+                if !ok && !self.interrupting {
+                    let m = message.unwrap_or_else(|| "The turn failed".into());
+                    self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
+                    if self.status == "usage_limit" {
+                        crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, None);
+                    }
+                } else if self.interrupting {
+                    self.add("system", "Council", "Interrupted.", None, None, None);
+                }
+                self.interrupting = false;
+                self.codex_turn = None;
+                self.flush_raw();
+            }
+            BackendEvent::UserEcho { .. } => {}
+        }
+    }
+}
+
+async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+fn terminate(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: plain syscall on the process group we created for this child.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+}
+
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+    let thread: Thread = st.store.thread(&thread_id)?;
+    let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+    // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
+    for _attempt in 0..8 {
+        let mut ctx = Ctx {
+            st: st.clone(),
+            sink: sink.clone(),
+            thread_id: thread_id.clone(),
+            kind: account.kind,
+            account_id: account.id.clone(),
+            label: account.name.clone(),
+            status: "starting".into(),
+            interrupting: false,
+            stopping: false,
+            raw: vec![],
+            approvals: HashMap::new(),
+            rpc_next: 0,
+            init_id: 0,
+            thread_req_id: 0,
+            resuming: false,
+            codex_thread: None,
+            codex_turn: None,
+            queued: vec![],
+            spec: spec.clone(),
+        };
+        let plan = crate::backends::plan(&spec);
+        let mut child = plan.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("could not start {}", plan.program.display()))?;
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let mut stderr = child.stderr.take().expect("piped");
+        let err_buf = Arc::new(StdMutex::new(String::new()));
+        let eb = err_buf.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
+                s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if s.len() > 64_000 {
+                    let cut = s.len() - 32_000;
+                    s.drain(..cut);
+                }
+            }
+        });
+
+        if account.kind == BackendKind::Codex {
+            ctx.rpc_next = 1;
+            ctx.init_id = 1;
+            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
+        }
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut initialized = account.kind == BackendKind::Claude;
+        if account.kind == BackendKind::Claude && !has_first {
+            // Claude prints nothing until it gets a message: it is ready and waiting.
+            ctx.set_status("idle", None);
+        }
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => {
+                        ctx.raw.push(l.clone());
+                        if ctx.raw.len() >= 200 { ctx.flush_raw(); }
+                        match account.kind {
+                            BackendKind::Claude => {
+                                for e in claude::parse_line(&l) { ctx.apply(e); }
+                            }
+                            BackendKind::Codex => {
+                                let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                                if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
+                                    initialized = true;
+                                }
+                                codex_line(&mut ctx, &mut stdin, v).await?;
+                            }
+                        }
+                    }
+                    _ => break,
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Stop) | None => {
+                        ctx.stopping = true;
+                        terminate(pid);
+                        break;
+                    }
+                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
+                },
+            }
+        }
+        drop(stdin);
+        if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        ctx.flush_raw();
+
+        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
+            if let Some(name) = codex::refused_mcp_override(&err_text) {
+                spec.disable_mcp.retain(|n| *n != name);
+                // Put back the messages that were waiting, then retry.
+                while let Ok(c) = rx.try_recv() {
+                    if let Cmd::Send(t) = c {
+                        ctx.queued.push(t);
+                    }
+                }
+                let (tx2, rx2) = mpsc::unbounded_channel();
+                for q in ctx.queued.drain(..) {
+                    let _ = tx2.send(Cmd::Send(q));
+                }
+                if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
+                    *e = tx2;
+                }
+                rx = rx2;
+                continue;
+            }
+        }
+
+        let _ = st.store.close_open_approvals(&thread_id);
+        let final_status = status::after_exit(&ctx.status, ctx.stopping);
+        let why = if final_status == "failed" {
+            let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
+            Some(format!("The {} process ended: {last}", account.kind.as_str()))
+        } else {
+            None
+        };
+        if let Some(w) = &why {
+            ctx.add("error", "Council", w, None, None, None);
+        }
+        ctx.set_status(final_status, why.as_deref());
+        return Ok(());
+    }
+    bail!("Codex refused to start with Council's settings (see the thread's raw events)")
+}
+
+async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+    match ctx.kind {
+        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
+        BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
+            (None, _) => {
+                ctx.queued.push(text);
+                return Ok(());
+            }
+            (Some(t), Some(turn)) => {
+                ctx.rpc_next += 1;
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
+            }
+            (Some(t), None) => {
+                ctx.rpc_next += 1;
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
+            }
+        },
+    }
+    if ctx.status != "waiting_for_you" {
+        ctx.set_status("working", None);
+    }
+    Ok(())
+}
+
+async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+    let Some((req, input)) = ctx.approvals.remove(item_id) else {
+        bail!("That request isn't open any more");
+    };
+    match ctx.kind {
+        BackendKind::Claude => {
+            let id = req.as_str().unwrap_or_default();
+            write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
+            // Remember exactly this command for this worker (applies from its next session start too).
+            if allow && remember {
+                if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
+                    if let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) {
+                        let rule = format!("Bash({c})");
+                        if !t.extra_allow.contains(&rule) {
+                            t.extra_allow.push(rule);
+                            let _ = ctx.st.store.set_thread_extra_allow(&ctx.thread_id, &t.extra_allow);
+                        }
+                    }
+                }
+            }
+        }
+        BackendKind::Codex => {
+            let decision = if allow && remember { json!({"decision": "acceptForSession"}) } else { codex::approval_result(allow) };
+            write_line(stdin, &codex::rpc_result(&req, decision)).await?
+        }
+    }
+    if let Ok(it) = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" })) {
+        emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
+    }
+    if ctx.approvals.is_empty() {
+        ctx.set_status("working", None);
+    }
+    Ok(())
+}
+
+async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+    ctx.interrupting = true;
+    match ctx.kind {
+        BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
+        BackendKind::Codex => {
+            if let (Some(t), Some(turn)) = (&ctx.codex_thread, &ctx.codex_turn) {
+                ctx.rpc_next += 1;
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/interrupt", codex::turn_interrupt_params(t, turn))).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One JSON-RPC message from `codex app-server`.
+async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+    let method = v.get("method").and_then(Value::as_str).map(String::from);
+    let has_id = v.get("id").is_some();
+    match (method.as_deref(), has_id) {
+        // A response to one of our requests.
+        (None, true) => {
+            let id = v["id"].as_u64().unwrap_or(0);
+            if id == ctx.init_id {
+                write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
+                ctx.rpc_next += 1;
+                ctx.thread_req_id = ctx.rpc_next;
+                let thread = ctx.st.store.thread(&ctx.thread_id)?;
+                match &thread.session_id {
+                    Some(sid) => {
+                        ctx.resuming = true;
+                        write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/resume", codex::thread_resume_params(&ctx.spec, sid))).await?;
+                    }
+                    None => write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/start", codex::thread_start_params(&ctx.spec))).await?,
+                }
+            } else if id == ctx.thread_req_id {
+                if let Some(err) = v.get("error") {
+                    if ctx.resuming {
+                        // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
+                        ctx.resuming = false;
+                        ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
+                        ctx.rpc_next += 1;
+                        ctx.thread_req_id = ctx.rpc_next;
+                        write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/start", codex::thread_start_params(&ctx.spec))).await?;
+                        return Ok(());
+                    }
+                    bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
+                }
+                let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
+                ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
+                ctx.codex_thread = Some(tid);
+                ctx.set_status("working", None);
+                if ctx.queued.is_empty() {
+                    ctx.set_status("idle", None);
+                }
+                let queued: Vec<String> = ctx.queued.drain(..).collect();
+                for q in queued {
+                    send(ctx, stdin, q).await?;
+                }
+            } else if let Some(err) = v.get("error") {
+                ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
+            } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
+                ctx.codex_turn = Some(turn.to_string());
+            }
+        }
+        (Some(m), _) => {
+            if m == "turn/started" {
+                ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+            }
+            let events = codex::parse_appserver(&v);
+            let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
+            if has_id && !handled_request {
+                // A server request we don't support (e.g. asking for free-form input): refuse it.
+                write_line(stdin, &json!({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -32601, "message": "Council doesn't support this request"}}).to_string()).await?;
+            }
+            for e in events {
+                // Codex's own thread/started duplicates what we learned from the response.
+                if !matches!(e, BackendEvent::Started { .. }) {
+                    ctx.apply(e);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

@@ -5,6 +5,22 @@ use super::*;
 use serde_json::json;
 
 /// Features that give a Codex chat seat tools. Intersected with `codex features list` before use.
+/// Features a Codex *worker* never needs: connectors, plugins, browser/computer control, images, pets.
+/// Shell and file editing stay on; the sandbox and approvals limit them.
+pub const WORKER_DISABLED_FEATURES: &[&str] = &[
+    "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "computer_use", "image_generation",
+    "pets", "in_app_browser", "tool_suggest", "hooks", "skill_mcp_dependency_install", "multi_agent", "goals",
+];
+
+/// `codex app-server` refuses to start when a `-c` override can't apply to a server (seen for
+/// plugin-provided ones: "invalid transport in `mcp_servers.cua_repl`"). Returns that server's name.
+pub fn refused_mcp_override(stderr: &str) -> Option<String> {
+    let i = stderr.find("mcp_servers.")?;
+    let rest = &stderr[i + "mcp_servers.".len()..];
+    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+    (!name.is_empty() && stderr.contains("invalid transport")).then_some(name)
+}
+
 pub const CHAT_SEAT_DISABLED_FEATURES: &[&str] = &[
     "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "computer_use", "image_generation",
     "goals", "multi_agent", "pets", "in_app_browser", "shell_tool", "unified_exec", "view_image", "tool_suggest",
@@ -57,6 +73,14 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     match spec.input {
         InputMode::Streaming => {
             a.extend(["app-server".into(), "--listen".into(), "stdio://".into()]);
+            for f in &spec.disable_features {
+                a.extend(["--disable".into(), f.clone()]);
+            }
+            for n in &spec.disable_mcp {
+                if n.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+                    a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
+                }
+            }
             if let Some(m) = &spec.mcp {
                 a.extend(mcp_overrides(m));
             }
@@ -122,12 +146,16 @@ pub fn initialize_params() -> Value {
 }
 
 pub fn thread_start_params(spec: &LaunchSpec) -> Value {
+    // Writable: the worktree only (not /tmp or $TMPDIR), and no network without asking.
     let mut p = json!({
         "cwd": spec.cwd,
         "sandbox": sandbox(spec),
         "approvalPolicy": approval_policy(spec),
-        "config": {"sandbox_workspace_write": {"network_access": false}},
+        "config": {"sandbox_workspace_write": {"network_access": false, "exclude_slash_tmp": true, "exclude_tmpdir_env_var": true}},
     });
+    if !spec.writable_roots.is_empty() && sandbox(spec) == "workspace-write" {
+        p["config"]["sandbox_workspace_write"]["writable_roots"] = json!(spec.writable_roots);
+    }
     if let Some(m) = &spec.model {
         p["model"] = json!(m);
     }
@@ -135,6 +163,20 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
         p["developerInstructions"] = json!(s);
     }
     p
+}
+
+pub fn thread_resume_params(spec: &LaunchSpec, thread_id: &str) -> Value {
+    let mut p = thread_start_params(spec);
+    p["threadId"] = json!(thread_id);
+    p
+}
+
+pub fn turn_steer_params(thread_id: &str, turn_id: &str, text: &str) -> Value {
+    json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": [{"type": "text", "text": text}]})
+}
+
+pub fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
+    json!({"threadId": thread_id, "turnId": turn_id})
 }
 
 pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
@@ -327,6 +369,11 @@ mod tests {
         assert!(a.iter().any(|x| x.starts_with("mcp_servers.council.env=") && x.contains("COUNCIL_TOKEN")));
         assert!(!a.iter().any(|x| x.contains("ws://") || x.contains("unix://")), "never a socket or port");
         let t = thread_start_params(&s);
+        assert_eq!(t["config"]["sandbox_workspace_write"]["exclude_slash_tmp"], true);
+        assert_eq!(thread_resume_params(&s, "tid")["threadId"], "tid");
+        let mut s3 = s.clone();
+        s3.writable_roots = vec!["/repo/.git".into()];
+        assert_eq!(thread_start_params(&s3)["config"]["sandbox_workspace_write"]["writable_roots"][0], "/repo/.git");
         assert_eq!(t["sandbox"], "workspace-write");
         assert_eq!(t["approvalPolicy"], "on-request");
         assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
@@ -380,6 +427,19 @@ mod tests {
         assert!(plan(&s).args_str().contains(&"--ephemeral".to_string()));
         let names = parse_feature_names("apps                stable   true\nshell_tool  stable true\n\nweird-line! x\n");
         assert_eq!(names, ["apps", "shell_tool"]);
+    }
+
+    #[test]
+    fn worker_isolation_flags() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.disable_features = vec!["apps".into()];
+        s.disable_mcp = vec!["rea".into(), "bad name;x".into()];
+        let a = plan(&s).args_str();
+        assert!(a.windows(2).any(|w| w == ["--disable", "apps"]));
+        assert!(a.windows(2).any(|w| w == ["-c", "mcp_servers.rea.enabled=false"]));
+        assert!(!a.iter().any(|x| x.contains("bad name")));
+        assert_eq!(refused_mcp_override("Error: invalid transport\nin `mcp_servers.cua_repl`"), Some("cua_repl".into()));
+        assert_eq!(refused_mcp_override("Error: something else"), None);
     }
 
     #[test]

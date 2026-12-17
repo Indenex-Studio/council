@@ -397,3 +397,232 @@ pub fn selftest_report(st: State<'_, Shared>, app: AppHandle, report: crate::sel
     app.exit(if pass { 0 } else { 1 });
     Ok(())
 }
+
+// ---- projects, threads, workers ---------------------------------------------------------------
+
+use crate::projects;
+use crate::store::{Project, ProjectInput, Thread};
+
+#[tauri::command]
+pub fn projects_list(st: State<'_, Shared>) -> R<Vec<Project>> {
+    st.store.projects().map_err(err)
+}
+
+#[tauri::command]
+pub fn project_get(st: State<'_, Shared>, id: String) -> R<Project> {
+    st.store.project(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn project_create(st: State<'_, Shared>, project: ProjectInput) -> R<Project> {
+    projects::create_project(&st, project).map_err(err)
+}
+
+#[tauri::command]
+pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) -> R<Project> {
+    projects::update_project(&st, &id, project).map_err(err)
+}
+
+#[tauri::command]
+pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    projects::delete_project(&st, &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn files_list(st: State<'_, Shared>, project_id: String) -> R<Vec<projects::files::FileInfo>> {
+    st.store.project(&project_id).map_err(err)?;
+    projects::files::list(&projects::files::dir(&st.paths.data, &project_id)).map_err(err)
+}
+
+/// Upload: the file's bytes as base64 (from drag-and-drop or a file picker).
+#[tauri::command]
+pub fn file_upload(st: State<'_, Shared>, project_id: String, name: String, base64: String) -> R<projects::files::FileInfo> {
+    st.store.project(&project_id).map_err(err)?;
+    if base64.len() > projects::files::MAX_FILE / 3 * 4 + 8 {
+        return Err(format!("{name} is larger than 25 MB"));
+    }
+    let bytes = b64_decode(&base64).ok_or("The upload was damaged")?;
+    projects::files::save(&projects::files::dir(&st.paths.data, &project_id), &name, &bytes).map_err(err)
+}
+
+#[derive(Serialize)]
+pub struct FileContent {
+    kind: String,
+    /// Text files: the text. Images and PDFs: a data URL.
+    content: String,
+    truncated: bool,
+}
+
+#[tauri::command]
+pub fn file_read(st: State<'_, Shared>, project_id: String, name: String) -> R<FileContent> {
+    st.store.project(&project_id).map_err(err)?;
+    let p = projects::files::path_of(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)?;
+    let kind = projects::files::kind_of(&name).to_string();
+    let bytes = std::fs::read(&p).map_err(err)?;
+    match kind.as_str() {
+        "image" | "pdf" => {
+            let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let mime = match ext.as_str() { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => "application/pdf" };
+            Ok(FileContent { content: format!("data:{mime};base64,{}", b64_encode(&bytes)), kind, truncated: false })
+        }
+        _ => {
+            let truncated = bytes.len() > 1_000_000;
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(1_000_000)]).into_owned();
+            Ok(FileContent { content: text, kind, truncated })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn file_delete(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
+    st.store.project(&project_id).map_err(err)?;
+    projects::files::remove(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)
+}
+
+#[tauri::command]
+pub fn file_open_external(st: State<'_, Shared>, project_id: String, name: String) -> R<()> {
+    let p = projects::files::path_of(&projects::files::dir(&st.paths.data, &project_id), &name).map_err(err)?;
+    std::process::Command::new("xdg-open").arg(p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct NewThreadReq {
+    project_id: String,
+    title: String,
+    task: String,
+    account_id: String,
+    profile: String,
+    model: Option<String>,
+}
+
+#[tauri::command]
+pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThreadReq) -> R<Thread> {
+    projects::start_thread(
+        st.inner().clone(),
+        chats::tauri_sink(app),
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into() },
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>> {
+    st.store.threads(Some(&project_id)).map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_get(st: State<'_, Shared>, id: String) -> R<projects::ThreadView> {
+    projects::thread_view(&st, &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String) -> R<()> {
+    let me = st.settings().user_name;
+    projects::send(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_answer(st: State<'_, Shared>, id: String, item_id: String, allow: bool, remember: Option<bool>) -> R<()> {
+    projects::answer(&st, &id, &item_id, allow, remember.unwrap_or(false)).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_interrupt(st: State<'_, Shared>, id: String) -> R<()> {
+    projects::interrupt(&st, &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
+    projects::stop(&st, &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_resume(st: State<'_, Shared>, app: AppHandle, id: String, message: Option<String>) -> R<()> {
+    projects::resume(st.inner().clone(), chats::tauri_sink(app), &id, message).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_switch(st: State<'_, Shared>, app: AppHandle, id: String, account_id: String, model: Option<String>) -> R<()> {
+    projects::switch(st.inner().clone(), chats::tauri_sink(app), &id, &account_id, model).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_mark_done(st: State<'_, Shared>, app: AppHandle, id: String) -> R<()> {
+    projects::mark_done(&st, &chats::tauri_sink(app), &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_rerun_denied(st: State<'_, Shared>, app: AppHandle, id: String, item_id: String) -> R<()> {
+    projects::rerun_denied(st.inner().clone(), chats::tauri_sink(app), &id, &item_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_remove(st: State<'_, Shared>, id: String, delete_worktree: bool, force: bool) -> R<()> {
+    projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn thread_changes(st: State<'_, Shared>, id: String) -> R<Vec<projects::git::FileChange>> {
+    projects::changes(&st, &id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn workers_list(st: State<'_, Shared>) -> R<Vec<projects::WorkerRow>> {
+    projects::workers(&st).await.map_err(err)
+}
+
+/// Validate a repo folder while the user types it.
+#[tauri::command]
+pub fn repo_check(st: State<'_, Shared>, path: String) -> R<String> {
+    let p = crate::paths::expand_tilde(path.trim(), &st.paths.home);
+    let root = projects::git::repo_root(&p).map_err(err)?;
+    let branch = projects::git::current_branch(&root).map_err(err)?;
+    Ok(format!("{} · on {branch}", root.display()))
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0);
+    for ch in s.bytes() {
+        let v = B64.iter().position(|&b| b == ch)? as u32;
+        buf = buf << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_round_trip() {
+        for s in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0, 255, 128, 7, 9]] {
+            assert_eq!(super::b64_decode(&super::b64_encode(s)).unwrap(), s);
+        }
+        assert_eq!(super::b64_encode(b"Man"), "TWFu");
+        assert!(super::b64_decode("!!").is_none());
+    }
+}

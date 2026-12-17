@@ -48,6 +48,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         if spec.mcp.is_some() {
             allowed.push("mcp__council__*".into());
         }
+        allowed.extend(spec.extra_allow.iter().filter(|r| !r.contains(',')).cloned());
         denied.extend(ALWAYS_DENIED.iter().map(|s| s.to_string()));
         dedupe(&mut allowed);
         dedupe(&mut denied);
@@ -114,6 +115,11 @@ fn mcp_config_json(m: &McpLaunch) -> String {
 /// A user message line for `--input-format stream-json`.
 pub fn user_message_line(text: &str) -> String {
     json!({"type": "user", "message": {"role": "user", "content": text}}).to_string()
+}
+
+/// Ask a running session to stop its current turn (the process stays up).
+pub fn interrupt_line() -> String {
+    json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "interrupt"}}).to_string()
 }
 
 /// Reply to a `can_use_tool` control request.
@@ -359,6 +365,16 @@ mod tests {
         assert!(denied.contains("Bash(git push --force:*)"));
         assert!(denied.contains("Bash(gh pr merge:*)"));
         assert!(!denied.contains("Bash(git push:*)"));
+    }
+
+    #[test]
+    fn user_approved_rules_are_added() {
+        let mut s = spec(BackendKind::Claude, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.extra_allow = vec!["Bash(curl -s https://example.com)".into(), "bad,rule".into()];
+        let a = args(&plan(&s));
+        let allowed = after(&a, "--allowedTools").unwrap();
+        assert!(allowed.contains("Bash(curl -s https://example.com)"));
+        assert!(!allowed.contains("bad"));
     }
 
     #[test]

@@ -199,7 +199,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     status
 }
 
-fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
+pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
     let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
     let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at };

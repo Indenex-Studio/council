@@ -23,6 +23,10 @@ pub struct AppState {
     pub codex_features: tokio::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
     /// Preview URLs handed to the sandboxed iframe.
     pub tokens: crate::artifacts::protocol::Tokens,
+    /// Running workers by thread id.
+    pub workers: crate::projects::worker::Workers,
+    /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
+    pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -40,6 +44,8 @@ impl AppState {
             limits: Default::default(),
             codex_features: Default::default(),
             tokens: Default::default(),
+            workers: Default::default(),
+            codex_worker_env: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

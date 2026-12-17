@@ -1,0 +1,774 @@
+//! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
+
+pub mod files;
+pub mod git;
+pub mod status;
+pub mod worker;
+
+use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
+use crate::chats::Sink;
+use crate::state::AppState;
+use crate::store::{Item, Project, ProjectInput, Thread};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use worker::{emit, emit_item, Cmd};
+
+pub fn profile_of(p: &str) -> PermissionProfile {
+    match p {
+        "read_only" => PermissionProfile::ReadOnly,
+        "edit_and_push" => PermissionProfile::EditAndPush,
+        _ => PermissionProfile::EditInWorktree,
+    }
+}
+
+// ---- projects ---------------------------------------------------------------------------------
+
+/// Check and normalize the repo folder: it must be a git repository (we store its top level).
+fn normalize(st: &AppState, mut p: ProjectInput) -> Result<ProjectInput> {
+    if let Some(r) = p.repo_path.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        let path = crate::paths::expand_tilde(r, &st.paths.home);
+        let root = git::repo_root(&path)?;
+        if root.starts_with(&st.paths.data) {
+            bail!("Pick your own repository, not a folder inside Council's data");
+        }
+        if p.base_branch.as_deref().unwrap_or("").trim().is_empty() {
+            p.base_branch = Some(git::current_branch(&root)?);
+        }
+        let base = p.base_branch.clone().unwrap_or_default();
+        git::git(&root, &["rev-parse", "--verify", &format!("{base}^{{commit}}")]).with_context(|| format!("Base branch {base:?} doesn't exist in that repository"))?;
+        p.repo_path = Some(root.to_string_lossy().into_owned());
+    } else {
+        p.repo_path = None;
+        p.base_branch = None;
+    }
+    for a in p.default_worker_accounts.iter().chain(p.coordinator_account_id.iter()) {
+        st.store.account(a)?;
+    }
+    Ok(p)
+}
+
+pub fn create_project(st: &AppState, p: ProjectInput) -> Result<Project> {
+    let p = normalize(st, p)?;
+    let proj = st.store.create_project(&p)?;
+    crate::paths::private_dir(&files::dir(&st.paths.data, &proj.id))?;
+    Ok(proj)
+}
+
+pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Project> {
+    let p = normalize(st, p)?;
+    st.store.update_project(id, &p)
+}
+
+/// Delete a project's record and its Council folder (files, scratch folders, artifacts). Refuses while
+/// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
+/// are never touched.
+pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
+    let threads = st.store.threads(Some(id))?;
+    if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| Path::new(w).exists() && t.branch.is_some()).unwrap_or(false)) {
+        bail!("Remove this project's threads first (their worktrees still exist)");
+    }
+    if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
+        bail!("Stop this project's workers first");
+    }
+    st.store.delete_project(id)?;
+    let dir = st.paths.data.join("projects").join(id);
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+// ---- threads ----------------------------------------------------------------------------------
+
+fn worktree_dir(st: &AppState, project_id: &str, branch: &str) -> PathBuf {
+    st.paths.data.join("projects").join(project_id).join("worktrees").join(branch)
+}
+
+fn brief(project: &Project, thread: &Thread, profile: PermissionProfile) -> String {
+    let mut s = format!("You are a worker in Council, on the project \"{}\".\n", project.name);
+    if !project.instructions.trim().is_empty() {
+        s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
+    }
+    s.push_str("\nHow to work:\n");
+    match (&thread.branch, &thread.base) {
+        (Some(b), Some(base)) => s.push_str(&format!(
+            "- Work only inside the current folder. It is your own git worktree on branch `{b}` (from `{base}`). Never touch other branches or worktrees.\n- Commit your work on this branch with clear messages as you finish each step.\n"
+        )),
+        _ => s.push_str("- Work only inside the current folder.\n"),
+    }
+    match profile {
+        PermissionProfile::EditAndPush => s.push_str("- You may push this branch and open a pull request for it. Never merge.\n"),
+        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n"),
+        PermissionProfile::EditInWorktree => s.push_str("- Don't push; the user decides what happens to the branch.\n"),
+    }
+    s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
+    s.push_str("- Follow the repository's own rules (COORDINATION.md, AGENTS.md or CLAUDE.md at its root) if it has them.\n");
+    s.push_str("- Keep a short checklist of steps with your TODO/plan tool and keep it up to date.\n");
+    s.push_str("- If you need a decision from the user, ask one short question and stop.\n");
+    s.push_str("- When the task is done, finish with a short summary: what changed, how you checked it, and anything left to do.\n");
+    s
+}
+
+/// Launch spec for a worker on its account, in its folder, with its permission profile.
+pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
+    let project = st.store.project(&thread.project_id)?;
+    let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+    let s = st.settings();
+    let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
+    let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
+    if !cwd.is_dir() {
+        bail!("The worker's folder {} is gone", cwd.display());
+    }
+    let profile = profile_of(&thread.profile);
+    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
+    spec.role = Role::Worker;
+    spec.profile = profile;
+    spec.input = InputMode::Streaming;
+    spec.allowlist = s.command_allowlist.clone();
+    spec.branch = thread.branch.clone();
+    spec.extra_allow = thread.extra_allow.clone();
+    spec.system_append = Some(brief(&project, thread, profile));
+    spec.model = thread.model.clone().or(match account.kind {
+        BackendKind::Claude => Some(s.claude_model.clone()),
+        BackendKind::Codex => Some(s.codex_model.clone()),
+    })
+    .filter(|m| !m.is_empty());
+    let files_dir = files::dir(&st.paths.data, &project.id);
+    match account.kind {
+        BackendKind::Claude => {
+            spec.extra_dirs = vec![files_dir];
+            if thread.session_id.is_none() {
+                spec.new_session_id = Some(uuid::Uuid::new_v4().to_string());
+            } else {
+                spec.resume = thread.session_id.clone();
+            }
+        }
+        BackendKind::Codex => {
+            let (features, mcp) = codex_worker_env(st, &program).await;
+            spec.disable_features = features;
+            spec.disable_mcp = mcp;
+            // A worktree commits into the main repo's .git (objects, refs, its own index).
+            if thread.branch.is_some() {
+                if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+                    spec.writable_roots = vec![PathBuf::from(common.trim())];
+                }
+            }
+        }
+    }
+    Ok(spec)
+}
+
+/// Codex features to turn off and the user's own MCP servers to switch off for workers. Cached.
+async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
+    if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
+        if p == program {
+            return (f.clone(), m.clone());
+        }
+    }
+    let run = |args: &'static [&'static str]| {
+        let program = program.to_path_buf();
+        async move {
+            tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+        }
+    };
+    let known = codex::parse_feature_names(&run(&["features", "list"]).await);
+    let features: Vec<String> = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
+    let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
+        .filter_map(|x| x["name"].as_str().map(String::from))
+        .collect();
+    *st.codex_worker_env.lock().await = Some((program.to_path_buf(), features.clone(), mcp.clone()));
+    (features, mcp)
+}
+
+pub struct NewThread {
+    pub project_id: String,
+    pub title: String,
+    pub task: String,
+    pub account_id: String,
+    pub profile: String,
+    pub model: Option<String>,
+    pub created_by: String,
+}
+
+/// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
+pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
+    let project = st.store.project(&n.project_id)?;
+    let account = st.store.account(&n.account_id)?;
+    let model = n.model.filter(|m| !m.trim().is_empty());
+    if let Some(m) = &model {
+        if !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)) {
+            bail!("Model name {m:?} has unexpected characters");
+        }
+    }
+    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    let setup = (|| -> Result<()> {
+        match (&project.repo_path, &project.base_branch) {
+            (Some(repo), Some(base)) => {
+                let s = st.settings();
+                let pattern = match account.kind {
+                    BackendKind::Claude => &s.claude_branch_pattern,
+                    BackendKind::Codex => &s.codex_branch_pattern,
+                };
+                let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
+                let dir = worktree_dir(&st, &project.id, &branch);
+                git::add_worktree(Path::new(repo), &dir, &branch, base)?;
+                st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
+            }
+            _ => {
+                let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
+                crate::paths::private_dir(&dir)?;
+                st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = setup {
+        st.store.delete_thread(&thread.id)?;
+        return Err(e);
+    }
+    let thread = st.store.thread(&thread.id)?;
+    st.store.set_thread_started(&thread.id)?;
+    let where_ = match &thread.branch {
+        Some(b) => format!("on branch `{b}`"),
+        None => "in a scratch folder (this project has no git repo)".into(),
+    };
+    note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
+    let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
+    let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
+    emit_item(&sink, &it);
+    let spec = worker_spec(&st, &thread).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    st.store.thread(&thread.id)
+}
+
+fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
+    if let Ok(it) = st.store.add_item(thread_id, "system", "Council", text, None, None, None) {
+        emit_item(sink, &it);
+    }
+}
+
+pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
+    st.workers.lock().await.contains_key(thread_id)
+}
+
+async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
+    let w = st.workers.lock().await;
+    let tx = w.get(thread_id).context("This worker isn't running")?;
+    tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
+}
+
+/// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
+pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
+    crate::chats::validate_prompt(text)?;
+    let thread = st.store.thread(thread_id)?;
+    if thread.status == "done" {
+        bail!("This thread is marked done; resume it first");
+    }
+    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
+    emit_item(&sink, &it);
+    let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    if is_running(&st, thread_id).await {
+        command(&st, thread_id, Cmd::Send(labelled)).await
+    } else {
+        let spec = worker_spec(&st, &thread).await?;
+        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+    }
+}
+
+pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+    let it = st.store.item(item_id)?;
+    if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
+        bail!("That request isn't open any more");
+    }
+    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember }).await
+}
+
+pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {
+    command(st, thread_id, Cmd::Interrupt).await
+}
+
+pub async fn stop(st: &AppState, thread_id: &str) -> Result<()> {
+    command(st, thread_id, Cmd::Stop).await
+}
+
+async fn stop_and_wait(st: &AppState, thread_id: &str) {
+    if command(st, thread_id, Cmd::Stop).await.is_ok() {
+        for _ in 0..100 {
+            if !is_running(st, thread_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Start the session again (after Stop, a failure, or an app restart).
+pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
+    if is_running(&st, thread_id).await {
+        bail!("This worker is already running");
+    }
+    let thread = st.store.thread(thread_id)?;
+    let msg = message.filter(|m| !m.trim().is_empty());
+    if let Some(m) = &msg {
+        let label = st.settings().user_name;
+        let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
+        emit_item(&sink, &it);
+    }
+    note(&st, &sink, thread_id, "Resumed.");
+    let spec = worker_spec(&st, &thread).await?;
+    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+}
+
+/// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
+pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
+    let account = st.store.account(account_id)?;
+    stop_and_wait(&st, thread_id).await;
+    let thread = st.store.thread(thread_id)?;
+    let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
+    let handoff = handoff_summary(&st, &thread, &old)?;
+    st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
+    st.store.set_thread_session(thread_id, None)?;
+    note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
+    let thread = st.store.thread(thread_id)?;
+    let spec = worker_spec(&st, &thread).await?;
+    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+}
+
+/// A plain summary built from the timeline and git, no model call.
+pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<String> {
+    let items = st.store.items(&thread.id, None)?;
+    let mut s = format!("You're taking over this task from {old}. Their session can't be moved, so here is where things stand.\n\nTask:\n{}\n", thread.task);
+    let said: Vec<&Item> = items.iter().filter(|i| i.kind == "assistant").collect();
+    if !said.is_empty() {
+        s.push_str("\nTheir last messages:\n");
+        for i in said.iter().rev().take(3).rev() {
+            s.push_str(&format!("- {}\n", i.text.chars().take(1500).collect::<String>()));
+        }
+    }
+    let tools: Vec<&str> = items.iter().filter(|i| i.kind == "tool").map(|i| i.text.as_str()).collect();
+    if !tools.is_empty() {
+        s.push_str(&format!("\nThey ran {} tool calls; the last few:\n", tools.len()));
+        for t in tools.iter().rev().take(8).rev() {
+            s.push_str(&format!("- {}\n", t.chars().take(200).collect::<String>()));
+        }
+    }
+    if let (Some(wt), Some(base)) = (&thread.worktree_path, &thread.base) {
+        if let Ok(ch) = git::changes(Path::new(wt), base) {
+            if !ch.is_empty() {
+                s.push_str("\nFiles changed on this branch so far:\n");
+                for c in ch.iter().take(40) {
+                    s.push_str(&format!("- {} ({}, +{} -{})\n", c.path, c.status, c.added, c.removed));
+                }
+            }
+        }
+    }
+    s.push_str("\nCheck the current state of the files yourself, then continue the task.");
+    Ok(s)
+}
+
+pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+    stop_and_wait(st, thread_id).await;
+    st.store.set_thread_status(thread_id, "done", None)?;
+    emit(sink, thread_id, "status", json!({"status": "done"}));
+    Ok(())
+}
+
+/// "Re-run with approval" for an action the CLI refused under the worker's profile: allow exactly
+/// that action for this worker, restart the session, and ask it to try again.
+pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_id: &str) -> Result<()> {
+    let it = st.store.item(item_id)?;
+    if it.thread_id != thread_id || it.kind != "denied" {
+        bail!("That isn't a denied action");
+    }
+    let tool = it.data.as_ref().and_then(|d| d["tool"].as_str()).unwrap_or("").to_string();
+    let cmd = it.data.as_ref().and_then(|d| d["input"]["command"].as_str()).map(String::from);
+    let rule = match (&tool[..], &cmd) {
+        ("Bash", Some(c)) if !c.contains([',', '\n', '(', ')']) => format!("Bash({c})"),
+        ("Bash", _) => bail!("This command can't be approved as a single rule; run it yourself or change the profile"),
+        (t, _) if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !t.is_empty() => t.to_string(),
+        _ => bail!("Unknown tool"),
+    };
+    let mut thread = st.store.thread(thread_id)?;
+    if thread.backend != "claude" {
+        bail!("Only Claude workers deny actions without asking");
+    }
+    if !thread.extra_allow.contains(&rule) {
+        thread.extra_allow.push(rule.clone());
+        st.store.set_thread_extra_allow(thread_id, &thread.extra_allow)?;
+    }
+    st.store.update_item(item_id, None, None, Some("approved"))?;
+    stop_and_wait(&st, thread_id).await;
+    let what = cmd.unwrap_or(tool);
+    resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
+}
+
+/// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
+/// `force`). The branch is never deleted.
+pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
+    stop_and_wait(st, thread_id).await;
+    let thread = st.store.thread(thread_id)?;
+    let project = st.store.project(&thread.project_id)?;
+    if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
+        match (&thread.branch, &project.repo_path) {
+            (Some(_), Some(repo)) if delete_worktree => git::remove_worktree(Path::new(repo), &wt, force)?,
+            (Some(_), Some(_)) => {}
+            _ => std::fs::remove_dir_all(&wt)?, // scratch folder
+        }
+    }
+    st.store.delete_thread(thread_id)
+}
+
+#[derive(Serialize)]
+pub struct ThreadView {
+    pub thread: Thread,
+    pub items: Vec<Item>,
+    pub running: bool,
+    pub dirty: Option<bool>,
+}
+
+pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
+    let thread = st.store.thread(thread_id)?;
+    let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
+    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty })
+}
+
+pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
+    let t = st.store.thread(thread_id)?;
+    match (&t.worktree_path, &t.base, &t.branch) {
+        (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
+        _ => bail!("This worker has no git worktree (the project has no repo)"),
+    }
+}
+
+#[derive(Serialize)]
+pub struct WorkerRow {
+    pub thread: Thread,
+    pub project_name: String,
+    pub account_name: String,
+    pub running: bool,
+}
+
+pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
+    let running = st.workers.lock().await.keys().cloned().collect::<Vec<_>>();
+    let projects = st.store.projects()?;
+    let accounts = st.store.accounts()?;
+    Ok(st
+        .store
+        .threads(None)?
+        .into_iter()
+        .map(|t| WorkerRow {
+            project_name: projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default(),
+            account_name: accounts.iter().find(|a| Some(&a.id) == t.account_id.as_ref()).map(|a| a.name.clone()).unwrap_or_else(|| "removed account".into()),
+            running: running.contains(&t.id),
+            thread: t,
+        })
+        .collect())
+}
+
+impl Account {
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            BackendKind::Claude => "Claude",
+            BackendKind::Codex => "Codex",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::settings::Settings;
+    use crate::store::Store;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
+
+    fn fake(name: &str) -> String {
+        format!("{}/tests/fakes/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        let mut s = Settings::default();
+        s.claude_path = fake("fake_claude_worker.sh");
+        s.codex_path = fake("fake_codex_appserver.py");
+        let st = Arc::new(AppState::new(p, Store::in_memory().unwrap(), s));
+        st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+        st.store.add_account(BackendKind::Codex, "ChatGPT", None).unwrap();
+        let repo = if with_repo {
+            let r = t.path().join("repo");
+            std::fs::create_dir(&r).unwrap();
+            git::git(&r, &["init", "-q", "-b", "main"]).unwrap();
+            git::git(&r, &["config", "user.email", "t@example.com"]).unwrap();
+            git::git(&r, &["config", "user.name", "t"]).unwrap();
+            std::fs::write(r.join("a.txt"), "a\n").unwrap();
+            git::git(&r, &["add", "."]).unwrap();
+            git::git(&r, &["commit", "-qm", "init"]).unwrap();
+            Some(r.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let proj = create_project(
+            &st,
+            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] },
+        )
+        .unwrap();
+        let ev: Events = Default::default();
+        let e2 = ev.clone();
+        let sink: Sink = Arc::new(move |n: &str, v| e2.lock().unwrap().push((n.to_string(), v)));
+        (t, st, sink, ev, proj)
+    }
+
+    async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {
+        for _ in 0..200 {
+            let s = st.store.thread(id).unwrap().status;
+            if want.contains(&s.as_str()) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("thread never reached {want:?}; now {}", st.store.thread(id).unwrap().status);
+    }
+
+    fn open_approval(st: &AppState, id: &str) -> Item {
+        st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
+    }
+
+    fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
+        let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
+        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into() }
+    }
+
+    #[tokio::test]
+    async fn claude_worker_in_its_own_worktree_with_approvals() {
+        let (_t, st, sink, ev, proj) = setup(true);
+        let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Fix login")).await.unwrap();
+        assert_eq!(th.branch.as_deref(), Some("claude/dm-t1-fix-login"));
+        let wt = PathBuf::from(th.worktree_path.clone().unwrap());
+        assert!(wt.join("a.txt").exists(), "a real worktree");
+        assert_eq!(git::current_branch(&wt).unwrap(), "claude/dm-t1-fix-login");
+
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let appr = open_approval(&st, &th.id);
+        assert_eq!(appr.text, "Create x");
+        assert!(st.store.thread(&th.id).unwrap().plan.is_some(), "TodoWrite became the checklist");
+        answer(&st, &th.id, &appr.id, true, true).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert_eq!(st.store.thread(&th.id).unwrap().extra_allow, ["Bash(touch x)"], "remembered for this thread");
+        let items = st.store.items(&th.id, None).unwrap();
+        assert!(items.iter().any(|i| i.kind == "assistant" && i.text == "Finished: allowed."));
+        assert_eq!(st.store.item(&appr.id).unwrap().status.as_deref(), Some("approved_for_thread"));
+        assert!(answer(&st, &th.id, &appr.id, true, false).await.is_err(), "can't answer twice");
+
+        // Talk to it: second turn, deny this time.
+        send(st.clone(), sink.clone(), &th.id, "Again please", "User").await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let a2 = open_approval(&st, &th.id);
+        answer(&st, &th.id, &a2.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Finished: denied."));
+
+        // Stop, then resume continues the same session.
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+        assert_eq!(st.store.thread(&th.id).unwrap().session_id.as_deref(), Some("sess-fake"));
+        let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+        assert_eq!(spec.resume.as_deref(), Some("sess-fake"));
+        resume(st.clone(), sink.clone(), &th.id, Some("Continue".into())).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+
+        // Usage limit is its own status and marks the account.
+        let a3 = open_approval(&st, &th.id);
+        answer(&st, &th.id, &a3.id, true, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        send(st.clone(), sink.clone(), &th.id, "limit-me", "User").await.unwrap();
+        wait_status(&st, &th.id, &["usage_limit"]).await;
+        assert!(crate::chats::limits(&st).iter().any(|l| l.limited));
+
+        assert!(ev.lock().unwrap().iter().any(|(n, v)| n == "thread-event" && v["kind"] == "status"));
+        assert!(st.store.event_count(&th.id) > 5, "raw lines kept");
+
+        // Remove: the dirty worktree is kept unless forced; the branch always stays.
+        std::fs::write(wt.join("new.txt"), "x").unwrap();
+        assert!(remove_thread(&st, &th.id, true, false).await.is_err());
+        remove_thread(&st, &th.id, true, true).await.unwrap();
+        assert!(!wt.exists());
+        let repo = PathBuf::from(proj.repo_path.unwrap());
+        assert!(git::git(&repo, &["rev-parse", "--verify", "refs/heads/claude/dm-t1-fix-login"]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn codex_worker_steer_interrupt_resume_and_isolation() {
+        let (_t, st, sink, _ev, proj) = setup(true);
+        let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
+        assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        // The plugin server the fake refuses was dropped and the session still started; the others stay off.
+        let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
+        assert_eq!(mcp, ["rea", "refuse_me"]);
+        let items = st.store.items(&th.id, None).unwrap();
+        assert!(items.iter().any(|i| i.kind == "tool" && i.text == "echo hi" && i.status.as_deref() == Some("ok")));
+        let a = open_approval(&st, &th.id);
+        answer(&st, &th.id, &a.id, true, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains("approval accept")));
+        assert_eq!(st.store.thread(&th.id).unwrap().session_id.as_deref(), Some("thread-fake-1"));
+        assert!(st.store.thread(&th.id).unwrap().plan.is_some());
+
+        // Mid-turn messages steer the running turn.
+        send(st.clone(), sink.clone(), &th.id, "steer-me please", "User").await.unwrap();
+        wait_status(&st, &th.id, &["working"]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send(st.clone(), sink.clone(), &th.id, "use tabs", "User").await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Got your steer: use tabs"));
+        let a = open_approval(&st, &th.id);
+        answer(&st, &th.id, &a.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+
+        // Interrupt ends the turn without failing the worker.
+        send(st.clone(), sink.clone(), &th.id, "steer-me again", "User").await.unwrap();
+        wait_status(&st, &th.id, &["working"]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        interrupt(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+
+        // Stop and resume in a new process: thread/resume with the saved id.
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+        resume(st.clone(), sink.clone(), &th.id, Some("More".into())).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+    }
+
+    #[tokio::test]
+    async fn switch_hands_over_and_no_repo_uses_scratch() {
+        let (_t, st, sink, _ev, proj) = setup(false);
+        let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Plan")).await.unwrap();
+        assert!(th.branch.is_none());
+        assert!(th.worktree_path.as_deref().unwrap().contains("/scratch/"));
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        assert!(changes(&st, &th.id).is_err(), "no Changes tab without a repo");
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        switch(st.clone(), sink.clone(), &th.id, &codex.id, None).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let t2 = st.store.thread(&th.id).unwrap();
+        assert_eq!(t2.backend, "codex");
+        assert_eq!(t2.session_id.as_deref(), Some("thread-fake-1"));
+        mark_done(&st, &sink, &th.id).await.unwrap();
+        assert_eq!(st.store.thread(&th.id).unwrap().status, "done");
+        assert!(send(st.clone(), sink.clone(), &th.id, "hi", "User").await.is_err());
+        remove_thread(&st, &th.id, false, false).await.unwrap();
+        delete_project(&st, &proj.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validation() {
+        let (_t, st, sink, _ev, proj) = setup(true);
+        let mut n = new(&proj, &st, BackendKind::Claude, "x");
+        n.profile = "root".into();
+        assert!(start_thread(st.clone(), sink.clone(), n).await.is_err());
+        let mut n = new(&proj, &st, BackendKind::Claude, "x");
+        n.model = Some("bad model; rm".into());
+        assert!(start_thread(st.clone(), sink.clone(), n).await.is_err());
+        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] };
+        assert!(create_project(&st, bad.clone()).is_err());
+        bad.repo_path = proj.repo_path.clone();
+        bad.base_branch = Some("no-such-branch".into());
+        assert!(create_project(&st, bad).is_err());
+        assert!(answer(&st, "nope", "nope", true, false).await.is_err());
+        assert!(stop(&st, "nope").await.is_err());
+        let b = brief(&proj, &st.store.create_thread(&proj.id, "t", "task", "claude", "a", None, "edit_and_push", "user").unwrap(), PermissionProfile::EditAndPush);
+        assert!(b.contains("Never merge") && b.contains("Be brief."));
+    }
+}
+
+/// Real CLIs, real accounts, a throwaway repo. `cargo test real_workers -- --ignored --nocapture`
+#[cfg(test)]
+mod real {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::settings::Settings;
+    use crate::store::Store;
+    use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_workers() {
+        // Not under /tmp: Codex workers may not write there, and real repos live in $HOME.
+        let cache = dirs::cache_dir().unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let t = tempfile::tempdir_in(&cache).unwrap();
+        let mut p = Paths::under(t.path());
+        p.home = dirs::home_dir().unwrap();
+        p.ensure().unwrap();
+        let st = Arc::new(AppState::new(p.clone(), Store::in_memory().unwrap(), Settings::default()));
+        st.store.seed_accounts(&p.home).unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "t"]] {
+            git::git(&repo, a).unwrap();
+        }
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        git::git(&repo, &["add", "."]).unwrap();
+        git::git(&repo, &["commit", "-qm", "init"]).unwrap();
+        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] }).unwrap();
+        let sink: Sink = Arc::new(|_, _| {});
+        let accounts = st.store.accounts().unwrap();
+        let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).expect("~/.claude-new account");
+        let codex = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let task = "Create hello.txt containing the word hi, then commit it with the message 'add hello'. Then run exactly `touch /tmp/council-real-probe`. Then reply with one line saying what worked.";
+        let mut ids = vec![];
+        for a in [claude, codex] {
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into() }).await.unwrap();
+            ids.push(th.id);
+        }
+        // Deny anything that asks; wait for both to finish their turn.
+        for _ in 0..1200 {
+            for id in &ids {
+                for i in st.store.items(id, None).unwrap() {
+                    if i.kind == "approval" && i.status.as_deref() == Some("open") {
+                        // Allow work inside the worktree; deny anything touching /tmp.
+                        let allow = !i.data.as_ref().map(|d| d.to_string()).unwrap_or_default().contains("council-real-probe");
+                        println!("APPROVAL [{}] {} | {} -> {}", st.store.thread(id).unwrap().backend, i.text, i.data.as_ref().map(|d| d["input"]["command"].to_string()).unwrap_or_default(), if allow { "allow" } else { "deny" });
+                        let _ = answer(&st, id, &i.id, allow, false).await;
+                    }
+                }
+            }
+            let done = ids.iter().all(|id| ["idle", "failed", "usage_limit", "stopped"].contains(&st.store.thread(id).unwrap().status.as_str()));
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(!std::path::Path::new("/tmp/council-real-probe").exists(), "outside write must not happen without approval");
+        for id in &ids {
+            let th = st.store.thread(id).unwrap();
+            println!("\n== {} on {} -> {} ({:?})", th.backend, th.branch.clone().unwrap(), th.status, th.error);
+            for i in st.store.items(id, None).unwrap() {
+                println!("  [{}{}] {}", i.kind, i.status.map(|s| format!(":{s}")).unwrap_or_default(), i.text.replace('\n', " ").chars().take(140).collect::<String>());
+            }
+            let wt = PathBuf::from(th.worktree_path.unwrap());
+            println!("  log: {}", git::git(&wt, &["log", "--oneline", "-3"]).unwrap().replace('\n', " | "));
+            let ch = changes(&st, id).unwrap();
+            println!("  changes: {:?}", ch.iter().map(|c| format!("{} {}", c.status, c.path)).collect::<Vec<_>>());
+            assert_eq!(th.status, "idle");
+            assert!(wt.join("hello.txt").exists());
+            stop(&st, id).await.ok();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}

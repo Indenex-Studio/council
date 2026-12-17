@@ -6,6 +6,7 @@ pub mod backends;
 mod chats;
 mod commands;
 pub mod groupchat;
+pub mod projects;
 pub mod paths;
 pub mod settings;
 mod selftest;
@@ -26,6 +27,7 @@ pub fn run() {
     });
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
+    let _ = store.mark_threads_interrupted();
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }
@@ -79,6 +81,31 @@ pub fn run() {
             commands::selftest_artifact,
             commands::selftest_probe,
             commands::selftest_report,
+            commands::projects_list,
+            commands::project_get,
+            commands::project_create,
+            commands::project_update,
+            commands::project_delete,
+            commands::files_list,
+            commands::file_upload,
+            commands::file_read,
+            commands::file_delete,
+            commands::file_open_external,
+            commands::thread_create,
+            commands::threads_list,
+            commands::thread_get,
+            commands::thread_send,
+            commands::thread_answer,
+            commands::thread_interrupt,
+            commands::thread_stop,
+            commands::thread_resume,
+            commands::thread_switch,
+            commands::thread_mark_done,
+            commands::thread_rerun_denied,
+            commands::thread_remove,
+            commands::thread_changes,
+            commands::workers_list,
+            commands::repo_check,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

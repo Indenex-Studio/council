@@ -112,6 +112,12 @@ pub struct LaunchSpec {
     pub ephemeral: bool,
     /// Codex feature flags to turn off (already filtered to ones this Codex knows; unknown names are an error).
     pub disable_features: Vec<String>,
+    /// Claude: extra allow rules the user approved for this worker (exact, e.g. `Bash(curl -s https://x)`).
+    pub extra_allow: Vec<String>,
+    /// Codex: the user's own MCP servers to switch off for this session (`-c mcp_servers.<n>.enabled=false`).
+    pub disable_mcp: Vec<String>,
+    /// Codex: extra writable folders besides the working folder (a worktree's shared `.git`, so it can commit).
+    pub writable_roots: Vec<PathBuf>,
 }
 
 impl LaunchSpec {
@@ -133,6 +139,9 @@ impl LaunchSpec {
             branch: None,
             ephemeral: false,
             disable_features: vec![],
+            extra_allow: vec![],
+            disable_mcp: vec![],
+            writable_roots: vec![],
         }
     }
 }
