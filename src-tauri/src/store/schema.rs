@@ -113,6 +113,14 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE projects ADD COLUMN worker_tools TEXT NOT NULL DEFAULT '{}';
     "#,
+    // 6: coordinator, second seat, decisions
+    r#"
+    ALTER TABLE threads ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker';
+    ALTER TABLE projects ADD COLUMN reviewer_account_id TEXT;
+    ALTER TABLE projects ADD COLUMN both_reply INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE decisions ADD COLUMN project_id TEXT;
+    ALTER TABLE decisions ADD COLUMN asked_by TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

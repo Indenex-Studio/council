@@ -39,6 +39,11 @@ pub struct Project {
     pub coordinator_account_id: Option<String>,
     pub default_worker_accounts: Vec<String>,
     pub worker_tools: WorkerTools,
+    /// Editable coordinator system prompt; empty = Council's default template.
+    pub coordinator_prompt: String,
+    /// Optional second seat in the project chat (usually the other backend).
+    pub reviewer_account_id: Option<String>,
+    pub both_reply: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -56,6 +61,12 @@ pub struct ProjectInput {
     pub default_worker_accounts: Vec<String>,
     #[serde(default)]
     pub worker_tools: WorkerTools,
+    #[serde(default)]
+    pub coordinator_prompt: String,
+    #[serde(default)]
+    pub reviewer_account_id: Option<String>,
+    #[serde(default)]
+    pub both_reply: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -83,6 +94,8 @@ pub struct Thread {
     pub error: Option<String>,
     pub plan: Option<serde_json::Value>,
     pub extra_allow: Vec<String>,
+    /// worker | coordinator | reviewer
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -113,11 +126,14 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         coordinator_account_id: r.get(8)?,
         default_worker_accounts: serde_json::from_str(&dwa).unwrap_or_default(),
         worker_tools: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
+        coordinator_prompt: r.get(13)?,
+        reviewer_account_id: r.get(14)?,
+        both_reply: r.get(15)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
     })
 }
-const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools";
+const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools, coordinator_prompt, reviewer_account_id, both_reply";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     let plan: Option<String> = r.get(21)?;
@@ -146,9 +162,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         error: r.get(20)?,
         plan: plan.and_then(|p| serde_json::from_str(&p).ok()),
         extra_allow: serde_json::from_str(&extra).unwrap_or_default(),
+        kind: r.get(23)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -179,7 +196,7 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
         bail!("Project name must be 1 to 80 characters");
     }
     validate_short(&p.short)?;
-    if p.instructions.len() > 100_000 {
+    if p.instructions.len() > 100_000 || p.coordinator_prompt.len() > 100_000 {
         bail!("Instructions are too long");
     }
     if let Some(g) = p.github_repo.as_deref().filter(|g| !g.is_empty()) {
@@ -204,7 +221,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)"),
+            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)"),
             params![
                 id,
                 p.name.trim(),
@@ -217,7 +234,10 @@ impl Store {
                 p.coordinator_account_id,
                 serde_json::to_string(&p.default_worker_accounts)?,
                 t,
-                serde_json::to_string(&p.worker_tools)?
+                serde_json::to_string(&p.worker_tools)?,
+                p.coordinator_prompt,
+                p.reviewer_account_id,
+                p.both_reply
             ],
         )?;
         self.project(&id)
@@ -226,7 +246,7 @@ impl Store {
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
         let n = self.conn().execute(
-            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12 WHERE id=?11",
+            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15 WHERE id=?11",
             params![
                 p.name.trim(),
                 p.short,
@@ -239,7 +259,10 @@ impl Store {
                 serde_json::to_string(&p.default_worker_accounts)?,
                 now_ms(),
                 id,
-                serde_json::to_string(&p.worker_tools)?
+                serde_json::to_string(&p.worker_tools)?,
+                p.coordinator_prompt,
+                p.reviewer_account_id,
+                p.both_reply
             ],
         )?;
         if n == 0 {
@@ -273,6 +296,14 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str) -> Result<Thread> {
+        self.create_thread_kind(project_id, title, task, backend, account_id, model, profile, created_by, "worker")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
+        if !["worker", "coordinator", "reviewer"].contains(&kind) {
+            bail!("unknown thread kind");
+        }
         let t = title.trim();
         if t.is_empty() || t.chars().count() > 120 {
             bail!("Thread title must be 1 to 120 characters");
@@ -286,10 +317,11 @@ impl Store {
         self.project(project_id)?;
         let id = uuid::Uuid::new_v4().to_string();
         let c = self.conn();
-        let number: i64 = c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1", params![project_id], |r| r.get(0))?;
+        // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
+        let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
-            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11)",
-            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms()],
+            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
+            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
         )?;
         drop(c);
         self.thread(&id)
@@ -300,6 +332,14 @@ impl Store {
             .query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"), params![id], thread_row)
             .optional()?
             .with_context(|| format!("no thread with id {id}"))
+    }
+
+    /// The project's coordinator or reviewer thread, if it has one.
+    pub fn seat_thread(&self, project_id: &str, kind: &str) -> Result<Option<Thread>> {
+        Ok(self
+            .conn()
+            .query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 AND kind = ?2 ORDER BY rowid DESC LIMIT 1"), params![project_id, kind], thread_row)
+            .optional()?)
     }
 
     pub fn threads(&self, project_id: Option<&str>) -> Result<Vec<Thread>> {
@@ -342,9 +382,24 @@ impl Store {
         self.set_thread(id, "account_id", &account_id)?;
         self.set_thread(id, "model", &model)
     }
+    pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
+        self.set_thread(id, "issue", &issue)
+    }
     pub fn set_thread_extra_allow(&self, id: &str, rules: &[String]) -> Result<()> {
         self.set_thread(id, "extra_allow", &serde_json::to_string(rules)?)
     }
+    pub fn set_thread_kind_status_queued(&self, id: &str) -> Result<()> {
+        self.set_thread(id, "status", &"queued")
+    }
+
+    /// Workers waiting for a free slot, oldest first.
+    pub fn queued_threads(&self) -> Result<Vec<Thread>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE status = 'queued' AND kind = 'worker' ORDER BY updated_at, rowid"))?;
+        let rows = st.query_map([], thread_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_thread(&self, id: &str) -> Result<()> {
         let c = self.conn();
         c.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
@@ -415,6 +470,81 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Decision {
+    pub id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub asked_by: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub recommended: Option<i64>,
+    pub answer: Option<String>,
+    pub ts: i64,
+}
+
+impl Store {
+    pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn().execute(
+            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms()],
+        )?;
+        self.decision(&id)
+    }
+
+    pub fn decision(&self, id: &str) -> Result<Decision> {
+        self.conn()
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE id = ?1", params![id], decision_row)
+            .optional()?
+            .with_context(|| format!("no decision {id}"))
+    }
+
+    pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let rows = st.query_map(params![project_id], decision_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every open question across projects (for the sidebar badge and thread views).
+    pub fn open_decisions(&self) -> Result<Vec<Decision>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let rows = st.query_map([], decision_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// No-op today: open questions survive a restart and are answered as messages. Kept as the one
+    /// place to change that policy.
+    pub fn close_stale_decisions(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL", params![answer, id])?;
+        if n == 0 {
+            bail!("That question was already answered");
+        }
+        self.decision(id)
+    }
+}
+
+fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
+    let opts: String = r.get(5)?;
+    Ok(Decision {
+        id: r.get(0)?,
+        project_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        thread_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        asked_by: r.get(3)?,
+        question: r.get(4)?,
+        options: serde_json::from_str(&opts).unwrap_or_default(),
+        recommended: r.get(6)?,
+        answer: r.get(7)?,
+        ts: r.get(8)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,7 +561,28 @@ mod tests {
             coordinator_account_id: None,
             default_worker_accounts: vec!["a1".into()],
             worker_tools: WorkerTools { mcp_off: vec!["rea".into()], ..Default::default() },
+            coordinator_prompt: String::new(),
+            reviewer_account_id: None,
+            both_reply: false,
         }
+    }
+
+    #[test]
+    fn decisions_and_seat_threads() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let c = s.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap();
+        assert_eq!(c.number, 0);
+        let w = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "edit_in_worktree", "coordinator").unwrap();
+        assert_eq!(w.number, 1, "workers numbered on their own");
+        assert_eq!(s.seat_thread(&p.id, "coordinator").unwrap().unwrap().id, c.id);
+        assert!(s.seat_thread(&p.id, "reviewer").unwrap().is_none());
+        let d = s.add_decision(&p.id, &c.id, "Coordinator", "Tabs or spaces?", &["Tabs".into(), "Spaces".into()], Some(1)).unwrap();
+        assert_eq!(s.decisions(&p.id).unwrap().len(), 1);
+        assert_eq!(s.answer_decision(&d.id, "Spaces").unwrap().answer.as_deref(), Some("Spaces"));
+        assert!(s.answer_decision(&d.id, "Tabs").is_err(), "answered once");
+        s.set_thread_kind_status_queued(&w.id).unwrap();
+        assert_eq!(s.queued_threads().unwrap().len(), 1);
     }
 
     #[test]
