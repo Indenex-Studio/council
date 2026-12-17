@@ -244,6 +244,38 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
   Mermaid diagram must also render. A **control run** (`sandbox-control`: no CSP, `allow-same-origin`)
   must be caught by the same probe, which proves the probe can see a leak. Both pass on WebKitGTK 2.52.
 
+## 8b. Projects, threads and workers (as built in milestone 5)
+
+* **Project**: name, short code (for branch names), instructions, optional repo (stored as its top
+  level; base branch defaults to the current one and must exist), optional GitHub `owner/repo`, default
+  worker accounts, coordinator account (milestone 6). Files in `projects/<id>/files/` (flat, names checked,
+  25 MB each; drag-and-drop upload; preview for text, Markdown and images; PDFs open externally).
+* **Thread = one worker.** "New thread" picks title, task, account, permission profile, optional model.
+  With a repo: `git worktree add projects/<id>/worktrees/<branch> -b <branch> <base>`; branch from the
+  pattern (`claude/<short>-t<n>-<slug>`; `<short>-<issue>` once issues arrive). An existing branch is never
+  reused. Without a repo: a scratch folder.
+* **One long-running process per worker** (`projects/worker.rs`): Claude stream-json in/out with approvals
+  over stdio; Codex app-server with `thread/start|resume`, `turn/start`, `turn/steer`, `turn/interrupt`.
+  Messages from the user go straight in (mid-turn too). Every stdout line is stored raw; events become
+  timeline items (`thread_items`: user, assistant, tool with input/output, approval, denied, error, system)
+  and the status (`projects/status.rs`, unit-tested): starting → working ⇄ waiting for you → idle; failed,
+  stopped, usage limit; done when the user marks it.
+* **Approvals**: Approve, Allow for this thread (Codex `acceptForSession`; Claude adds that exact command to
+  the thread's rules), Deny. Actions Claude refuses outright under the profile show as "Blocked" with
+  **Re-run with approval** (adds exactly that rule for this thread, restarts with resume, asks it to retry).
+* **Stop / Resume / Interrupt / Switch / Mark done / Remove**: Stop kills the process group; Resume restarts
+  with the saved session id (`--resume` / `thread/resume`); after an app restart, running workers come back
+  as "stopped" and resume the same way. Switch account or model starts a fresh session with a handoff
+  summary built from the timeline and `git` (no model call); the branch stays. Remove deletes the
+  worktree only on request, refuses a dirty one unless forced, and never deletes the branch.
+* **Changes tab**: `git diff <merge-base>` (commits + uncommitted) by file, plus untracked files; refreshed as
+  the worker runs tools.
+* **Worker brief** (system prompt): project instructions, its folder and branch, commit as you go, don't
+  push (unless Edit and push; never merge), follow the repo's COORDINATION/AGENTS/CLAUDE.md, keep a
+  checklist, one command at a time, ask one question when a decision is needed, end with a summary.
+* Deferred to milestone 6: the worker cap and queue, coordinator notes, desktop notifications, group chat
+  inside a project.
+
 ## 9. Git, worktrees, GitHub
 
 * Branch: `claude/<ticket>-<slug>` or `codex/<ticket>-<slug>`; ticket = `<project-short>-<issue>` when an
@@ -257,6 +289,14 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
   `RELEASE …`. PRs: `gh pr create` with `Part of #N`/`Closes #N`, lane label, "Built by Claude/Codex" first
   line. No merge command exists anywhere in the code; a test asserts `gh pr merge` and `cleared` never
   appear in any built command.
+* **Board (requested 2026-12-17, planned for milestone 7):** a native recreation of the GitHub Projects
+  board (not an embedded page). Read through `gh api graphql` (Projects v2: items, status/fields, views)
+  plus issues and PRs; cached in SQLite so it opens instantly and works offline; refreshed on demand and
+  on an interval while open. Board and table views grouped by Status; issue detail with comments, labels,
+  assignees, linked PRs and the Council thread working on it. Edits (move card, set fields, assign, label,
+  comment, create issue) go through `gh` with an argument list and show what will change before sending.
+  The coordinator gets matching tools (`github_issue_list/update`, `github_project_set_status`). Needs the
+  `project` scope on the user's `gh` login (`gh auth refresh -s project`, run by the user).
 * Cleanup: `git worktree remove` only after PR merged (`gh pr view --json state`) or user confirms; never
   `git branch -D`.
 
@@ -295,7 +335,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 2. ✅ App shell, Settings, Check setup.
 3. ✅ Ask + group chat.
 4. ✅ Artifacts + sandbox.
-5. Projects, threads, workers by hand.
+5. ✅ Projects, threads, workers by hand.
 6. Coordinator + MCP.
 7. GitHub.
 8. AppImage, `.desktop`, README, full test run against real CLIs.

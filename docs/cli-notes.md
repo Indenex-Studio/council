@@ -61,6 +61,31 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
     The same problem applies to app-server sessions (workers, milestone 5): `app-server` has no
     `--ignore-user-config`; revisit there.
 
+11. **Workers, verified for real (milestone 5).** Recordings: `claude-worker-approve.jsonl`,
+    `codex-worker.jsonl`, `codex-worker-resume.jsonl`.
+    * Claude: `--allowedTools` as one comma-separated argument works, rules with spaces included
+      (`Bash(git status:*)`). Allow-listed commands and Edit/Write run without asking; anything else
+      sends `can_use_tool`; `{"behavior":"allow","updatedInput":…}` runs it; `--disallowedTools` entries
+      (e.g. `Bash(curl:*)`) are refused without asking and listed in `result.permission_denials`.
+      **Chained commands** (`a && b`, redirects) only pass if every part is allowed, so the worker brief
+      asks for one command at a time and file edits through the file tools.
+    * Codex app-server: `workspace-write` lets the model write `/tmp` and `$TMPDIR` unless
+      `sandbox_workspace_write.exclude_slash_tmp` / `exclude_tmpdir_env_var` are set (Council sets both).
+      Network off → the command fails, then Codex asks to retry with network (an approval request).
+      **`.git` stays read-only inside the sandbox even when listed in `writable_roots`**, so every
+      `git add`/`git commit` asks for approval; Council offers "Allow for this thread", which answers
+      `acceptForSession`.
+    * `thread/resume {threadId, cwd, sandbox, approvalPolicy, config}` in a fresh app-server process
+      continues the conversation. `turn/steer {threadId, expectedTurnId, input}` adds a message to a running
+      turn; `turn/interrupt {threadId, turnId}` ends it (`turn/completed` with status `interrupted`).
+    * The user's own MCP servers: `-c mcp_servers.<name>.enabled=false` works for servers from config
+      (verified with `mcpServerStatus/list`: 0 tools), but `codex app-server` refuses to start for a
+      plugin-provided one (`cua_repl`: "invalid transport in `mcp_servers.cua_repl`"). Council switches off
+      every enabled server from `codex mcp list --json` and drops any the app-server refuses, retrying.
+      Workers also get `--disable` for `apps`, `plugins`, `remote_plugin`, `browser_use`,
+      `browser_use_external`, `computer_use`, `image_generation`, `pets`, `in_app_browser`, `tool_suggest`,
+      `hooks`, `skill_mcp_dependency_install`, `multi_agent`, `goals` (shell and editing stay on).
+
 ### Current account state (no credentials were read; only the CLIs' own status commands)
 
 | Account | Folder | Status command | Result |
@@ -281,12 +306,11 @@ shown as an error by itself; only JSON error events count.
 ## Open questions for later milestones
 
 1. **Codex without the user's MCP servers and connectors.** Solved for `exec` chat seats (finding 10).
-   Still open for app-server sessions (workers, coordinator): no `--ignore-user-config` there. Options to test
-   in milestone 5: `--disable` features on `codex app-server` (it accepts `--enable/--disable`), and
-   `thread/start` `config`.
-2. **Claude allow path** over `control_response` (`behavior: "allow"`, `updatedInput`) — test in milestone 5.
+   For app-server sessions (workers, coordinator): solved with `--disable` features plus per-server
+   `enabled=false` overrides (finding 11).
+2. ~~Claude allow path~~ — verified in milestone 5 (finding 11).
 3. **Claude MCP live test** with the real `council mcp` helper — milestone 6.
-4. **Codex app-server `thread/resume` after the process restarts** — milestone 5.
+4. ~~Codex app-server `thread/resume` after a restart~~ — verified in milestone 5 (finding 11).
 5. **Workspace-write sandbox on Bazzite** (Codex uses Landlock/bubblewrap); confirm it works inside the
    immutable host, since Council runs Codex on the host, not inside distrobox.
 

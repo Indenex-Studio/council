@@ -8,7 +8,7 @@ with your own subscriptions. No API keys, no API credits.
 checks. The only traffic comes from `claude` and `codex`, plus `git` and `gh` when you turn on GitHub
 features.
 
-Status: milestone 4 of 8 (artifacts with a sandboxed preview). See [docs/PLAN.md](docs/PLAN.md).
+Status: milestone 5 of 8 (projects with workers in their own worktrees). See [docs/PLAN.md](docs/PLAN.md).
 
 ## Building on Bazzite
 
@@ -33,6 +33,7 @@ Run tests:
 (cd src-tauri && cargo test)                                   # unit tests, no network
 (cd src-tauri && cargo test real_setup -- --ignored --nocapture) # real CLIs: one tiny prompt per account
 (cd src-tauri && cargo test real_chat -- --ignored --nocapture)  # real Ask + one group round (a few short prompts)
+(cd src-tauri && cargo test real_workers -- --ignored --nocapture) # a real Claude and Codex worker commit in their worktrees
 npx vitest run
 ./scripts/sandbox-selftest.sh   # artifact sandbox, inside the real app window (needs a desktop session)
 npx svelte-check --tsconfig ./tsconfig.json
@@ -67,6 +68,29 @@ in these folders; it only runs `claude auth status` and `codex login status`, an
 * Claude chat sessions live in the account's own folder (`~/.claude*/projects/…council-data-seats…`) and
   Codex threads in `~/.codex/sessions`, as for any CLI session.
 
+## Projects and workers
+
+A project has instructions, a files folder and, optionally, a git repo. **New thread** starts one worker
+(Claude Code or Codex, on the account you pick) on one task, in **its own git worktree and branch**
+(`claude/<short>-t<n>-<slug>` / `codex/…`). Its thread shows a live timeline (messages, every command
+and file edit as an expandable row, errors), its checklist, and a **Changes** tab with the diff against
+the base branch. You can message it at any time, Interrupt, Stop, Resume (also after restarting Council),
+switch it to another account or model, mark it done, or remove it. The Workers pane lists every worker
+with its status.
+
+**Permission profiles**
+
+| Profile | Claude worker | Codex worker |
+|---|---|---|
+| Read only | Read/search tools and read-only commands (`ls`, `cat`, `git status/diff/log` …) | `read-only` sandbox |
+| Edit in worktree (default) | + Edit/Write and your allowed commands (Settings); `git push`, `curl`, `wget`, `ssh`, web tools refused | `workspace-write` sandbox on the worktree only (not `/tmp`), no network |
+| Edit and push | + `git push` of its own branch and `gh pr create/view/edit`; never `gh pr merge` | as above; push needs your approval (network) |
+
+Anything outside the profile stops the worker with an **Approve / Allow for this thread / Deny** card.
+Codex keeps `.git` read-only in its sandbox, so a Codex worker asks before each commit unless you choose
+"Allow for this thread". Your own Codex MCP servers, ChatGPT connectors, browser and computer-use
+features are switched off for workers; Claude workers run with `--strict-mcp-config` and no user settings.
+
 ## Artifacts
 
 Pages, documents, code, SVG, Mermaid diagrams and CSV tables, each with every version kept. Use
@@ -82,7 +106,7 @@ Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in 
 
 ## Where data lives
 
-* `~/.local/share/council/` (mode 0700): `council.db` (SQLite), `artifacts/<id>/v<n>.<ext>`, `projects/`, and `seats/` (one empty working folder per chat seat).
+* `~/.local/share/council/` (mode 0700): `council.db` (SQLite), `artifacts/<id>/v<n>.<ext>`, `seats/` (one empty working folder per chat seat), and `projects/<id>/` with `files/`, `worktrees/<branch>/` (the workers' git worktrees) and `scratch/` (for projects without a repo).
 * `~/.config/council/settings.toml` (mode 0700 folder).
 * `$XDG_RUNTIME_DIR/council/` (mode 0700): empty temp folders for setup checks.
 
