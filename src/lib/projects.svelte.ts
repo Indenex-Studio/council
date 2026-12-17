@@ -1,5 +1,5 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, onEvent, type FileInfo, type Project, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api";
+import { api, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api";
 
 class ProjectStore {
   list = $state<Project[]>([]);
@@ -13,14 +13,26 @@ class ProjectStore {
   /** File shown in the right pane. */
   openFile = $state<{ projectId: string; name: string } | null>(null);
   error = $state<string | null>(null);
+  /** The open project chat (coordinator + reviewer). */
+  chat = $state<ProjectChat | null>(null);
+  chatProject = $state<string | null>(null);
+  /** Streaming text per seat thread. */
+  chatLive = $state<Record<string, string>>({});
+  openDecisions = $state<Decision[]>([]);
   private started = false;
+  private chatTimer: number | null = null;
   private refreshTimer: number | null = null;
 
   async init() {
     if (this.started) return;
     this.started = true;
     await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
+    await onEvent<{ decision: Decision }>("decision", () => {
+      void this.loadDecisions();
+      this.scheduleChat();
+    });
     await this.load();
+    await this.loadDecisions();
   }
 
   async load() {
@@ -39,6 +51,29 @@ class ProjectStore {
     this.threads = by;
   }
 
+  async loadDecisions() {
+    try {
+      this.openDecisions = await api.decisionsOpen();
+    } catch {}
+  }
+
+  async openChat(projectId: string | null) {
+    this.chatProject = projectId;
+    this.chatLive = {};
+    this.chat = projectId ? await api.projectChat(projectId) : null;
+  }
+
+  private scheduleChat() {
+    if (!this.chatProject || this.chatTimer !== null) return;
+    this.chatTimer = window.setTimeout(async () => {
+      this.chatTimer = null;
+      if (!this.chatProject) return;
+      const id = this.chatProject;
+      const c = await api.projectChat(id);
+      if (this.chatProject === id) this.chat = c;
+    }, 150);
+  }
+
   async loadFiles(projectId: string) {
     this.files[projectId] = await api.filesList(projectId);
   }
@@ -51,6 +86,16 @@ class ProjectStore {
   private onEvent(e: ThreadEvent) {
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
+    // Project chat seats.
+    const c = this.chat;
+    if (c && (c.coordinator?.id === e.thread_id || c.reviewer?.id === e.thread_id)) {
+      if (e.kind === "delta") this.chatLive[e.thread_id] = (this.chatLive[e.thread_id] ?? "") + e.text;
+      else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
+        if (e.kind === "item" && e.item.kind === "assistant") this.chatLive[e.thread_id] = "";
+        if (e.kind === "status" && !["working", "starting"].includes(e.status)) this.chatLive[e.thread_id] = "";
+        this.scheduleChat();
+      }
+    }
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {

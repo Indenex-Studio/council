@@ -18,6 +18,9 @@
     coordinator_backend: start?.coordinator_backend ?? "claude",
     coordinator_account_id: start?.coordinator_account_id ?? null,
     default_worker_accounts: [...(start?.default_worker_accounts ?? [])],
+    coordinator_prompt: start?.coordinator_prompt ?? "",
+    reviewer_account_id: start?.reviewer_account_id ?? null,
+    both_reply: start?.both_reply ?? false,
     worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false }),
   });
   function toggleTool(name: string) {
@@ -111,11 +114,24 @@
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>
     </div>
-    <label for="pc">Coordinator<span class="small muted block">Answers in the project chat (milestone 6).</span></label>
+    <label for="pc">Coordinator<span class="small muted block">Answers in the project chat and runs the workers.</span></label>
     <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">
       <option value={null}>Pick later</option>
       {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
     </select>
+    <label for="pv">Second seat<span class="small muted block">Optional reviewer in the project chat; answers when @-mentioned or with “both reply”.</span></label>
+    <div class="row">
+      <select id="pv" bind:value={f.reviewer_account_id} class="narrow2">
+        <option value={null}>None</option>
+        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+      </select>
+      <label class="check"><input type="checkbox" bind:checked={f.both_reply} /> both reply</label>
+    </div>
+    <label for="cp">Coordinator prompt<span class="small muted block">Empty = Council's default. Placeholders: {"{project}"}, {"{instructions}"}, {"{cap}"}, {"{repo_rules}"}.</span></label>
+    <div>
+      <textarea id="cp" rows="8" class="mono small" bind:value={f.coordinator_prompt} placeholder="(Council's default coordinator prompt)"></textarea>
+      {#if f.coordinator_prompt}<button class="ghost small" onclick={() => (f.coordinator_prompt = "")}>Reset to default</button>{/if}
+    </div>
   </div>
 
   {#if err}<div class="error-box small">{err}</div>{/if}

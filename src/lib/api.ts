@@ -204,6 +204,9 @@ export interface Project {
   coordinator_account_id: string | null;
   default_worker_accounts: string[];
   worker_tools: WorkerTools;
+  coordinator_prompt: string;
+  reviewer_account_id: string | null;
+  both_reply: boolean;
   created_at: number;
   updated_at: number;
 }
@@ -219,6 +222,9 @@ export interface ProjectInput {
   coordinator_account_id: string | null;
   default_worker_accounts: string[];
   worker_tools: WorkerTools;
+  coordinator_prompt: string;
+  reviewer_account_id: string | null;
+  both_reply: boolean;
 }
 
 export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
@@ -248,18 +254,40 @@ export interface Thread {
   error: string | null;
   plan: { text: string; status: string }[] | null;
   extra_allow: string[];
+  kind: "worker" | "coordinator" | "reviewer";
 }
 
 export interface Item {
   id: string;
   thread_id: string;
-  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system";
+  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system" | "note";
   label: string;
   text: string;
   data: any;
   status: string | null;
   ref: string | null;
   created_at: number;
+}
+
+export interface Decision {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  asked_by: string;
+  question: string;
+  options: string[];
+  recommended: number | null;
+  answer: string | null;
+  ts: number;
+}
+
+export interface ProjectChat {
+  coordinator: Thread | null;
+  reviewer: Thread | null;
+  coordinator_running: boolean;
+  reviewer_running: boolean;
+  items: Item[];
+  decisions: Decision[];
 }
 
 export interface ThreadView {
@@ -341,6 +369,12 @@ export const api = {
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
+  projectChat: (projectId: string) => invoke<ProjectChat>("project_chat", { projectId }),
+  projectChatSend: (projectId: string, text: string) => invoke<void>("project_chat_send", { projectId, text }),
+  decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
+  decisionsOpen: () => invoke<Decision[]>("decisions_open"),
+  seatStop: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_stop", { projectId, kind }),
+  seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_interrupt", { projectId, kind }),
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
   filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
   fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),

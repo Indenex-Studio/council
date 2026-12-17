@@ -94,6 +94,12 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
     Codex via `-c mcp_servers.<name>.…` for servers its own config lacks. Verified: a `~/.claude-new` worker
     connected to all five imported servers (335 tools).
 
+13. **MCP from both CLIs, verified for real (milestone 6).** A Claude coordinator given
+    `--mcp-config '{"mcpServers":{"council":{"type":"stdio","command":"<council>","args":["mcp"],"env":{…}}}}'`
+    called `mcp__council__spawn_worker`; a Codex worker started with `-c mcp_servers.council.*` worked
+    alongside. Codex's sandbox still asks before `git add` and again before `git commit` (two separate
+    approvals even after "accept for session", since they are different commands).
+
 ### Current account state (no credentials were read; only the CLIs' own status commands)
 
 | Account | Folder | Status command | Result |

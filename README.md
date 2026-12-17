@@ -8,7 +8,7 @@ with your own subscriptions. No API keys, no API credits.
 checks. The only traffic comes from `claude` and `codex`, plus `git` and `gh` when you turn on GitHub
 features.
 
-Status: milestone 5 of 8 (projects with workers in their own worktrees). See [docs/PLAN.md](docs/PLAN.md).
+Status: milestone 6 of 8 (coordinator in the project chat). See [docs/PLAN.md](docs/PLAN.md).
 
 ## Building on Bazzite
 
@@ -34,6 +34,8 @@ Run tests:
 (cd src-tauri && cargo test real_setup -- --ignored --nocapture) # real CLIs: one tiny prompt per account
 (cd src-tauri && cargo test real_chat -- --ignored --nocapture)  # real Ask + one group round (a few short prompts)
 (cd src-tauri && cargo test real_workers -- --ignored --nocapture) # a real Claude and Codex worker commit in their worktrees
+(cd src-tauri && cargo test --test integration)                    # fake coordinator + workers through the real MCP helper
+(cd src-tauri && cargo test --test integration real -- --ignored --nocapture) # real Claude coordinator runs a real Codex worker
 npx vitest run
 ./scripts/sandbox-selftest.sh   # artifact sandbox, inside the real app window (needs a desktop session)
 npx svelte-check --tsconfig ./tsconfig.json
@@ -97,6 +99,18 @@ gets it. Claude workers may use these tools without asking. Each project can swi
 switches for Codex's built-in browser (on), Codex computer use (off) and account connectors (off:
 claude.ai's Slack/Docs and ChatGPT's GitHub/Spotify/wallet apps, which can post, spend or merge). Ask
 and group-chat seats never get tools.
+
+## The project chat and coordinator
+
+Pick the coordinator's account at the top of a project's chat and tell it what you want. It splits the
+work into tasks, starts a worker per task (`spawn_worker`), and keeps you updated; it is read-only and
+doesn't do the work itself. It hears from Council when workers finish, fail or need you, asks you
+decisions as cards with options, and can save artifacts. Add a **second seat** (e.g. Codex next to a
+Claude coordinator) that answers when you write `@reviewer` or turn on "both reply". At most *Workers at
+once* (Settings) run; the rest queue. The coordinator's prompt is editable per project.
+
+Council's tools reach the CLIs through `council mcp`, a relay started by the CLI that talks to the app
+over a private Unix socket (mode 0600) with a per-session token. No network port is ever opened.
 
 ## Artifacts
 

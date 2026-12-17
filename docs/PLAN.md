@@ -276,8 +276,36 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
 * **Worker tools** (changed after review): workers get the user's MCP servers from Settings → Shared tools
   on every account and CLI; per project: servers on/off, Codex browser (on), Codex computer use (off),
   account connectors (off). Chat seats stay tool-free.
-* Deferred to milestone 6: the worker cap and queue, coordinator notes, desktop notifications, group chat
-  inside a project.
+* Done in milestone 6: the worker cap and queue, coordinator notes, desktop notifications. Still open:
+  group chat inside a project (milestone 8 polish).
+
+## 8c. Coordinator, MCP and the project chat (as built in milestone 6)
+
+* **Project chat** = the coordinator's timeline (plus the reviewer's, merged, a message sent to both shown
+  once). The coordinator is a thread of kind `coordinator` (reviewer: `reviewer`), read-only, in the repo
+  (or the files folder), long-running like a worker, on the account picked in the chat header. Its system
+  prompt is the project's editable template (default in `projects/coordinator.rs`; placeholders
+  `{project}`, `{instructions}`, `{cap}`, `{repo_rules}` — the repo's COORDINATION/AGENTS/CLAUDE.md).
+* **Second seat**: optional account (usually the other backend). Gets a message when `@reviewer` (or
+  `@<account name>`) is mentioned or "both reply" is on, prefixed with what the coordinator said since the
+  reviewer last spoke. Tools: list/read workers, artifacts, files, ask_user — no spawn/message/stop.
+* **MCP**: `council mcp` (same binary) relays stdio JSON-RPC to the app over
+  `$XDG_RUNTIME_DIR/council/mcp.sock` (0600), one connection per request, never a port. Each session gets
+  a random 256-bit token (env `COUNCIL_TOKEN`) bound to its thread, revoked when the session ends; the token
+  decides the tool set and the project. Claude gets it via `--mcp-config` (+ `mcp__council__*` allowed,
+  `MCP_TOOL_TIMEOUT=900000`), Codex via `-c mcp_servers.council.*` (+ `tool_timeout_sec=900`).
+* **Tools**: coordinator — spawn_worker, list_workers, read_worker, message_worker, stop_worker, ask_user,
+  create/update/list/read_artifact, list/read_file. Worker — ask_user, artifacts, files. Ids are thread ids
+  or numbers; anything outside the caller's project is refused.
+* **ask_user**: a decision card (2–4 options, one recommended, or a free answer) in the project chat and the
+  asking thread; the asking thread shows "waiting for you"; the call waits up to 9 minutes, then tells the
+  model the answer will arrive as a message (which Council sends when the user answers).
+* **Notes**: a supervisor task watches every status change. Workers that finish, fail, hit a usage limit,
+  wait for the user or are stopped produce `[Council] Thread N "title" …` notes, delivered when the
+  coordinator is idle (held while it works; prepended to the user's next message if it isn't running).
+  The user writing to a worker produces a note too. Desktop notifications via `notify-send` (Settings).
+* **Cap**: Settings → Workers at once (default 3). Extra workers are created (worktree included) as
+  `queued` and start in order as slots free, also after a restart.
 
 ## 9. Git, worktrees, GitHub
 
@@ -339,7 +367,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 3. ✅ Ask + group chat.
 4. ✅ Artifacts + sandbox.
 5. ✅ Projects, threads, workers by hand.
-6. Coordinator + MCP.
+6. ✅ Coordinator + MCP.
 7. GitHub.
 8. AppImage, `.desktop`, README, full test run against real CLIs.
 

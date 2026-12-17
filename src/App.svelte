@@ -14,7 +14,7 @@
   import { api } from "./lib/api";
   import { projects } from "./lib/projects.svelte";
   import ProjectForm from "./views/ProjectForm.svelte";
-  import ProjectHome from "./views/ProjectHome.svelte";
+  import ProjectChat from "./views/ProjectChat.svelte";
   import NewThread from "./views/NewThread.svelte";
   import ThreadView from "./views/ThreadView.svelte";
   import Files from "./views/Files.svelte";
@@ -78,7 +78,7 @@
         {:else if app.view.section === "new_thread"}<NewThread project={currentProject} />
         {:else if app.view.section === "files"}<Files project={currentProject} />
         {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
-        {:else}<ProjectHome project={currentProject} />{/if}
+        {:else}<ProjectChat project={currentProject} />{/if}
       {/key}
     {/if}
   </main>

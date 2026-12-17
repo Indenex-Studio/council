@@ -1,0 +1,184 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { projects, statusInfo } from "../lib/projects.svelte";
+  import { api, type Item, type Project, type ProjectInput } from "../lib/api";
+  import BackendMark from "../lib/BackendMark.svelte";
+  import Markdown from "../lib/Markdown.svelte";
+  import DecisionCard from "../lib/DecisionCard.svelte";
+
+  let { project }: { project: Project } = $props();
+  let text = $state("");
+  let scroller: HTMLElement | undefined = $state();
+  let expanded = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    void projects.openChat(project.id);
+    return () => void projects.openChat(null);
+  });
+  const c = $derived(projects.chat?.coordinator?.project_id === project.id || projects.chatProject === project.id ? projects.chat : null);
+  const coordAcct = $derived(app.accounts.find((a) => a.id === project.coordinator_account_id));
+  const revAcct = $derived(app.accounts.find((a) => a.id === project.reviewer_account_id));
+  const openDecisions = $derived((c?.decisions ?? []).filter((d) => !d.answer));
+  const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
+
+  $effect(() => {
+    void c?.items.length;
+    void Object.values(projects.chatLive).join("").length;
+    queueMicrotask(() => {
+      if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 240) scroller.scrollTop = scroller.scrollHeight;
+    });
+  });
+
+  function input(over: Partial<ProjectInput>): ProjectInput {
+    const p = $state.snapshot(project) as Project;
+    return {
+      name: p.name, short: p.short, instructions: p.instructions, repo_path: p.repo_path, base_branch: p.base_branch, github_repo: p.github_repo,
+      coordinator_backend: p.coordinator_backend, coordinator_account_id: p.coordinator_account_id, default_worker_accounts: p.default_worker_accounts,
+      worker_tools: p.worker_tools, coordinator_prompt: p.coordinator_prompt, reviewer_account_id: p.reviewer_account_id, both_reply: p.both_reply, ...over,
+    };
+  }
+  async function saveSeat(over: Partial<ProjectInput>) {
+    await projects.run(async () => {
+      await api.projectUpdate(project.id, input(over));
+      await projects.load();
+      await projects.openChat(project.id);
+    });
+  }
+  async function send() {
+    if (!text.trim()) return;
+    const t = text;
+    const ok = await projects.run(() => api.projectChatSend(project.id, t));
+    if (ok !== undefined) {
+      text = "";
+      await projects.openChat(project.id);
+    }
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void send();
+    }
+  }
+  function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
+    const isRev = c?.reviewer?.id === i.thread_id;
+    const acct = isRev ? revAcct : coordAcct;
+    const th = isRev ? c?.reviewer : c?.coordinator;
+    return { name: isRev ? `Reviewer · ${acct?.name ?? ""}` : `Coordinator · ${acct?.name ?? ""}`, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
+  }
+</script>
+
+<div class="chat">
+  <header class="row wrap">
+    <div class="grow">
+      <h1 class="title">{project.name}</h1>
+      <div class="small muted">Project chat. The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.</div>
+    </div>
+    <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
+  </header>
+
+  <div class="seats row wrap small">
+    <span class="seat row">
+      <span class="muted">Coordinator</span>
+      <select value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
+        <option value="">pick an account…</option>
+        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
+      </select>
+      {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
+      {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
+      {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
+    </span>
+    <span class="seat row">
+      <span class="muted">Second seat</span>
+      <select value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
+        <option value="">none</option>
+        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
+      </select>
+      {#if project.reviewer_account_id}
+        <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
+        {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
+      {/if}
+    </span>
+  </div>
+
+  <div class="scroll" bind:this={scroller}>
+    {#if !c || c.items.length === 0}
+      <div class="empty muted">
+        {#if !project.coordinator_account_id}Pick the coordinator's account above, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.{/if}
+        {#if project.reviewer_account_id}<br /><span class="small">Mention <code>@reviewer</code> to ask the second seat{project.both_reply ? " (both reply to every message now)" : ""}.</span>{/if}
+      </div>
+    {/if}
+    {#each c?.items ?? [] as i (i.id)}
+      {#if i.kind === "user"}
+        <div class="user"><div class="who small muted">{i.label}</div><Markdown text={i.text} /></div>
+      {:else if i.kind === "assistant"}
+        {@const s = seatOf(i)}
+        <div class="assistant">
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted">{s.name}</span></div>
+          <Markdown text={i.text} />
+        </div>
+      {:else if i.kind === "note"}
+        <div class="note small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
+      {:else if i.kind === "tool"}
+        <button class="ghost tool small row" onclick={() => (expanded[i.id] = !expanded[i.id])}>
+          <span class="mono ell grow">{i.label === "mcp" ? "⚙ " : "$ "}{i.text}</span><span class="muted">{i.status === "running" ? "…" : i.status === "error" ? "failed" : ""}</span>
+        </button>
+        {#if expanded[i.id]}<pre class="io">{JSON.stringify(i.data?.input ?? {}, null, 2)}{i.data?.output ? `\n\n${i.data.output}` : ""}</pre>{/if}
+      {:else if i.kind === "approval"}
+        <div class="card appr">
+          <div class="small muted">The coordinator wants to do something outside its permissions</div>
+          <b>{i.text}</b>
+          {#if i.status === "open" && c?.coordinator}
+            <div class="row">
+              <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
+              <button onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
+            </div>
+          {:else}<span class="small muted">{i.status}</span>{/if}
+        </div>
+      {:else if i.kind === "error"}
+        <div class="error-box small">{i.text}</div>
+      {:else if i.kind === "system"}
+        <div class="note small muted">{i.text}</div>
+      {/if}
+    {/each}
+    {#each [c?.coordinator, c?.reviewer] as th, k (k)}
+      {#if th && projects.chatLive[th.id]}
+        <div class="assistant live"><Markdown text={projects.chatLive[th.id]} /></div>
+      {:else if th && th.status === "working"}
+        <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
+      {/if}
+    {/each}
+  </div>
+
+  {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
+  {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
+
+  <div class="composer card">
+    <textarea rows="3" bind:value={text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done?" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Ctrl+Enter to send{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
+  </div>
+</div>
+
+<style>
+  .chat { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  header { padding-right: 36px; gap: 8px; }
+  .title { font-size: 18px; margin: 0; }
+  .wrap { flex-wrap: wrap; }
+  .seats { gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .seat { gap: 6px; }
+  .seat select { width: auto; padding: 3px 6px; }
+  .seat button { padding: 2px 8px; }
+  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
+  .empty { padding: 30px 10px; text-align: center; }
+  .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
+  .who { margin-bottom: 2px; gap: 6px; }
+  .assistant { max-width: 900px; padding: 2px 4px; }
+  .live { opacity: 0.85; }
+  .note { border-left: 3px solid var(--border); padding: 2px 10px; }
+  .tool { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; text-align: left; max-width: 900px; }
+  .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .io { margin: 0; background: var(--code-bg); padding: 8px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 300px; overflow: auto; border-radius: 6px; }
+  .appr { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
+  .working { display: flex; gap: 6px; align-items: center; }
+  .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
+  textarea { resize: vertical; }
+</style>

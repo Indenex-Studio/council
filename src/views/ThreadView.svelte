@@ -5,6 +5,7 @@
   import { api, type FileChange, type Item } from "../lib/api";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
+  import DecisionCard from "../lib/DecisionCard.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -200,6 +201,8 @@
               <pre class="io">{i.text}</pre>
               {#if i.status === "denied"}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
             </div>
+          {:else if i.kind === "note"}
+            <div class="system small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
           {:else if i.kind === "error"}
             <div class="error-box small">{i.text}</div>
           {:else}
@@ -232,6 +235,7 @@
       </div>
     {/if}
 
+    {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
       <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Ctrl+Enter to send · messages are labelled with your name</span><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
