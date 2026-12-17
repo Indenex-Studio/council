@@ -2,7 +2,7 @@
 //! (on request) run a tiny test prompt. Only the CLIs' own status commands are used; Council never
 //! opens their credential files.
 
-use crate::backends::{oneshot, Account, BackendError, BackendKind, InputMode, LaunchSpec};
+use crate::backends::{oneshot, Account, BackendError, BackendKind, LaunchSpec};
 use crate::paths::{self, Paths};
 use crate::settings::Settings;
 use anyhow::{anyhow, Result};
@@ -178,26 +178,15 @@ fn first_line(out: &str, err: &str) -> String {
     out.lines().chain(err.lines()).map(str::trim).find(|l| !l.is_empty() && !l.starts_with("WARNING")).unwrap_or("no output").to_string()
 }
 
-pub async fn test_prompt(a: &Account, s: &Settings, p: &Paths) -> TestResult {
-    let fail = |msg: String, fix: Option<String>| TestResult { id: a.id.clone(), ok: false, reply: String::new(), elapsed_ms: 0, error: Some(BackendError::Other), message: Some(msg), fix };
-    let program = match find_cli(a.kind, s, &p.home) {
-        Ok(p) => p,
-        Err(e) => return fail(e.to_string(), Some(install_hint(a.kind))),
-    };
-    let dir = match p.new_scratch("check") {
-        Ok(d) => d,
-        Err(e) => return fail(e.to_string(), None),
-    };
-    let mut spec = LaunchSpec::chat_seat(program, a.clone(), dir.clone());
-    spec.input = InputMode::OneShot;
-    spec.model = match a.kind {
-        BackendKind::Claude => Some(s.claude_model.clone()),
-        BackendKind::Codex => Some(s.codex_model.clone()),
+impl TestResult {
+    pub fn failed(a: &Account, msg: String) -> Self {
+        TestResult { id: a.id.clone(), ok: false, reply: String::new(), elapsed_ms: 0, error: Some(BackendError::Other), message: Some(msg), fix: None }
     }
-    .filter(|m| !m.is_empty());
-    let r = oneshot::run(&spec, "Reply with exactly the word: ok", Duration::from_secs(120)).await;
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
+}
+
+/// One tiny prompt through a chat-seat launch spec (built by `chats::seat_spec`).
+pub async fn test_prompt(a: &Account, spec: LaunchSpec) -> TestResult {
+    match oneshot::run(&spec, "Reply with exactly the word: ok", Duration::from_secs(120)).await {
         Ok(o) => {
             let fix = match o.error {
                 Some(BackendError::NotSignedIn) => Some(sign_in_hint(a)),
@@ -206,7 +195,7 @@ pub async fn test_prompt(a: &Account, s: &Settings, p: &Paths) -> TestResult {
             };
             TestResult { id: a.id.clone(), ok: o.ok && !o.reply.trim().is_empty(), reply: o.reply, elapsed_ms: o.elapsed_ms, error: o.error, message: o.message, fix }
         }
-        Err(e) => fail(e.to_string(), None),
+        Err(e) => TestResult::failed(a, e.to_string()),
     }
 }
 
@@ -266,7 +255,11 @@ mod tests {
             let st = account_status(&a, &s, &p).await;
             println!("ACCOUNT {} signed_in={} detail={:?} expires={:?} err={:?}", a.name, st.signed_in, st.detail, st.expires_at, st.error);
             if st.signed_in {
-                let r = test_prompt(&a, &s, &p).await;
+                let dir = p.new_scratch("check").unwrap();
+                let state = crate::state::AppState::new(p.clone(), crate::store::Store::in_memory().unwrap(), s.clone());
+                let spec = crate::chats::seat_spec(&state, &a, dir).await.unwrap();
+                println!("  disabled features: {:?}", spec.disable_features);
+                let r = test_prompt(&a, spec).await;
                 println!("  TEST ok={} reply={:?} {}ms err={:?} msg={:?}", r.ok, r.reply, r.elapsed_ms, r.error, r.message);
                 // A limited account is a correct, detected outcome, not a failure of the check.
                 assert!(r.ok || r.error == Some(BackendError::UsageLimit), "{r:?}");

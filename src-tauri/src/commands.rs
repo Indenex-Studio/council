@@ -1,31 +1,18 @@
 //! The only functions the front end can call. Every argument is checked here before use.
 
 use crate::backends::{Account, BackendKind};
-use crate::paths::{self, Paths};
+use crate::paths;
 use crate::settings::Settings;
 use crate::setup;
-use crate::store::Store;
+use crate::chats;
+use crate::state::Shared;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
-use tauri::State;
+use tauri::{AppHandle, State};
 
-pub struct AppState {
-    pub paths: Paths,
-    pub store: Store,
-    pub settings: RwLock<Settings>,
-}
-
-pub type Shared = Arc<AppState>;
 type R<T> = Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
-
-impl AppState {
-    fn settings(&self) -> Settings {
-        self.settings.read().unwrap_or_else(|p| p.into_inner()).clone()
-    }
+    format!("{e:#}")
 }
 
 #[derive(Serialize)]
@@ -128,6 +115,83 @@ pub async fn setup_status(st: State<'_, Shared>) -> R<SetupReport> {
 pub async fn setup_test_prompt(st: State<'_, Shared>, id: String) -> R<setup::TestResult> {
     let st = st.inner().clone();
     let a = st.store.account(&id).map_err(err)?;
-    let s = st.settings();
-    Ok(setup::test_prompt(&a, &s, &st.paths).await)
+    let dir = st.paths.new_scratch("check").map_err(err)?;
+    let spec = chats::seat_spec(&st, &a, dir.clone()).await;
+    let r = match spec {
+        Ok(spec) => setup::test_prompt(&a, spec).await,
+        Err(e) => setup::TestResult::failed(&a, format!("{e:#}")),
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(r)
+}
+
+// ---- chats --------------------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn chats_recent(st: State<'_, Shared>) -> R<Vec<crate::store::Chat>> {
+    st.store.recent_chats(30).map_err(err)
+}
+
+#[tauri::command]
+pub async fn chat_get(st: State<'_, Shared>, id: String) -> R<chats::ChatView> {
+    chats::chat_view(&st, &id).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn chat_rename(st: State<'_, Shared>, id: String, title: String) -> R<()> {
+    st.store.rename_chat(&id, &title).map_err(err)
+}
+
+#[tauri::command]
+pub async fn chat_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    let running = st.store.messages(&id).map_err(err)?.iter().any(|m| m.status == "running") || chats::running_groups(&st).await.contains(&id);
+    if running {
+        return Err("Stop the running replies first".into());
+    }
+    st.store.delete_chat(&id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> R<chats::AskSent> {
+    chats::ask_send(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn reply_stop(st: State<'_, Shared>, message_id: String) -> R<()> {
+    chats::stop_reply(&st, &message_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn reply_retry(st: State<'_, Shared>, app: AppHandle, message_id: String) -> R<()> {
+    chats::retry_reply(st.inner().clone(), chats::tauri_sink(app), message_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String) -> R<()> {
+    chats::group_start(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String) -> R<()> {
+    chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32) -> R<()> {
+    chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn group_stop(st: State<'_, Shared>, chat_id: String) -> R<()> {
+    chats::group_stop(&st, &chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String) -> R<()> {
+    chats::group_summarize(st.inner().clone(), chats::tauri_sink(app), chat_id, account_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn account_limits(st: State<'_, Shared>) -> Vec<chats::AccountLimit> {
+    chats::limits(&st)
 }

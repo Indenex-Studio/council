@@ -2,14 +2,17 @@
 //! No API keys, no network calls of our own. See docs/PLAN.md.
 
 pub mod backends;
+mod chats;
 mod commands;
+pub mod groupchat;
 pub mod paths;
 pub mod settings;
 mod setup;
+mod state;
 pub mod store;
 
-use commands::{AppState, Shared};
-use std::sync::{Arc, RwLock};
+use state::{AppState, Shared};
+use std::sync::Arc;
 
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
@@ -19,10 +22,11 @@ pub fn run() {
         settings::Settings::default()
     });
     let store = store::Store::open(&paths.db()).expect("opening the database");
+    let _ = store.mark_interrupted();
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }
-    let state: Shared = Arc::new(AppState { paths, store, settings: RwLock::new(settings) });
+    let state: Shared = Arc::new(AppState::new(paths, store, settings));
 
     tauri::Builder::default()
         .manage(state)
@@ -36,6 +40,19 @@ pub fn run() {
             commands::account_remove,
             commands::setup_status,
             commands::setup_test_prompt,
+            commands::chats_recent,
+            commands::chat_get,
+            commands::chat_rename,
+            commands::chat_delete,
+            commands::ask_send,
+            commands::reply_stop,
+            commands::reply_retry,
+            commands::group_start,
+            commands::group_post,
+            commands::group_run,
+            commands::group_stop,
+            commands::group_summarize,
+            commands::account_limits,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

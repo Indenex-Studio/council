@@ -1,0 +1,662 @@
+//! Running chat seats: Ask (each model sees only its own thread) and group chat (each turn gets the
+//! shared transcript). Every reply is one CLI process; Stop kills it.
+
+use crate::backends::{turn, turn::TurnStatus, Account, BackendEvent, BackendKind, InputMode, LaunchSpec};
+use crate::groupchat;
+use crate::paths;
+use crate::setup;
+use crate::state::AppState;
+use crate::store::{Message, NewMessage, Seat};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const MAX_PROMPT_CHARS: usize = 200_000;
+
+/// Streamed to the UI while a reply runs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatEvent {
+    Delta { chat_id: String, message_id: String, text: String },
+    Activity { chat_id: String, message_id: String, text: String },
+    Finished { chat_id: String, message_id: String },
+    Changed { chat_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct GroupState {
+    pub chat_id: String,
+    pub running: bool,
+    pub round: u32,
+    pub rounds: u32,
+    pub speaker: Option<String>,
+    pub error: Option<String>,
+    pub trimmed: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountLimit {
+    pub account_id: String,
+    pub limited: bool,
+    pub resets_at: Option<i64>,
+}
+
+/// Where events go: the Tauri window in the app, a collector in tests.
+pub type Sink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+pub fn tauri_sink(app: tauri::AppHandle) -> Sink {
+    use tauri::Emitter;
+    Arc::new(move |name, payload| {
+        let _ = app.emit(name, payload);
+    })
+}
+
+fn send<T: Serialize>(sink: &Sink, name: &str, payload: T) {
+    if let Ok(v) = serde_json::to_value(payload) {
+        sink(name, v);
+    }
+}
+
+fn emit(app: &Sink, e: ChatEvent) {
+    send(app, "chat-event", e);
+}
+
+fn status_str(s: TurnStatus) -> &'static str {
+    match s {
+        TurnStatus::Done => "done",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Stopped => "stopped",
+        TurnStatus::UsageLimit => "usage_limit",
+        TurnStatus::NotSignedIn => "not_signed_in",
+        TurnStatus::TimedOut => "timed_out",
+    }
+}
+
+pub fn validate_prompt(p: &str) -> Result<()> {
+    if p.trim().is_empty() {
+        bail!("Type a message first");
+    }
+    if p.chars().count() > MAX_PROMPT_CHARS {
+        bail!("Message is too long (over {MAX_PROMPT_CHARS} characters)");
+    }
+    Ok(())
+}
+
+/// Turn off only the Codex features this Codex knows (unknown names are an error). Cached per program.
+async fn codex_disable_list(st: &AppState, program: &std::path::Path) -> Vec<String> {
+    if let Some((p, list)) = st.codex_features.lock().await.as_ref() {
+        if p == program {
+            return list.clone();
+        }
+    }
+    let out = tokio::process::Command::new(program).args(["features", "list"]).stdin(std::process::Stdio::null()).output().await;
+    let known: Vec<String> = match out {
+        Ok(o) if o.status.success() => crate::backends::codex::parse_feature_names(&String::from_utf8_lossy(&o.stdout)),
+        _ => vec![],
+    };
+    let list: Vec<String> = crate::backends::codex::CHAT_SEAT_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
+    *st.codex_features.lock().await = Some((program.to_path_buf(), list.clone()));
+    list
+}
+
+/// Launch spec for a chat seat: no tools, its own empty folder, the user's model choice.
+pub async fn seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf) -> Result<LaunchSpec> {
+    let s = st.settings();
+    let program = setup::find_cli(account.kind, &s, &st.paths.home)?;
+    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
+    spec.input = InputMode::OneShot;
+    spec.model = match account.kind {
+        BackendKind::Claude => Some(s.claude_model.clone()),
+        BackendKind::Codex => Some(s.codex_model.clone()),
+    }
+    .filter(|m| !m.is_empty());
+    if account.kind == BackendKind::Codex {
+        spec.disable_features = codex_disable_list(st, &program).await;
+    }
+    Ok(spec)
+}
+
+fn seat_dir(st: &AppState, seat_id: &str) -> Result<std::path::PathBuf> {
+    // Stable per seat: Claude finds a session to resume by its working folder.
+    let d = st.paths.data.join("seats").join(seat_id);
+    paths::private_dir(&d)?;
+    Ok(d)
+}
+
+enum Mode {
+    /// Continue the seat's own session.
+    Ask,
+    /// Fresh, unsaved session; the prompt carries the whole transcript.
+    Fresh,
+}
+
+/// Run one reply for one seat into an existing "running" message. Returns the final status.
+async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) -> TurnStatus {
+    let chat_id = seat.chat_id.clone();
+    let result: Result<turn::TurnOutcome> = async {
+        let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
+        let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        let mut new_claude_session = None;
+        match mode {
+            Mode::Ask => match (&seat.session_id, account.kind) {
+                (Some(id), _) => spec.resume = Some(id.clone()),
+                (None, BackendKind::Claude) => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    spec.new_session_id = Some(id.clone());
+                    new_claude_session = Some(id);
+                }
+                (None, BackendKind::Codex) => {}
+            },
+            Mode::Fresh => spec.ephemeral = true,
+        }
+        let mut raw = Vec::new();
+        let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());
+        let out = turn::run(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
+            raw.push(line.to_string());
+            for e in events {
+                match e {
+                    BackendEvent::TextDelta { text } => emit(&app2, ChatEvent::Delta { chat_id: chat2.clone(), message_id: msg2.clone(), text: text.clone() }),
+                    BackendEvent::ToolCall { title, .. } => emit(&app2, ChatEvent::Activity { chat_id: chat2.clone(), message_id: msg2.clone(), text: title.clone() }),
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+        let _ = st.store.add_events("seat", &seat.id, &raw);
+        // Keep the session only once a turn really happened, so a failed first turn never leaves a
+        // session id that can't be resumed.
+        if matches!(mode, Mode::Ask) && out.status == TurnStatus::Done {
+            let sid = new_claude_session.or(out.session_id.clone());
+            if sid.is_some() && seat.session_id.is_none() {
+                st.store.set_seat_session(&seat.id, sid.as_deref())?;
+            }
+        }
+        let limited = out.status == TurnStatus::UsageLimit;
+        if limited || out.status == TurnStatus::Done {
+            set_limit(&st, &app, &account.id, limited, out.resets_at);
+        }
+        Ok(out)
+    }
+    .await;
+
+    let status = match result {
+        Ok(out) => {
+            let status = status_str(out.status);
+            let _ = st.store.finish_message(&message_id, &out.text, status, Some(out.elapsed_ms as i64), out.message.as_deref());
+            out.status
+        }
+        Err(e) => {
+            let _ = st.store.finish_message(&message_id, "", "failed", None, Some(&format!("{e:#}")));
+            TurnStatus::Failed
+        }
+    };
+    st.replies.lock().await.remove(&message_id);
+    emit(&app, ChatEvent::Finished { chat_id, message_id });
+    status
+}
+
+fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
+    let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
+    let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
+    let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at };
+    l.insert(account_id.to_string(), info.clone());
+    if changed {
+        send(app, "account-limit", info);
+    }
+}
+
+pub fn limits(st: &AppState) -> Vec<AccountLimit> {
+    st.limits.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect()
+}
+
+// ---- Ask ------------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct AskSent {
+    pub chat_id: String,
+}
+
+fn title_from(prompt: &str) -> String {
+    let one = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t: String = one.chars().take(60).collect();
+    if one.chars().count() > 60 {
+        t.push('…');
+    }
+    t
+}
+
+pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
+    validate_prompt(&prompt)?;
+    if account_ids.is_empty() {
+        bail!("Pick at least one seat");
+    }
+    let accounts: Vec<Account> = account_ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
+    let chat = match chat_id {
+        Some(id) => {
+            let c = st.store.chat(&id)?;
+            if c.kind != "ask" {
+                bail!("This chat is a group chat now; post in the group timeline instead");
+            }
+            c
+        }
+        None => st.store.create_chat("ask", &title_from(&prompt))?,
+    };
+    let mut seats = st.store.seats(&chat.id)?;
+    for a in &accounts {
+        if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
+            seats.push(st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?);
+        }
+    }
+    let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
+    let user_name = st.settings().user_name;
+    st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange })?;
+    for a in &accounts {
+        let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
+        let m = st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange })?;
+        start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, CancellationToken::new()).await;
+    }
+    emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
+    Ok(AskSent { chat_id: chat.id })
+}
+
+async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) {
+    st.replies.lock().await.insert(message_id.clone(), cancel.clone());
+    tokio::spawn(run_reply(st, app, seat, message_id, prompt, mode, cancel));
+}
+
+pub async fn stop_reply(st: &AppState, message_id: &str) -> Result<()> {
+    match st.replies.lock().await.get(message_id) {
+        Some(c) => {
+            c.cancel();
+            Ok(())
+        }
+        None => bail!("That reply isn't running"),
+    }
+}
+
+/// Run the same prompt again for one Ask reply.
+pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Result<()> {
+    let m = st.store.message(&message_id)?;
+    let chat = st.store.chat(&m.chat_id)?;
+    if chat.kind != "ask" || m.speaker != "seat" {
+        bail!("Only Ask replies can be retried");
+    }
+    if st.replies.lock().await.contains_key(&message_id) {
+        bail!("That reply is still running");
+    }
+    let seat = st.store.seat(m.seat_id.as_deref().context("reply has no seat")?)?;
+    let prompt = st
+        .store
+        .messages(&chat.id)?
+        .into_iter()
+        .find(|x| x.speaker == "user" && x.exchange == m.exchange)
+        .map(|x| x.text)
+        .ok_or_else(|| anyhow!("Couldn't find the prompt for this reply"))?;
+    st.store.restart_message(&message_id)?;
+    start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
+    emit(&app, ChatEvent::Changed { chat_id: chat.id });
+    Ok(())
+}
+
+// ---- Group chat -----------------------------------------------------------------------------------
+
+/// Turn an Ask chat into a group chat. Its prompts and answers carry over as the shared timeline.
+/// Each participant gets a fresh seat: from now on the transcript is its only context.
+pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Result<()> {
+    let chat = st.store.chat(&chat_id)?;
+    if chat.kind == "group" {
+        return Ok(());
+    }
+    if chat.kind != "ask" {
+        bail!("Only Ask chats can become group chats");
+    }
+    if st.store.messages(&chat_id)?.iter().any(|m| m.status == "running") {
+        bail!("Wait for the answers to finish (or stop them) first");
+    }
+    let ask_seats: Vec<Seat> = st.store.seats(&chat_id)?.into_iter().filter(|s| s.role == "ask").collect();
+    if ask_seats.len() < 2 {
+        bail!("A group chat needs at least two seats");
+    }
+    for s in &ask_seats {
+        st.store.add_seat(&chat_id, &s.account_id, &s.backend, &s.label, "group")?;
+    }
+    st.store.set_chat_kind(&chat_id, "group")?;
+    st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "system", label: "", text: "Group chat started. Everyone now sees the whole conversation.", status: "done", exchange: 0 })?;
+    emit(&app, ChatEvent::Changed { chat_id });
+    Ok(())
+}
+
+pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: String) -> Result<()> {
+    validate_prompt(&text)?;
+    let chat = st.store.chat(&chat_id)?;
+    if chat.kind != "group" {
+        bail!("Not a group chat");
+    }
+    let user_name = st.settings().user_name;
+    st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 })?;
+    emit(&app, ChatEvent::Changed { chat_id });
+    Ok(())
+}
+
+fn emit_group(app: &Sink, g: &GroupState) {
+    send(app, "group-state", g.clone());
+}
+
+/// Each participant replies once per round, in seat order, for `rounds` rounds (clamped 1..=5), then
+/// waits for the user. Stops at the first error.
+pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u32) -> Result<()> {
+    let chat = st.store.chat(&chat_id)?;
+    if chat.kind != "group" {
+        bail!("Not a group chat");
+    }
+    let rounds = groupchat::clamp_rounds(rounds);
+    let seats: Vec<Seat> = st.store.seats(&chat_id)?.into_iter().filter(|s| s.role == "group").collect();
+    let cancel = {
+        let mut engines = st.engines.lock().await;
+        if engines.contains_key(&chat_id) {
+            bail!("A round is already running");
+        }
+        let c = CancellationToken::new();
+        engines.insert(chat_id.clone(), c.clone());
+        c
+    };
+    tokio::spawn(async move {
+        let mut g = GroupState { chat_id: chat_id.clone(), running: true, rounds, ..Default::default() };
+        let start_round = st.store.messages(&chat_id).map(|ms| ms.iter().map(|m| m.exchange).max().unwrap_or(0)).unwrap_or(0);
+        'outer: for r in 1..=rounds {
+            g.round = r;
+            for seat in &seats {
+                if cancel.is_cancelled() {
+                    break 'outer;
+                }
+                let others: Vec<String> = seats.iter().filter(|s| s.id != seat.id).map(|s| s.label.clone()).collect();
+                let lines = match st.store.messages(&chat_id) {
+                    Ok(ms) => groupchat::transcript_lines(&ms),
+                    Err(e) => {
+                        g.error = Some(e.to_string());
+                        break 'outer;
+                    }
+                };
+                let (prompt, trimmed) = groupchat::turn_prompt(&seat.label, &others, &lines);
+                g.trimmed = trimmed;
+                g.speaker = Some(seat.label.clone());
+                emit_group(&app, &g);
+                let m = match st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange: start_round + r as i64 }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        g.error = Some(e.to_string());
+                        break 'outer;
+                    }
+                };
+                emit(&app, ChatEvent::Changed { chat_id: chat_id.clone() });
+                let turn_cancel = cancel.child_token();
+                st.replies.lock().await.insert(m.id.clone(), turn_cancel.clone());
+                let status = run_reply(st.clone(), app.clone(), seat.clone(), m.id.clone(), prompt, Mode::Fresh, turn_cancel).await;
+                match status {
+                    TurnStatus::Done => {}
+                    TurnStatus::Stopped => break 'outer,
+                    other => {
+                        let why = st.store.message(&m.id).ok().and_then(|m| m.error).unwrap_or_default();
+                        g.error = Some(format!("{} couldn't reply ({}). {why}", seat.label, status_str(other).replace('_', " ")));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        st.engines.lock().await.remove(&chat_id);
+        g.running = false;
+        g.speaker = None;
+        emit_group(&app, &g);
+    });
+    Ok(())
+}
+
+pub async fn group_stop(st: &AppState, chat_id: &str) -> Result<()> {
+    match st.engines.lock().await.get(chat_id) {
+        Some(c) => {
+            c.cancel();
+            Ok(())
+        }
+        None => bail!("Nothing is running in this chat"),
+    }
+}
+
+pub async fn group_summarize(st: Arc<AppState>, app: Sink, chat_id: String, account_id: String) -> Result<()> {
+    let chat = st.store.chat(&chat_id)?;
+    if chat.kind != "group" {
+        bail!("Not a group chat");
+    }
+    if st.engines.lock().await.contains_key(&chat_id) {
+        bail!("Wait for the round to finish (or stop it) first");
+    }
+    let seat = st
+        .store
+        .seats(&chat_id)?
+        .into_iter()
+        .find(|s| s.role == "group" && s.account_id == account_id)
+        .context("That model isn't in this group chat")?;
+    let lines = groupchat::transcript_lines(&st.store.messages(&chat_id)?);
+    let (prompt, _) = groupchat::summary_prompt(&seat.label, &lines);
+    let m = st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: Some(&seat.id), speaker: "summary", label: &seat.label, text: "", status: "running", exchange: 0 })?;
+    emit(&app, ChatEvent::Changed { chat_id });
+    start_reply(st, app, seat, m.id, prompt, Mode::Fresh, CancellationToken::new()).await;
+    Ok(())
+}
+
+pub async fn running_groups(st: &AppState) -> Vec<String> {
+    st.engines.lock().await.keys().cloned().collect()
+}
+
+#[derive(Serialize)]
+pub struct ChatView {
+    pub chat: crate::store::Chat,
+    pub seats: Vec<Seat>,
+    pub messages: Vec<Message>,
+    pub running_group: bool,
+}
+
+pub async fn chat_view(st: &AppState, id: &str) -> Result<ChatView> {
+    Ok(ChatView {
+        chat: st.store.chat(id)?,
+        seats: st.store.seats(id)?,
+        messages: st.store.messages(id)?,
+        running_group: st.engines.lock().await.contains_key(id),
+    })
+}
+
+pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::turn::tests::fake_cli;
+    use crate::paths::Paths;
+    use crate::settings::Settings;
+    use crate::store::Store;
+    use std::sync::Mutex as StdMutex;
+
+    type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
+
+    fn collector() -> (Sink, Events) {
+        let ev: Events = Default::default();
+        let e2 = ev.clone();
+        (Arc::new(move |n: &str, v| e2.lock().unwrap().push((n.to_string(), v))), ev)
+    }
+
+    fn sample(name: &str) -> String {
+        format!("{}/../docs/samples/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// App state whose CLIs are shell scripts printing recorded samples.
+    fn fake_state(dir: &std::path::Path, claude_sample: &str) -> Arc<AppState> {
+        let p = Paths::under(dir);
+        p.ensure().unwrap();
+        let claude = fake_cli(dir, "claude", &format!("cat >/dev/null; sleep 0.2; cat '{}'", sample(claude_sample)));
+        let codex = fake_cli(dir, "codex", &format!("if [ \"$1\" = features ]; then printf 'apps stable true\\nshell_tool stable true\\n'; exit 0; fi\ncat >/dev/null; sleep 0.2; cat '{}'", sample("codex-chat.jsonl")));
+        let mut s = Settings::default();
+        s.claude_path = claude.display().to_string();
+        s.codex_path = codex.display().to_string();
+        let st = Arc::new(AppState::new(p, Store::in_memory().unwrap(), s));
+        st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+        st.store.add_account(BackendKind::Codex, "ChatGPT", None).unwrap();
+        st
+    }
+
+    async fn settle(st: &AppState, chat_id: &str) {
+        for _ in 0..200 {
+            let running = st.store.messages(chat_id).unwrap().iter().any(|m| m.status == "running");
+            if !running && st.engines.lock().await.is_empty() && st.replies.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("chat did not settle");
+    }
+
+    #[tokio::test]
+    async fn ask_then_group_with_fake_clis() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let (sink, events) = collector();
+        let ids: Vec<String> = st.store.accounts().unwrap().into_iter().map(|a| a.id).collect();
+
+        let sent = ask_send(st.clone(), sink.clone(), None, "Tabs or spaces?".into(), ids.clone()).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        let ms = st.store.messages(&sent.chat_id).unwrap();
+        assert_eq!(ms.len(), 3);
+        assert!(ms[1..].iter().all(|m| m.status == "done" && m.text == "pong"), "{ms:?}");
+        // Sessions are kept for follow-ups: Claude's id is chosen by us, Codex's comes from the stream.
+        let seats = st.store.seats(&sent.chat_id).unwrap();
+        assert!(seats.iter().all(|s| s.session_id.is_some()));
+        assert_eq!(seats[1].session_id.as_deref(), Some("01a28554-36f9-7003-bb81-cba00461671b"));
+        assert!(events.lock().unwrap().iter().any(|(n, v)| n == "chat-event" && v["kind"] == "delta"));
+        assert!(st.store.event_count(&seats[0].id) > 5, "raw lines stored");
+
+        // Follow-up goes to the same chat and resumes each session.
+        ask_send(st.clone(), sink.clone(), Some(sent.chat_id.clone()), "And why?".into(), ids.clone()).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        assert_eq!(st.store.messages(&sent.chat_id).unwrap().iter().filter(|m| m.exchange == 1).count(), 3);
+
+        group_start(st.clone(), sink.clone(), sent.chat_id.clone()).await.unwrap();
+        assert!(ask_send(st.clone(), sink.clone(), Some(sent.chat_id.clone()), "x".into(), ids.clone()).await.is_err(), "Ask is closed once grouped");
+        group_post(st.clone(), sink.clone(), sent.chat_id.clone(), "Discuss.".into()).await.unwrap();
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 99).await.unwrap(); // clamped to 5
+        assert!(group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 1).await.is_err(), "one engine per chat");
+        group_stop(&st, &sent.chat_id).await.unwrap(); // stop straight away
+        settle(&st, &sent.chat_id).await;
+        let group_replies = st.store.messages(&sent.chat_id).unwrap().into_iter().filter(|m| m.exchange >= 2 && m.speaker == "seat").count();
+        assert!(group_replies <= 1, "Stop ends the round straight away, got {group_replies}");
+
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 2).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        let ms = st.store.messages(&sent.chat_id).unwrap();
+        let done_group: Vec<_> = ms.iter().filter(|m| m.speaker == "seat" && m.exchange >= 2 && m.status == "done").collect();
+        assert_eq!(done_group.len(), 4, "2 rounds x 2 seats");
+        let states: Vec<_> = events.lock().unwrap().iter().filter(|(n, _)| n == "group-state").map(|(_, v)| v.clone()).collect();
+        assert_eq!(states.last().unwrap()["running"], false);
+
+        group_summarize(st.clone(), sink.clone(), sent.chat_id.clone(), ids[1].clone()).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        assert!(st.store.messages(&sent.chat_id).unwrap().iter().any(|m| m.speaker == "summary" && m.status == "done"));
+    }
+
+    #[tokio::test]
+    async fn usage_limit_stops_the_group_and_marks_the_account() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-usage-limit.jsonl");
+        let (sink, events) = collector();
+        let accts = st.store.accounts().unwrap();
+        let ids: Vec<String> = accts.iter().map(|a| a.id.clone()).collect();
+        let sent = ask_send(st.clone(), sink.clone(), None, "hi".into(), ids).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        let ms = st.store.messages(&sent.chat_id).unwrap();
+        assert_eq!(ms[1].status, "usage_limit");
+        assert_eq!(ms[2].status, "done", "the other seat carries on");
+        assert!(limits(&st).iter().any(|l| l.account_id == accts[0].id && l.limited));
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "account-limit"));
+        // A failed first turn keeps no session id, so the next try starts clean.
+        assert!(st.store.seats(&sent.chat_id).unwrap()[0].session_id.is_none());
+
+        group_start(st.clone(), sink.clone(), sent.chat_id.clone()).await.unwrap();
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 3).await.unwrap();
+        settle(&st, &sent.chat_id).await;
+        let last = events.lock().unwrap().iter().filter(|(n, _)| n == "group-state").last().unwrap().1.clone();
+        assert_eq!(last["running"], false);
+        assert!(last["error"].as_str().unwrap().contains("usage limit"), "{last}");
+        let group_msgs = st.store.messages(&sent.chat_id).unwrap().into_iter().filter(|m| m.exchange >= 1 && m.speaker == "seat").count();
+        assert_eq!(group_msgs, 1, "no further turns after an error");
+    }
+
+    #[tokio::test]
+    async fn validation() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let (sink, _) = collector();
+        assert!(ask_send(st.clone(), sink.clone(), None, "   ".into(), vec!["x".into()]).await.is_err());
+        assert!(ask_send(st.clone(), sink.clone(), None, "hi".into(), vec![]).await.is_err());
+        assert!(ask_send(st.clone(), sink.clone(), None, "hi".into(), vec!["unknown".into()]).await.is_err());
+        assert!(ask_send(st.clone(), sink.clone(), Some("nope".into()), "hi".into(), vec![]).await.is_err());
+        assert!(validate_prompt(&"x".repeat(MAX_PROMPT_CHARS + 1)).is_err());
+        assert!(stop_reply(&st, "nope").await.is_err());
+        assert!(group_stop(&st, "nope").await.is_err());
+    }
+
+    /// Real CLIs and accounts. One-word prompts. `cargo test real_chat -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_chat() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = Paths::under(t.path());
+        p.home = dirs::home_dir().unwrap();
+        p.ensure().unwrap();
+        let st = Arc::new(AppState::new(p.clone(), Store::in_memory().unwrap(), Settings::default()));
+        st.store.seed_accounts(&p.home).unwrap();
+        let (sink, events) = collector();
+        let accts = st.store.accounts().unwrap();
+        let ids: Vec<String> = accts.iter().map(|a| a.id.clone()).collect();
+        let sent = ask_send(st.clone(), sink.clone(), None, "In one short sentence: what is 2+2?".into(), ids).await.unwrap();
+        settle_long(&st, &sent.chat_id).await;
+        let ms = st.store.messages(&sent.chat_id).unwrap();
+        for m in &ms[1..] {
+            println!("ASK {:<24} {:<12} {:>6}ms {:?} {:?}", m.label, m.status, m.elapsed_ms.unwrap_or(0), m.text.chars().take(80).collect::<String>(), m.error);
+        }
+        let deltas = events.lock().unwrap().iter().filter(|(n, v)| n == "chat-event" && v["kind"] == "delta").count();
+        println!("streamed deltas: {deltas}");
+        // Follow-up continues each model's own thread.
+        let working: Vec<String> = ms[1..].iter().filter(|m| m.status == "done").filter_map(|m| m.seat_id.clone()).map(|s| st.store.seat(&s).unwrap().account_id).collect();
+        assert!(working.len() >= 2, "need two working accounts for the group test");
+        ask_send(st.clone(), sink.clone(), Some(sent.chat_id.clone()), "What number did you just give? Digits only.".into(), working.clone()).await.unwrap();
+        settle_long(&st, &sent.chat_id).await;
+        for m in st.store.messages(&sent.chat_id).unwrap().iter().filter(|m| m.exchange == 1 && m.speaker == "seat") {
+            println!("FOLLOW-UP {:<18} {:<8} {:?}", m.label, m.status, m.text);
+            assert!(m.text.contains('4'), "follow-up should remember the answer");
+        }
+        // A new chat with only the working seats becomes a group chat.
+        let g = ask_send(st.clone(), sink.clone(), None, "Is a hot dog a sandwich? One sentence.".into(), working.clone()).await.unwrap();
+        settle_long(&st, &g.chat_id).await;
+        group_start(st.clone(), sink.clone(), g.chat_id.clone()).await.unwrap();
+        group_run(st.clone(), sink.clone(), g.chat_id.clone(), 1).await.unwrap();
+        settle_long(&st, &g.chat_id).await;
+        group_summarize(st.clone(), sink.clone(), g.chat_id.clone(), working[0].clone()).await.unwrap();
+        settle_long(&st, &g.chat_id).await;
+        for m in st.store.messages(&g.chat_id).unwrap() {
+            println!("GROUP [{}] {:<10} {:<8} {}", m.speaker, m.label, m.status, m.text.replace('\n', " ").chars().take(160).collect::<String>());
+        }
+        assert!(st.store.messages(&g.chat_id).unwrap().iter().filter(|m| m.speaker != "user" && m.speaker != "system").all(|m| m.status == "done"));
+    }
+
+    async fn settle_long(st: &AppState, chat_id: &str) {
+        for _ in 0..1200 {
+            let running = st.store.messages(chat_id).unwrap().iter().any(|m| m.status == "running");
+            if !running && st.engines.lock().await.is_empty() && st.replies.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("chat did not settle");
+    }
+}
