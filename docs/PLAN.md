@@ -155,18 +155,29 @@ Files on disk: `~/.local/share/council/projects/<id>/{files,artifacts/<aid>/v<n>
 worktrees in `projects/<id>/worktrees/<branch>` (setting). Chat-seat temp folders:
 `$XDG_RUNTIME_DIR/council/seats/<seat>` (empty, mode 0700).
 
-## 6. Ask and group chat
+## 6. Ask and group chat (as built in milestone 3)
 
-* Ask: one `Session` per chosen seat, started in parallel; each only sees its own history because each is
-  its own CLI session (resume on follow-ups).
-* Group chat: **new** sessions per participant (so the transcript is the only context). Each turn sends the
-  fixed preamble + labelled transcript. Trimming: drop oldest whole messages until ≤ 60 000 chars, always
-  keep the first user prompt; mark trimmed messages and show "Earlier messages trimmed (N)".
-* Turn engine: `Round` = each participant once, in seat order, each sees earlier replies of this round.
-  `Auto rounds N` clamps to 1..=5. Stop interrupts the current speaker and cancels the rest. Any error
-  stops the engine and shows it. No path loops without a counter.
-* In a project, group-chat seats get project instructions in the system prompt and the `files/` folder
-  read-only.
+* **One CLI process per reply.** A reply is `claude -p` / `codex exec` with the prompt on stdin, streamed
+  back, then the process exits. Stop = SIGTERM to the process group. No idle processes are left around.
+* **Ask**: each seat has its own session. Claude: first turn `--session-id <uuid we choose>`, later turns
+  `--resume <uuid>`; Codex: first turn creates a thread, later `exec resume <thread_id>`. Each seat runs in
+  its own empty, stable folder `~/.local/share/council/seats/<seat-id>` (Claude finds sessions by folder).
+  The session id is saved only after a successful turn, so a failed first turn (e.g. usage limit) never
+  leaves an id that can't be resumed. Retry re-sends the exchange's prompt in the same session.
+* **Group chat**: "Start group chat" turns the Ask chat into a group chat: the prompts and answers stay as
+  the shared timeline, and each participant gets a new *group* seat. Every group turn is a fresh,
+  unsaved session (`--no-session-persistence` / `--ephemeral`) whose prompt is the brief's preamble plus
+  the labelled transcript, so the transcript is the only context and trimming is real.
+* Trimming: drop the oldest whole messages (always keeping the first) until ≤ 60 000 characters; a single
+  huge message is shortened from its start. The UI says how many were left out.
+* Engine: `Round` = each participant once, in seat order, each seeing earlier replies of the round. `Auto
+  rounds N` is clamped to 1..=5. Stop cancels the current turn and the rest. Any failed turn (usage limit,
+  signed out, error, timeout) stops the engine and shows why. One engine per chat. Posting while idle
+  starts one round; posting while running joins the next turns. Summarize = one fresh turn by the chosen
+  model, labelled as a summary.
+* Usage limits found in real turns update the account strip (`account-limit` event) and the Ask seat
+  toggles (limited accounts start unticked).
+* Group chats inside projects (project instructions + files) come with projects in milestone 5.
 
 ## 7. MCP helper
 
@@ -271,7 +282,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 
 1. ✅ `cli-notes.md`, this plan.
 2. ✅ App shell, Settings, Check setup.
-3. Ask + group chat.
+3. ✅ Ask + group chat.
 4. Artifacts + sandbox.
 5. Projects, threads, workers by hand.
 6. Coordinator + MCP.

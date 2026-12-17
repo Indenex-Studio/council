@@ -46,6 +46,21 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
    "You've hit your weekly limit · resets … · out of usage credits". `claude auth status` still says
    signed in, so the limit is only visible once a prompt is sent.
 
+10. **A Codex chat seat has tools unless they are switched off.** Even with `--ignore-user-config`, a plain
+    `codex exec` session lists ChatGPT's built-in connectors (`mcp__codex_apps__*`: GitHub incl. merge,
+    wallet, site deploys, Spotify…), `web__run`, image generation, shell, code mode and multi-agent tools.
+    `-c mcp_servers={}` does **not** remove servers (overrides merge), and per-server
+    `-c mcp_servers.<n>.enabled=false` fails for servers that come from plugins ("invalid transport").
+    What works: `--ignore-user-config -c web_search="disabled"` plus `--disable <feature>` for `apps`,
+    `plugins`, `remote_plugin`, `browser_use`, `browser_use_external`, `computer_use`, `image_generation`,
+    `goals`, `multi_agent`, `pets`, `in_app_browser`, `shell_tool`, `unified_exec`, `view_image`,
+    `tool_suggest`, `hooks`, `sleep_tool`, `skill_mcp_dependency_install`, `code_mode_host`. After that
+    the model's attempt to call a tool failed with "code-mode host is disabled". **`--disable` with an
+    unknown name is a hard error** ("Unknown feature flag"), so Council intersects this list with
+    `codex features list` (cached per Codex binary). Read-only sandbox + an empty folder remain as backstops.
+    The same problem applies to app-server sessions (workers, milestone 5): `app-server` has no
+    `--ignore-user-config`; revisit there.
+
 ### Current account state (no credentials were read; only the CLIs' own status commands)
 
 | Account | Folder | Status command | Result |
@@ -265,9 +280,10 @@ shown as an error by itself; only JSON error events count.
 
 ## Open questions for later milestones
 
-1. **Codex without the user's MCP servers.** Decided for `exec` chat seats: `--ignore-user-config`
-   (+ optional model from Settings). Verified in Check setup: replies normally, auth still works. Still open
-   for app-server sessions (no such flag there): try `thread/start` `config` overrides in milestone 3.
+1. **Codex without the user's MCP servers and connectors.** Solved for `exec` chat seats (finding 10).
+   Still open for app-server sessions (workers, coordinator): no `--ignore-user-config` there. Options to test
+   in milestone 5: `--disable` features on `codex app-server` (it accepts `--enable/--disable`), and
+   `thread/start` `config`.
 2. **Claude allow path** over `control_response` (`behavior: "allow"`, `updatedInput`) — test in milestone 5.
 3. **Claude MCP live test** with the real `council mcp` helper — milestone 6.
 4. **Codex app-server `thread/resume` after the process restarts** — milestone 5.
