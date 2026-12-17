@@ -50,6 +50,7 @@
             <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{t.title}</span>
           </button>
         {/each}
+        {#if p.board}<button class="item sub" class:active={sec === "board"} onclick={() => (app.view = { kind: "project", id: p.id, section: "board" })}><span class="icon small">▦</span> Board</button>{/if}
         <button class="item sub" class:active={sec === "files"} onclick={() => (app.view = { kind: "project", id: p.id, section: "files" })}><span class="icon small">🗀</span> Files</button>
         <button class="item sub" class:active={sec === "artifacts"} onclick={() => (app.view = { kind: "project", id: p.id, section: "artifacts" })}><span class="icon small">◫</span> Artifacts</button>
         <button class="item sub" class:active={sec === "settings"} onclick={() => (app.view = { kind: "project", id: p.id, section: "settings" })}><span class="icon small">⚙</span> Settings</button>

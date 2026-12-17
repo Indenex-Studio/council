@@ -208,7 +208,11 @@
       <label for="xb">Codex branch pattern</label>
       <input id="xb" type="text" class="mono" bind:value={draft.codex_branch_pattern} />
       <span>GitHub features</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.github_enabled} /> Use my signed-in <code>gh</code> to claim issues and open PRs</label>
+      <label class="check"><input type="checkbox" bind:checked={draft.github_enabled} /> Use my signed-in <code>gh</code> for issues, the board, claims and PRs</label>
+      <span></span>
+      <label class="check"><input type="checkbox" bind:checked={draft.github_confirm_writes} /> Ask me before the coordinator changes anything on GitHub</label>
+      <label for="ghp">gh path</label>
+      <input id="ghp" type="text" placeholder="Empty = find gh on PATH" bind:value={draft.gh_path} />
     </div>
 
     <h2>Appearance and notifications</h2>

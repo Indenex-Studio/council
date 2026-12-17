@@ -60,6 +60,8 @@ export interface Settings {
   codex_model: string;
   user_name: string;
   mcp_servers: McpServer[];
+  gh_path: string;
+  github_confirm_writes: boolean;
 }
 
 export interface CliStatus {
@@ -207,6 +209,7 @@ export interface Project {
   coordinator_prompt: string;
   reviewer_account_id: string | null;
   both_reply: boolean;
+  board: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -225,6 +228,7 @@ export interface ProjectInput {
   coordinator_prompt: string;
   reviewer_account_id: string | null;
   both_reply: boolean;
+  board: string | null;
 }
 
 export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
@@ -288,6 +292,53 @@ export interface ProjectChat {
   reviewer_running: boolean;
   items: Item[];
   decisions: Decision[];
+}
+
+export interface Issue {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
+  assignees: string[];
+  body: string | null;
+  comments: { author: string; body: string; created_at: string }[];
+  updated_at: string | null;
+}
+
+export interface Card {
+  id: string;
+  kind: "issue" | "pull_request" | "draft";
+  number: number | null;
+  title: string;
+  state: string;
+  url: string | null;
+  repo: string | null;
+  assignees: string[];
+  labels: string[];
+  status: string | null;
+  updated_at: string;
+}
+
+export interface Board {
+  owner: string;
+  number: number;
+  title: string;
+  url: string;
+  project_id: string;
+  status_field_id: string | null;
+  columns: { id: string; name: string }[];
+  cards: Card[];
+  fetched_at: number;
+}
+
+export interface IssueChange {
+  add_labels?: string[];
+  remove_labels?: string[];
+  add_assignees?: string[];
+  remove_assignees?: string[];
+  comment?: string | null;
+  close?: boolean;
 }
 
 export interface ThreadView {
@@ -375,13 +426,25 @@ export const api = {
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
   seatStop: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_stop", { projectId, kind }),
   seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_interrupt", { projectId, kind }),
+  githubIssues: (projectId: string, search: string | null = null) => invoke<Issue[]>("github_issues", { projectId, search }),
+  githubIssue: (projectId: string, number: number) => invoke<Issue>("github_issue", { projectId, number }),
+  githubIssueUpdate: (projectId: string, number: number, change: IssueChange) => invoke<void>("github_issue_update", { projectId, number, change }),
+  githubIssueCreate: (projectId: string, title: string, body: string, status: string | null) => invoke<string>("github_issue_create", { projectId, title, body, status }),
+  boardGet: (projectId: string, refresh: boolean) => invoke<Board>("board_get", { projectId, refresh }),
+  boardSetStatus: (projectId: string, itemId: string, column: string) => invoke<Board>("board_set_status", { projectId, itemId, column }),
+  githubBoards: (owner: string) => invoke<{ number: number; title: string; owner: string; items: number }[]>("github_boards", { owner }),
+  threadOpenPr: (id: string, title: string, closes: boolean) => invoke<string>("thread_open_pr", { id, title, closes }),
+  threadRelease: (id: string, note: string) => invoke<void>("thread_release", { id, note }),
+  threadPrState: (id: string) => invoke<{ state: string; url: string } | null>("thread_pr_state", { id }),
+  fromIssue: (projectId: string, number: number, note: string) => invoke<void>("from_issue", { projectId, number, note }),
+  openGithub: (url: string) => invoke<void>("open_github", { url }),
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
   filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
   fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),

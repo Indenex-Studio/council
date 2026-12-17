@@ -320,7 +320,17 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
   `RELEASE …`. PRs: `gh pr create` with `Part of #N`/`Closes #N`, lane label, "Built by Claude/Codex" first
   line. No merge command exists anywhere in the code; a test asserts `gh pr merge` and `cleared` never
   appear in any built command.
-* **Board (requested 2026-12-17, planned for milestone 7):** a native recreation of the GitHub Projects
+* **As built in milestone 7**: `src-tauri/src/github/` runs the user's `gh` (Settings → gh path, off unless
+  GitHub features are on). Every command passes `check_args`, which refuses `gh pr merge`, GraphQL merge
+  mutations and adding a `cleared` label. Claim on worker start (issue set + GitHub on): create missing
+  labels, `--add-label claimed --add-label "lane: <backend>" --add-assignee @me`, comment
+  `CLAIM lane:<backend> branch:<b> next:<title>`. Release: remove both labels, comment `RELEASE <where>`.
+  "Push and open PR": `git push -u origin <branch>` with `gh auth git-credential` as a one-off helper,
+  then `gh pr create` with "Built by Claude|Codex (via Council)", `Part of|Closes #N`, the worker's last
+  summary and the lane label. From issue: open, unclaimed issues go to the coordinator with the issue text.
+  Coordinator tools `github_issue_list/view/update/create`, `board_list`, `board_set_status`; every write
+  asks the user first (Allow/Deny card; Settings switch).
+* **Board (requested 2026-12-17, built in milestone 7):** a native recreation of the GitHub Projects
   board (not an embedded page). Read through `gh api graphql` (Projects v2: items, status/fields, views)
   plus issues and PRs; cached in SQLite so it opens instantly and works offline; refreshed on demand and
   on an interval while open. Board and table views grouped by Status; issue detail with comments, labels,
@@ -368,7 +378,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 4. ✅ Artifacts + sandbox.
 5. ✅ Projects, threads, workers by hand.
 6. ✅ Coordinator + MCP.
-7. GitHub.
+7. ✅ GitHub and the board.
 8. AppImage, `.desktop`, README, full test run against real CLIs.
 
 ## 14. Notes

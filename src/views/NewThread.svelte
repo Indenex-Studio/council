@@ -4,7 +4,7 @@
   import { api, type Profile, type Project } from "../lib/api";
   import BackendMark from "../lib/BackendMark.svelte";
 
-  let { project }: { project: Project } = $props();
+  let { project, issue = null }: { project: Project; issue?: number | null } = $props();
 
   // svelte-ignore state_referenced_locally
   const firstDefault = project.default_worker_accounts.find((id) => app.accountHealth(id) !== "signed_out");
@@ -13,6 +13,11 @@
   let accountId = $state<string>(firstDefault ?? app.accounts.find((a) => app.accountHealth(a.id) === "ok")?.id ?? app.accounts[0]?.id ?? "");
   let profile = $state<Profile>("edit_in_worktree");
   let model = $state("");
+  // svelte-ignore state_referenced_locally
+  let issueNo = $state<string>(issue ? String(issue) : "");
+  $effect(() => {
+    if (issue && !title) api.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
+  });
   let err = $state<string | null>(null);
   let starting = $state(false);
 
@@ -26,7 +31,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -63,6 +68,8 @@
         <label class="check top"><input type="radio" name="prof" value={p.id} bind:group={profile} /><span><b>{profileLabel[p.id]}</b> <span class="small muted">{p.help}</span></span></label>
       {/each}
     </div>
+    <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
+    <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>
     <input id="tm" type="text" class="narrow" bind:value={model} placeholder="e.g. opus" />
   </div>

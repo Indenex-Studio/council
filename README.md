@@ -8,7 +8,7 @@ with your own subscriptions. No API keys, no API credits.
 checks. The only traffic comes from `claude` and `codex`, plus `git` and `gh` when you turn on GitHub
 features.
 
-Status: milestone 6 of 8 (coordinator in the project chat). See [docs/PLAN.md](docs/PLAN.md).
+Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
 
 ## Building on Bazzite
 
@@ -111,6 +111,25 @@ once* (Settings) run; the rest queue. The coordinator's prompt is editable per p
 
 Council's tools reach the CLIs through `council mcp`, a relay started by the CLI that talks to the app
 over a private Unix socket (mode 0600) with a per-session token. No network port is ever opened.
+
+## GitHub and the board
+
+Turn on Settings → Git and GitHub → GitHub features (it uses your signed-in `gh`; boards need
+`gh auth refresh -s project` once). Then set the project's GitHub repo and board (Project → Settings →
+Find boards).
+
+* **Board**: your GitHub Projects board recreated in Council: columns by Status (drag cards to move them),
+  a sortable table, filter, new issues, and an issue panel with the body, comments, labels, assignees,
+  "Give to the coordinator" and "Start a worker on it". Cards show the Council worker on that issue. It
+  opens from a local cache and refreshes from GitHub every 2 minutes while open.
+* **Claims**: a worker started for an issue claims it (labels `claimed` and `lane: claude|codex`, assigned
+  to you, a `CLAIM lane:… branch:… next:…` comment). **Release issue** undoes that with a `RELEASE` comment.
+* **PRs**: "Push and open PR" pushes the worker's branch and opens a PR whose first line is "Built by
+  Claude" or "Built by Codex", with `Part of #N`/`Closes #N` and the lane label.
+* **From issue** in the project chat hands an open, unclaimed issue to the coordinator.
+* The coordinator can list, read, label, assign, comment, create issues and move board cards; each change
+  asks you first (Allow/Deny) unless you turn that off.
+* Council never merges a pull request and never adds a `cleared` label: there is no code path for either.
 
 ## Artifacts
 

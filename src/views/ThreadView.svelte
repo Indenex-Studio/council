@@ -19,6 +19,24 @@
   let switchTo = $state("");
   let switchModel = $state("");
   let scroller: HTMLElement | undefined = $state();
+  let prOpen = $state(false);
+  let prTitle = $state("");
+  let prCloses = $state(false);
+  let pr = $state<{ state: string; url: string } | null>(null);
+  $effect(() => {
+    pr = null;
+    if (v?.thread.pr_url && app.settings?.github_enabled) api.threadPrState(id).then((x) => (pr = x)).catch(() => {});
+  });
+  const project = $derived(projects.list.find((p) => p.id === v?.thread.project_id));
+  async function openPr() {
+    const url = await projects.run(() => api.threadOpenPr(id, prTitle, prCloses));
+    if (url) prOpen = false;
+  }
+  async function release() {
+    const note = prompt("Where does the work stand? (posted with RELEASE)", "") ?? null;
+    if (note === null) return;
+    await projects.run(() => api.threadRelease(id, note));
+  }
 
   $effect(() => {
     void id;
@@ -119,8 +137,8 @@
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
         <span>· {profileLabel[t.profile]}</span>
         {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{v.dirty ? " · uncommitted changes" : ""}</span>{:else}<span>· scratch folder</span>{/if}
-        {#if t.issue}<span>· issue #{t.issue}</span>{/if}
-        {#if t.pr_url}<span>· PR</span>{/if}
+        {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
+        {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
       <div class="row actions">
         {#if busy}
@@ -131,9 +149,19 @@
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
+        {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
         <button class="ghost danger" onclick={remove}>Remove</button>
       </div>
+      {#if prOpen}
+        <div class="card switch row">
+          <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
+          {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
+          <button class="primary" onclick={openPr}>Push and open PR</button>
+          <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+        </div>
+      {/if}
       {#if switching}
         <div class="card switch row">
           <span class="small">Stop and continue on</span>
@@ -252,6 +280,7 @@
   .actions { gap: 4px; flex-wrap: wrap; }
   .switch { flex-wrap: wrap; padding: 8px 10px; }
   .switch select, .model { width: auto; }
+  .link { padding: 0 2px; color: var(--accent); }
   .plan { list-style: none; margin: 4px 0; padding: 6px 10px; background: var(--hover); border-radius: 6px; }
   .plan li { display: flex; gap: 6px; }
   .plan li.completed { color: var(--muted); text-decoration: line-through; }

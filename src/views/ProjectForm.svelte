@@ -21,6 +21,7 @@
     coordinator_prompt: start?.coordinator_prompt ?? "",
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
+    board: start?.board ?? "",
     worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false }),
   });
   function toggleTool(name: string) {
@@ -49,6 +50,17 @@
   }
   function toggleWorker(id: string) {
     f.default_worker_accounts = f.default_worker_accounts.includes(id) ? f.default_worker_accounts.filter((x) => x !== id) : [...f.default_worker_accounts, id];
+  }
+  let boards = $state<{ number: number; title: string; owner: string; items: number }[]>([]);
+  let boardErr = $state<string | null>(null);
+  async function findBoards() {
+    boardErr = null;
+    try {
+      boards = await api.githubBoards((f.github_repo ?? "").split("/")[0]);
+      if (!boards.length) boardErr = "No boards found for that owner.";
+    } catch (e) {
+      boardErr = String(e);
+    }
   }
   async function save() {
     err = null;
@@ -97,6 +109,12 @@
     <input id="pb" type="text" class="narrow mono" bind:value={f.base_branch} placeholder="main" />
     <label for="pg">GitHub repo<span class="small muted block">Optional, owner/repo. Used from milestone 7.</span></label>
     <input id="pg" type="text" class="mono" bind:value={f.github_repo} placeholder="Indenex-Studio/Hearthwood" />
+    <label for="pbd">GitHub board<span class="small muted block">Optional, owner/number, shown as the project's Board.</span></label>
+    <div>
+      <div class="row"><input id="pbd" type="text" class="narrow2 mono" bind:value={f.board} placeholder="Indenex-Studio/1" /><button class="ghost small" onclick={findBoards} disabled={!f.github_repo}>Find boards</button></div>
+      {#each boards as b (b.number)}<button class="ghost small brow" onclick={() => { f.board = `${b.owner}/${b.number}`; boards = []; }}>{b.owner}/{b.number} · {b.title} · {b.items} items</button>{/each}
+      {#if boardErr}<div class="small bad-text">{boardErr}</div>{/if}
+    </div>
     <span>Default worker accounts</span>
     <div class="accts">
       {#each app.accounts as a (a.id)}
@@ -152,6 +170,7 @@
   .accts { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; }
   .check { display: flex; gap: 8px; align-items: center; }
   .actions { margin-top: 20px; }
+  .brow { display: block; text-align: left; }
   .ok-text { color: var(--ok); margin-top: 4px; }
   .bad-text { color: var(--bad); margin-top: 4px; }
   .error-box { margin-top: 12px; }

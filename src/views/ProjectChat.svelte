@@ -10,6 +10,19 @@
   let text = $state("");
   let scroller: HTMLElement | undefined = $state();
   let expanded = $state<Record<string, boolean>>({});
+  let picking = $state(false);
+  let issues = $state<import("../lib/api").Issue[] | null>(null);
+  let issueSearch = $state("");
+  async function loadIssues() {
+    issues = null;
+    const r = await projects.run(() => api.githubIssues(project.id, issueSearch || null));
+    issues = (r ?? []).filter((i) => !i.labels.some((l) => l.toLowerCase() === "claimed"));
+  }
+  async function pick(n: number) {
+    picking = false;
+    await projects.run(() => api.fromIssue(project.id, n, ""));
+    await projects.openChat(project.id);
+  }
 
   $effect(() => {
     void projects.openChat(project.id);
@@ -34,7 +47,7 @@
     return {
       name: p.name, short: p.short, instructions: p.instructions, repo_path: p.repo_path, base_branch: p.base_branch, github_repo: p.github_repo,
       coordinator_backend: p.coordinator_backend, coordinator_account_id: p.coordinator_account_id, default_worker_accounts: p.default_worker_accounts,
-      worker_tools: p.worker_tools, coordinator_prompt: p.coordinator_prompt, reviewer_account_id: p.reviewer_account_id, both_reply: p.both_reply, ...over,
+      worker_tools: p.worker_tools, coordinator_prompt: p.coordinator_prompt, reviewer_account_id: p.reviewer_account_id, both_reply: p.both_reply, board: p.board, ...over,
     };
   }
   async function saveSeat(over: Partial<ProjectInput>) {
@@ -73,6 +86,7 @@
       <h1 class="title">{project.name}</h1>
       <div class="small muted">Project chat. The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.</div>
     </div>
+    {#if app.settings?.github_enabled && project.github_repo}<button onclick={() => { picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>From issue</button>{/if}
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
 
@@ -99,6 +113,19 @@
       {/if}
     </span>
   </div>
+
+  {#if picking}
+    <div class="card picker">
+      <div class="row"><input type="text" class="grow" placeholder="Search issues (GitHub search syntax)" bind:value={issueSearch} onkeydown={(e) => e.key === "Enter" && loadIssues()} aria-label="Search issues" /><button onclick={loadIssues}>Search</button><button class="ghost" onclick={() => (picking = false)}>×</button></div>
+      <div class="small muted">Open, unclaimed issues in {project.github_repo}. Picking one hands it to the coordinator.</div>
+      <div class="ilist">
+        {#if issues === null}<span class="small muted">Loading…</span>{/if}
+        {#each issues ?? [] as i (i.number)}
+          <button class="ghost irow row" onclick={() => pick(i.number)}><span class="muted">#{i.number}</span><span class="grow">{i.title}</span><span class="small muted">{i.labels.join(", ")}</span></button>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   <div class="scroll" bind:this={scroller}>
     {#if !c || c.items.length === 0}
@@ -179,6 +206,9 @@
   .io { margin: 0; background: var(--code-bg); padding: 8px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 300px; overflow: auto; border-radius: 6px; }
   .appr { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
   .working { display: flex; gap: 6px; align-items: center; }
+  .picker { display: flex; flex-direction: column; gap: 6px; padding: 10px; max-height: 45%; }
+  .ilist { overflow: auto; display: flex; flex-direction: column; }
+  .irow { text-align: left; gap: 8px; padding: 4px 6px; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   textarea { resize: vertical; }
 </style>
