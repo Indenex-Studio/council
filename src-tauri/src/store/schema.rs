@@ -86,6 +86,29 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE artifacts ADD COLUMN chat_id TEXT;
     ALTER TABLE artifacts ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 4: projects and worker threads
+    r#"
+    ALTER TABLE projects ADD COLUMN short TEXT NOT NULL DEFAULT '';
+    ALTER TABLE projects ADD COLUMN base_branch TEXT;
+    ALTER TABLE projects ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN model TEXT;
+    ALTER TABLE threads ADD COLUMN error TEXT;
+    ALTER TABLE threads ADD COLUMN plan TEXT;
+    ALTER TABLE threads ADD COLUMN extra_allow TEXT NOT NULL DEFAULT '[]';
+    CREATE TABLE thread_items(
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,          -- user | assistant | tool | approval | denied | error | system
+        label TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL DEFAULT '',
+        data TEXT,                   -- JSON: tool input/output, approval request
+        status TEXT,                 -- tool: running|ok|error; approval: open|approved|denied
+        ref TEXT,                    -- CLI's own id (tool_use id, request id, item id)
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX thread_items_thread ON thread_items(thread_id);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

@@ -1,9 +1,11 @@
 //! SQLite store. One connection behind a mutex; every query lives in this module.
 
 mod chats;
+mod projects;
 mod schema;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
+pub use projects::{validate_short, Item, Project, ProjectInput, Thread};
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};
