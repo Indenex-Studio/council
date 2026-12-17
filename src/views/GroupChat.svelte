@@ -1,0 +1,138 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { chat } from "../lib/chat.svelte";
+  import { api } from "../lib/api";
+  import Reply from "../lib/Reply.svelte";
+  import Markdown from "../lib/Markdown.svelte";
+
+  const v = $derived(chat.view!);
+  const seats = $derived(v.seats.filter((s) => s.role === "group"));
+  const running = $derived((chat.group?.running ?? v.running_group) || v.messages.some((m) => m.status === "running"));
+  let rounds = $state(2);
+  let text = $state("");
+  let summarizer = $state<string>("");
+  let scroller: HTMLElement | undefined = $state();
+
+  $effect(() => {
+    if (!summarizer && seats.length) summarizer = seats[0].account_id;
+  });
+  // Follow new messages.
+  $effect(() => {
+    void v.messages.length;
+    void Object.values(chat.live).join("").length;
+    queueMicrotask(() => {
+      if (!scroller) return;
+      const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 200;
+      if (near) scroller.scrollTop = scroller.scrollHeight;
+    });
+  });
+
+  function seatKind(seatId: string | null) {
+    return v.seats.find((s) => s.id === seatId)?.backend ?? "claude";
+  }
+  function accountName(seatId: string | null) {
+    const s = v.seats.find((x) => x.id === seatId);
+    return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
+  }
+
+  async function post() {
+    if (!text.trim()) return;
+    const t = text;
+    const ok = await chat.run(() => api.groupPost(v.chat.id, t));
+    if (ok === undefined) return;
+    text = "";
+    // Posting while idle starts a round; while running, the message joins the next turns.
+    if (!running) await chat.run(() => api.groupRun(v.chat.id, 1));
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void post();
+    }
+  }
+  async function remove() {
+    if (!confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
+    if ((await chat.run(() => api.chatDelete(v.chat.id))) !== undefined) {
+      await chat.open(null);
+      await chat.loadRecent();
+    }
+  }
+</script>
+
+<div class="group">
+  <div class="top row">
+    <div class="grow">
+      <h1 class="title">{v.chat.title}</h1>
+      <div class="small muted">Group chat · {seats.map((s) => s.label).join(", ")} and you</div>
+    </div>
+    <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
+    <button class="ghost danger" onclick={remove} disabled={running}>Delete</button>
+  </div>
+
+  <div class="scroll" bind:this={scroller}>
+    {#each v.messages as m (m.id)}
+      {#if m.speaker === "user"}
+        <div class="user"><div class="who small muted">{m.label}</div><Markdown text={m.text} /></div>
+      {:else if m.speaker === "system"}
+        <div class="system small muted">{m.text}</div>
+      {:else}
+        <div class="turn"><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} /></div>
+      {/if}
+    {/each}
+  </div>
+
+  {#if chat.group?.trimmed}
+    <div class="small notice">The {chat.group.trimmed} oldest messages are no longer sent to the models (the conversation is over about 60,000 characters). Your first message is always kept.</div>
+  {/if}
+  {#if chat.group?.error}<div class="error-box small">Stopped: {chat.group.error}</div>{/if}
+  {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
+
+  <div class="controls card">
+    <div class="row wrap">
+      {#if running}
+        <span class="small">
+          {#if chat.group?.speaker}Round {chat.group.round} of {chat.group.rounds} · {chat.group.speaker} is replying{:else}Working…{/if}
+        </span>
+        <span class="grow"></span>
+        <button class="primary" onclick={() => chat.run(() => api.groupStop(v.chat.id))}>Stop</button>
+      {:else}
+        <button onclick={() => chat.run(() => api.groupRun(v.chat.id, 1))} title="Each model replies once">Round</button>
+        <span class="row small">
+          <button onclick={() => chat.run(() => api.groupRun(v.chat.id, rounds))}>Auto rounds</button>
+          <select bind:value={rounds} aria-label="Number of rounds" class="n">
+            {#each [1, 2, 3, 4, 5] as n (n)}<option value={n}>{n}</option>{/each}
+          </select>
+        </span>
+        <span class="grow"></span>
+        <span class="row small">
+          <button onclick={() => chat.run(() => api.groupSummarize(v.chat.id, summarizer))}>Summarize with</button>
+          <select bind:value={summarizer} aria-label="Model that summarizes" class="who-sel">
+            {#each seats as s (s.id)}<option value={s.account_id}>{s.label}</option>{/each}
+          </select>
+        </span>
+      {/if}
+    </div>
+    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={text} onkeydown={onKey} aria-label="Message"></textarea>
+    <div class="row">
+      <span class="grow small muted">Ctrl+Enter to send</span>
+      <button class="primary" onclick={post} disabled={!text.trim()}>Send</button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .group { height: 100%; display: flex; flex-direction: column; padding: 18px 28px; gap: 10px; }
+  .top { padding-right: 36px; gap: 6px; }
+  .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .user { align-self: flex-end; max-width: 75%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
+  .who { margin-bottom: 2px; }
+  .system { text-align: center; padding: 4px; }
+  .turn { max-width: 860px; }
+  .controls { display: flex; flex-direction: column; gap: 8px; }
+  .wrap { flex-wrap: wrap; }
+  .n { width: 56px; }
+  .who-sel { width: auto; max-width: 200px; }
+  .notice { background: color-mix(in srgb, var(--warn) 12%, transparent); border-radius: 6px; padding: 6px 10px; }
+  textarea { resize: vertical; }
+</style>

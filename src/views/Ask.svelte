@@ -1,46 +1,143 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
+  import { chat } from "../lib/chat.svelte";
+  import { api, type Message } from "../lib/api";
   import BackendMark from "../lib/BackendMark.svelte";
+  import Reply from "../lib/Reply.svelte";
+  import Markdown from "../lib/Markdown.svelte";
+  import GroupChat from "./GroupChat.svelte";
 
-  // Seat selection is real now; sending arrives in milestone 3.
-  // Only the user's explicit choices are stored; everything else defaults to "on unless signed out".
+  // Seats: on unless signed out or limited, or the user turned them off.
   let overrides = $state<Record<string, boolean>>({});
-  const isOn = (id: string) => app.accountHealth(id) !== "signed_out" && (overrides[id] ?? true);
+  const usable = (id: string) => !["signed_out", "limited"].includes(app.accountHealth(id));
+  const isOn = (id: string) => (overrides[id] ?? usable(id)) && app.accountHealth(id) !== "signed_out";
+  const chosen = $derived(app.accounts.filter((a) => isOn(a.id)).map((a) => a.id));
+
   let prompt = $state("");
+  let sending = $state(false);
+  let scroller: HTMLElement | undefined = $state();
+
+  const v = $derived(chat.view);
+  const exchanges = $derived.by(() => {
+    if (!v) return [];
+    const byEx = new Map<number, { user: Message | null; replies: Message[] }>();
+    for (const m of v.messages) {
+      const e = byEx.get(m.exchange) ?? { user: null, replies: [] };
+      if (m.speaker === "user") e.user = m;
+      else if (m.speaker === "seat") e.replies.push(m);
+      byEx.set(m.exchange, e);
+    }
+    return [...byEx.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e);
+  });
+  const anyRunning = $derived(!!v && v.messages.some((m) => m.status === "running"));
+  const canGroup = $derived(!!v && v.seats.filter((s) => s.role === "ask").length >= 2 && v.messages.some((m) => m.speaker === "seat" && m.status === "done"));
+
+  function seatKind(seatId: string | null) {
+    return v?.seats.find((s) => s.id === seatId)?.backend ?? "claude";
+  }
+  function accountName(seatId: string | null) {
+    const s = v?.seats.find((x) => x.id === seatId);
+    return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
+  }
+
+  async function send() {
+    if (!prompt.trim() || chosen.length === 0 || sending) return;
+    sending = true;
+    const ok = await chat.send(prompt, chosen);
+    sending = false;
+    if (ok) {
+      prompt = "";
+      queueMicrotask(() => scroller?.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }));
+    }
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void send();
+    }
+  }
+  async function startGroup() {
+    if (!v) return;
+    await chat.run(() => api.groupStart(v.chat.id));
+    await chat.reload();
+  }
+  async function remove() {
+    if (!v || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
+    const ok = await chat.run(() => api.chatDelete(v.chat.id));
+    if (ok !== undefined) {
+      await chat.open(null);
+      await chat.loadRecent();
+    }
+  }
 </script>
 
-<div class="ask">
-  <div class="empty">
-    <h1>Ask</h1>
-    <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Then, if you like, let them discuss.</p>
-    <p class="small muted">Sending arrives in milestone 3. Pick your seats now: every signed-in account can take part.</p>
-  </div>
+{#if v?.chat.kind === "group"}
+  <GroupChat />
+{:else}
+  <div class="ask">
+    <div class="top row">
+      <h1 class="grow title">{v ? v.chat.title : "Ask"}</h1>
+      {#if v}
+        {#if canGroup}<button onclick={startGroup} disabled={anyRunning} title={anyRunning ? "Wait for the answers to finish" : "Let the models see and answer each other"}>Start group chat</button>{/if}
+        <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
+        <button class="ghost danger" onclick={remove} disabled={anyRunning}>Delete</button>
+      {/if}
+    </div>
 
-  <div class="composer card">
-    <div class="seats row">
-      {#each app.accounts as a (a.id)}
-        {@const h = app.accountHealth(a.id)}
-        <label class="seat row" class:off={!isOn(a.id)} title={h === "signed_out" ? "Signed out" : a.name}>
-          <input type="checkbox" checked={isOn(a.id)} disabled={h === "signed_out"} onchange={(e) => (overrides[a.id] = e.currentTarget.checked)} />
-          <BackendMark kind={a.kind} size={14} />
-          {a.name}
-        </label>
-      {/each}
+    <div class="scroll" bind:this={scroller}>
+      {#if !v}
+        <div class="empty">
+          <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your prompts and its own answers. Then, if you like, start a group chat and let them discuss.</p>
+        </div>
+      {:else}
+        {#each exchanges as ex, i (i)}
+          {#if ex.user}
+            <div class="prompt"><Markdown text={ex.user.text} /></div>
+          {/if}
+          <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
+            {#each ex.replies as m (m.id)}
+              <Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
+            {/each}
+          </div>
+        {/each}
+      {/if}
     </div>
-    <textarea rows="3" placeholder="Ask anything…" bind:value={prompt} aria-label="Prompt"></textarea>
-    <div class="row">
-      <span class="grow small muted">Ctrl+Enter to send</span>
-      <button class="primary" disabled title="Arrives in milestone 3">Send</button>
+
+    {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
+
+    <div class="composer card">
+      <div class="seats row">
+        {#each app.accounts as a (a.id)}
+          {@const h = app.accountHealth(a.id)}
+          <label class="seat row" class:off={!isOn(a.id)} title={h === "signed_out" ? "Signed out: see Check setup" : h === "limited" ? "At its usage limit" : a.name}>
+            <input type="checkbox" checked={isOn(a.id)} disabled={h === "signed_out"} onchange={(e) => (overrides[a.id] = e.currentTarget.checked)} />
+            <BackendMark kind={a.kind} size={14} />
+            {a.name}
+            {#if h === "limited"}<span class="lim">limit</span>{/if}
+          </label>
+        {/each}
+      </div>
+      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={prompt} onkeydown={onKey} aria-label="Prompt"></textarea>
+      <div class="row">
+        <span class="grow small muted">Ctrl+Enter to send · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
+        <button class="primary" onclick={send} disabled={!prompt.trim() || chosen.length === 0 || sending}>Send</button>
+      </div>
     </div>
   </div>
-</div>
+{/if}
 
 <style>
-  .ask { height: 100%; display: flex; flex-direction: column; padding: 28px 36px 24px; gap: 16px; }
-  .empty { flex: 1; max-width: 640px; }
-  .composer { display: flex; flex-direction: column; gap: 10px; }
+  .ask { height: 100%; display: flex; flex-direction: column; padding: 18px 28px 18px; gap: 12px; }
+  .top { gap: 6px; padding-right: 36px; }
+  .title { font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 12px; padding-bottom: 6px; }
+  .empty { max-width: 640px; }
+  .prompt { align-self: flex-end; max-width: 75%; background: var(--selected); border-radius: 12px; padding: 8px 14px; }
+  .panels { display: grid; grid-template-columns: repeat(var(--n), minmax(300px, 1fr)); gap: 10px; overflow-x: auto; }
+  .composer { display: flex; flex-direction: column; gap: 8px; }
   .seats { flex-wrap: wrap; gap: 6px; }
   .seat { border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px 3px 6px; font-size: 13px; cursor: pointer; gap: 6px; }
-  .seat.off { opacity: 0.6; }
-  textarea { resize: vertical; min-height: 70px; }
+  .seat.off { opacity: 0.55; }
+  .lim { font-size: 11px; color: var(--warn); }
+  textarea { resize: vertical; min-height: 64px; }
 </style>

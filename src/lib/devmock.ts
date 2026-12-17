@@ -1,6 +1,87 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Settings, SetupReport, TestResult } from "./api";
+import type { Account, Chat, Message, Seat, Settings, SetupReport, TestResult } from "./api";
+
+// ---- fake event bus and chat engine --------------------------------------------------------------
+const listeners = new Map<string, Set<(p: unknown) => void>>();
+export function mockListen(name: string, cb: (p: unknown) => void): () => void {
+  if (!listeners.has(name)) listeners.set(name, new Set());
+  listeners.get(name)!.add(cb);
+  return () => listeners.get(name)?.delete(cb);
+}
+function fire(name: string, payload: unknown) {
+  for (const cb of listeners.get(name) ?? []) cb(payload);
+}
+let chats: Chat[] = [];
+let seats: Seat[] = [];
+let messages: Message[] = [];
+const timers = new Map<string, number>();
+const SAMPLE = [
+  "Here's a short answer with some **Markdown**.\n\n",
+  "- First point\n- Second point\n\n",
+  "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n",
+  "That should cover it.",
+];
+function addMsg(m: Partial<Message> & { chat_id: string; speaker: Message["speaker"] }): Message {
+  const msg: Message = { id: crypto.randomUUID(), seat_id: null, label: "", text: "", status: "done", elapsed_ms: null, error: null, exchange: 0, created_at: Date.now(), ...m };
+  messages.push(msg);
+  return msg;
+}
+function stream(msg: Message, done?: () => void) {
+  const acct = accounts.find((a) => a.id === seats.find((s) => s.id === msg.seat_id)?.account_id);
+  if (acct?.id === "a2") {
+    // Simulate an account at its usage limit.
+    const t = window.setTimeout(() => {
+      Object.assign(msg, { status: "usage_limit", elapsed_ms: 900, error: "You've hit your weekly limit · resets Dec 18, 9pm" });
+      fire("account-limit", { account_id: acct.id, limited: true, resets_at: null });
+      fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
+      done?.();
+    }, 900);
+    timers.set(msg.id, t);
+    return;
+  }
+  let i = 0;
+  const step = () => {
+    if (i < SAMPLE.length) {
+      msg.text += SAMPLE[i];
+      fire("chat-event", { kind: "delta", chat_id: msg.chat_id, message_id: msg.id, text: SAMPLE[i] });
+      i++;
+      timers.set(msg.id, window.setTimeout(step, 500 + Math.random() * 500));
+    } else {
+      Object.assign(msg, { status: "done", elapsed_ms: Date.now() - msg.created_at });
+      timers.delete(msg.id);
+      fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
+      done?.();
+    }
+  };
+  timers.set(msg.id, window.setTimeout(step, 400));
+}
+const engines = new Map<string, boolean>();
+function runGroup(chatId: string, rounds: number) {
+  const gs = seats.filter((s) => s.chat_id === chatId && s.role === "group");
+  engines.set(chatId, true);
+  const order = Array.from({ length: rounds }, (_, r) => gs.map((s) => ({ r: r + 1, s }))).flat();
+  const next = () => {
+    const item = order.shift();
+    if (!item || !engines.get(chatId)) {
+      engines.delete(chatId);
+      fire("group-state", { chat_id: chatId, running: false, round: 0, rounds, speaker: null, error: null, trimmed: 0 });
+      return;
+    }
+    fire("group-state", { chat_id: chatId, running: true, round: item.r, rounds, speaker: item.s.label, error: null, trimmed: 0 });
+    const m = addMsg({ chat_id: chatId, seat_id: item.s.id, speaker: "seat", label: item.s.label, status: "running", exchange: item.r });
+    fire("chat-event", { kind: "changed", chat_id: chatId });
+    stream(m, () => {
+      if (m.status !== "done") {
+        engines.delete(chatId);
+        fire("group-state", { chat_id: chatId, running: false, round: item.r, rounds, speaker: null, error: `${item.s.label} couldn't reply (usage limit).`, trimmed: 0 });
+        return;
+      }
+      next();
+    });
+  };
+  next();
+}
 
 let settings: Settings = {
   claude_path: "", codex_path: "", max_workers: 3,
@@ -46,6 +127,64 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         })),
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
+      case "chats_recent": return [...chats].sort((a, b) => b.updated_at - a.updated_at);
+      case "chat_get": {
+        const chat = chats.find((c) => c.id === args.id);
+        if (!chat) throw new Error("no chat");
+        return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
+      }
+      case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
+      case "chat_rename": return null;
+      case "account_limits": return [];
+      case "ask_send": {
+        let chat = chats.find((c) => c.id === args.chatId);
+        if (!chat) {
+          chat = { id: crypto.randomUUID(), project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
+          chats.push(chat);
+        }
+        const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
+        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), exchange: ex });
+        for (const id of args.accountIds as string[]) {
+          const a = accounts.find((x) => x.id === id)!;
+          let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
+          if (!seat) { seat = { id: crypto.randomUUID(), chat_id: chat.id, account_id: id, backend: a.kind, label: a.name, session_id: null, role: "ask" }; seats.push(seat); }
+          stream(addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
+        }
+        chat.updated_at = Date.now();
+        return { chat_id: chat.id };
+      }
+      case "reply_stop": {
+        const m = messages.find((x) => x.id === args.messageId)!;
+        clearTimeout(timers.get(m.id));
+        Object.assign(m, { status: "stopped", elapsed_ms: Date.now() - m.created_at });
+        fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id });
+        for (const [cid] of engines) engines.set(cid, false);
+        return null;
+      }
+      case "reply_retry": {
+        const m = messages.find((x) => x.id === args.messageId)!;
+        Object.assign(m, { status: "running", text: "", error: null, created_at: Date.now() });
+        stream(m);
+        fire("chat-event", { kind: "changed", chat_id: m.chat_id });
+        return null;
+      }
+      case "group_start": {
+        const chat = chats.find((c) => c.id === args.chatId)!;
+        for (const s of seats.filter((x) => x.chat_id === chat.id && x.role === "ask")) seats.push({ ...s, id: crypto.randomUUID(), role: "group", session_id: null });
+        chat.kind = "group";
+        addMsg({ chat_id: chat.id, speaker: "system", text: "Group chat started. Everyone now sees the whole conversation." });
+        return null;
+      }
+      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
+      case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
+      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
+      case "group_summarize": {
+        const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group")!;
+        const m = addMsg({ chat_id: String(args.chatId), seat_id: s.id, speaker: "summary", label: s.label, status: "running" });
+        fire("chat-event", { kind: "changed", chat_id: args.chatId });
+        stream(m);
+        return null;
+      }
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();

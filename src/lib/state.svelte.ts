@@ -1,4 +1,5 @@
 // App-wide state (Svelte 5 runes). One instance, imported where needed.
+import { chat } from "./chat.svelte";
 import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api";
 
 export type View =
@@ -32,6 +33,7 @@ class AppState {
     } catch (e) {
       this.error = String(e);
     }
+    void chat.init();
     // Status commands only (no model call), so it is fine to run on every start.
     void this.refreshStatus();
   }
@@ -71,6 +73,7 @@ class AppState {
   accountHealth(id: string): "ok" | "signed_out" | "limited" | "unknown" {
     const t = this.tests[id];
     if (t && t !== "running" && t.error === "usage_limit") return "limited";
+    if (chat.limits[id]?.limited) return "limited";
     const s = this.accountStatus[id];
     if (!s) return "unknown";
     return s.signed_in ? "ok" : "signed_out";

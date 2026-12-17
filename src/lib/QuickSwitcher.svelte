@@ -1,16 +1,18 @@
 <script lang="ts">
   import { app, type View } from "./state.svelte";
+  import { chat } from "./chat.svelte";
 
-  interface Entry { label: string; hint: string; view: View }
+  interface Entry { label: string; hint: string; view: View; chatId?: string | null }
   let query = $state("");
   let index = $state(0);
   let input: HTMLInputElement | undefined = $state();
 
   // Projects, threads and artifacts join this list as they arrive (milestones 4 and 5).
   const entries = $derived<Entry[]>([
-    { label: "Ask", hint: "Claude and ChatGPT side by side", view: { kind: "ask" } },
+    { label: "Ask", hint: "New chat", view: { kind: "ask" }, chatId: null },
     { label: "Check setup", hint: "CLIs and accounts", view: { kind: "setup" } },
     { label: "Settings", hint: "Accounts, paths, limits", view: { kind: "settings" } },
+    ...chat.recent.map((c) => ({ label: c.title || "Untitled", hint: c.kind === "group" ? "Group chat" : "Chat", view: { kind: "ask" } as View, chatId: c.id })),
   ]);
   const shown = $derived(entries.filter((e) => fuzzy(query, e.label)));
 
@@ -24,6 +26,7 @@
   function pick(e: Entry | undefined) {
     if (!e) return;
     app.view = e.view;
+    if (e.chatId !== undefined) void chat.open(e.chatId);
     app.switcherOpen = false;
   }
   function onKey(e: KeyboardEvent) {
@@ -42,7 +45,7 @@
   <div class="box" role="dialog" aria-label="Quick switcher" tabindex="-1" onclick={(e) => e.stopPropagation()}>
     <input bind:this={input} type="text" placeholder="Jump to…" bind:value={query} onkeydown={onKey} aria-label="Search" />
     <ul role="listbox">
-      {#each shown as e, i (e.label)}
+      {#each shown as e, i (e.label + (e.chatId ?? ""))}
         <li role="option" aria-selected={i === index}>
           <button class="ghost opt" class:on={i === index} onclick={() => pick(e)} onmouseenter={() => (index = i)}>
             <span>{e.label}</span><span class="muted small">{e.hint}</span>

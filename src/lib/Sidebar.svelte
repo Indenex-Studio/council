@@ -1,6 +1,12 @@
 <script lang="ts">
   import { app } from "./state.svelte";
   import AccountStrip from "./AccountStrip.svelte";
+  import { chat } from "./chat.svelte";
+
+  function openChat(id: string | null) {
+    app.view = { kind: "ask" };
+    void chat.open(id);
+  }
 </script>
 
 <nav class="sidebar" aria-label="Main">
@@ -9,9 +15,19 @@
     <strong>Council</strong>
   </div>
 
-  <button class="item" class:active={app.view.kind === "ask"} onclick={() => (app.view = { kind: "ask" })}>
+  <button class="item" class:active={app.view.kind === "ask" && !chat.view} onclick={() => openChat(null)}>
     <span class="icon" aria-hidden="true">✦</span> Ask
   </button>
+  {#if chat.recent.length}
+    <div class="recent">
+      {#each chat.recent.slice(0, 12) as c (c.id)}
+        <button class="item sub" class:active={app.view.kind === "ask" && chat.view?.chat.id === c.id} onclick={() => openChat(c.id)} title={c.title}>
+          <span class="icon small" aria-hidden="true">{c.kind === "group" ? "⁂" : "·"}</span>
+          <span class="t">{c.title || "Untitled"}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   <div class="section row">
     <span class="grow">Projects</span>
@@ -60,6 +76,9 @@
   }
   .item.active { background: var(--selected); font-weight: 600; }
   .icon { width: 16px; text-align: center; color: var(--muted); }
+  .recent { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 4px; }
+  .sub { font-size: 13px; padding: 4px 10px 4px 14px; }
+  .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .section { padding: 14px 10px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
   .tiny { padding: 0 6px; font-size: 12px; text-transform: none; letter-spacing: 0; }
   .empty { margin: 2px 10px; }
