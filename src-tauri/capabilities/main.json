@@ -1,7 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The main window only. Council's own commands are allowed by the app's invoke handler; no plugins.",
-  "windows": ["main"],
-  "permissions": ["core:event:default", "core:window:default", "core:app:default"]
+  "description": "The main window and artifact pop-outs. Council's own commands are allowed by the app's invoke handler; the only plugin permission is the Save dialog.",
+  "windows": [
+    "main",
+    "popout-*"
+  ],
+  "permissions": [
+    "core:event:default",
+    "core:window:default",
+    "core:app:default",
+    "dialog:allow-save"
+  ]
 }

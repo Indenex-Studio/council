@@ -21,6 +21,10 @@ pub struct AppState {
     pub limits: Mutex<HashMap<String, AccountLimit>>,
     /// Codex features to disable for chat seats, cached per Codex program path.
     pub codex_features: tokio::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
+    /// Preview URLs handed to the sandboxed iframe.
+    pub tokens: crate::artifacts::protocol::Tokens,
+    /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
+    pub selftest: Option<String>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -35,7 +39,13 @@ impl AppState {
             engines: Default::default(),
             limits: Default::default(),
             codex_features: Default::default(),
+            tokens: Default::default(),
+            selftest: crate::selftest::mode(),
         }
+    }
+
+    pub fn artifacts(&self) -> crate::artifacts::Artifacts<'_> {
+        crate::artifacts::Artifacts { store: &self.store, data: &self.paths.data }
     }
 
     pub fn settings(&self) -> Settings {

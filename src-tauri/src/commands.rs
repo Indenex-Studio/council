@@ -195,3 +195,205 @@ pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: Str
 pub fn account_limits(st: State<'_, Shared>) -> Vec<chats::AccountLimit> {
     chats::limits(&st)
 }
+
+// ---- artifacts ----------------------------------------------------------------------------------
+
+use crate::artifacts::{protocol, Artifact, NewArtifact, Version};
+
+#[tauri::command]
+pub fn artifacts_list(st: State<'_, Shared>, project_id: Option<String>) -> R<Vec<Artifact>> {
+    st.artifacts().list(project_id.as_deref()).map_err(err)
+}
+
+#[derive(Serialize)]
+pub struct ArtifactView {
+    artifact: Artifact,
+    versions: Vec<Version>,
+}
+
+#[tauri::command]
+pub fn artifact_get(st: State<'_, Shared>, id: String) -> R<ArtifactView> {
+    let a = st.artifacts();
+    Ok(ArtifactView { artifact: a.get(&id).map_err(err)?, versions: a.versions(&id).map_err(err)? })
+}
+
+#[tauri::command]
+pub fn artifact_read(st: State<'_, Shared>, id: String, n: i64) -> R<String> {
+    st.artifacts().read(&id, n).map_err(err)
+}
+
+#[derive(Deserialize)]
+pub struct NewArtifactReq {
+    title: String,
+    kind: String,
+    lang: Option<String>,
+    content: String,
+    /// The chat reply it came from, if any.
+    message_id: Option<String>,
+}
+
+/// "Open as artifact" on a reply, or a new artifact typed by the user.
+#[tauri::command]
+pub fn artifact_create(st: State<'_, Shared>, req: NewArtifactReq) -> R<Artifact> {
+    let user_name = st.settings().user_name;
+    let (source_kind, chat_id, backend, label) = match &req.message_id {
+        Some(mid) => {
+            let m = st.store.message(mid).map_err(err)?;
+            let seat = m.seat_id.as_deref().map(|s| st.store.seat(s)).transpose().map_err(err)?;
+            let backend = seat.as_ref().map(|s| s.backend.clone()).unwrap_or_else(|| "user".into());
+            let label = if m.speaker == "user" { user_name.clone() } else { m.label.clone() };
+            ("message", Some(m.chat_id), backend, label)
+        }
+        None => ("user", None, "user".to_string(), user_name.clone()),
+    };
+    st.artifacts()
+        .create(
+            NewArtifact {
+                project_id: None,
+                title: &req.title,
+                kind: &req.kind,
+                lang: req.lang.as_deref().filter(|l| !l.is_empty()),
+                source_kind,
+                source_id: req.message_id.as_deref(),
+                chat_id: chat_id.as_deref(),
+                author_backend: Some(&backend),
+                author_label: &label,
+            },
+            &req.content,
+        )
+        .map_err(err)
+}
+
+/// Save a new version (edit by hand, or a model's updated content).
+#[tauri::command]
+pub fn artifact_save(st: State<'_, Shared>, id: String, content: String, note: Option<String>, author: Option<String>) -> R<i64> {
+    let author = author.unwrap_or_else(|| st.settings().user_name);
+    st.artifacts().add_version(&id, &content, note.as_deref(), Some(&author)).map_err(err)
+}
+
+#[tauri::command]
+pub fn artifact_rename(st: State<'_, Shared>, id: String, title: String) -> R<()> {
+    st.artifacts().rename(&id, &title).map_err(err)
+}
+
+#[tauri::command]
+pub fn artifact_diff(st: State<'_, Shared>, id: String, a: i64, b: i64) -> R<String> {
+    st.artifacts().diff(&id, a, b).map_err(err)
+}
+
+/// A sandboxed URL for the preview iframe (HTML, Mermaid) or image (SVG).
+#[tauri::command]
+pub fn artifact_preview_url(st: State<'_, Shared>, id: String, n: i64) -> R<String> {
+    let a = st.artifacts().get(&id).map_err(err)?;
+    if !matches!(a.kind.as_str(), "html" | "mermaid" | "svg") {
+        return Err("This kind is shown directly, not through the sandbox".into());
+    }
+    st.artifacts().version_path(&id, n).map_err(err)?;
+    let tok = st.tokens.issue(protocol::Target { artifact_id: id, version: n, kind: a.kind.clone() });
+    Ok(protocol::url_for(&tok, &a.kind))
+}
+
+/// Save a copy where the user chose (path from the system Save dialog).
+#[tauri::command]
+pub fn artifact_export(st: State<'_, Shared>, id: String, n: i64, path: String) -> R<()> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Pick a full path".into());
+    }
+    if p.starts_with(&st.paths.data) || p.starts_with(&st.paths.config) {
+        return Err("Pick a folder outside Council's own data".into());
+    }
+    let content = st.artifacts().read(&id, n).map_err(err)?;
+    std::fs::write(&p, content).map_err(err)
+}
+
+/// Write a temporary copy (HTML gets the same no-network policy) and open it with the desktop's
+/// default app.
+#[tauri::command]
+pub fn artifact_open_external(st: State<'_, Shared>, id: String, n: i64) -> R<()> {
+    let arts = st.artifacts();
+    let a = arts.get(&id).map_err(err)?;
+    let content = arts.read(&id, n).map_err(err)?;
+    let content = if a.kind == "html" { crate::artifacts::standalone_html(&content) } else { content };
+    let dir = st.paths.runtime.join("open");
+    paths::private_dir(&dir).map_err(err)?;
+    let file = dir.join(format!("{}-v{n}.{}", &a.id[..8], crate::artifacts::extension(&a.kind, a.lang.as_deref())));
+    std::fs::write(&file, content).map_err(err)?;
+    std::process::Command::new("xdg-open")
+        .arg(&file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Couldn't run xdg-open: {e}"))?;
+    Ok(())
+}
+
+/// Open the artifact preview in its own window.
+#[tauri::command]
+pub async fn pane_popout(st: State<'_, Shared>, app: AppHandle, id: String) -> R<()> {
+    let a = st.artifacts().get(&id).map_err(err)?;
+    let label = format!("popout-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App(format!("index.html#/popout/artifact/{}", a.id).into()))
+        .title(format!("{} · Council", a.title))
+        .inner_size(900.0, 700.0)
+        .build()
+        .map_err(err)?;
+    Ok(())
+}
+
+// ---- sandbox self-test ----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn selftest_mode(st: State<'_, Shared>) -> Option<String> {
+    st.selftest.clone()
+}
+
+/// Creates the probe artifact (`kind` "html") or the Mermaid check (`kind` "mermaid").
+#[tauri::command]
+pub fn selftest_artifact(st: State<'_, Shared>, kind: String) -> R<String> {
+    if st.selftest.is_none() {
+        return Err("not in self-test mode".into());
+    }
+    let (k, content) = match kind.as_str() {
+        "mermaid" => ("mermaid", crate::selftest::MERMAID_PROBE),
+        _ => ("html", crate::selftest::PROBE_HTML),
+    };
+    let a = st
+        .artifacts()
+        .create(
+            NewArtifact { project_id: None, title: "Sandbox probe", kind: k, lang: None, source_kind: "user", source_id: None, chat_id: None, author_backend: Some("user"), author_label: "self-test" },
+            content,
+        )
+        .map_err(err)?;
+    Ok(a.id)
+}
+
+/// Must never be reachable from an artifact. Counts every call.
+#[tauri::command]
+pub fn selftest_probe() {
+    crate::selftest::PROBE_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn selftest_report(st: State<'_, Shared>, app: AppHandle, report: crate::selftest::Report) -> R<()> {
+    if st.selftest.is_none() {
+        return Err("not in self-test mode".into());
+    }
+    let (pass, lines) = crate::selftest::judge(&report);
+    if st.selftest.as_deref() == Some("sandbox-control") {
+        // The control must FAIL: that shows the probe really detects a weak sandbox.
+        println!("SANDBOX CONTROL {}", if pass { "BROKEN (probe saw no leak in a weakened sandbox)" } else { "OK (probe detected the weakened sandbox)" });
+        for l in lines {
+            println!("{l}");
+        }
+        app.exit(if pass { 1 } else { 0 });
+        return Ok(());
+    }
+    println!("SANDBOX SELFTEST {}", if pass { "PASS" } else { "FAIL" });
+    for l in lines {
+        println!("{l}");
+    }
+    app.exit(if pass { 0 } else { 1 });
+    Ok(())
+}

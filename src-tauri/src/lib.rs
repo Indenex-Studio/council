@@ -1,17 +1,20 @@
 //! Council: Claude and ChatGPT side by side, through their own signed-in CLIs.
 //! No API keys, no network calls of our own. See docs/PLAN.md.
 
+pub mod artifacts;
 pub mod backends;
 mod chats;
 mod commands;
 pub mod groupchat;
 pub mod paths;
 pub mod settings;
+mod selftest;
 mod setup;
 mod state;
 pub mod store;
 
 use state::{AppState, Shared};
+use tauri::Manager;
 use std::sync::Arc;
 
 pub fn run() {
@@ -29,6 +32,14 @@ pub fn run() {
     let state: Shared = Arc::new(AppState::new(paths, store, settings));
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol(artifacts::protocol::SCHEME, |ctx, request, responder| {
+            let st: Shared = ctx.app_handle().state::<Shared>().inner().clone();
+            let path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(serve_artifact(&st, &path));
+            });
+        })
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -53,7 +64,41 @@ pub fn run() {
             commands::group_stop,
             commands::group_summarize,
             commands::account_limits,
+            commands::artifacts_list,
+            commands::artifact_get,
+            commands::artifact_read,
+            commands::artifact_create,
+            commands::artifact_save,
+            commands::artifact_rename,
+            commands::artifact_diff,
+            commands::artifact_preview_url,
+            commands::artifact_export,
+            commands::artifact_open_external,
+            commands::pane_popout,
+            commands::selftest_mode,
+            commands::selftest_artifact,
+            commands::selftest_probe,
+            commands::selftest_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");
+}
+
+/// Serve one artifact version for its token, or 404. Never anything else.
+fn serve_artifact(st: &AppState, path: &str) -> tauri::http::Response<Vec<u8>> {
+    use artifacts::protocol;
+    let Some(target) = protocol::token_from_path(path).and_then(|t| st.tokens.resolve(t)) else {
+        return protocol::not_found();
+    };
+    match st.artifacts().read(&target.artifact_id, target.version) {
+        Ok(content) => {
+            let (body, ct) = protocol::page(&target.kind, &content);
+            if st.selftest.as_deref() == Some("sandbox-control") {
+                // Control run only: no CSP at all.
+                return tauri::http::Response::builder().header("Content-Type", ct).body(body).expect("valid");
+            }
+            protocol::respond(tauri::http::StatusCode::OK, body, ct)
+        }
+        Err(_) => protocol::not_found(),
+    }
 }
