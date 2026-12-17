@@ -175,6 +175,109 @@ export interface ArtifactVersion {
   created_at: number;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  short: string;
+  instructions: string;
+  repo_path: string | null;
+  base_branch: string | null;
+  github_repo: string | null;
+  coordinator_backend: BackendKind;
+  coordinator_account_id: string | null;
+  default_worker_accounts: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProjectInput {
+  name: string;
+  short: string;
+  instructions: string;
+  repo_path: string | null;
+  base_branch: string | null;
+  github_repo: string | null;
+  coordinator_backend: BackendKind | null;
+  coordinator_account_id: string | null;
+  default_worker_accounts: string[];
+}
+
+export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
+export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
+
+export interface Thread {
+  id: string;
+  project_id: string;
+  number: number;
+  title: string;
+  task: string;
+  backend: BackendKind;
+  account_id: string | null;
+  model: string | null;
+  profile: Profile;
+  status: ThreadStatus;
+  session_id: string | null;
+  worktree_path: string | null;
+  branch: string | null;
+  base: string | null;
+  issue: number | null;
+  pr_url: string | null;
+  started_at: number | null;
+  updated_at: number | null;
+  last_activity: string | null;
+  created_by: string;
+  error: string | null;
+  plan: { text: string; status: string }[] | null;
+  extra_allow: string[];
+}
+
+export interface Item {
+  id: string;
+  thread_id: string;
+  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system";
+  label: string;
+  text: string;
+  data: any;
+  status: string | null;
+  ref: string | null;
+  created_at: number;
+}
+
+export interface ThreadView {
+  thread: Thread;
+  items: Item[];
+  running: boolean;
+  dirty: boolean | null;
+}
+
+export interface FileChange {
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed" | "untracked";
+  added: number;
+  removed: number;
+  patch: string;
+}
+
+export interface FileInfo {
+  name: string;
+  size: number;
+  modified: number;
+  kind: "text" | "markdown" | "image" | "pdf" | "other";
+}
+
+export interface WorkerRow {
+  thread: Thread;
+  project_name: string;
+  account_name: string;
+  running: boolean;
+}
+
+export type ThreadEvent =
+  | { thread_id: string; kind: "item" | "item_updated"; item: Item }
+  | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null }
+  | { thread_id: string; kind: "delta" | "activity"; text: string }
+  | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] };
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -213,6 +316,32 @@ export const api = {
   artifactExport: (id: string, n: number, path: string) => invoke<void>("artifact_export", { id, n, path }),
   artifactOpenExternal: (id: string, n: number) => invoke<void>("artifact_open_external", { id, n }),
   panePopout: (id: string) => invoke<void>("pane_popout", { id }),
+  projectsList: () => invoke<Project[]>("projects_list"),
+  projectGet: (id: string) => invoke<Project>("project_get", { id }),
+  projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
+  projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
+  projectDelete: (id: string) => invoke<void>("project_delete", { id }),
+  repoCheck: (path: string) => invoke<string>("repo_check", { path }),
+  filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
+  fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),
+  fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
+  fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
+  fileOpenExternal: (projectId: string, name: string) => invoke<void>("file_open_external", { projectId, name }),
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null }) =>
+    invoke<Thread>("thread_create", { req }),
+  threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
+  threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),
+  threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
+  threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
+  threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
+  threadStop: (id: string) => invoke<void>("thread_stop", { id }),
+  threadResume: (id: string, message: string | null) => invoke<void>("thread_resume", { id, message }),
+  threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
+  threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
+  threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
+  threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }),
+  threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
+  workersList: () => invoke<WorkerRow[]>("workers_list"),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

@@ -97,6 +97,9 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
 .dot.bad { background: var(--bad); }
 .dot.warn { background: var(--warn); }
 .dot.unknown { background: var(--border); }
+.dot.work { background: var(--accent); animation: dotpulse 1.2s ease-in-out infinite; }
+.dot.done { background: var(--muted); }
+@keyframes dotpulse { 50% { opacity: 0.35; } }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
 .row { display: flex; align-items: center; gap: 8px; }
 .grow { flex: 1; min-width: 0; }

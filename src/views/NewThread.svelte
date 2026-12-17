@@ -1,0 +1,87 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { projects, profileLabel } from "../lib/projects.svelte";
+  import { api, type Profile, type Project } from "../lib/api";
+  import BackendMark from "../lib/BackendMark.svelte";
+
+  let { project }: { project: Project } = $props();
+
+  // svelte-ignore state_referenced_locally
+  const firstDefault = project.default_worker_accounts.find((id) => app.accountHealth(id) !== "signed_out");
+  let title = $state("");
+  let task = $state("");
+  let accountId = $state<string>(firstDefault ?? app.accounts.find((a) => app.accountHealth(a.id) === "ok")?.id ?? app.accounts[0]?.id ?? "");
+  let profile = $state<Profile>("edit_in_worktree");
+  let model = $state("");
+  let err = $state<string | null>(null);
+  let starting = $state(false);
+
+  const profiles: { id: Profile; help: string }[] = [
+    { id: "read_only", help: "Read files and run read-only commands." },
+    { id: "edit_in_worktree", help: "Edit files in its worktree and run your allowed commands (build, test, git commit). No push, no network." },
+    { id: "edit_and_push", help: "As above, plus push its own branch and open a PR. Never merges." },
+  ];
+
+  async function start() {
+    err = null;
+    starting = true;
+    try {
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null });
+      await projects.loadWorkers();
+      app.view = { kind: "thread", id: t.id, projectId: project.id };
+    } catch (e) {
+      err = String(e);
+    } finally {
+      starting = false;
+    }
+  }
+</script>
+
+<div class="page">
+  <h1>New thread</h1>
+  <p class="muted small">
+    A thread is one worker on one task: its own {project.repo_path ? "git worktree and branch" : "scratch folder (this project has no repo)"}, its own session, on the account you pick.
+  </p>
+  <div class="grid">
+    <label for="tt">Title</label>
+    <input id="tt" type="text" bind:value={title} placeholder="Fix the login bug" />
+    <label for="tk">Task<span class="small muted block">A self-contained brief. It's the worker's first message.</span></label>
+    <textarea id="tk" rows="8" bind:value={task} placeholder="What to do, where, how to check it's done…"></textarea>
+    <span>Worker</span>
+    <div class="accts">
+      {#each app.accounts as a (a.id)}
+        {@const h = app.accountHealth(a.id)}
+        <label class="check" class:dim={h === "signed_out"}>
+          <input type="radio" name="acct" value={a.id} bind:group={accountId} disabled={h === "signed_out"} />
+          <BackendMark kind={a.kind} size={14} /> {a.name} <span class="small muted">{a.kind === "claude" ? "Claude Code" : "Codex"}{h === "limited" ? " · at usage limit" : h === "signed_out" ? " · signed out" : ""}</span>
+        </label>
+      {/each}
+    </div>
+    <span>Permissions</span>
+    <div class="accts">
+      {#each profiles as p (p.id)}
+        <label class="check top"><input type="radio" name="prof" value={p.id} bind:group={profile} /><span><b>{profileLabel[p.id]}</b> <span class="small muted">{p.help}</span></span></label>
+      {/each}
+    </div>
+    <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>
+    <input id="tm" type="text" class="narrow" bind:value={model} placeholder="e.g. opus" />
+  </div>
+  {#if err}<div class="error-box small">{err}</div>{/if}
+  <div class="row actions">
+    <button class="primary" onclick={start} disabled={starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
+  </div>
+</div>
+
+<style>
+  .grid { display: grid; grid-template-columns: 200px 1fr; gap: 12px 16px; align-items: start; margin-top: 16px; }
+  .grid > label, .grid > span { padding-top: 6px; }
+  .block { display: block; }
+  .narrow { max-width: 220px; }
+  .accts { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+  .check { display: flex; gap: 8px; align-items: center; }
+  .check.top { align-items: flex-start; }
+  .dim { opacity: 0.5; }
+  .actions { margin-top: 20px; }
+  .error-box { margin-top: 12px; }
+</style>

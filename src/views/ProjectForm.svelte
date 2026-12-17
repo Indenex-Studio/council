@@ -1,0 +1,126 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { projects } from "../lib/projects.svelte";
+  import { api, type Project, type ProjectInput } from "../lib/api";
+  import BackendMark from "../lib/BackendMark.svelte";
+
+  let { project = null }: { project?: Project | null } = $props();
+
+  // svelte-ignore state_referenced_locally
+  const start = project;
+  let f = $state<ProjectInput>({
+    name: start?.name ?? "",
+    short: start?.short ?? "",
+    instructions: start?.instructions ?? "",
+    repo_path: start?.repo_path ?? "",
+    base_branch: start?.base_branch ?? "",
+    github_repo: start?.github_repo ?? "",
+    coordinator_backend: start?.coordinator_backend ?? "claude",
+    coordinator_account_id: start?.coordinator_account_id ?? null,
+    default_worker_accounts: [...(start?.default_worker_accounts ?? [])],
+  });
+  let repoNote = $state<string | null>(null);
+  let repoErr = $state<string | null>(null);
+  let err = $state<string | null>(null);
+  let saving = $state(false);
+
+  // Suggest a short code from the name (new projects only).
+  $effect(() => {
+    if (!start && f.name && !touchedShort) f.short = f.name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6);
+  });
+  let touchedShort = $state(false);
+
+  async function checkRepo() {
+    repoNote = repoErr = null;
+    if (!f.repo_path?.trim()) return;
+    try {
+      repoNote = await api.repoCheck(f.repo_path);
+    } catch (e) {
+      repoErr = String(e);
+    }
+  }
+  function toggleWorker(id: string) {
+    f.default_worker_accounts = f.default_worker_accounts.includes(id) ? f.default_worker_accounts.filter((x) => x !== id) : [...f.default_worker_accounts, id];
+  }
+  async function save() {
+    err = null;
+    saving = true;
+    try {
+      const input = $state.snapshot(f) as ProjectInput;
+      const p = start ? await api.projectUpdate(start.id, input) : await api.projectCreate(input);
+      await projects.load();
+      app.view = { kind: "project", id: p.id, section: start ? "settings" : "chat" };
+    } catch (e) {
+      err = String(e);
+    } finally {
+      saving = false;
+    }
+  }
+  async function remove() {
+    if (!start || !confirm(`Delete the project “${start.name}”? Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.`)) return;
+    try {
+      await api.projectDelete(start.id);
+      await projects.load();
+      app.view = { kind: "ask" };
+    } catch (e) {
+      err = String(e);
+    }
+  }
+</script>
+
+<div class="page">
+  <h1>{start ? "Project settings" : "New project"}</h1>
+  <p class="muted small">A project has standing instructions, a shared files folder, and optionally a git repository. Each worker gets its own worktree and branch in that repository.</p>
+
+  <div class="grid">
+    <label for="pn">Name</label>
+    <input id="pn" type="text" bind:value={f.name} placeholder="e.g. Hearthwood" />
+    <label for="ps">Short code<span class="small muted block">Goes into branch names, like claude/<b>{f.short || "hw"}</b>-t3-fix-login</span></label>
+    <input id="ps" type="text" class="narrow mono" bind:value={f.short} oninput={() => (touchedShort = true)} />
+    <label for="pi">Instructions<span class="small muted block">Shown to every chat, coordinator and worker in this project.</span></label>
+    <textarea id="pi" rows="6" bind:value={f.instructions} placeholder="House rules, tech stack, what to avoid…"></textarea>
+    <label for="pr">Git repository<span class="small muted block">Optional. Without one, workers get a scratch folder and there's no Changes tab.</span></label>
+    <div>
+      <input id="pr" type="text" class="mono" bind:value={f.repo_path} placeholder="~/Hearthwood" onblur={checkRepo} />
+      {#if repoNote}<div class="small ok-text">✓ {repoNote}</div>{/if}
+      {#if repoErr}<div class="small bad-text">{repoErr}</div>{/if}
+    </div>
+    <label for="pb">Base branch<span class="small muted block">New worker branches start here. Empty = the repo's current branch.</span></label>
+    <input id="pb" type="text" class="narrow mono" bind:value={f.base_branch} placeholder="main" />
+    <label for="pg">GitHub repo<span class="small muted block">Optional, owner/repo. Used from milestone 7.</span></label>
+    <input id="pg" type="text" class="mono" bind:value={f.github_repo} placeholder="Indenex-Studio/Hearthwood" />
+    <span>Default worker accounts</span>
+    <div class="accts">
+      {#each app.accounts as a (a.id)}
+        <label class="check"><input type="checkbox" checked={f.default_worker_accounts.includes(a.id)} onchange={() => toggleWorker(a.id)} /><BackendMark kind={a.kind} size={14} /> {a.name}</label>
+      {/each}
+    </div>
+    <label for="pc">Coordinator<span class="small muted block">Answers in the project chat (milestone 6).</span></label>
+    <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">
+      <option value={null}>Pick later</option>
+      {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+    </select>
+  </div>
+
+  {#if err}<div class="error-box small">{err}</div>{/if}
+  <div class="row actions">
+    <button class="primary" onclick={save} disabled={saving || !f.name.trim() || !f.short.trim()}>{start ? "Save" : "Create project"}</button>
+    <button class="ghost" onclick={() => (app.view = start ? { kind: "project", id: start.id, section: "chat" } : { kind: "ask" })}>Cancel</button>
+    <span class="grow"></span>
+    {#if start}<button class="ghost danger" onclick={remove}>Delete project</button>{/if}
+  </div>
+</div>
+
+<style>
+  .grid { display: grid; grid-template-columns: 220px 1fr; gap: 12px 16px; align-items: start; margin-top: 16px; }
+  .grid > label, .grid > span { padding-top: 6px; }
+  .block { display: block; }
+  .narrow { max-width: 200px; }
+  .narrow2 { max-width: 280px; }
+  .accts { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; }
+  .check { display: flex; gap: 8px; align-items: center; }
+  .actions { margin-top: 20px; }
+  .ok-text { color: var(--ok); margin-top: 4px; }
+  .bad-text { color: var(--bad); margin-top: 4px; }
+  .error-box { margin-top: 12px; }
+</style>

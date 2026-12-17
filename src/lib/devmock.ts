@@ -1,8 +1,24 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, Message, Seat, Settings, SetupReport, TestResult } from "./api";
+import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api";
 
 let arts: (Artifact & { contents: string[] })[] = [];
+const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: null, default_worker_accounts: ["a1"], created_at: 0, updated_at: 0 }];
+const baseThread = { project_id: "p1", model: null, session_id: "s", base: "main", issue: null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
+const mockThreads: Thread[] = [
+  { ...baseThread, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
+  { ...baseThread, id: "t2", number: 2, title: "Write save-system docs", task: "Document the save system", backend: "codex", account_id: "a3", profile: "read_only", status: "working", worktree_path: "/w/2", branch: "codex/hw-t2-write-save-system-docs", started_at: Date.now() - 90000, last_activity: "rg -n SaveGame src/", plan: null },
+];
+const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
+const mockItems: Item[] = [
+  item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
+  item("i1", "user", "You", "Fix the login bug in src/login.rs"),
+  item("i2", "assistant", "Claude", "I'll read the login code first."),
+  item("i3", "tool", "read", "Read src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "fn login() {\n    todo!()\n}" } }),
+  item("i4", "tool", "edit", "Edit src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "ok" } }),
+  item("i5", "tool", "command", "cargo test login", { status: "error", data: { input: { command: "cargo test login" }, output: "error[E0425]: cannot find function" } }),
+  item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
+];
 function artView(a: Artifact & { contents: string[] }): Artifact {
   const { contents, ...rest } = a;
   return { ...rest, latest: contents.length };
@@ -163,6 +179,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "artifact_preview_url": { const a = arts.find((x) => x.id === args.id)!; const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
       case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
       case "selftest_mode": return null;
+      case "projects_list": return mockProjects;
+      case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
+      case "project_update": return mockProjects[0];
+      case "repo_check": return "/home/user/Hearthwood · on main";
+      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
+      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true }; }
+      case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
+      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
+      case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
+      case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
+      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {

@@ -12,6 +12,16 @@
   import SandboxSelfTest from "./lib/SandboxSelfTest.svelte";
   import { artifacts } from "./lib/artifacts.svelte";
   import { api } from "./lib/api";
+  import { projects } from "./lib/projects.svelte";
+  import ProjectForm from "./views/ProjectForm.svelte";
+  import ProjectHome from "./views/ProjectHome.svelte";
+  import NewThread from "./views/NewThread.svelte";
+  import ThreadView from "./views/ThreadView.svelte";
+  import Files from "./views/Files.svelte";
+
+  const currentProject = $derived(
+    app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
+  );
 
   // A pop-out window shows only one artifact.
   const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
@@ -58,6 +68,18 @@
       <CheckSetup />
     {:else if app.view.kind === "artifacts"}
       <Artifacts />
+    {:else if app.view.kind === "project_new"}
+      <ProjectForm />
+    {:else if app.view.kind === "thread"}
+      <ThreadView id={app.view.id} />
+    {:else if app.view.kind === "project" && currentProject}
+      {#key currentProject.id + app.view.section}
+        {#if app.view.section === "settings"}<ProjectForm project={currentProject} />
+        {:else if app.view.section === "new_thread"}<NewThread project={currentProject} />
+        {:else if app.view.section === "files"}<Files project={currentProject} />
+        {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
+        {:else}<ProjectHome project={currentProject} />{/if}
+      {/key}
     {/if}
   </main>
   {#if app.rightOpen}

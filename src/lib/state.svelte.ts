@@ -1,5 +1,6 @@
 // App-wide state (Svelte 5 runes). One instance, imported where needed.
 import { chat } from "./chat.svelte";
+import { projects } from "./projects.svelte";
 import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api";
 
 export type View =
@@ -7,7 +8,9 @@ export type View =
   | { kind: "settings" }
   | { kind: "setup" }
   | { kind: "artifacts" }
-  | { kind: "project"; id: string; section: "chat" | "threads" | "files" | "artifacts" };
+  | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" }
+  | { kind: "project_new" }
+  | { kind: "thread"; id: string; projectId: string };
 
 export type RightTab = "workers" | "artifact" | "file";
 
@@ -35,6 +38,7 @@ class AppState {
       this.error = String(e);
     }
     void chat.init();
+    void projects.init();
     // Status commands only (no model call), so it is fine to run on every start.
     void this.refreshStatus();
   }

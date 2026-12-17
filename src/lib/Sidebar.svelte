@@ -2,6 +2,10 @@
   import { app } from "./state.svelte";
   import AccountStrip from "./AccountStrip.svelte";
   import { chat } from "./chat.svelte";
+  import { projects, statusInfo } from "./projects.svelte";
+
+  const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
+  const sec = $derived(app.view.kind === "project" ? app.view.section : app.view.kind === "thread" ? "thread" : null);
 
   function openChat(id: string | null) {
     app.view = { kind: "ask" };
@@ -31,9 +35,29 @@
 
   <div class="section row">
     <span class="grow">Projects</span>
-    <button class="ghost tiny" disabled title="Projects arrive in milestone 5">+ New</button>
+    <button class="ghost tiny" onclick={() => (app.view = { kind: "project_new" })} title="New project">+ New</button>
   </div>
-  <p class="empty small muted">No projects yet.</p>
+  {#each projects.list as p (p.id)}
+    <button class="item" class:active={openProject === p.id && sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}>
+      <span class="icon" aria-hidden="true">▣</span> <span class="t">{p.name}</span>
+    </button>
+    {#if openProject === p.id}
+      <div class="recent">
+        <button class="item sub" class:active={sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}><span class="icon small">💬</span> Project chat</button>
+        <div class="subhead row small muted"><span class="grow">Threads</span><button class="ghost tiny" onclick={() => (app.view = { kind: "project", id: p.id, section: "new_thread" })} title="New thread">+</button></div>
+        {#each projects.threads[p.id] ?? [] as t (t.id)}
+          <button class="item sub thr" class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {statusInfo[t.status]?.label}">
+            <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{t.title}</span>
+          </button>
+        {/each}
+        <button class="item sub" class:active={sec === "files"} onclick={() => (app.view = { kind: "project", id: p.id, section: "files" })}><span class="icon small">🗀</span> Files</button>
+        <button class="item sub" class:active={sec === "artifacts"} onclick={() => (app.view = { kind: "project", id: p.id, section: "artifacts" })}><span class="icon small">◫</span> Artifacts</button>
+        <button class="item sub" class:active={sec === "settings"} onclick={() => (app.view = { kind: "project", id: p.id, section: "settings" })}><span class="icon small">⚙</span> Settings</button>
+      </div>
+    {/if}
+  {:else}
+    <p class="empty small muted">No projects yet.</p>
+  {/each}
 
   <div class="spacer"></div>
 
@@ -81,6 +105,8 @@
   .icon { width: 16px; text-align: center; color: var(--muted); }
   .recent { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 4px; }
   .sub { font-size: 13px; padding: 4px 10px 4px 14px; }
+  .thr { padding-left: 24px; gap: 7px; }
+  .subhead { padding: 4px 10px 0 14px; }
   .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .section { padding: 14px 10px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
   .tiny { padding: 0 6px; font-size: 12px; text-transform: none; letter-spacing: 0; }

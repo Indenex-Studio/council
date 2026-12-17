@@ -2,6 +2,9 @@
   import { app, type RightTab } from "./state.svelte";
   import { artifacts } from "./artifacts.svelte";
   import ArtifactPreview from "./ArtifactPreview.svelte";
+  import WorkersPane from "./WorkersPane.svelte";
+  import FilePreview from "./FilePreview.svelte";
+  import { projects } from "./projects.svelte";
 
   const MIN = 260, MAX = 900;
   function loadWidth(): number {
@@ -66,14 +69,15 @@
   </div>
   <div class="body">
     {#if app.rightTab === "workers"}
-      <p class="muted small">Workers started in a project show up here with their status and last activity.</p>
-      <p class="muted small">Projects and workers arrive in milestone 5.</p>
+      <WorkersPane />
     {:else if app.rightTab === "artifact"}
       {#if artifacts.openId}
         <ArtifactPreview id={artifacts.openId} />
       {:else}
         <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
       {/if}
+    {:else if projects.openFile}
+      <FilePreview projectId={projects.openFile.projectId} name={projects.openFile.name} />
     {:else}
       <p class="muted small">Open a project file to preview it here.</p>
     {/if}

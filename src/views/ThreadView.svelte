@@ -1,0 +1,282 @@
+<script lang="ts">
+  import { app } from "../lib/state.svelte";
+  import { chat } from "../lib/chat.svelte";
+  import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { api, type FileChange, type Item } from "../lib/api";
+  import BackendMark from "../lib/BackendMark.svelte";
+  import Markdown from "../lib/Markdown.svelte";
+
+  let { id }: { id: string } = $props();
+
+  let tab = $state<"timeline" | "changes">("timeline");
+  let text = $state("");
+  let changes = $state<FileChange[] | null>(null);
+  let changesErr = $state<string | null>(null);
+  let openFiles = $state<Record<string, boolean>>({});
+  let expanded = $state<Record<string, boolean>>({});
+  let switching = $state(false);
+  let switchTo = $state("");
+  let switchModel = $state("");
+  let scroller: HTMLElement | undefined = $state();
+
+  $effect(() => {
+    void id;
+    tab = "timeline";
+    changes = null;
+    void projects.openThread(id);
+  });
+  const v = $derived(projects.view?.thread.id === id ? projects.view : null);
+  const t = $derived(v?.thread);
+  const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
+  const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
+
+  // Follow the timeline while near the bottom.
+  $effect(() => {
+    void v?.items.length;
+    void projects.live.length;
+    queueMicrotask(() => {
+      if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 240) scroller.scrollTop = scroller.scrollHeight;
+    });
+  });
+
+  async function loadChanges() {
+    changesErr = null;
+    try {
+      changes = await api.threadChanges(id);
+    } catch (e) {
+      changesErr = String(e);
+    }
+  }
+  $effect(() => {
+    if (tab === "changes") void loadChanges();
+  });
+  // Refresh the diff when the worker edits or runs something.
+  $effect(() => {
+    if (tab !== "changes") return;
+    const n = v?.items.filter((i) => i.kind === "tool" && i.status !== "running").length;
+    void n;
+    const h = setTimeout(loadChanges, 400);
+    return () => clearTimeout(h);
+  });
+
+  async function send() {
+    if (!text.trim()) return;
+    const m = text;
+    const ok = await projects.run(() => api.threadSend(id, m));
+    if (ok !== undefined) text = "";
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void send();
+    }
+  }
+  async function remove() {
+    if (!t) return;
+    const hasWt = !!t.branch;
+    const delWt = hasWt && confirm(`Also delete this worker's worktree folder? The branch ${t.branch} is kept either way.\n\nOK = delete the folder, Cancel = keep it.`);
+    let force = false;
+    if (delWt && v?.dirty) {
+      force = confirm("The worktree has uncommitted changes. Delete them anyway? This can't be undone.");
+      if (!force) return;
+    }
+    if (!confirm(`Remove the thread “${t.title}” from Council?`)) return;
+    const ok = await projects.run(() => api.threadRemove(id, delWt, force));
+    if (ok !== undefined) {
+      await projects.loadWorkers();
+      app.view = { kind: "project", id: t.project_id, section: "chat" };
+    }
+  }
+  async function doSwitch() {
+    if (!switchTo) return;
+    const ok = await projects.run(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
+    if (ok !== undefined) switching = false;
+  }
+  function toolIcon(label: string) {
+    return { command: "$", read: "📄", edit: "✎", search: "⌕", mcp: "⚙" }[label] ?? "•";
+  }
+  function inputText(i: Item): string {
+    const inp = i.data?.input;
+    if (!inp) return "";
+    if (typeof inp.command === "string") return inp.command;
+    return JSON.stringify(inp, null, 2);
+  }
+</script>
+
+{#if !v || !t}
+  <div class="page"><p class="muted">Loading…</p></div>
+{:else}
+  <div class="thread">
+    <header>
+      <div class="row">
+        <BackendMark kind={t.backend} size={20} />
+        <h1 class="grow title">{t.title}</h1>
+        <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
+        <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
+      </div>
+      <div class="row small muted meta">
+        <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
+        <span>· {profileLabel[t.profile]}</span>
+        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{v.dirty ? " · uncommitted changes" : ""}</span>{:else}<span>· scratch folder</span>{/if}
+        {#if t.issue}<span>· issue #{t.issue}</span>{/if}
+        {#if t.pr_url}<span>· PR</span>{/if}
+      </div>
+      <div class="row actions">
+        {#if busy}
+          <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
+          <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
+        {:else if !v.running && t.status !== "done"}
+          <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
+        {/if}
+        <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
+        <span class="grow"></span>
+        <button class="ghost danger" onclick={remove}>Remove</button>
+      </div>
+      {#if switching}
+        <div class="card switch row">
+          <span class="small">Stop and continue on</span>
+          <select bind:value={switchTo} aria-label="Account">
+            <option value="">choose…</option>
+            {#each app.accounts.filter((a) => a.id !== t.account_id && app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+          </select>
+          <input type="text" placeholder="model (optional)" bind:value={switchModel} class="model" aria-label="Model" />
+          <button class="primary" disabled={!switchTo} onclick={doSwitch}>Switch</button>
+          <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
+        </div>
+      {/if}
+      {#if t.plan?.length}
+        <ul class="plan small">
+          {#each t.plan as p, i (i)}<li class={p.status}><span class="box">{p.status === "completed" ? "✓" : p.status === "in_progress" ? "◐" : "○"}</span>{p.text}</li>{/each}
+        </ul>
+      {/if}
+      <div class="tabs row">
+        <button class="ghost tab" class:on={tab === "timeline"} onclick={() => (tab = "timeline")}>Timeline</button>
+        <button class="ghost tab" class:on={tab === "changes"} onclick={() => (tab = "changes")} disabled={!t.branch} title={t.branch ? "" : "No git repo for this project"}>Changes</button>
+      </div>
+    </header>
+
+    {#if t.error && !busy}<div class="error-box small">{t.error}</div>{/if}
+    {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
+
+    {#if tab === "timeline"}
+      <div class="scroll" bind:this={scroller}>
+        {#each v.items as i (i.id)}
+          {#if i.kind === "user"}
+            <div class="user"><div class="who small muted">{i.label}</div><Markdown text={i.text} /></div>
+          {:else if i.kind === "assistant"}
+            <div class="assistant"><Markdown text={i.text} /></div>
+          {:else if i.kind === "tool"}
+            <div class="tool" class:err={i.status === "error"}>
+              <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
+                <span class="ic">{toolIcon(i.label)}</span>
+                <span class="grow mono cmd">{i.text}</span>
+                <span class="small muted">{i.status === "running" ? "running…" : i.status === "error" ? "failed" : ""}</span>
+              </button>
+              {#if expanded[i.id]}
+                <pre class="io"><b>Input</b>
+{inputText(i)}{#if i.data?.output !== undefined}
+
+<b>Output</b>
+{i.data.output}{/if}</pre>
+              {/if}
+            </div>
+          {:else if i.kind === "approval"}
+            <div class="approval card" class:open={i.status === "open"}>
+              <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
+              <div><b>{i.text}</b></div>
+              {#if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
+              {#if i.status === "open"}
+                <div class="row">
+                  <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>Approve</button>
+                  <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
+                  <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, false))}>Deny</button>
+                </div>
+              {/if}
+            </div>
+          {:else if i.kind === "denied"}
+            <div class="approval card">
+              <div class="small muted">Blocked by the “{profileLabel[t.profile]}” profile</div>
+              <pre class="io">{i.text}</pre>
+              {#if i.status === "denied"}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
+            </div>
+          {:else if i.kind === "error"}
+            <div class="error-box small">{i.text}</div>
+          {:else}
+            <div class="system small muted">{i.text}</div>
+          {/if}
+        {/each}
+        {#if projects.live}
+          <div class="assistant live"><Markdown text={projects.live} /></div>
+        {:else if t.status === "working"}
+          <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
+        {/if}
+      </div>
+    {:else}
+      <div class="scroll">
+        {#if changesErr}<div class="error-box small">{changesErr}</div>{/if}
+        {#if changes && changes.length === 0}<p class="muted small">No changes yet on {t.branch}.</p>{/if}
+        {#each changes ?? [] as c (c.path)}
+          <div class="file">
+            <button class="ghost line row" onclick={() => (openFiles[c.path] = !openFiles[c.path])}>
+              <span class="mono grow">{c.path}</span>
+              <span class="small muted">{c.status}</span>
+              <span class="small add">+{c.added}</span><span class="small del">−{c.removed}</span>
+            </button>
+            {#if openFiles[c.path]}
+              <pre class="diff">{#each c.patch.split("\n") as l, k (k)}<span class:a={l.startsWith("+") && !l.startsWith("+++")} class:d={l.startsWith("-") && !l.startsWith("---")} class:h={l.startsWith("@@")}>{l}
+</span>{/each}</pre>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="composer card">
+      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Ctrl+Enter to send · messages are labelled with your name</span><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .thread { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  header { display: flex; flex-direction: column; gap: 4px; padding-right: 36px; }
+  .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status { gap: 6px; }
+  .meta { flex-wrap: wrap; gap: 4px; }
+  .actions { gap: 4px; flex-wrap: wrap; }
+  .switch { flex-wrap: wrap; padding: 8px 10px; }
+  .switch select, .model { width: auto; }
+  .plan { list-style: none; margin: 4px 0; padding: 6px 10px; background: var(--hover); border-radius: 6px; }
+  .plan li { display: flex; gap: 6px; }
+  .plan li.completed { color: var(--muted); text-decoration: line-through; }
+  .box { width: 14px; }
+  .tabs { border-bottom: 1px solid var(--border); gap: 0; }
+  .tab { border-radius: 6px 6px 0 0; border-bottom: 2px solid transparent; }
+  .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
+  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+  .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
+  .who { margin-bottom: 2px; }
+  .assistant { max-width: 900px; padding: 2px 4px; }
+  .live { opacity: 0.85; }
+  .tool { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+  .tool.err { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }
+  .line { width: 100%; border: none; text-align: left; padding: 3px 8px; gap: 8px; }
+  .ic { width: 16px; text-align: center; color: var(--muted); }
+  .cmd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .io { margin: 0; padding: 8px 10px; background: var(--code-bg); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow: auto; border-radius: 0 0 6px 6px; }
+  .approval { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
+  .approval.open { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .system { text-align: center; }
+  .working { display: flex; align-items: center; gap: 6px; padding: 4px; }
+  .file { border: 1px solid var(--border); border-radius: 6px; }
+  .add { color: var(--ok); }
+  .del { color: var(--bad); }
+  .diff { margin: 0; font-family: var(--mono); font-size: 12px; background: var(--code-bg); padding: 6px 8px; overflow: auto; max-height: 500px; }
+  .diff .a { background: color-mix(in srgb, var(--ok) 18%, transparent); display: block; }
+  .diff .d { background: color-mix(in srgb, var(--bad) 18%, transparent); display: block; }
+  .diff .h { color: var(--muted); display: block; }
+  .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
+  textarea { resize: vertical; }
+</style>

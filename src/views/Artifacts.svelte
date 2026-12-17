@@ -1,7 +1,11 @@
 <script lang="ts">
   import { artifacts, kindLabel } from "../lib/artifacts.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
-  import type { ArtifactKind } from "../lib/api";
+  import { api, type Artifact, type ArtifactKind } from "../lib/api";
+
+  let { projectId = null }: { projectId?: string | null } = $props();
+  let projectList = $state<Artifact[]>([]);
+  const rows = $derived(projectId ? projectList : artifacts.list);
 
   let creating = $state(false);
   let title = $state("");
@@ -11,7 +15,8 @@
   let err = $state<string | null>(null);
 
   $effect(() => {
-    void artifacts.load();
+    if (projectId) void api.artifactsList(projectId).then((l) => (projectList = l));
+    else void artifacts.load();
   });
 
   async function create() {
@@ -41,9 +46,9 @@
   <div class="row">
     <div class="grow">
       <h1>Artifacts</h1>
-      <p class="muted small">Pages, documents, code, diagrams and tables saved from chats, with every version kept.</p>
+      <p class="muted small">{projectId ? "This project's artifacts. Workers and the coordinator add to these from milestone 6." : "Pages, documents, code, diagrams and tables saved from chats, with every version kept."}</p>
     </div>
-    <button class="primary" onclick={() => (creating = !creating)}>{creating ? "Cancel" : "New artifact"}</button>
+    {#if !projectId}<button class="primary" onclick={() => (creating = !creating)}>{creating ? "Cancel" : "New artifact"}</button>{/if}
   </div>
 
   {#if creating}
@@ -68,7 +73,7 @@
   <table class="list">
     <thead><tr><th>Title</th><th>Kind</th><th>Author</th><th>Versions</th><th>Last change</th></tr></thead>
     <tbody>
-      {#each artifacts.list as a (a.id)}
+      {#each rows as a (a.id)}
         <tr class:on={artifacts.openId === a.id} onclick={() => artifacts.show(a.id)}>
           <td><button class="ghost t" onclick={() => artifacts.show(a.id)}>{a.title}</button></td>
           <td class="muted">{kindLabel[a.kind]}{a.lang ? ` · ${a.lang}` : ""}</td>
