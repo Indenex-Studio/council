@@ -1,0 +1,356 @@
+//! Codex (`codex`) command plans and event parsing, for both `codex exec --json` (one turn per
+//! process) and `codex app-server` (JSON-RPC over stdio, long-running).
+
+use super::*;
+use serde_json::json;
+
+fn sandbox(spec: &LaunchSpec) -> &'static str {
+    if spec.role == Role::ChatSeat || spec.role == Role::Coordinator || spec.profile == PermissionProfile::ReadOnly {
+        "read-only"
+    } else {
+        "workspace-write"
+    }
+}
+
+fn approval_policy(spec: &LaunchSpec) -> &'static str {
+    // Chat seats can't do anything that would need approval. `codex exec` rejects every approval
+    // request anyway (see cli-notes), so asking would only produce noise there.
+    if spec.role == Role::ChatSeat || spec.input == InputMode::OneShot {
+        "never"
+    } else {
+        "on-request"
+    }
+}
+
+/// TOML string literal for `-c key=value`.
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
+    let args = toml::Value::Array(m.args.iter().map(|a| toml::Value::String(a.clone())).collect());
+    let env: toml::map::Map<String, toml::Value> = m.env.iter().map(|(k, v)| (k.clone(), toml::Value::String(v.clone()))).collect();
+    vec![
+        "-c".into(),
+        format!("mcp_servers.council.command={}", toml_str(&m.command.to_string_lossy())),
+        "-c".into(),
+        format!("mcp_servers.council.args={args}"),
+        "-c".into(),
+        format!("mcp_servers.council.env={}", toml::Value::Table(env)),
+    ]
+}
+
+pub fn plan(spec: &LaunchSpec) -> CommandPlan {
+    let mut a: Vec<String> = vec![];
+    match spec.input {
+        InputMode::Streaming => {
+            a.extend(["app-server".into(), "--listen".into(), "stdio://".into()]);
+            if let Some(m) = &spec.mcp {
+                a.extend(mcp_overrides(m));
+            }
+        }
+        InputMode::OneShot => {
+            a.push("exec".into());
+            if spec.resume.is_some() {
+                // `exec resume` has no -s / -C: sandbox comes from config, cwd from the process.
+                a.push("resume".into());
+                a.extend(["-c".into(), format!("sandbox_mode={}", toml_str(sandbox(spec)))]);
+            } else {
+                a.extend(["-s".into(), sandbox(spec).into(), "-C".into(), spec.cwd.to_string_lossy().into_owned()]);
+            }
+            a.extend(["--json".into(), "--skip-git-repo-check".into()]);
+            a.extend(["-c".into(), format!("approval_policy={}", toml_str(approval_policy(spec)))]);
+            if spec.role == Role::ChatSeat {
+                // Keeps the user's own MCP servers and plugins out of chat seats. Auth still comes from
+                // CODEX_HOME.
+                a.push("--ignore-user-config".into());
+            }
+            if let Some(m) = &spec.model {
+                a.extend(["-m".into(), m.clone()]);
+            }
+            if let Some(m) = &spec.mcp {
+                a.extend(mcp_overrides(m));
+            }
+            if spec.resume.is_none() && sandbox(spec) == "workspace-write" {
+                for d in &spec.extra_dirs {
+                    a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
+                }
+            }
+            if let Some(id) = &spec.resume {
+                a.push(id.clone());
+            }
+            a.push("-".into()); // prompt on stdin
+        }
+    }
+    let (env_set, env_remove) = account_env(&spec.account);
+    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone() }
+}
+
+// ---- app-server JSON-RPC messages -------------------------------------------------------------
+
+pub fn rpc_request(id: u64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+pub fn rpc_notification(method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
+}
+pub fn rpc_result(id: &Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+pub fn initialize_params() -> Value {
+    json!({"clientInfo": {"name": "council", "title": "Council", "version": env!("CARGO_PKG_VERSION")}})
+}
+
+pub fn thread_start_params(spec: &LaunchSpec) -> Value {
+    let mut p = json!({
+        "cwd": spec.cwd,
+        "sandbox": sandbox(spec),
+        "approvalPolicy": approval_policy(spec),
+        "config": {"sandbox_workspace_write": {"network_access": false}},
+    });
+    if let Some(m) = &spec.model {
+        p["model"] = json!(m);
+    }
+    if let Some(s) = &spec.system_append {
+        p["developerInstructions"] = json!(s);
+    }
+    p
+}
+
+pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
+    json!({"threadId": thread_id, "input": [{"type": "text", "text": text}]})
+}
+
+/// Answer to `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`.
+pub fn approval_result(allow: bool) -> Value {
+    json!({"decision": if allow { "accept" } else { "decline" }})
+}
+
+fn codex_error(info: &Value, message: &str) -> BackendError {
+    match info.as_str() {
+        Some("usageLimitExceeded") | Some("rateLimitExceeded") | Some("sessionBudgetExceeded") => BackendError::UsageLimit,
+        Some("unauthorized") => BackendError::NotSignedIn,
+        _ => classify_error_text(message),
+    }
+}
+
+fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
+    let id = item["id"].as_str().unwrap_or("").to_string();
+    match item["type"].as_str().unwrap_or("") {
+        // exec mode uses snake_case types, app-server camelCase.
+        "agentMessage" | "agent_message" if completed => vec![BackendEvent::AssistantText {
+            text: item["text"].as_str().unwrap_or("").into(),
+            final_answer: item["phase"] == "final_answer",
+        }],
+        "commandExecution" | "command_execution" => {
+            if completed {
+                let status = item["status"].as_str().unwrap_or("");
+                let output = item["aggregatedOutput"].as_str().or(item["aggregated_output"].as_str()).unwrap_or("").to_string();
+                let is_error = status == "declined" || status == "failed" || item["exitCode"].as_i64().or(item["exit_code"].as_i64()).is_some_and(|c| c != 0);
+                vec![BackendEvent::ToolResult { id, output: if output.is_empty() { status.to_string() } else { output }, is_error }]
+            } else {
+                let cmd = item["command"].as_str().unwrap_or("").to_string();
+                vec![BackendEvent::ToolCall { id, kind: ToolKind::Command, title: cmd, input: item.clone() }]
+            }
+        }
+        "fileChange" | "file_change" => {
+            let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).collect();
+            if completed {
+                vec![BackendEvent::ToolResult { id, output: item["status"].as_str().unwrap_or("").into(), is_error: item["status"] == "failed" || item["status"] == "declined" }]
+            } else {
+                vec![BackendEvent::ToolCall { id, kind: ToolKind::Edit, title: format!("Edit {}", paths.join(", ")), input: item.clone() }]
+            }
+        }
+        "mcpToolCall" | "mcp_tool_call" if !completed => {
+            let t = format!("{}.{}", item["server"].as_str().unwrap_or(""), item["tool"].as_str().unwrap_or(""));
+            vec![BackendEvent::ToolCall { id, kind: ToolKind::Mcp, title: t, input: item.clone() }]
+        }
+        "mcpToolCall" | "mcp_tool_call" => vec![BackendEvent::ToolResult { id, output: item["status"].as_str().unwrap_or("").into(), is_error: item["status"] == "failed" }],
+        "todo_list" if completed => vec![BackendEvent::Plan {
+            items: item["items"].as_array().into_iter().flatten().map(|t| TodoItem {
+                text: t["text"].as_str().unwrap_or("").into(),
+                status: if t["completed"].as_bool().unwrap_or(false) { "completed".into() } else { "pending".into() },
+            }).collect(),
+        }],
+        _ => vec![],
+    }
+}
+
+/// `codex exec --json` line.
+pub fn parse_exec_line(line: &str) -> Vec<BackendEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    match v["type"].as_str().unwrap_or("") {
+        "thread.started" => vec![BackendEvent::Started { session_id: v["thread_id"].as_str().unwrap_or("").into(), model: None }],
+        "item.started" => item_events(&v["item"], false),
+        "item.completed" => item_events(&v["item"], true),
+        "turn.completed" => vec![BackendEvent::TurnDone { ok: true, text: None, error: None, message: None }],
+        "turn.failed" => {
+            let msg = v["error"]["message"].as_str().unwrap_or("turn failed").to_string();
+            vec![BackendEvent::TurnDone { ok: false, text: None, error: Some(classify_error_text(&msg)), message: Some(msg) }]
+        }
+        "error" => {
+            let msg = v["message"].as_str().unwrap_or("error").to_string();
+            vec![BackendEvent::Error { error: classify_error_text(&msg), message: msg }]
+        }
+        _ => vec![],
+    }
+}
+
+/// One app-server message (notification or server request). Responses to our own requests are
+/// handled by the session, not here.
+pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
+    let p = &v["params"];
+    let Some(method) = v["method"].as_str() else { return vec![] };
+    let is_request = v.get("id").is_some();
+    match method {
+        "thread/started" => vec![BackendEvent::Started {
+            session_id: p["thread"]["id"].as_str().unwrap_or("").into(),
+            model: p["thread"]["model"].as_str().map(String::from),
+        }],
+        "item/agentMessage/delta" => vec![BackendEvent::TextDelta { text: p["delta"].as_str().unwrap_or("").into() }],
+        "item/started" => item_events(&p["item"], false),
+        "item/completed" => item_events(&p["item"], true),
+        "turn/plan/updated" => vec![BackendEvent::Plan {
+            items: p["plan"].as_array().into_iter().flatten().map(|s| TodoItem {
+                text: s["step"].as_str().unwrap_or("").into(),
+                status: s["status"].as_str().unwrap_or("pending").into(),
+            }).collect(),
+        }],
+        "turn/completed" => {
+            let t = &p["turn"];
+            let ok = t["status"] == "completed";
+            let text = t["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "agentMessage").filter_map(|i| i["text"].as_str()).last().map(String::from);
+            let (error, message) = if ok {
+                (None, None)
+            } else {
+                let msg = t["error"]["message"].as_str().unwrap_or(t["status"].as_str().unwrap_or("failed")).to_string();
+                (Some(codex_error(&t["error"]["codexErrorInfo"], &msg)), Some(msg))
+            };
+            vec![BackendEvent::TurnDone { ok, text, error, message }]
+        }
+        "error" => {
+            let msg = p["error"]["message"].as_str().unwrap_or("error").to_string();
+            vec![BackendEvent::Error { error: codex_error(&p["error"]["codexErrorInfo"], &msg), message: msg }]
+        }
+        "account/rateLimits/updated" => {
+            let r = &p["rateLimits"];
+            vec![BackendEvent::RateLimit {
+                limited: r["spendControlReached"].as_bool().unwrap_or(false) || r["primary"]["usedPercent"].as_f64().is_some_and(|u| u >= 100.0),
+                used_pct: r["primary"]["usedPercent"].as_f64(),
+                resets_at: r["primary"]["resetsAt"].as_i64(),
+            }]
+        }
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" if is_request => {
+            let summary = p["reason"].as_str().or(p["command"].as_str()).unwrap_or(method).to_string();
+            vec![BackendEvent::ApprovalNeeded { id: v["id"].to_string(), tool: method.trim_start_matches("item/").trim_end_matches("/requestApproval").into(), summary, input: p.clone() }]
+        }
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::spec;
+    use super::*;
+
+    #[test]
+    fn chat_seat_exec_exact_arguments() {
+        let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.input = InputMode::OneShot;
+        let p = plan(&s);
+        assert_eq!(
+            p.args_str(),
+            ["exec", "-s", "read-only", "-C", "/w", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "--ignore-user-config", "-"]
+        );
+        assert_eq!(p.env_remove, vec!["CODEX_HOME"]);
+        assert_eq!(p.cwd, PathBuf::from("/w"));
+    }
+
+    #[test]
+    fn exec_resume_uses_config_for_sandbox() {
+        let mut s = spec(BackendKind::Codex, Some("/h/.codex2"), Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.input = InputMode::OneShot;
+        s.resume = Some("tid".into());
+        s.model = Some("gpt-x".into());
+        assert_eq!(
+            plan(&s).args_str(),
+            ["exec", "resume", "-c", "sandbox_mode=\"read-only\"", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "--ignore-user-config", "-m", "gpt-x", "tid", "-"]
+        );
+    }
+
+    #[test]
+    fn worker_exec_workspace_write_with_files_dir() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.input = InputMode::OneShot;
+        s.extra_dirs = vec!["/p/files".into()];
+        let a = plan(&s).args_str();
+        assert_eq!(&a[1..5], ["-s", "workspace-write", "-C", "/w"]);
+        assert!(a.windows(2).any(|w| w == ["--add-dir", "/p/files"]));
+        assert!(!a.contains(&"--ignore-user-config".to_string()));
+    }
+
+    #[test]
+    fn app_server_plan_and_thread_params() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.mcp = Some(McpLaunch { command: "/bin/council".into(), args: vec!["mcp".into()], env: vec![("COUNCIL_TOKEN".into(), "t".into())] });
+        let a = plan(&s).args_str();
+        assert_eq!(&a[..3], ["app-server", "--listen", "stdio://"]);
+        assert!(a.contains(&"mcp_servers.council.command=\"/bin/council\"".to_string()));
+        assert!(a.contains(&"mcp_servers.council.args=[\"mcp\"]".to_string()));
+        assert!(a.iter().any(|x| x.starts_with("mcp_servers.council.env=") && x.contains("COUNCIL_TOKEN")));
+        assert!(!a.iter().any(|x| x.contains("ws://") || x.contains("unix://")), "never a socket or port");
+        let t = thread_start_params(&s);
+        assert_eq!(t["sandbox"], "workspace-write");
+        assert_eq!(t["approvalPolicy"], "on-request");
+        assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
+        let s2 = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::EditAndPush);
+        assert_eq!(thread_start_params(&s2)["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn parses_exec_samples() {
+        for f in [include_str!("../../../docs/samples/codex-chat.jsonl"), include_str!("../../../docs/samples/codex-resume.jsonl")] {
+            let ev: Vec<_> = f.lines().flat_map(parse_exec_line).collect();
+            assert!(matches!(&ev[0], BackendEvent::Started { session_id, .. } if session_id == "01a28554-36f9-7003-bb81-cba00461671b"));
+            assert!(ev.iter().any(|e| matches!(e, BackendEvent::AssistantText { text, final_answer: true } if text == "pong")));
+            assert!(matches!(ev.last(), Some(BackendEvent::TurnDone { ok: true, .. })));
+        }
+    }
+
+    #[test]
+    fn parses_appserver_sample() {
+        let ev: Vec<_> = include_str!("../../../docs/samples/codex-appserver.jsonl")
+            .lines()
+            .filter(|l| !l.starts_with(">> "))
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .flat_map(|v| parse_appserver(&v))
+            .collect();
+        assert!(matches!(&ev[0], BackendEvent::Started { session_id, .. } if session_id == "01a28554-c9d4-7e70-bf57-e3a891134ac0"));
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::TextDelta { .. })));
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::ToolCall { kind: ToolKind::Command, title, .. } if title.contains("touch made.txt"))));
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { id, .. } if id == "0")));
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::ToolResult { is_error: true, .. })), "declined command");
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::RateLimit { used_pct: Some(u), limited: false, .. } if *u == 46.0)));
+        assert!(matches!(ev.last(), Some(BackendEvent::TurnDone { ok: true, text: Some(t), .. }) if t.contains("Permission denied")));
+    }
+
+    /// Hand-made fixtures for states that can't be recorded safely.
+    #[test]
+    fn parses_error_fixtures() {
+        let v: Value = serde_json::from_str(r#"{"method":"turn/completed","params":{"turn":{"status":"failed","items":[],"error":{"message":"You've hit your usage limit","codexErrorInfo":"usageLimitExceeded"}}}}"#).unwrap();
+        assert!(matches!(&parse_appserver(&v)[0], BackendEvent::TurnDone { ok: false, error: Some(BackendError::UsageLimit), .. }));
+        let v: Value = serde_json::from_str(r#"{"method":"error","params":{"error":{"message":"401","codexErrorInfo":"unauthorized"}}}"#).unwrap();
+        assert!(matches!(&parse_appserver(&v)[0], BackendEvent::Error { error: BackendError::NotSignedIn, .. }));
+        let ev = parse_exec_line(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}"#);
+        assert!(matches!(&ev[0], BackendEvent::TurnDone { ok: false, error: Some(BackendError::UsageLimit), .. }));
+    }
+
+    #[test]
+    fn approval_answers() {
+        assert_eq!(approval_result(true)["decision"], "accept");
+        assert_eq!(approval_result(false)["decision"], "decline");
+        let r: Value = serde_json::from_str(&rpc_result(&json!(0), approval_result(false))).unwrap();
+        assert_eq!(r["id"], 0);
+    }
+}

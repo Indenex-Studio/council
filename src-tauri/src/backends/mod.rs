@@ -1,0 +1,321 @@
+//! Everything that knows how the `claude` and `codex` CLIs are started and what they print.
+//! See docs/cli-notes.md for the verified flags and event shapes.
+//!
+//! `plan()` is pure (spec in → exact program, arguments, environment, working folder out) so it can be
+//! unit-tested argument by argument. Parsers are pure too and are tested against docs/samples/.
+
+pub mod claude;
+pub mod codex;
+pub mod oneshot;
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    Claude,
+    Codex,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            _ => bail!("unknown backend {s:?}"),
+        }
+    }
+    /// Environment variable that selects the account's config folder.
+    pub fn account_env(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+        }
+    }
+}
+
+/// One signed-in CLI account. `folder: None` means the CLI's default; the variable is then *removed*
+/// from the child's environment (setting `CLAUDE_CONFIG_DIR=~/.claude` breaks the default account).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub kind: BackendKind,
+    pub name: String,
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Ask / group chat: no tools, no files, empty temp folder.
+    ChatSeat,
+    Coordinator,
+    Worker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProfile {
+    ReadOnly,
+    EditInWorktree,
+    EditAndPush,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    /// One prompt on stdin, then the process exits (setup checks, codex exec turns).
+    OneShot,
+    /// Long-running process that takes many messages (Claude stream-json in, Codex app-server).
+    Streaming,
+}
+
+/// Council's own MCP helper, as the CLI should start it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpLaunch {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    pub program: PathBuf,
+    pub account: Account,
+    pub role: Role,
+    pub profile: PermissionProfile,
+    pub input: InputMode,
+    pub cwd: PathBuf,
+    pub extra_dirs: Vec<PathBuf>,
+    pub system_append: Option<String>,
+    pub model: Option<String>,
+    pub mcp: Option<McpLaunch>,
+    /// Session/thread id to resume.
+    pub resume: Option<String>,
+    /// Session id to create (Claude only; lets us know the id before the first event).
+    pub new_session_id: Option<String>,
+    /// Command prefixes from Settings for the edit profiles.
+    pub allowlist: Vec<String>,
+    /// The worker's own branch (Edit and push only).
+    pub branch: Option<String>,
+}
+
+impl LaunchSpec {
+    pub fn chat_seat(program: PathBuf, account: Account, cwd: PathBuf) -> Self {
+        Self {
+            program,
+            account,
+            role: Role::ChatSeat,
+            profile: PermissionProfile::ReadOnly,
+            input: InputMode::Streaming,
+            cwd,
+            extra_dirs: vec![],
+            system_append: None,
+            model: None,
+            mcp: None,
+            resume: None,
+            new_session_id: None,
+            allowlist: vec![],
+            branch: None,
+        }
+    }
+}
+
+/// Exactly what will be executed. Built without a shell; `to_command` is the only place it becomes a
+/// process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandPlan {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env_set: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+impl CommandPlan {
+    pub fn to_command(&self) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new(&self.program);
+        c.args(&self.args).current_dir(&self.cwd).kill_on_drop(true);
+        for k in &self.env_remove {
+            c.env_remove(k);
+        }
+        for (k, v) in &self.env_set {
+            c.env(k, v);
+        }
+        // Own process group, so Stop can end the CLI and anything it started.
+        c.process_group(0);
+        c
+    }
+
+    pub fn args_str(&self) -> Vec<String> {
+        self.args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+}
+
+pub fn plan(spec: &LaunchSpec) -> CommandPlan {
+    match spec.account.kind {
+        BackendKind::Claude => claude::plan(spec),
+        BackendKind::Codex => codex::plan(spec),
+    }
+}
+
+fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {
+    let var = account.kind.account_env().to_string();
+    match &account.folder {
+        Some(f) => (vec![(var, f.to_string_lossy().into_owned())], vec![]),
+        None => (vec![], vec![var]),
+    }
+}
+
+// ---- events -------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Command,
+    Read,
+    Edit,
+    Search,
+    Mcp,
+    Todo,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendError {
+    UsageLimit,
+    NotSignedIn,
+    Other,
+}
+
+/// What both CLIs' streams are reduced to. Status is worked out from these, never from text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackendEvent {
+    Started { session_id: String, model: Option<String> },
+    TextDelta { text: String },
+    /// A complete assistant message (or block). `final_answer` when the CLI says so.
+    AssistantText { text: String, final_answer: bool },
+    UserEcho { text: String },
+    ToolCall { id: String, kind: ToolKind, title: String, input: Value },
+    ToolResult { id: String, output: String, is_error: bool },
+    ApprovalNeeded { id: String, tool: String, summary: String, input: Value },
+    Denied { tool: String, input: Value },
+    Plan { items: Vec<TodoItem> },
+    RateLimit { limited: bool, used_pct: Option<f64>, resets_at: Option<i64> },
+    Activity { text: String },
+    TurnDone { ok: bool, text: Option<String>, error: Option<BackendError>, message: Option<String> },
+    Error { error: BackendError, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: String,
+}
+
+/// Fallback classification when a CLI only gives us an error *message*. Kept in one place so it is
+/// easy to fix; structured codes (Codex `codexErrorInfo`) are preferred where they exist.
+pub fn classify_error_text(msg: &str) -> BackendError {
+    let m = msg.to_ascii_lowercase();
+    let hit_limit = m.contains("hit your") && m.contains("limit");
+    if hit_limit
+        || ["usage limit", "rate limit", "limit reached", "weekly limit", "out of usage", "quota", "usagelimitexceeded"]
+            .iter()
+            .any(|k| m.contains(k))
+    {
+        BackendError::UsageLimit
+    } else if ["not logged in", "please run /login", "log in again", "login expired", "unauthorized",
+        "authentication", "invalid api key", "not signed in", "codex login"]
+        .iter()
+        .any(|k| m.contains(k))
+    {
+        BackendError::NotSignedIn
+    } else {
+        BackendError::Other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn acct(kind: BackendKind, folder: Option<&str>) -> Account {
+        Account { id: "a1".into(), kind, name: "A".into(), folder: folder.map(PathBuf::from) }
+    }
+
+    pub(crate) fn spec(kind: BackendKind, folder: Option<&str>, role: Role, profile: PermissionProfile) -> LaunchSpec {
+        let mut s = LaunchSpec::chat_seat(PathBuf::from(format!("/bin/{}", kind.as_str())), acct(kind, folder), PathBuf::from("/w"));
+        s.role = role;
+        s.profile = profile;
+        s.allowlist = vec!["cargo test".into(), "git status".into()];
+        s.branch = Some("claude/x-1-fix".into());
+        s
+    }
+
+    /// No plan, for any backend, role, profile or input mode, may contain a bypass flag.
+    #[test]
+    fn no_plan_ever_bypasses_permissions() {
+        let forbidden = ["dangerously", "bypass", "danger-full-access", "--approve-for-me", "--trust", "gh pr merge", "cleared"];
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            for role in [Role::ChatSeat, Role::Coordinator, Role::Worker] {
+                for profile in [PermissionProfile::ReadOnly, PermissionProfile::EditInWorktree, PermissionProfile::EditAndPush] {
+                    for input in [InputMode::OneShot, InputMode::Streaming] {
+                        for resume in [None, Some("abc".to_string())] {
+                            let mut s = spec(kind, None, role, profile);
+                            s.input = input;
+                            s.resume = resume.clone();
+                            let p = plan(&s);
+                            // The deny list is allowed to *name* forbidden things.
+                            let a = p.args_str();
+                            let all = a
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| *i == 0 || a[i - 1] != "--disallowedTools")
+                                .map(|(_, x)| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            for f in forbidden {
+                                assert!(!all.contains(f), "{kind:?} {role:?} {profile:?} has {f}: {all}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn account_folder_sets_or_removes_env() {
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            let var = kind.account_env().to_string();
+            let p = plan(&spec(kind, None, Role::ChatSeat, PermissionProfile::ReadOnly));
+            assert!(p.env_set.is_empty());
+            assert_eq!(p.env_remove, vec![var.clone()]);
+            let p = plan(&spec(kind, Some("/h/.alt"), Role::ChatSeat, PermissionProfile::ReadOnly));
+            assert_eq!(p.env_set, vec![(var, "/h/.alt".to_string())]);
+            assert!(p.env_remove.is_empty());
+        }
+    }
+
+    #[test]
+    fn error_classification() {
+        assert_eq!(classify_error_text("Claude AI usage limit reached|1798052400"), BackendError::UsageLimit);
+        assert_eq!(classify_error_text("You've hit your limit · resets 5pm"), BackendError::UsageLimit);
+        // Real text from Claude Code 2.1.352 (docs/samples/claude-usage-limit.jsonl).
+        assert_eq!(classify_error_text("You've hit your weekly limit · resets Dec 18, 9pm (UTC) · out of usage credits"), BackendError::UsageLimit);
+        assert_eq!(classify_error_text("Invalid API key · Please run /login"), BackendError::NotSignedIn);
+        assert_eq!(classify_error_text("401 Unauthorized"), BackendError::NotSignedIn);
+        assert_eq!(classify_error_text("disk full"), BackendError::Other);
+    }
+}
