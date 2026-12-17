@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod backends;
 pub mod chats;
 mod commands;
+pub mod github;
 pub mod groupchat;
 pub mod mcp;
 pub mod projects;
@@ -132,6 +133,18 @@ pub fn run() {
             commands::seat_stop,
             commands::seat_interrupt,
             commands::decisions_open,
+            commands::github_issues,
+            commands::github_issue,
+            commands::github_issue_update,
+            commands::github_issue_create,
+            commands::board_get,
+            commands::board_set_status,
+            commands::github_boards,
+            commands::thread_open_pr,
+            commands::thread_release,
+            commands::thread_pr_state,
+            commands::from_issue,
+            commands::open_github,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

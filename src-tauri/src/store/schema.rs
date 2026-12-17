@@ -121,6 +121,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE decisions ADD COLUMN project_id TEXT;
     ALTER TABLE decisions ADD COLUMN asked_by TEXT NOT NULL DEFAULT '';
     "#,
+    // 7: GitHub board
+    r#"
+    ALTER TABLE projects ADD COLUMN board TEXT;
+    CREATE TABLE board_cache(project_id TEXT PRIMARY KEY, data TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

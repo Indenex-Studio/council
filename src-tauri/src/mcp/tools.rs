@@ -48,6 +48,19 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("message_worker", "Send a message to a worker (it is labelled as coming from the coordinator).", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
         t.push(tool("stop_worker", "Stop a worker's process. It can be resumed later.", json!({"id": id}), &["id"]));
     }
+    if owner == Owner::Coordinator {
+        t.push(tool("github_issue_list", "List open issues in the project's GitHub repo (optionally a GitHub search, e.g. 'label:bug no:assignee').", json!({"search": {"type": "string"}}), &[]));
+        t.push(tool("github_issue_view", "Read one issue with its body and comments.", json!({"number": {"type": "integer"}}), &["number"]));
+        t.push(tool(
+            "github_issue_update",
+            "Change an issue: add/remove labels or assignees, comment, or close it. The user confirms each change first.",
+            json!({"number": {"type": "integer"}, "add_labels": {"type": "array", "items": {"type": "string"}}, "remove_labels": {"type": "array", "items": {"type": "string"}}, "add_assignees": {"type": "array", "items": {"type": "string"}}, "remove_assignees": {"type": "array", "items": {"type": "string"}}, "comment": {"type": "string"}, "close": {"type": "boolean"}}),
+            &["number"],
+        ));
+        t.push(tool("github_issue_create", "Create an issue in the project's repo (and put it on the board, optionally in a Status column). The user confirms first.", json!({"title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}}), &["title"]));
+        t.push(tool("board_list", "List the project's GitHub board: columns, and the cards (number, title, status, assignees, labels). Optionally only one Status column.", json!({"status": {"type": "string"}}), &[]));
+        t.push(tool("board_set_status", "Move an issue's card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
+    }
     t.push(tool(
         "ask_user",
         "Ask the user a question and wait for the answer. Use for design choices and decisions. Give 2 to 4 short options when you can, and mark one as recommended.",
@@ -157,6 +170,66 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
+        "github_issue_list" => {
+            let repo = repo_of(st, g)?;
+            let l = crate::github::issues(st, &repo, args["search"].as_str()).await?;
+            let rows: Vec<Value> = l.iter().map(|i| json!({"number": i.number, "title": i.title, "labels": i.labels, "assignees": i.assignees})).collect();
+            Ok(serde_json::to_string_pretty(&rows)?)
+        }
+        "github_issue_view" => {
+            let repo = repo_of(st, g)?;
+            let i = crate::github::issue(st, &repo, args["number"].as_i64().context("`number` is required")?).await?;
+            Ok(serde_json::to_string_pretty(&i)?)
+        }
+        "github_issue_update" => {
+            let repo = repo_of(st, g)?;
+            let n = args["number"].as_i64().context("`number` is required")?;
+            let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
+            if !confirm(st, g, &ch.describe(n)).await? {
+                return Ok("The user declined this change; nothing was changed on GitHub.".into());
+            }
+            crate::github::update_issue(st, &repo, n, &ch).await?;
+            Ok(format!("Done: {}", ch.describe(n)))
+        }
+        "github_issue_create" => {
+            let repo = repo_of(st, g)?;
+            let title = s(args, "title")?;
+            let status = args["status"].as_str().filter(|x| !x.is_empty());
+            let what = format!("Create issue “{title}” in {repo}{}", status.map(|s| format!(" (board: {s})")).unwrap_or_default());
+            if !confirm(st, g, &what).await? {
+                return Ok("The user declined; no issue was created.".into());
+            }
+            let url = crate::github::create_issue(st, &repo, title, args["body"].as_str().unwrap_or("")).await?;
+            let mut on_board = String::new();
+            if st.store.project(&g.project_id)?.board.is_some() {
+                let b = board_of(st, g, false).await?;
+                let item = crate::github::board::add(st, &b, &url).await?;
+                on_board = " and added it to the board".into();
+                if let Some(sname) = status {
+                    crate::github::board::set_status(st, &b, &item, sname).await?;
+                    on_board = format!(" and put it in {sname} on the board");
+                }
+            }
+            Ok(format!("Created {url}{on_board}"))
+        }
+        "board_list" => {
+            let b = board_of(st, g, false).await?;
+            let only = args["status"].as_str();
+            let cards: Vec<Value> = b.cards.iter().filter(|c| only.is_none_or(|o| c.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(o)))).map(|c| json!({"number": c.number, "title": c.title, "status": c.status, "assignees": c.assignees, "labels": c.labels, "repo": c.repo})).collect();
+            Ok(serde_json::to_string_pretty(&json!({"board": b.title, "columns": b.columns.iter().map(|c| &c.name).collect::<Vec<_>>(), "cards": cards}))?)
+        }
+        "board_set_status" => {
+            let n = args["number"].as_i64().context("`number` is required")?;
+            let status = s(args, "status")?;
+            let b = board_of(st, g, false).await?;
+            let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
+            if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
+                return Ok("The user declined; the card wasn't moved.".into());
+            }
+            crate::github::board::set_status(st, &b, &card.id, status).await?;
+            let _ = board_of(st, g, true).await;
+            Ok(format!("Moved #{n} to {status}."))
+        }
         "create_artifact" => {
             let (backend, label) = author(st, g);
             let kind = s(args, "kind")?;
@@ -219,6 +292,32 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     }
 }
 
+fn repo_of(st: &AppState, g: &Grant) -> Result<String> {
+    st.store.project(&g.project_id)?.github_repo.context("This project has no GitHub repo set (Project → Settings)")
+}
+
+async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::github::board::Board> {
+    let p = st.store.project(&g.project_id)?;
+    let bref = p.board.context("This project has no GitHub board set (Project → Settings)")?;
+    if !refresh {
+        if let Some(b) = crate::github::board::cached(st, &g.project_id)? {
+            if crate::store::now_ms() - b.fetched_at < 120_000 {
+                return Ok(b);
+            }
+        }
+    }
+    crate::github::board::fetch(st, &g.project_id, &bref).await
+}
+
+/// Ask the user to allow a GitHub change the coordinator wants to make.
+async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
+    if !st.settings().github_confirm_writes {
+        return Ok(true);
+    }
+    let a = ask_user(st, g, &json!({"question": format!("The coordinator wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
+    Ok(a.starts_with("The user answered: Allow"))
+}
+
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
     let question = s(args, "question")?.chars().take(2000).collect::<String>();
     let options: Vec<String> = args["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.chars().take(300).collect())).collect()).unwrap_or_default();
@@ -260,7 +359,7 @@ mod tests {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
-        for n in ["spawn_worker", "message_worker", "stop_worker", "list_workers", "read_worker"] {
+        for n in ["spawn_worker", "message_worker", "stop_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
@@ -269,5 +368,59 @@ mod tests {
         for t in list(Owner::Coordinator) {
             assert_eq!(t["inputSchema"]["type"], "object");
         }
+    }
+}
+
+#[cfg(test)]
+mod github_tool_tests {
+    use super::*;
+    use crate::store::ProjectInput;
+
+    async fn answer_next(st: Arc<AppState>, project_id: String, answer: &'static str) {
+        for _ in 0..200 {
+            if let Some(d) = st.store.decisions(&project_id).unwrap().into_iter().find(|d| d.answer.is_none()) {
+                crate::projects::coordinator::answer_decision(st.clone(), st.sink(), &d.id, answer).await.unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no question asked");
+    }
+
+    #[tokio::test]
+    async fn coordinator_github_changes_need_the_users_ok() {
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(t.path());
+        let st = Arc::new(st);
+        let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: Some("X/H".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: Some("X/1".into()) }).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let g = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+
+        let out = call(&st, &g, "github_issue_list", &json!({})).await.unwrap();
+        assert!(out.contains("Weapon grip"));
+        let out = call(&st, &g, "board_list", &json!({"status": "Todo"})).await.unwrap();
+        assert!(out.contains("5671"));
+
+        // Denied: nothing is sent to GitHub.
+        let (st2, pid) = (st.clone(), p.id.clone());
+        let h = tokio::spawn(async move { answer_next(st2, pid, "Deny").await });
+        let out = call(&st, &g, "github_issue_update", &json!({"number": 5671, "add_labels": ["art"]})).await.unwrap();
+        h.await.unwrap();
+        assert!(out.contains("declined"));
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("--add-label|art"));
+
+        // Allowed: it happens.
+        let (st2, pid) = (st.clone(), p.id.clone());
+        let h = tokio::spawn(async move { answer_next(st2, pid, "Allow").await });
+        let out = call(&st, &g, "board_set_status", &json!({"number": 5671, "status": "In Progress"})).await.unwrap();
+        h.await.unwrap();
+        assert!(out.contains("Moved #5671"), "{out}");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("--single-select-option-id|o2"));
+
+        // Never `cleared`, whatever the user says.
+        st.settings.write().unwrap().github_confirm_writes = false;
+        let e = call(&st, &g, "github_issue_update", &json!({"number": 5671, "add_labels": ["cleared"]})).await.unwrap_err();
+        assert!(e.to_string().contains("never adds"));
     }
 }

@@ -1,0 +1,392 @@
+//! GitHub through the user's signed-in `gh` (argument lists, no shell). Off unless Settings → GitHub
+//! features is on. Council never merges a PR and never adds a `cleared` label: there is no code path
+//! for either, and a test checks every command built here.
+
+pub mod board;
+
+use crate::state::AppState;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Labels and words Council must never apply or run.
+const FORBIDDEN: &[&str] = &["cleared", "merge"];
+
+pub fn gh_program(st: &AppState) -> Result<PathBuf> {
+    let s = st.settings();
+    if !s.gh_path.trim().is_empty() {
+        return crate::paths::validate_executable(&s.gh_path, &st.paths.home);
+    }
+    crate::paths::which("gh").context("`gh` (GitHub CLI) was not found on PATH")
+}
+
+pub fn enabled(st: &AppState) -> Result<()> {
+    if !st.settings().github_enabled {
+        bail!("GitHub features are off. Turn them on in Settings → Git and GitHub.");
+    }
+    Ok(())
+}
+
+/// Refuse any `gh` command that would merge or add the `cleared` label.
+fn check_args(args: &[String]) -> Result<()> {
+    let joined = args.join(" ").to_lowercase();
+    if args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("merge") {
+        bail!("Council never merges pull requests");
+    }
+    for w in args.windows(2) {
+        if (w[0] == "--add-label" || w[0] == "--label") && FORBIDDEN.contains(&w[1].to_lowercase().as_str()) {
+            bail!("Council never adds the `{}` label", w[1]);
+        }
+    }
+    if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
+        bail!("Council never merges pull requests");
+    }
+    Ok(())
+}
+
+pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+    check_args(args)?;
+    let program = gh_program(st)?;
+    let mut c = tokio::process::Command::new(program);
+    c.args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(90), c.output()).await.context("gh took too long")??;
+    if !out.status.success() {
+        bail!("gh {}: {}", args.iter().take(3).cloned().collect::<Vec<_>>().join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn a(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+pub fn check_repo(repo: &str) -> Result<()> {
+    let ok = repo.split('/').count() == 2 && repo.split('/').all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+    if !ok {
+        bail!("Repository must look like owner/repo");
+    }
+    Ok(())
+}
+
+pub fn lane_label(backend: &str) -> String {
+    format!("lane: {backend}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Issue {
+    pub number: i64,
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Comment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+fn names(v: &Value, key: &str) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x[key].as_str().map(String::from)).collect()
+}
+
+pub fn parse_issue(v: &Value) -> Issue {
+    Issue {
+        number: v["number"].as_i64().unwrap_or(0),
+        title: v["title"].as_str().unwrap_or("").into(),
+        state: v["state"].as_str().unwrap_or("").into(),
+        url: v["url"].as_str().unwrap_or("").into(),
+        labels: names(&v["labels"], "name"),
+        assignees: names(&v["assignees"], "login"),
+        body: v["body"].as_str().map(String::from),
+        comments: v["comments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| Comment { author: c["author"]["login"].as_str().unwrap_or("").into(), body: c["body"].as_str().unwrap_or("").into(), created_at: c["createdAt"].as_str().unwrap_or("").into() })
+            .collect(),
+        updated_at: v["updatedAt"].as_str().map(String::from),
+    }
+}
+
+pub async fn issues(st: &AppState, repo: &str, search: Option<&str>) -> Result<Vec<Issue>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let mut args = a(&["issue", "list", "--repo", repo, "--state", "open", "--limit", "300", "--json", "number,title,state,url,labels,assignees,updatedAt"]);
+    if let Some(q) = search.filter(|q| !q.trim().is_empty()) {
+        args.extend(["--search".into(), q.to_string()]);
+    }
+    let v: Value = serde_json::from_str(&gh(st, &args).await?)?;
+    Ok(v.as_array().into_iter().flatten().map(parse_issue).collect())
+}
+
+pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["issue", "view", &number.to_string(), "--repo", repo, "--json", "number,title,state,url,labels,assignees,body,comments,updatedAt"])).await?)?;
+    Ok(parse_issue(&v))
+}
+
+/// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+    let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
+    let have = names(&have, "name");
+    for l in labels {
+        if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
+            gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IssueChange {
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    #[serde(default)]
+    pub remove_labels: Vec<String>,
+    #[serde(default)]
+    pub add_assignees: Vec<String>,
+    #[serde(default)]
+    pub remove_assignees: Vec<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub close: bool,
+}
+
+impl IssueChange {
+    pub fn describe(&self, number: i64) -> String {
+        let mut p = vec![];
+        if !self.add_labels.is_empty() {
+            p.push(format!("add labels {}", self.add_labels.join(", ")));
+        }
+        if !self.remove_labels.is_empty() {
+            p.push(format!("remove labels {}", self.remove_labels.join(", ")));
+        }
+        if !self.add_assignees.is_empty() {
+            p.push(format!("assign {}", self.add_assignees.join(", ")));
+        }
+        if !self.remove_assignees.is_empty() {
+            p.push(format!("unassign {}", self.remove_assignees.join(", ")));
+        }
+        if let Some(c) = &self.comment {
+            p.push(format!("comment: “{}”", c.chars().take(300).collect::<String>()));
+        }
+        if self.close {
+            p.push("close it".into());
+        }
+        format!("On issue #{number}: {}", p.join("; "))
+    }
+}
+
+/// Labels, assignees, a comment, closing. All through `gh issue edit/comment/close`.
+pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let n = number.to_string();
+    if !ch.add_labels.is_empty() {
+        ensure_labels(st, repo, &ch.add_labels).await?;
+    }
+    let mut args = a(&["issue", "edit", &n, "--repo", repo]);
+    let before = args.len();
+    for l in &ch.add_labels {
+        args.extend(["--add-label".into(), l.clone()]);
+    }
+    for l in &ch.remove_labels {
+        args.extend(["--remove-label".into(), l.clone()]);
+    }
+    for u in &ch.add_assignees {
+        args.extend(["--add-assignee".into(), u.clone()]);
+    }
+    for u in &ch.remove_assignees {
+        args.extend(["--remove-assignee".into(), u.clone()]);
+    }
+    if args.len() > before {
+        gh(st, &args).await?;
+    }
+    if let Some(c) = ch.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        gh(st, &a(&["issue", "comment", &n, "--repo", repo, "--body", c])).await?;
+    }
+    if ch.close {
+        gh(st, &a(&["issue", "close", &n, "--repo", repo])).await?;
+    }
+    Ok(())
+}
+
+pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    if title.trim().is_empty() {
+        bail!("An issue needs a title");
+    }
+    Ok(gh(st, &a(&["issue", "create", "--repo", repo, "--title", title, "--body", body])).await?.trim().to_string())
+}
+
+/// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
+pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str) -> Result<()> {
+    let ch = IssueChange {
+        add_labels: vec!["claimed".into(), lane_label(backend)],
+        add_assignees: vec!["@me".into()],
+        comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
+        ..Default::default()
+    };
+    update_issue(st, repo, number, &ch).await
+}
+
+pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str) -> Result<()> {
+    let ch = IssueChange { remove_labels: vec!["claimed".into(), lane_label(backend)], comment: Some(format!("RELEASE {}", one_line(where_))), ..Default::default() };
+    update_issue(st, repo, number, &ch).await
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+}
+
+/// The PR body Council writes: lane first line, issue link, summary.
+pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -> String {
+    let who = if backend == "codex" { "Built by Codex" } else { "Built by Claude" };
+    let mut b = format!("{who} (via Council).\n\n");
+    if let Some(n) = issue {
+        b.push_str(&format!("{} #{n}\n\n", if closes { "Closes" } else { "Part of" }));
+    }
+    b.push_str(summary.trim());
+    b
+}
+
+/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
+pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let gh_path = gh_program(st)?;
+    let helper = format!("!{} auth git-credential", gh_path.display());
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await?;
+    if !out.status.success() {
+        bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let lane = lane_label(backend);
+    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    Ok(url.lines().last().unwrap_or("").trim().to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrState {
+    pub state: String,
+    pub url: String,
+}
+
+pub async fn pr_state(st: &AppState, url: &str) -> Result<PrState> {
+    if !url.starts_with("https://github.com/") {
+        bail!("Not a GitHub PR link");
+    }
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", "state,url"])).await?)?;
+    Ok(PrState { state: v["state"].as_str().unwrap_or("").into(), url: v["url"].as_str().unwrap_or(url).into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_merge_never_cleared() {
+        assert!(check_args(&a(&["pr", "merge", "5"])).is_err());
+        assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "cleared"])).is_err());
+        assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "Cleared"])).is_err());
+        assert!(check_args(&a(&["pr", "create", "--label", "cleared"])).is_err());
+        assert!(check_args(&a(&["api", "graphql", "-f", "query=mutation{mergePullRequest(input:{})}"])).is_err());
+        assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "claimed"])).is_ok());
+        assert!(check_args(&a(&["issue", "edit", "5", "--remove-label", "cleared"])).is_ok(), "removing is fine");
+    }
+
+    #[test]
+    fn bodies_and_descriptions() {
+        let b = pr_body("codex", Some(5777), false, "Fixed it.");
+        assert!(b.starts_with("Built by Codex"));
+        assert!(b.contains("Part of #5777"));
+        assert!(pr_body("claude", Some(1), true, "").contains("Closes #1"));
+        let d = IssueChange { add_labels: vec!["bug".into()], comment: Some("hi".into()), ..Default::default() }.describe(7);
+        assert_eq!(d, "On issue #7: add labels bug; comment: “hi”");
+        assert!(check_repo("Indenex-Studio/Hearthwood").is_ok());
+        assert!(check_repo("bad repo").is_err());
+        assert_eq!(one_line("a\n  b\tc"), "a b c");
+    }
+
+    #[test]
+    fn parses_issue_json() {
+        let v: Value = serde_json::from_str(r#"{"number":5,"title":"T","state":"OPEN","url":"u","labels":[{"name":"bug"}],"assignees":[{"login":"Indenex"}],"body":"B","comments":[{"author":{"login":"x"},"body":"c","createdAt":"2026"}]}"#).unwrap();
+        let i = parse_issue(&v);
+        assert_eq!((i.number, i.labels.clone(), i.assignees.clone(), i.comments.len()), (5, vec!["bug".to_string()], vec!["Indenex".to_string()], 1));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake_gh_tests {
+    use super::*;
+    use crate::{paths::Paths, settings::Settings, state::AppState, store::Store};
+
+    /// Tests that use the fake gh share one log variable, so they run one at a time.
+    pub static FAKE_GH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub fn state_with_fake_gh(dir: &std::path::Path) -> (AppState, std::path::PathBuf) {
+        let p = Paths::under(dir);
+        p.ensure().unwrap();
+        let mut s = Settings::default();
+        s.github_enabled = true;
+        s.gh_path = format!("{}/tests/fakes/fake_gh.sh", env!("CARGO_MANIFEST_DIR"));
+        let log = dir.join("gh.log");
+        std::env::set_var("FAKE_GH_LOG", &log);
+        (AppState::new(p, Store::in_memory().unwrap(), s), log)
+    }
+
+    #[tokio::test]
+    async fn claim_release_board() {
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(t.path());
+        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip").await.unwrap();
+        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip").await.unwrap();
+        let b = board::fetch(&st, "p1", "X/1").await.unwrap();
+        board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();
+        assert!(board::set_status(&st, &b, "PVTI_a", "Nope").await.is_err());
+        let l = std::fs::read_to_string(&log).unwrap();
+        assert!(l.contains("label|create|claimed|--repo|X/H"), "{l}");
+        assert!(l.contains("label|create|lane: claude"), "{l}");
+        assert!(l.contains("issue|edit|5671|--repo|X/H|--add-label|claimed|--add-label|lane: claude|--add-assignee|@me"), "{l}");
+        assert!(l.contains("issue|comment|5671|--repo|X/H|--body|CLAIM lane:claude branch:claude/hw-5671-grip next:Fix the grip"), "{l}");
+        assert!(l.contains("issue|edit|5671|--repo|X/H|--remove-label|claimed|--remove-label|lane: claude"), "{l}");
+        assert!(l.contains("--body|RELEASE Stopped halfway"), "{l}");
+        assert!(l.contains("project|item-edit|--id|PVTI_a|--project-id|PVT_1|--field-id|F1|--single-select-option-id|o2"), "{l}");
+        assert!(!l.contains("merge") && !l.contains("cleared"));
+        // Off switch.
+        st.settings.write().unwrap().github_enabled = false;
+        assert!(issues(&st, "X/H", None).await.is_err());
+    }
+}

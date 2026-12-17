@@ -44,6 +44,8 @@ pub struct Project {
     /// Optional second seat in the project chat (usually the other backend).
     pub reviewer_account_id: Option<String>,
     pub both_reply: bool,
+    /// GitHub Projects board shown in Council: "owner/number", e.g. "Indenex-Studio/1".
+    pub board: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -67,6 +69,8 @@ pub struct ProjectInput {
     pub reviewer_account_id: Option<String>,
     #[serde(default)]
     pub both_reply: bool,
+    #[serde(default)]
+    pub board: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -129,11 +133,12 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         coordinator_prompt: r.get(13)?,
         reviewer_account_id: r.get(14)?,
         both_reply: r.get(15)?,
+        board: r.get(16)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
     })
 }
-const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools, coordinator_prompt, reviewer_account_id, both_reply";
+const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools, coordinator_prompt, reviewer_account_id, both_reply, board";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     let plan: Option<String> = r.get(21)?;
@@ -205,6 +210,12 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
             bail!("GitHub repo must look like owner/repo");
         }
     }
+    if let Some(b) = p.board.as_deref().filter(|b| !b.is_empty()) {
+        let ok = b.split_once('/').is_some_and(|(o, n)| !o.is_empty() && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && n.parse::<u32>().is_ok());
+        if !ok {
+            bail!("Board must look like owner/number, e.g. Indenex-Studio/1");
+        }
+    }
     if let Some(b) = p.coordinator_backend.as_deref() {
         if !["claude", "codex"].contains(&b) {
             bail!("Unknown coordinator backend");
@@ -221,7 +232,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)"),
+            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16)"),
             params![
                 id,
                 p.name.trim(),
@@ -237,7 +248,8 @@ impl Store {
                 serde_json::to_string(&p.worker_tools)?,
                 p.coordinator_prompt,
                 p.reviewer_account_id,
-                p.both_reply
+                p.both_reply,
+                p.board.as_deref().filter(|b| !b.is_empty())
             ],
         )?;
         self.project(&id)
@@ -246,7 +258,7 @@ impl Store {
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
         let n = self.conn().execute(
-            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15 WHERE id=?11",
+            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15, board=?16 WHERE id=?11",
             params![
                 p.name.trim(),
                 p.short,
@@ -262,7 +274,8 @@ impl Store {
                 serde_json::to_string(&p.worker_tools)?,
                 p.coordinator_prompt,
                 p.reviewer_account_id,
-                p.both_reply
+                p.both_reply,
+                p.board.as_deref().filter(|b| !b.is_empty())
             ],
         )?;
         if n == 0 {
@@ -484,6 +497,22 @@ pub struct Decision {
 }
 
 impl Store {
+    pub fn board_cache(&self, project_id: &str) -> Result<Option<(String, i64)>> {
+        Ok(self.conn().query_row("SELECT data, fetched_at FROM board_cache WHERE project_id = ?1", params![project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
+    pub fn set_board_cache(&self, project_id: &str, data: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
+            params![project_id, data, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_pr(&self, id: &str, url: &str) -> Result<()> {
+        self.set_thread(id, "pr_url", &url)
+    }
+
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
@@ -564,6 +593,7 @@ mod tests {
             coordinator_prompt: String::new(),
             reviewer_account_id: None,
             both_reply: false,
+            board: Some("Indenex-Studio/1".into()),
         }
     }
 

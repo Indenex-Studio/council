@@ -494,6 +494,7 @@ pub struct NewThreadReq {
     account_id: String,
     profile: String,
     model: Option<String>,
+    issue: Option<i64>,
 }
 
 #[tauri::command]
@@ -501,7 +502,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     projects::start_thread(
         st.inner().clone(),
         chats::tauri_sink(app),
-        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: None },
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue },
     )
     .await
     .map_err(err)
@@ -764,4 +765,130 @@ pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String) 
 pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
     let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to interrupt")?;
     projects::interrupt(&st, &t.id).await.map_err(err)
+}
+
+// ---- GitHub ---------------------------------------------------------------------------------------
+
+use crate::github;
+
+fn project_repo(st: &AppState, project_id: &str) -> Result<String, String> {
+    st.store.project(project_id).map_err(err)?.github_repo.ok_or_else(|| "Set the project's GitHub repo first (Project → Settings)".to_string())
+}
+
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn github_issues(st: State<'_, Shared>, project_id: String, search: Option<String>) -> R<Vec<github::Issue>> {
+    let repo = project_repo(&st, &project_id)?;
+    github::issues(&st, &repo, search.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn github_issue(st: State<'_, Shared>, project_id: String, number: i64) -> R<github::Issue> {
+    let repo = project_repo(&st, &project_id)?;
+    github::issue(&st, &repo, number).await.map_err(err)
+}
+
+/// A change the user made in Council's issue view (they see it before pressing the button).
+#[tauri::command]
+pub async fn github_issue_update(st: State<'_, Shared>, project_id: String, number: i64, change: github::IssueChange) -> R<()> {
+    let repo = project_repo(&st, &project_id)?;
+    github::update_issue(&st, &repo, number, &change).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn github_issue_create(st: State<'_, Shared>, project_id: String, title: String, body: String, status: Option<String>) -> R<String> {
+    let repo = project_repo(&st, &project_id)?;
+    let url = github::create_issue(&st, &repo, &title, &body).await.map_err(err)?;
+    if let Some(bref) = st.store.project(&project_id).map_err(err)?.board {
+        let b = match github::board::cached(&st, &project_id).map_err(err)? {
+            Some(b) => b,
+            None => github::board::fetch(&st, &project_id, &bref).await.map_err(err)?,
+        };
+        let item = github::board::add(&st, &b, &url).await.map_err(err)?;
+        if let Some(s) = status.filter(|s| !s.is_empty()) {
+            github::board::set_status(&st, &b, &item, &s).await.map_err(err)?;
+        }
+    }
+    Ok(url)
+}
+
+/// The board: from the cache unless `refresh` (or there is none yet).
+#[tauri::command]
+pub async fn board_get(st: State<'_, Shared>, project_id: String, refresh: bool) -> R<github::board::Board> {
+    let bref = st.store.project(&project_id).map_err(err)?.board.ok_or("Set the project's GitHub board first (Project → Settings)")?;
+    if !refresh {
+        if let Some(b) = github::board::cached(&st, &project_id).map_err(err)? {
+            return Ok(b);
+        }
+    }
+    github::board::fetch(&st, &project_id, &bref).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn board_set_status(st: State<'_, Shared>, project_id: String, item_id: String, column: String) -> R<github::board::Board> {
+    let bref = st.store.project(&project_id).map_err(err)?.board.ok_or("No board")?;
+    let b = github::board::cached(&st, &project_id).map_err(err)?.ok_or("Load the board first")?;
+    github::board::set_status(&st, &b, &item_id, &column).await.map_err(err)?;
+    github::board::fetch(&st, &project_id, &bref).await.map_err(err)
+}
+
+/// Boards an owner has, for the project settings picker.
+#[tauri::command]
+pub async fn github_boards(st: State<'_, Shared>, owner: String) -> R<Vec<serde_json::Value>> {
+    github::enabled(&st).map_err(err)?;
+    if owner.is_empty() || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("Owner must be a GitHub user or organization name".into());
+    }
+    let out = github::gh(&st, &["project".into(), "list".into(), "--owner".into(), owner, "--format".into(), "json".into()]).await.map_err(err)?;
+    let v: serde_json::Value = serde_json::from_str(&out).map_err(err)?;
+    Ok(v["projects"].as_array().cloned().unwrap_or_default().into_iter().map(|p| serde_json::json!({"number": p["number"], "title": p["title"], "owner": p["owner"]["login"], "items": p["items"]["totalCount"]})).collect())
+}
+
+#[tauri::command]
+pub async fn thread_open_pr(st: State<'_, Shared>, id: String, title: String, closes: bool) -> R<String> {
+    let sink = st.sink();
+    projects::open_pr(&st, &sink, &id, &title, closes).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_release(st: State<'_, Shared>, id: String, note: String) -> R<()> {
+    let sink = st.sink();
+    projects::release_issue(&st, &sink, &id, &note).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_pr_state(st: State<'_, Shared>, id: String) -> R<Option<github::PrState>> {
+    let t = st.store.thread(&id).map_err(err)?;
+    match t.pr_url {
+        Some(u) => Ok(Some(github::pr_state(&st, &u).await.map_err(err)?)),
+        None => Ok(None),
+    }
+}
+
+/// "From issue": hand an issue to the coordinator with its text.
+#[tauri::command]
+pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, note: String) -> R<()> {
+    let repo = project_repo(&st, &project_id)?;
+    let i = github::issue(&st, &repo, number).await.map_err(err)?;
+    if i.labels.iter().any(|l| l.eq_ignore_ascii_case("claimed")) {
+        return Err(format!("#{number} is already claimed"));
+    }
+    let body: String = i.body.unwrap_or_default().chars().take(6000).collect();
+    let mut msg = format!("Please take on GitHub issue #{number}: {}\n{}\n\n{body}\n\nWhen you start workers for it, pass issue: {number} to spawn_worker.", i.title, i.url);
+    if !note.trim().is_empty() {
+        msg.push_str(&format!("\n\nMy notes: {note}"));
+    }
+    let sink = st.sink();
+    projects::coordinator::chat_send(st.inner().clone(), sink, &project_id, &msg).await.map_err(err)
+}
+
+/// Open a GitHub page in the user's browser (only github.com links).
+#[tauri::command]
+pub fn open_github(url: String) -> R<()> {
+    if !url.starts_with("https://github.com/") || url.contains(char::is_whitespace) {
+        return Err("Only github.com links".into());
+    }
+    std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
+    Ok(())
 }

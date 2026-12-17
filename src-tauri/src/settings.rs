@@ -53,6 +53,8 @@ pub struct Settings {
     pub claude_path: String,
     /// Full path to `codex`; empty = find on PATH.
     pub codex_path: String,
+    /// Full path to `gh`; empty = find on PATH.
+    pub gh_path: String,
     /// Workers allowed to run at once; extra spawns queue.
     pub max_workers: u32,
     /// Shell command prefixes a worker may run under "Edit in worktree" (Claude `Bash(<x>:*)` rules).
@@ -60,6 +62,8 @@ pub struct Settings {
     /// "system", "light" or "dark".
     pub theme: String,
     pub github_enabled: bool,
+    /// Ask the user before the coordinator changes anything on GitHub.
+    pub github_confirm_writes: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
     pub claude_branch_pattern: String,
@@ -78,6 +82,7 @@ impl Default for Settings {
         Self {
             claude_path: String::new(),
             codex_path: String::new(),
+            gh_path: String::new(),
             max_workers: 3,
             command_allowlist: [
                 "cargo build", "cargo test", "cargo check", "cargo clippy", "cargo fmt",
@@ -89,6 +94,7 @@ impl Default for Settings {
             .collect(),
             theme: "system".into(),
             github_enabled: false,
+            github_confirm_writes: true,
             notifications: true,
             claude_branch_pattern: "claude/{ticket}-{slug}".into(),
             codex_branch_pattern: "codex/{ticket}-{slug}".into(),

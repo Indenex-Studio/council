@@ -130,11 +130,21 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile) -> Stri
         _ => s.push_str("- Work only inside the current folder.\n"),
     }
     match profile {
-        PermissionProfile::EditAndPush => s.push_str("- You may push this branch and open a pull request for it. Never merge.\n"),
+        PermissionProfile::EditAndPush => {
+            let who = if thread.backend == "codex" { "Built by Codex" } else { "Built by Claude" };
+            s.push_str(&format!("- You may push this branch and open a pull request for it with `gh pr create`. The PR body's first line is \"{who}\"; add the label `lane: {}`", thread.backend));
+            if let Some(n) = thread.issue {
+                s.push_str(&format!(", and say `Part of #{n}` (or `Closes #{n}` if it fully resolves it)"));
+            }
+            s.push_str(". Never merge, and never add a `cleared` label.\n");
+        }
         PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n"),
         PermissionProfile::EditInWorktree => s.push_str("- Don't push; the user decides what happens to the branch.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
+    if let Some(n) = thread.issue {
+        s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
+    }
     s.push_str("- Follow the repository's own rules (COORDINATION.md, AGENTS.md or CLAUDE.md at its root) if it has them.\n");
     s.push_str("- Keep a short checklist of steps with your TODO/plan tool and keep it up to date.\n");
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n");
@@ -312,6 +322,19 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         None => "in a scratch folder (this project has no git repo)".into(),
     };
     note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
+    // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
+    if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
+        if st.settings().github_enabled {
+            let (st2, sink2, tid, backend, next) = (st.clone(), sink.clone(), thread.id.clone(), account.kind.as_str().to_string(), thread.title.clone());
+            tokio::spawn(async move {
+                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next).await {
+                    Ok(()) => format!("Claimed issue #{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment)."),
+                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
+                };
+                note(&st2, &sink2, &tid, &msg);
+            });
+        }
+    }
     let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -336,6 +359,39 @@ fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
 
 pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
     st.workers.lock().await.contains_key(thread_id)
+}
+
+/// Push the worker's branch and open its PR with Council's body and lane label.
+pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, closes: bool) -> Result<String> {
+    let t = st.store.thread(thread_id)?;
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
+    let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
+        (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),
+        _ => bail!("This worker has no branch"),
+    };
+    if git::is_dirty(&wt)? {
+        bail!("The worktree has uncommitted changes. Ask the worker to commit first.");
+    }
+    let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
+    let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
+    let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
+    let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
+    st.store.set_thread_pr(thread_id, &url)?;
+    note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
+    emit(sink, thread_id, "status", json!({"status": t.status}));
+    Ok(url)
+}
+
+/// Release a claimed issue: remove the labels and comment where the work stands.
+pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: &str) -> Result<()> {
+    let t = st.store.thread(thread_id)?;
+    let project = st.store.project(&t.project_id)?;
+    let (Some(issue), Some(repo)) = (t.issue, project.github_repo) else { bail!("This worker isn't working on a GitHub issue") };
+    let where_ = if where_.trim().is_empty() { format!("Work so far is on branch {}.", t.branch.clone().unwrap_or_default()) } else { where_.to_string() };
+    crate::github::release(st, &repo, issue, &t.backend, &where_).await?;
+    note(st, sink, thread_id, &format!("Released issue #{issue} on GitHub."));
+    Ok(())
 }
 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
@@ -608,7 +664,7 @@ mod tests {
         };
         let proj = create_project(
             &st,
-            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false },
+            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None },
         )
         .unwrap();
         let ev: Events = Default::default();
@@ -781,7 +837,7 @@ mod tests {
         assert_eq!(spec.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rea", "blender"], "disabled in Settings = off");
         assert!(!spec.account_connectors);
         // The project switches blender off and turns connectors on.
-        let mut input = ProjectInput { name: proj.name.clone(), short: proj.short.clone(), instructions: String::new(), repo_path: proj.repo_path.clone(), base_branch: proj.base_branch.clone(), github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false };
+        let mut input = ProjectInput { name: proj.name.clone(), short: proj.short.clone(), instructions: String::new(), repo_path: proj.repo_path.clone(), base_branch: proj.base_branch.clone(), github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None };
         input.worker_tools.mcp_off = vec!["blender".into()];
         input.worker_tools.account_connectors = true;
         update_project(&st, &proj.id, input).unwrap();
@@ -807,7 +863,7 @@ mod tests {
         let mut n = new(&proj, &st, BackendKind::Claude, "x");
         n.model = Some("bad model; rm".into());
         assert!(start_thread(st.clone(), sink.clone(), n).await.is_err());
-        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false };
+        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None };
         assert!(create_project(&st, bad.clone()).is_err());
         bad.repo_path = proj.repo_path.clone();
         bad.base_branch = Some("no-such-branch".into());
@@ -848,7 +904,7 @@ mod real {
         std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
         git::git(&repo, &["add", "."]).unwrap();
         git::git(&repo, &["commit", "-qm", "init"]).unwrap();
-        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false }).unwrap();
+        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
         let sink: Sink = Arc::new(|_, _| {});
         let accounts = st.store.accounts().unwrap();
         let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).expect("~/.claude-new account");

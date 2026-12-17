@@ -121,6 +121,7 @@ async fn coordinator_runs_workers_through_mcp() {
             coordinator_prompt: String::new(),
             reviewer_account_id: None,
             both_reply: false,
+            board: None,
         },
     )
     .unwrap();
@@ -273,7 +274,7 @@ async fn real_coordinator() {
     std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
     projects::git::git(&repo, &["add", "."]).unwrap();
     projects::git::git(&repo, &["commit", "-qm", "init"]).unwrap();
-    let project = projects::create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep everything tiny.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: Some("claude".into()), coordinator_account_id: Some(coord.id.clone()), default_worker_accounts: vec![codex.id.clone()], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false }).unwrap();
+    let project = projects::create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep everything tiny.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: Some("claude".into()), coordinator_account_id: Some(coord.id.clone()), default_worker_accounts: vec![codex.id.clone()], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
 
     projects::coordinator::chat_send(st.clone(), sink.clone(), &project.id, "Start exactly one codex worker with spawn_worker: it should create hello.txt containing hi and commit it. Then reply in one line. When you get a note that it finished, reply in one line confirming.").await.unwrap();
     let c = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
