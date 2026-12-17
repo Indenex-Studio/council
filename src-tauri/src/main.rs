@@ -4,8 +4,7 @@
 fn main() {
     // `council mcp …` is the MCP helper the CLIs start (milestone 6). Everything else opens the app.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
-        eprintln!("council mcp: not available yet (milestone 6)");
-        std::process::exit(2);
+        std::process::exit(council_lib::mcp::helper::run());
     }
     council_lib::run()
 }
