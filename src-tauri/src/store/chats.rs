@@ -1,0 +1,269 @@
+//! Chats, seats, messages and raw events.
+
+use super::{now_ms, Store};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, OptionalExtension, Row};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Chat {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub kind: String, // ask | group | project
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Seat {
+    pub id: String,
+    pub chat_id: String,
+    pub account_id: String,
+    pub backend: String,
+    pub label: String,
+    pub session_id: Option<String>,
+    pub role: String, // ask | group
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub chat_id: String,
+    pub seat_id: Option<String>,
+    /// user | seat | system | summary
+    pub speaker: String,
+    pub label: String,
+    pub text: String,
+    /// running | done | failed | stopped | usage_limit | not_signed_in | timed_out
+    pub status: String,
+    pub elapsed_ms: Option<i64>,
+    pub error: Option<String>,
+    /// Ask: which prompt this belongs to. Group: round number.
+    pub exchange: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage<'a> {
+    pub chat_id: &'a str,
+    pub seat_id: Option<&'a str>,
+    pub speaker: &'a str,
+    pub label: &'a str,
+    pub text: &'a str,
+    pub status: &'a str,
+    pub exchange: i64,
+}
+
+fn chat_row(r: &Row) -> rusqlite::Result<Chat> {
+    Ok(Chat { id: r.get(0)?, project_id: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)? })
+}
+fn seat_row(r: &Row) -> rusqlite::Result<Seat> {
+    Ok(Seat { id: r.get(0)?, chat_id: r.get(1)?, account_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(), backend: r.get(3)?, label: r.get(4)?, session_id: r.get(5)?, role: r.get(6)? })
+}
+fn msg_row(r: &Row) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        seat_id: r.get(2)?,
+        speaker: r.get(3)?,
+        label: r.get(4)?,
+        text: r.get(5)?,
+        status: r.get(6)?,
+        elapsed_ms: r.get(7)?,
+        error: r.get(8)?,
+        exchange: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at";
+const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
+const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at";
+
+impl Store {
+    pub fn create_chat(&self, kind: &str, title: &str) -> Result<Chat> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let t = now_ms();
+        self.conn().execute("INSERT INTO chats(id, kind, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)", params![id, kind, title, t])?;
+        self.chat(&id)
+    }
+
+    pub fn chat(&self, id: &str) -> Result<Chat> {
+        self.conn()
+            .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE id = ?1"), params![id], chat_row)
+            .optional()?
+            .with_context(|| format!("no chat with id {id}"))
+    }
+
+    /// Ask and group chats (not project chats), newest first.
+    pub fn recent_chats(&self, limit: usize) -> Result<Vec<Chat>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {CHAT_COLS} FROM chats WHERE project_id IS NULL ORDER BY updated_at DESC LIMIT ?1"))?;
+        let rows = st.query_map(params![limit as i64], chat_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_chat_kind(&self, id: &str, kind: &str) -> Result<()> {
+        self.conn().execute("UPDATE chats SET kind = ?1, updated_at = ?2 WHERE id = ?3", params![kind, now_ms(), id])?;
+        Ok(())
+    }
+
+    pub fn rename_chat(&self, id: &str, title: &str) -> Result<()> {
+        let t = title.trim();
+        if t.is_empty() || t.chars().count() > 120 {
+            bail!("Title must be 1 to 120 characters");
+        }
+        if self.conn().execute("UPDATE chats SET title = ?1 WHERE id = ?2", params![t, id])? == 0 {
+            bail!("no chat with id {id}");
+        }
+        Ok(())
+    }
+
+    pub fn touch_chat(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now_ms(), id])?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, id: &str) -> Result<()> {
+        let c = self.conn();
+        c.execute("DELETE FROM events WHERE owner_kind = 'seat' AND owner_id IN (SELECT id FROM seats WHERE chat_id = ?1)", params![id])?;
+        if c.execute("DELETE FROM chats WHERE id = ?1", params![id])? == 0 {
+            bail!("no chat with id {id}");
+        }
+        Ok(())
+    }
+
+    pub fn add_seat(&self, chat_id: &str, account_id: &str, backend: &str, label: &str, role: &str) -> Result<Seat> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let c = self.conn();
+        let sort: i64 = c.query_row("SELECT COUNT(*) FROM seats WHERE chat_id = ?1", params![chat_id], |r| r.get(0))?;
+        c.execute(
+            "INSERT INTO seats(id, chat_id, account_id, backend, label, role, sort) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, chat_id, account_id, backend, label, role, sort],
+        )?;
+        drop(c);
+        self.seat(&id)
+    }
+
+    pub fn seat(&self, id: &str) -> Result<Seat> {
+        self.conn()
+            .query_row(&format!("SELECT {SEAT_COLS} FROM seats WHERE id = ?1"), params![id], seat_row)
+            .optional()?
+            .with_context(|| format!("no seat with id {id}"))
+    }
+
+    pub fn seats(&self, chat_id: &str) -> Result<Vec<Seat>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {SEAT_COLS} FROM seats WHERE chat_id = ?1 ORDER BY sort"))?;
+        let rows = st.query_map(params![chat_id], seat_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_seat_session(&self, seat_id: &str, session_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE seats SET session_id = ?1 WHERE id = ?2", params![session_id, seat_id])?;
+        Ok(())
+    }
+
+    pub fn add_message(&self, m: NewMessage) -> Result<Message> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn().execute(
+            "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms()],
+        )?;
+        self.touch_chat(m.chat_id)?;
+        self.message(&id)
+    }
+
+    pub fn message(&self, id: &str) -> Result<Message> {
+        self.conn()
+            .query_row(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"), params![id], msg_row)
+            .optional()?
+            .with_context(|| format!("no message with id {id}"))
+    }
+
+    pub fn finish_message(&self, id: &str, text: &str, status: &str, elapsed_ms: Option<i64>, error: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE messages SET text = ?1, status = ?2, elapsed_ms = ?3, error = ?4 WHERE id = ?5",
+            params![text, status, elapsed_ms, error, id],
+        )?;
+        Ok(())
+    }
+
+    /// Put a finished reply back into the running state (Retry).
+    pub fn restart_message(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE messages SET text = '', status = 'running', elapsed_ms = NULL, error = NULL WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn messages(&self, chat_id: &str) -> Result<Vec<Message>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id = ?1 ORDER BY rowid"))?;
+        let rows = st.query_map(params![chat_id], msg_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replies left "running" by a crash or quit are not running any more.
+    pub fn mark_interrupted(&self) -> Result<usize> {
+        Ok(self.conn().execute("UPDATE messages SET status = 'stopped', error = 'Council was closed while this reply was running' WHERE status = 'running'", [])?)
+    }
+
+    /// Store a turn's raw stdout lines in one transaction.
+    pub fn add_events(&self, owner_kind: &str, owner_id: &str, lines: &[String]) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let start: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events WHERE owner_kind = ?1 AND owner_id = ?2", params![owner_kind, owner_id], |r| r.get(0))?;
+        {
+            let mut st = tx.prepare("INSERT INTO events(owner_kind, owner_id, seq, ts, raw) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            let t = now_ms();
+            for (i, l) in lines.iter().enumerate() {
+                st.execute(params![owner_kind, owner_id, start + 1 + i as i64, t, l])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn event_count(&self, owner_id: &str) -> i64 {
+        self.conn().query_row("SELECT COUNT(*) FROM events WHERE owner_id = ?1", params![owner_id], |r| r.get(0)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_seat_message_lifecycle() {
+        let s = Store::in_memory().unwrap();
+        let c = s.create_chat("ask", "Hello").unwrap();
+        let seat = s.add_seat(&c.id, "acc1", "claude", "Claude", "ask").unwrap();
+        let seat2 = s.add_seat(&c.id, "acc2", "codex", "ChatGPT", "ask").unwrap();
+        assert_eq!(s.seats(&c.id).unwrap().iter().map(|x| x.id.clone()).collect::<Vec<_>>(), [seat.id.clone(), seat2.id.clone()]);
+        s.set_seat_session(&seat.id, Some("sess")).unwrap();
+        assert_eq!(s.seat(&seat.id).unwrap().session_id.as_deref(), Some("sess"));
+
+        s.add_message(NewMessage { chat_id: &c.id, seat_id: None, speaker: "user", label: "You", text: "hi", status: "done", exchange: 0 }).unwrap();
+        let r = s.add_message(NewMessage { chat_id: &c.id, seat_id: Some(&seat.id), speaker: "seat", label: "Claude", text: "", status: "running", exchange: 0 }).unwrap();
+        s.finish_message(&r.id, "hello", "done", Some(1200), None).unwrap();
+        let ms = s.messages(&c.id).unwrap();
+        assert_eq!(ms.len(), 2);
+        assert_eq!((ms[1].text.as_str(), ms[1].status.as_str(), ms[1].elapsed_ms), ("hello", "done", Some(1200)));
+
+        s.restart_message(&r.id).unwrap();
+        assert_eq!(s.message(&r.id).unwrap().status, "running");
+        assert_eq!(s.mark_interrupted().unwrap(), 1);
+
+        s.add_events("seat", &seat.id, &["a".into(), "b".into()]).unwrap();
+        s.add_events("seat", &seat.id, &["c".into()]).unwrap();
+        assert_eq!(s.event_count(&seat.id), 3);
+
+        assert_eq!(s.recent_chats(10).unwrap().len(), 1);
+        s.set_chat_kind(&c.id, "group").unwrap();
+        assert_eq!(s.chat(&c.id).unwrap().kind, "group");
+        s.delete_chat(&c.id).unwrap();
+        assert!(s.chat(&c.id).is_err());
+        assert!(s.messages(&c.id).unwrap().is_empty(), "messages cascade");
+        assert_eq!(s.event_count(&seat.id), 0);
+    }
+}

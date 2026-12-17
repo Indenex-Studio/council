@@ -69,6 +69,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY(artifact_id, n)
     );
     "#,
+    // 2: Ask and group chat details
+    r#"
+    ALTER TABLE messages ADD COLUMN label TEXT NOT NULL DEFAULT '';
+    ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'done';
+    ALTER TABLE messages ADD COLUMN elapsed_ms INTEGER;
+    ALTER TABLE messages ADD COLUMN error TEXT;
+    ALTER TABLE messages ADD COLUMN exchange INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE seats ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX messages_chat ON messages(chat_id);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

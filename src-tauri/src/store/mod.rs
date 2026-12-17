@@ -1,6 +1,9 @@
 //! SQLite store. One connection behind a mutex; every query lives in this module.
 
+mod chats;
 mod schema;
+
+pub use chats::{Chat, Message, NewMessage, Seat};
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};
@@ -10,6 +13,10 @@ use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 fn now() -> i64 {
@@ -34,7 +41,7 @@ impl Store {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
