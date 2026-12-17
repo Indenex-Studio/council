@@ -43,12 +43,10 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 
 | Account | Folder | Status command | Result |
 |---|---|---|---|
-| Claude #1 | default (`~/.claude`, `~/.claude.json`) | `claude auth status --json` | **Not signed in** (login expired) |
+| Claude #1 | default (`~/.claude`, `~/.claude.json`) | `claude auth status --json` | Signed in (subscription; re-signed by the user 2026-12-17) |
 | Claude #2 | `~/.claude-new` | `CLAUDE_CONFIG_DIR=~/.claude-new claude auth status --json` | Signed in (subscription) |
 | ChatGPT | default `~/.codex` | `codex login status` | Signed in with ChatGPT |
 
-Claude #1 needs `claude auth login` (or just `claude`) run by the user in a terminal. Council will
-never automate that.
 
 ---
 

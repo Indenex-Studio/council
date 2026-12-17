@@ -280,7 +280,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 
 ## 14. Decisions before milestone 2
 
-* Claude account #1 (default folder) is signed out — sign in with `claude` in a terminal before Check setup.
+* ~~Claude account #1 signed out~~ — fixed, both Claude accounts are signed in.
 * This PC is Ubuntu 24.04, not Bazzite. Build on the host here; keep the distrobox steps in the README for
   Bazzite. Confirm that's right.
 * Front end: Svelte (recommended) vs plain TS.
