@@ -1,0 +1,283 @@
+# CLI notes (verified 2026-12-17)
+
+Verified against **Claude Code 2.1.351** and **codex-cli 0.178.0** on this machine by running `--help` for
+every command below and recording real sessions. Raw recordings are in [`samples/`](samples/) (home and
+temp paths replaced with `/home/user`, `/work`, `/chat-empty`); the parser unit tests use them as fixtures.
+
+Re-verify whenever either CLI updates: `claude --version`, `codex --version`, and the commands in
+"How these were recorded" at the end.
+
+---
+
+## Findings that change the design
+
+1. **Claude takes several user messages in one process.** `--input-format stream-json` works: each
+   line on stdin is one user message, each turn ends with a `result` event, and the process waits for
+   the next line. One long-running process per Claude worker/coordinator is the plan.
+2. **Claude can pause for approval.** With `--permission-prompts host --permission-prompt-tool stdio`
+   the CLI sends a `control_request` (`subtype: can_use_tool`) on stdout and waits for our
+   `control_response` on stdin. So Claude threads get real Approve / Deny buttons.
+   (`--permission-prompt-tool` is not listed in `--help`; it is what the help text means by "the SDK host".
+   If it ever disappears, fall back to `--permission-prompts none` = auto-deny + "Re-run with approval".)
+3. **Codex has a long-running protocol mode: `codex app-server` (JSON-RPC 2.0 over stdio).** It gives
+   streaming text deltas, item events for commands and file edits, thread status flags
+   (`waitingOnApproval`), real approval requests we can answer, and rate-limit updates. It is marked
+   *experimental*, so the Codex backend keeps a fallback to `codex exec --json` + `codex exec resume`.
+4. **`codex exec` cannot ask for approval.** It rejects any approval request (stderr warning says so).
+   In exec mode: deny + show "Re-run with approval".
+5. **`codex exec --json` does not stream text.** Only `item.completed` with the whole message. Another
+   reason to prefer app-server; in exec fallback the panel shows "thinking…" then the full reply.
+6. **The default Claude account must be started *without* `CLAUDE_CONFIG_DIR`.** Setting
+   `CLAUDE_CONFIG_DIR=~/.claude` makes Claude look for `~/.claude/.claude.json` instead of `~/.claude.json`
+   and report "configuration file not found". So an account's folder is optional: empty = default
+   (unset the variable), anything else = set `CLAUDE_CONFIG_DIR`. Same rule for `CODEX_HOME`
+   (empty = default `~/.codex`; a missing folder is a hard error, exit 1).
+7. **Both CLIs load the user's own config, plugins and MCP servers by default.** Chat seats and workers
+   must opt out (Claude: `--strict-mcp-config --setting-sources ""`; Codex: see the open question below),
+   or the user's own MCP servers show up inside Council sessions.
+8. **The machine is not Bazzite right now.** This PC reports Ubuntu 24.04.5, and neither `distrobox`
+   nor `toolbox` is installed. `cargo`, `rustc`, `node`, `npm`, `git`, `gh` are on the host. The README
+   will cover both: plain host build here, distrobox steps for Bazzite.
+
+### Current account state (no credentials were read; only the CLIs' own status commands)
+
+| Account | Folder | Status command | Result |
+|---|---|---|---|
+| Claude #1 | default (`~/.claude`, `~/.claude.json`) | `claude auth status --json` | **Not signed in** (login expired) |
+| Claude #2 | `~/.claude-new` | `CLAUDE_CONFIG_DIR=~/.claude-new claude auth status --json` | Signed in (subscription) |
+| ChatGPT | default `~/.codex` | `codex login status` | Signed in with ChatGPT |
+
+Claude #1 needs `claude auth login` (or just `claude`) run by the user in a terminal. Council will
+never automate that.
+
+---
+
+## Claude Code (`claude`)
+
+### Flags Council uses
+
+| Need | Flag(s) | Notes |
+|---|---|---|
+| Non-interactive | `-p` / `--print` | Skips the workspace-trust dialog; only run in folders Council owns or the user chose. |
+| Streaming output | `--output-format stream-json --verbose` | `--verbose` is required with stream-json in `-p` mode. |
+| Token-level text | `--include-partial-messages` | Adds `stream_event` lines (Anthropic SSE shapes). |
+| Several messages, one process | `--input-format stream-json` | One JSON line per user message on stdin. |
+| Echo our own sends | `--replay-user-messages` | Lets the timeline confirm a message was accepted. |
+| Session id | `--session-id <uuid>` (new) / `-r, --resume <id>` | We pick the UUID up front, so it is known before the first event. |
+| Fork on resume | `--fork-session` | For "Switch model" without touching the old session. |
+| Skip saving | `--no-session-persistence` | Not used for chat seats (they resume); available if needed. |
+| Turn tools off | `--tools ""` | Init event shows `"tools": []`. Used for chat seats. |
+| Choose tools | `--tools "Read,Grep,Glob,Edit,Write,Bash"` | Built-in set made available. |
+| Allow / deny rules | `--allowedTools`, `--disallowedTools` | Pattern syntax `Bash(git status:*)`, `Edit`. |
+| Permission mode | `--permission-mode default\|acceptEdits\|plan\|dontAsk\|manual\|auto` | Never `bypassPermissions`. |
+| Who answers prompts | `--permission-prompts host\|none` | `none` = auto-deny. |
+| Answer prompts over stdio | `--permission-prompt-tool stdio` | Enables `control_request` / `control_response`. |
+| Extra folders | `--add-dir <dir...>` | Project `files/` folder. |
+| MCP | `--mcp-config <json-or-file>` + `--strict-mcp-config` | Only Council's MCP server. |
+| Ignore user settings | `--setting-sources ""` | No user hooks/plugins/permissions leak in. |
+| System prompt | `--append-system-prompt <text>` | Coordinator template, project instructions. |
+| Model | `--model <alias-or-id>` | Aliases: `fable`, `opus`, `sonnet`. |
+| Effort | `--effort low\|medium\|high\|xhigh\|max` | Optional per seat. |
+| Sign-in check | `claude auth status --json` | `loggedIn`, `authMethod`, `loginExpiresAt`, `configDirectory`. Exit 0 either way: read `loggedIn`. |
+| Version | `claude --version` | `2.1.351 (Claude Code)` |
+
+**Never used:** `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`,
+`--permission-mode bypassPermissions`, `--bg`, `--cloud`, `--remote-control`, `--plugin-url`,
+`--chrome`, `-w/--worktree` (Council makes its own worktrees).
+
+`--restricted` looks useful for chat seats and read-only workers (drops code-running tools, confines file
+tools to working dirs, ignores user settings). Not needed for chat seats since `--tools ""` already
+removes everything; worth testing for the *Read only* profile in milestone 5.
+
+### Event stream (stdout, one JSON object per line)
+
+| `type` / `subtype` | Meaning | Council uses it for |
+|---|---|---|
+| `system/init` | Start of each turn. `session_id`, `tools`, `mcp_servers` (name + status), `model`, `permissionMode`, `cwd`, `claude_code_version`. | Save session id; check MCP server connected; status `starting` → `working`. |
+| `system/status` | `status: "requesting"` etc. | Spinner. |
+| `stream_event` | Raw SSE: `message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop`. Text in `event.delta.text` when `delta.type == "text_delta"`. | Live text. |
+| `assistant` | Whole assistant message. `message.content[]` has `text`, `tool_use` (`id`, `name`, `input`), `thinking`. | Timeline rows, tool calls. |
+| `user` | Tool results (`tool_result`, `tool_use_id`, `content`, `is_error`) and replayed user messages. | Expandable tool rows. |
+| `system/permission_denied` | A tool call was denied. | Denied row + "Re-run with approval". |
+| `control_request` (`subtype: can_use_tool`) | Needs approval. `request_id`, `tool_name`, `input`, `description`, `permission_suggestions`. | Status **waiting for you**, Approve/Deny card. |
+| `rate_limit_event` | `rate_limit_info.status` (`allowed` seen; limited values expected `rejected`/`allowed_warning`), `resetsAt`, `rateLimitType`, `unifiedWindows.*.utilization`. | Account strip; **usage limit** when not allowed. |
+| `system/task_summary`, `system/post_turn_summary` | Short status (`status_category`, `status_detail`, `needs_action`). | Last-activity line in Workers pane. |
+| `result` | End of turn. `subtype` (`success`/`error_*`), `is_error`, `result` (final text), `num_turns`, `duration_ms`, `permission_denials[]`, `terminal_reason`, `usage`, `session_id`. | Status → **idle**; denial list; errors → **failed**. |
+
+`total_cost_usd` appears in `result` even on a subscription; Council ignores it (no API billing involved).
+
+### Approval reply (verified)
+
+CLI → us:
+```json
+{"type":"control_request","request_id":"8d34…","request":{"subtype":"can_use_tool","tool_name":"Bash",
+ "input":{"command":"touch made.txt","description":"Create empty file made.txt"},"description":"…","permission_suggestions":[…]}}
+```
+us → CLI (deny shown; allow is `{"behavior":"allow","updatedInput":<input>}`):
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"8d34…",
+ "response":{"behavior":"deny","message":"User denied in Council"}}}
+```
+The model then sees the denial and `result.permission_denials` lists it. **Allow path not yet exercised
+live** — first task of milestone 5.
+
+### User message on stdin
+```json
+{"type":"user","message":{"role":"user","content":"text here"}}
+```
+Closing stdin ends the process after the current turn.
+
+### MCP config shape (standard; live test in milestone 6)
+```json
+{"mcpServers":{"council":{"type":"stdio","command":"/path/to/council","args":["mcp"],"env":{"COUNCIL_SOCKET":"…","COUNCIL_TOKEN":"…"}}}}
+```
+Passed inline as one `--mcp-config` argument (no temp file needed). Tools appear as
+`mcp__council__<tool>`; allow them with `--allowedTools "mcp__council__*"`.
+
+### Command shapes
+
+Chat seat (cwd = empty app-owned temp folder):
+```
+claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+  --tools "" --strict-mcp-config --setting-sources "" --session-id <uuid> [--model M]
+```
+Follow-up after restart: same, but `--resume <uuid>` instead of `--session-id`.
+
+Worker, *Edit in worktree* (cwd = worktree):
+```
+claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+  --replay-user-messages --session-id <uuid>
+  --tools "Read,Grep,Glob,Edit,Write,Bash,TodoWrite"
+  --allowedTools "Read Grep Glob Edit Write TodoWrite mcp__council__* Bash(cargo build:*) … Bash(git status:*) Bash(git diff:*) Bash(git add:*) Bash(git commit:*)"
+  --disallowedTools "Bash(git push:*) Bash(curl:*) Bash(wget:*) WebFetch WebSearch"
+  --permission-mode default --permission-prompts host --permission-prompt-tool stdio
+  --strict-mcp-config --mcp-config '<json>' --setting-sources "" --add-dir <project files>
+  --append-system-prompt '<project instructions + worker brief rules>'
+```
+*Read only*: `--tools "Read,Grep,Glob,Bash"`, allow only read-only Bash patterns, `--permission-mode plan` is
+**not** used (it changes model behaviour); rely on rules + prompts instead.
+*Edit and push*: add `Bash(git push origin <own-branch>:*)` and `Bash(gh pr:*)` to the allow list.
+
+---
+
+## Codex (`codex`)
+
+### Flags Council uses (`codex exec`)
+
+| Need | Flag(s) | Notes |
+|---|---|---|
+| Non-interactive | `codex exec [PROMPT]` | `-` or no prompt → read stdin. |
+| JSON events | `--json` | JSONL on stdout; logs/warnings on stderr. |
+| Sandbox | `-s read-only\|workspace-write` | Never `danger-full-access`. |
+| Working root | `-C <dir>` | |
+| Outside git | `--skip-git-repo-check` | Chat seats run in an empty non-repo folder. |
+| Extra writable dir | `--add-dir <dir>` | Writable, not read-only: for project `files/` only in edit profiles. Read-only sandbox can already read anywhere. |
+| Model | `-m <model>` | |
+| Approval policy | `-c approval_policy="never"` | `exec` has no `-a` flag; top-level `codex` does. |
+| Resume | `codex exec resume <SESSION_ID> [PROMPT]` | Has **no** `-s`/`-C`: pass `-c sandbox_mode="…"`, `-c approval_policy="…"`; cwd from process. |
+| No persistence | `--ephemeral` | Not used (we resume). |
+| Ignore user config | `--ignore-user-config` | Auth still from `CODEX_HOME`. Drops user MCP servers, but also user model defaults. |
+| MCP via config | `-c 'mcp_servers.council.command="…"' -c 'mcp_servers.council.args=[…]' -c 'mcp_servers.council.env={K="v"}'` | Verified: `codex … mcp list` shows `council` enabled. |
+| Sign-in check | `codex login status` | Prints `Logged in using ChatGPT`, exit 0. Missing `CODEX_HOME` → exit 1. |
+| Version | `codex --version` | `codex-cli 0.178.0` |
+
+**Never used:** `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
+`-s danger-full-access`, `--approve-for-me` (that hands approvals to an automatic reviewer instead of the
+user), `--search`, `--cloud`, `--remote` with `ws://`, `--trust` (persists trust into the user's config).
+
+`-c` is marked "Deprecated" in help but still works; it is the only way to set MCP servers per run.
+Wrap all `-c` building in one function so it is easy to switch to a profile file
+(`-p <name>` layers `$CODEX_HOME/<name>.config.toml`) if `-c` is removed. Writing into the user's
+`CODEX_HOME` is a last resort.
+
+### `codex exec --json` events (verified)
+
+```json
+{"type":"thread.started","thread_id":"01a28554-…"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"pong","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":13252,"cached_input_tokens":9472,"output_tokens":5,…}}
+```
+Expected other item types (from the protocol; not yet recorded in exec mode): `command_execution`,
+`file_change`, `mcp_tool_call`, `reasoning`, `todo_list`, `error`; plus `turn.failed`, `error` events.
+
+### `codex app-server` (preferred for coordinators and workers)
+
+```
+codex app-server --listen stdio://
+```
+JSON-RPC 2.0, one message per line. **Only `stdio://`** — never `ws://` or `unix://` (no ports).
+`codex app-server generate-json-schema --out <dir>` writes the full schema locally; vendor it into
+`src/backends/codex/schema/` at build time for reference, and re-run when Codex updates.
+
+Verified handshake and turn:
+```
+→ {"id":1,"method":"initialize","params":{"clientInfo":{"name":"council","version":"0.1.0"}}}
+← {"id":1,"result":{…}}
+→ {"method":"initialized","params":{}}
+→ {"id":2,"method":"thread/start","params":{"cwd":"/work","sandbox":"read-only","approvalPolicy":"on-request"}}
+← {"id":2,"result":{"thread":{"id":"01a28554-…"}}}
+→ {"id":3,"method":"turn/start","params":{"threadId":"01a28554-…","input":[{"type":"text","text":"…"}]}}
+← notifications: thread/status/changed, turn/started, item/started, item/agentMessage/delta …,
+   item/started {type: commandExecution}, thread/status/changed {activeFlags:["waitingOnApproval"]}
+← SERVER REQUEST {"id":0,"method":"item/commandExecution/requestApproval",
+   "params":{"threadId","turnId","itemId","reason":"The workspace is read-only. Allow touch …?","command":"…","cwd":"…"}}
+→ {"id":0,"result":{"decision":"decline"}}          (others: accept, acceptForSession, cancel)
+← item/completed {commandExecution, declined}, account/rateLimits/updated, item/agentMessage/delta …,
+   thread/status/changed {type:"idle"}, turn/completed
+```
+Other methods we need: `thread/resume` (after app restart), `turn/steer` (message mid-turn),
+`turn/interrupt` (Stop), `thread/read`. Server requests to handle: `item/commandExecution/requestApproval`,
+`item/fileChange/requestApproval`, `item/permissions/requestApproval`, `item/tool/requestUserInput`,
+`mcpServer/elicitation/request`. Anything unknown → reply with an error, log it, mark the thread
+**waiting for you** only if it is an approval.
+
+Notifications we use: `item/agentMessage/delta`, `item/started`, `item/completed`,
+`item/commandExecution/outputDelta`, `item/fileChange/patchUpdated`, `turn/plan/updated` (progress
+checklist), `turn/diff/updated`, `thread/status/changed`, `turn/started`, `turn/completed`, `error`
+(`codexErrorInfo`), `account/rateLimits/updated`, `thread/tokenUsage/updated`.
+
+### Usage-limit and sign-in detection
+
+| CLI | Signal | Status |
+|---|---|---|
+| Claude | `rate_limit_event.rate_limit_info.status` ≠ `allowed`/`allowed_warning`, or `result.is_error` with a rate-limit `subtype`/text | usage limit |
+| Claude | `claude auth status --json` → `loggedIn:false`; or a `result` error about authentication | not signed in |
+| Codex app-server | `error` / `turn/completed` with `codexErrorInfo: "usageLimitExceeded"` (also `rateLimitExceeded`, `sessionBudgetExceeded`) | usage limit |
+| Codex app-server | `codexErrorInfo: "unauthorized"` | not signed in |
+| Codex | `account/rateLimits/updated` → `primary.usedPercent` | account strip % |
+| Codex exec | `turn.failed` / `error` event message text | fallback text match, kept in one function |
+
+No limited-state sample was recorded (can't trigger it safely); the parser tests use hand-made fixtures
+for these, marked as such.
+
+### Noise to expect
+The user's Codex config loads their own MCP servers (`node_repl`, `cua_repl`), which log
+`ERROR codex_mcp::connection_manager` lines to stderr every turn. Harmless, but stderr must never be
+shown as an error by itself; only JSON error events count.
+
+---
+
+## Open questions for later milestones
+
+1. **Codex without the user's MCP servers but with their model defaults.** Options:
+   `--ignore-user-config` + explicit `-m`, or `-c mcp_servers.<name>.enabled=false` per server found by
+   `codex mcp list --json` (if available). Decide in milestone 3.
+2. **Claude allow path** over `control_response` (`behavior: "allow"`, `updatedInput`) — test in milestone 5.
+3. **Claude MCP live test** with the real `council mcp` helper — milestone 6.
+4. **Codex app-server `thread/resume` after the process restarts** — milestone 5.
+5. **Workspace-write sandbox on Bazzite** (Codex uses Landlock/bubblewrap); confirm it works inside the
+   immutable host, since Council runs Codex on the host, not inside distrobox.
+
+## How these were recorded
+
+All runs used a throwaway folder and Claude account #2 (`CLAUDE_CONFIG_DIR=~/.claude-new`), model `sonnet`:
+
+| Sample | Command |
+|---|---|
+| `claude-chat.jsonl` | `echo "Reply with exactly: pong" \| claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --model sonnet` |
+| `claude-worker-streamin.jsonl` | two stdin messages 40 s apart; `--input-format stream-json --replay-user-messages --tools "Read,Bash" --allowedTools Read --permission-prompts none` |
+| `claude-permission-host.jsonl` | `--permission-prompts host --permission-prompt-tool stdio`, answered `deny` |
+| `codex-chat.jsonl` | `echo … \| codex exec --json -s read-only --skip-git-repo-check -C <empty> -` |
+| `codex-resume.jsonl` | `echo … \| codex exec resume --json --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" <id> -` |
+| `codex-appserver.jsonl` | `codex app-server --listen stdio://`, read-only sandbox, `on-request`, approval answered `decline` (lines starting `>> ` are what we sent) |
