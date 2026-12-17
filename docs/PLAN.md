@@ -270,7 +270,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 ## 13. Milestones (from the brief)
 
 1. ✅ `cli-notes.md`, this plan.
-2. App shell, Settings, Check setup.
+2. ✅ App shell, Settings, Check setup.
 3. Ask + group chat.
 4. Artifacts + sandbox.
 5. Projects, threads, workers by hand.
@@ -278,9 +278,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 7. GitHub.
 8. AppImage, `.desktop`, README, full test run against real CLIs.
 
-## 14. Decisions before milestone 2
+## 14. Notes
 
-* ~~Claude account #1 signed out~~ — fixed, both Claude accounts are signed in.
-* This PC is Ubuntu 24.04, not Bazzite. Build on the host here; keep the distrobox steps in the README for
-  Bazzite. Confirm that's right.
-* Front end: Svelte (recommended) vs plain TS.
+* Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.
+* Front end: Svelte 5 (runes) + TypeScript, no UI framework.

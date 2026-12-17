@@ -1,6 +1,6 @@
 # CLI notes (verified 2026-12-17)
 
-Verified against **Claude Code 2.1.351** and **codex-cli 0.178.0** on this machine by running `--help` for
+Verified against **Claude Code 2.1.351** (2.1.352 for the usage-limit sample) and **codex-cli 0.178.0** on this machine by running `--help` for
 every command below and recording real sessions. Raw recordings are in [`samples/`](samples/) (home and
 temp paths replaced with `/home/user`, `/work`, `/chat-empty`); the parser unit tests use them as fixtures.
 
@@ -35,15 +35,22 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 7. **Both CLIs load the user's own config, plugins and MCP servers by default.** Chat seats and workers
    must opt out (Claude: `--strict-mcp-config --setting-sources ""`; Codex: see the open question below),
    or the user's own MCP servers show up inside Council sessions.
-8. **The machine is not Bazzite right now.** This PC reports Ubuntu 24.04.5, and neither `distrobox`
-   nor `toolbox` is installed. `cargo`, `rustc`, `node`, `npm`, `git`, `gh` are on the host. The README
-   will cover both: plain host build here, distrobox steps for Bazzite.
+8. **Council is built inside a distrobox on Bazzite.** `/etc/os-release` says Ubuntu 24.04 because the
+   shell runs in the podman/distrobox container `claude` (`/run/.containerenv`); the kernel is Bazzite's
+   (`*.fc45`). `claude`, `codex`, `git`, `gh` live in `~/.local/bin` / `/usr/bin` and are reachable both in
+   the container and on the host (same `$HOME`). Tauri's build libraries were installed in the container
+   with `apt` (see README).
+9. **Usage limits show up as a structured event.** Recorded for real (`samples/claude-usage-limit.jsonl`):
+   `rate_limit_event.rate_limit_info.status = "rejected"`, then a synthetic assistant message, then
+   `result` with `is_error: true`, `api_error_status: 429`, `terminal_reason: "api_error"` and text
+   "You've hit your weekly limit · resets … · out of usage credits". `claude auth status` still says
+   signed in, so the limit is only visible once a prompt is sent.
 
 ### Current account state (no credentials were read; only the CLIs' own status commands)
 
 | Account | Folder | Status command | Result |
 |---|---|---|---|
-| Claude #1 | default (`~/.claude`, `~/.claude.json`) | `claude auth status --json` | Signed in (subscription; re-signed by the user 2026-12-17) |
+| Claude #1 | default (`~/.claude`, `~/.claude.json`) | `claude auth status --json` | Signed in (re-signed 2026-12-17); **weekly limit reached** until Dec 18 |
 | Claude #2 | `~/.claude-new` | `CLAUDE_CONFIG_DIR=~/.claude-new claude auth status --json` | Signed in (subscription) |
 | ChatGPT | default `~/.codex` | `codex login status` | Signed in with ChatGPT |
 
@@ -98,7 +105,7 @@ removes everything; worth testing for the *Read only* profile in milestone 5.
 | `user` | Tool results (`tool_result`, `tool_use_id`, `content`, `is_error`) and replayed user messages. | Expandable tool rows. |
 | `system/permission_denied` | A tool call was denied. | Denied row + "Re-run with approval". |
 | `control_request` (`subtype: can_use_tool`) | Needs approval. `request_id`, `tool_name`, `input`, `description`, `permission_suggestions`. | Status **waiting for you**, Approve/Deny card. |
-| `rate_limit_event` | `rate_limit_info.status` (`allowed` seen; limited values expected `rejected`/`allowed_warning`), `resetsAt`, `rateLimitType`, `unifiedWindows.*.utilization`. | Account strip; **usage limit** when not allowed. |
+| `rate_limit_event` | `rate_limit_info.status` (`allowed` and `rejected` both recorded), `resetsAt`, `rateLimitType`, `unifiedWindows.*.utilization`. | Account strip; **usage limit** when not allowed. |
 | `system/task_summary`, `system/post_turn_summary` | Short status (`status_category`, `status_detail`, `needs_action`). | Last-activity line in Workers pane. |
 | `result` | End of turn. `subtype` (`success`/`error_*`), `is_error`, `result` (final text), `num_turns`, `duration_ms`, `permission_denials[]`, `terminal_reason`, `usage`, `session_id`. | Status → **idle**; denial list; errors → **failed**. |
 
@@ -239,15 +246,15 @@ checklist), `turn/diff/updated`, `thread/status/changed`, `turn/started`, `turn/
 
 | CLI | Signal | Status |
 |---|---|---|
-| Claude | `rate_limit_event.rate_limit_info.status` ≠ `allowed`/`allowed_warning`, or `result.is_error` with a rate-limit `subtype`/text | usage limit |
+| Claude | `rate_limit_event.rate_limit_info.status == "rejected"` (verified), `result.api_error_status == 429` (verified), or limit wording in `result.result` | usage limit |
 | Claude | `claude auth status --json` → `loggedIn:false`; or a `result` error about authentication | not signed in |
 | Codex app-server | `error` / `turn/completed` with `codexErrorInfo: "usageLimitExceeded"` (also `rateLimitExceeded`, `sessionBudgetExceeded`) | usage limit |
 | Codex app-server | `codexErrorInfo: "unauthorized"` | not signed in |
 | Codex | `account/rateLimits/updated` → `primary.usedPercent` | account strip % |
 | Codex exec | `turn.failed` / `error` event message text | fallback text match, kept in one function |
 
-No limited-state sample was recorded (can't trigger it safely); the parser tests use hand-made fixtures
-for these, marked as such.
+Claude's limited state is recorded (`claude-usage-limit.jsonl`). Codex's is not; its parser tests use
+hand-made fixtures, marked as such.
 
 ### Noise to expect
 The user's Codex config loads their own MCP servers (`node_repl`, `cua_repl`), which log
@@ -258,9 +265,9 @@ shown as an error by itself; only JSON error events count.
 
 ## Open questions for later milestones
 
-1. **Codex without the user's MCP servers but with their model defaults.** Options:
-   `--ignore-user-config` + explicit `-m`, or `-c mcp_servers.<name>.enabled=false` per server found by
-   `codex mcp list --json` (if available). Decide in milestone 3.
+1. **Codex without the user's MCP servers.** Decided for `exec` chat seats: `--ignore-user-config`
+   (+ optional model from Settings). Verified in Check setup: replies normally, auth still works. Still open
+   for app-server sessions (no such flag there): try `thread/start` `config` overrides in milestone 3.
 2. **Claude allow path** over `control_response` (`behavior: "allow"`, `updatedInput`) — test in milestone 5.
 3. **Claude MCP live test** with the real `council mcp` helper — milestone 6.
 4. **Codex app-server `thread/resume` after the process restarts** — milestone 5.
@@ -278,4 +285,5 @@ All runs used a throwaway folder and Claude account #2 (`CLAUDE_CONFIG_DIR=~/.cl
 | `claude-permission-host.jsonl` | `--permission-prompts host --permission-prompt-tool stdio`, answered `deny` |
 | `codex-chat.jsonl` | `echo … \| codex exec --json -s read-only --skip-git-repo-check -C <empty> -` |
 | `codex-resume.jsonl` | `echo … \| codex exec resume --json --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" <id> -` |
+| `claude-usage-limit.jsonl` | default account at its weekly limit, chat-seat flags, `env -u CLAUDE_CONFIG_DIR` |
 | `codex-appserver.jsonl` | `codex app-server --listen stdio://`, read-only sandbox, `on-request`, approval answered `decline` (lines starting `>> ` are what we sent) |
