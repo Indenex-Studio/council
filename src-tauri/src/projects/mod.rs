@@ -137,6 +137,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     })
     .filter(|m| !m.is_empty());
     let files_dir = files::dir(&st.paths.data, &project.id);
+    // The user's own tools, as the project allows.
+    spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+    spec.account_connectors = project.worker_tools.account_connectors;
     match account.kind {
         BackendKind::Claude => {
             spec.extra_dirs = vec![files_dir];
@@ -147,9 +150,25 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (features, mcp) = codex_worker_env(st, &program).await;
-            spec.disable_features = features;
-            spec.disable_mcp = mcp;
+            let (known, codex_servers) = codex_worker_env(st, &program).await;
+            let tools = &project.worker_tools;
+            let keep = |f: &str| match f {
+                "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
+                "browser_use" | "browser_use_external" | "in_app_browser" => tools.codex_browser,
+                "computer_use" => tools.codex_computer_use,
+                _ => false,
+            };
+            spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f) && !keep(f)).map(|f| f.to_string()).collect();
+            // Codex's own servers: keep the shared ones this project allows (and its browser backends if
+            // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
+            let browser_backends = ["cua_repl", "node_repl"];
+            spec.disable_mcp = codex_servers
+                .iter()
+                .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
+                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                .cloned()
+                .collect();
+            spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
@@ -161,7 +180,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     Ok(spec)
 }
 
-/// Codex features to turn off and the user's own MCP servers to switch off for workers. Cached.
+/// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
 async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
     if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
         if p == program {
@@ -174,8 +193,7 @@ async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<St
             tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
         }
     };
-    let known = codex::parse_feature_names(&run(&["features", "list"]).await);
-    let features: Vec<String> = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
+    let features = codex::parse_feature_names(&run(&["features", "list"]).await);
     let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
         .ok()
         .and_then(|v| v.as_array().cloned())
@@ -522,7 +540,7 @@ mod tests {
         };
         let proj = create_project(
             &st,
-            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] },
+            ProjectInput { name: "Demo".into(), short: "dm".into(), instructions: "Be brief.".into(), repo_path: repo, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() },
         )
         .unwrap();
         let ev: Events = Default::default();
@@ -618,6 +636,9 @@ mod tests {
         // The plugin server the fake refuses was dropped and the session still started; the others stay off.
         let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
         assert_eq!(mcp, ["rea", "refuse_me"]);
+        let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+        assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
+        assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");
         let items = st.store.items(&th.id, None).unwrap();
         assert!(items.iter().any(|i| i.kind == "tool" && i.text == "echo hi" && i.status.as_deref() == Some("ok")));
         let a = open_approval(&st, &th.id);
@@ -676,6 +697,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_tools_follow_settings_and_project() {
+        use crate::settings::McpServer;
+        let (_t, st, sink, _ev, proj) = setup(true);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.mcp_servers = vec![
+                McpServer { name: "rea".into(), command: Some("/bin/rea".into()), args: vec!["mcp".into()], env: Default::default(), url: None, enabled: true },
+                McpServer { name: "blender".into(), command: Some("/bin/uv".into()), args: vec![], env: Default::default(), url: None, enabled: true },
+                McpServer { name: "gaea".into(), command: Some("/bin/node".into()), args: vec![], env: Default::default(), url: None, enabled: false },
+            ];
+        }
+        let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Tools")).await.unwrap();
+        let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+        assert_eq!(spec.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rea", "blender"], "disabled in Settings = off");
+        assert!(!spec.account_connectors);
+        // The project switches blender off and turns connectors on.
+        let mut input = ProjectInput { name: proj.name.clone(), short: proj.short.clone(), instructions: String::new(), repo_path: proj.repo_path.clone(), base_branch: proj.base_branch.clone(), github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() };
+        input.worker_tools.mcp_off = vec!["blender".into()];
+        input.worker_tools.account_connectors = true;
+        update_project(&st, &proj.id, input).unwrap();
+        let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+        assert_eq!(spec.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rea"]);
+        assert!(spec.account_connectors);
+        // Codex: rea exists in Codex's own config, so it is kept (not switched off, not added again).
+        let cx = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Tools cx")).await.unwrap();
+        let spec = worker_spec(&st, &st.store.thread(&cx.id).unwrap()).await.unwrap();
+        assert_eq!(spec.disable_mcp, ["refuse_me"]);
+        assert!(spec.mcp_servers.is_empty());
+        assert!(spec.disable_features.is_empty(), "connectors on: apps not disabled");
+        stop(&st, &th.id).await.ok();
+        stop(&st, &cx.id).await.ok();
+    }
+
+    #[tokio::test]
     async fn validation() {
         let (_t, st, sink, _ev, proj) = setup(true);
         let mut n = new(&proj, &st, BackendKind::Claude, "x");
@@ -684,7 +739,7 @@ mod tests {
         let mut n = new(&proj, &st, BackendKind::Claude, "x");
         n.model = Some("bad model; rm".into());
         assert!(start_thread(st.clone(), sink.clone(), n).await.is_err());
-        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] };
+        let mut bad = ProjectInput { name: "x".into(), short: "x".into(), instructions: String::new(), repo_path: Some("/definitely/not/here".into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() };
         assert!(create_project(&st, bad.clone()).is_err());
         bad.repo_path = proj.repo_path.clone();
         bad.base_branch = Some("no-such-branch".into());
@@ -725,7 +780,7 @@ mod real {
         std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
         git::git(&repo, &["add", "."]).unwrap();
         git::git(&repo, &["commit", "-qm", "init"]).unwrap();
-        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![] }).unwrap();
+        let proj = create_project(&st, ProjectInput { name: "Real".into(), short: "rl".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default() }).unwrap();
         let sink: Sink = Arc::new(|_, _| {});
         let accounts = st.store.accounts().unwrap();
         let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).expect("~/.claude-new account");

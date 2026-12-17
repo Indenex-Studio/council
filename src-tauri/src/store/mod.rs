@@ -5,7 +5,7 @@ mod projects;
 mod schema;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
-pub use projects::{validate_short, Item, Project, ProjectInput, Thread};
+pub use projects::{validate_short, Item, Project, ProjectInput, Thread, WorkerTools};
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};

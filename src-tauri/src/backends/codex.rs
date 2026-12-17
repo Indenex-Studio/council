@@ -68,6 +68,26 @@ fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
     ]
 }
 
+/// `-c` overrides that add one of the user's shared MCP servers to this Codex session.
+fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
+    let n = &m.name;
+    let mut v = vec![];
+    match (&m.command, &m.url) {
+        (Some(c), _) => {
+            let args = toml::Value::Array(m.args.iter().map(|a| toml::Value::String(a.clone())).collect());
+            let env: toml::map::Map<String, toml::Value> = m.env.iter().map(|(k, x)| (k.clone(), toml::Value::String(x.clone()))).collect();
+            v.extend(["-c".into(), format!("mcp_servers.{n}.command={}", toml_str(c))]);
+            v.extend(["-c".into(), format!("mcp_servers.{n}.args={args}")]);
+            if !env.is_empty() {
+                v.extend(["-c".into(), format!("mcp_servers.{n}.env={}", toml::Value::Table(env))]);
+            }
+        }
+        (None, Some(u)) => v.extend(["-c".into(), format!("mcp_servers.{n}.url={}", toml_str(u))]),
+        _ => {}
+    }
+    v
+}
+
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     let mut a: Vec<String> = vec![];
     match spec.input {
@@ -80,6 +100,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                 if n.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
                     a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
                 }
+            }
+            for m in &spec.mcp_servers {
+                a.extend(shared_overrides(m));
             }
             if let Some(m) = &spec.mcp {
                 a.extend(mcp_overrides(m));
@@ -427,6 +450,21 @@ mod tests {
         assert!(plan(&s).args_str().contains(&"--ephemeral".to_string()));
         let names = parse_feature_names("apps                stable   true\nshell_tool  stable true\n\nweird-line! x\n");
         assert_eq!(names, ["apps", "shell_tool"]);
+    }
+
+    #[test]
+    fn shared_tools_are_added_to_codex() {
+        use crate::settings::McpServer;
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.mcp_servers = vec![
+            McpServer { name: "gaea".into(), command: Some("/bin/node".into()), args: vec!["x.js".into()], env: [("M".to_string(), "off".to_string())].into(), url: None, enabled: true },
+            McpServer { name: "casc".into(), command: None, args: vec![], env: Default::default(), url: Some("http://127.0.0.1:8765/mcp".into()), enabled: true },
+        ];
+        let a = plan(&s).args_str();
+        assert!(a.contains(&"mcp_servers.gaea.command=\"/bin/node\"".to_string()));
+        assert!(a.contains(&"mcp_servers.gaea.args=[\"x.js\"]".to_string()));
+        assert!(a.iter().any(|x| x.starts_with("mcp_servers.gaea.env=") && x.contains("M = \"off\"")));
+        assert!(a.contains(&"mcp_servers.casc.url=\"http://127.0.0.1:8765/mcp\"".to_string()));
     }
 
     #[test]

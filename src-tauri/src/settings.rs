@@ -5,6 +5,47 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+/// One of the user's MCP servers that Council hands to workers (any account, either CLI).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpServer {
+    pub name: String,
+    /// Local program (stdio) …
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// … or an HTTP endpoint.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl McpServer {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 40 || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) || self.name == "council" {
+            bail!("MCP server name {:?} must be letters, digits, - or _ (and not \"council\")", self.name);
+        }
+        match (&self.command, &self.url) {
+            (Some(c), None) if !c.trim().is_empty() => {}
+            (None, Some(u)) if u.starts_with("http://") || u.starts_with("https://") => {}
+            _ => bail!("MCP server {:?} needs either a command or an http(s) URL", self.name),
+        }
+        for k in self.env.keys() {
+            if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("Bad environment variable name {k:?} in {:?}", self.name);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -28,6 +69,8 @@ pub struct Settings {
     pub codex_model: String,
     /// The user's display name, used to label their messages in worker histories.
     pub user_name: String,
+    /// Shared tools: MCP servers every worker gets (projects can switch some off).
+    pub mcp_servers: Vec<McpServer>,
 }
 
 impl Default for Settings {
@@ -52,6 +95,7 @@ impl Default for Settings {
             claude_model: String::new(),
             codex_model: String::new(),
             user_name: "User".into(),
+            mcp_servers: vec![],
         }
     }
 }
@@ -109,6 +153,13 @@ impl Settings {
                 bail!("Model name {m:?} has unexpected characters");
             }
         }
+        let mut names = std::collections::HashSet::new();
+        for m in &self.mcp_servers {
+            m.validate()?;
+            if !names.insert(&m.name) {
+                bail!("Two MCP servers are named {:?}", m.name);
+            }
+        }
         if self.user_name.trim().is_empty() || self.user_name.len() > 64 {
             bail!("Your name must be 1 to 64 characters");
         }
@@ -152,6 +203,27 @@ mod tests {
         let mut s = Settings::default();
         s.claude_branch_pattern = "claude/{ticket}".into();
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn mcp_servers_are_checked() {
+        let ok = McpServer { name: "blender".into(), command: Some("/bin/uv".into()), args: vec!["run".into()], env: Default::default(), url: None, enabled: true };
+        let mut s = Settings::default();
+        s.mcp_servers = vec![ok.clone(), McpServer { name: "cascadeur".into(), command: None, url: Some("http://127.0.0.1:8765/mcp".into()), ..ok.clone() }];
+        s.validate().unwrap();
+        for bad in [
+            McpServer { name: "has space".into(), ..ok.clone() },
+            McpServer { name: "council".into(), ..ok.clone() },
+            McpServer { command: None, url: None, ..ok.clone() },
+            McpServer { command: None, url: Some("file:///x".into()), ..ok.clone() },
+        ] {
+            let mut s = Settings::default();
+            s.mcp_servers = vec![bad];
+            assert!(s.validate().is_err());
+        }
+        let mut s = Settings::default();
+        s.mcp_servers = vec![ok.clone(), ok];
+        assert!(s.validate().is_err(), "duplicate names");
     }
 
     #[test]

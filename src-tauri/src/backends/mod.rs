@@ -118,6 +118,11 @@ pub struct LaunchSpec {
     pub disable_mcp: Vec<String>,
     /// Codex: extra writable folders besides the working folder (a worktree's shared `.git`, so it can commit).
     pub writable_roots: Vec<PathBuf>,
+    /// The user's MCP servers to give this session (Claude: added to `--mcp-config` and allowed; Codex:
+    /// added with `-c` overrides when its own config doesn't already have them).
+    pub mcp_servers: Vec<crate::settings::McpServer>,
+    /// Let the CLI load the account's own connectors and MCP config (claude.ai connectors, ChatGPT apps).
+    pub account_connectors: bool,
 }
 
 impl LaunchSpec {
@@ -142,6 +147,8 @@ impl LaunchSpec {
             extra_allow: vec![],
             disable_mcp: vec![],
             writable_roots: vec![],
+            mcp_servers: vec![],
+            account_connectors: false,
         }
     }
 }

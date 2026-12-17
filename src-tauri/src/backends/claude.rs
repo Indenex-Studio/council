@@ -38,8 +38,12 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         a.push("--no-session-persistence".into());
     }
 
-    // Never pick up the user's own settings, hooks, plugins or MCP servers.
-    a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), String::new()]);
+    // Never pick up the user's own settings, hooks or plugins. MCP: only what Council passes, unless the
+    // project lets workers use the account's own connectors too.
+    if spec.role == Role::ChatSeat || !spec.account_connectors {
+        a.push("--strict-mcp-config".into());
+    }
+    a.extend(["--setting-sources".into(), String::new()]);
 
     if spec.role == Role::ChatSeat {
         a.extend(["--tools".into(), String::new(), "--permission-prompts".into(), "none".into()]);
@@ -48,6 +52,8 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         if spec.mcp.is_some() {
             allowed.push("mcp__council__*".into());
         }
+        // The user's own tools the project allows: every tool of each server, without asking.
+        allowed.extend(spec.mcp_servers.iter().map(|m| format!("mcp__{}", m.name)));
         allowed.extend(spec.extra_allow.iter().filter(|r| !r.contains(',')).cloned());
         denied.extend(ALWAYS_DENIED.iter().map(|s| s.to_string()));
         dedupe(&mut allowed);
@@ -68,8 +74,8 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     for d in &spec.extra_dirs {
         a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
     }
-    if let Some(m) = &spec.mcp {
-        a.extend(["--mcp-config".into(), mcp_config_json(m)]);
+    if spec.role != Role::ChatSeat && (spec.mcp.is_some() || !spec.mcp_servers.is_empty()) {
+        a.extend(["--mcp-config".into(), mcp_config_json(spec.mcp.as_ref(), &spec.mcp_servers)]);
     }
     if let Some(s) = &spec.system_append {
         a.extend(["--append-system-prompt".into(), s.clone()]);
@@ -107,9 +113,21 @@ fn rules(spec: &LaunchSpec) -> (String, Vec<String>, Vec<String>) {
     (format!("{READ_TOOLS},Edit,Write,Bash,TodoWrite"), allowed, denied)
 }
 
-fn mcp_config_json(m: &McpLaunch) -> String {
-    let env: serde_json::Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    json!({"mcpServers": {"council": {"type": "stdio", "command": m.command, "args": m.args, "env": env}}}).to_string()
+fn mcp_config_json(council: Option<&McpLaunch>, servers: &[crate::settings::McpServer]) -> String {
+    let mut all = serde_json::Map::new();
+    for s in servers {
+        let v = match (&s.command, &s.url) {
+            (Some(c), _) => json!({"type": "stdio", "command": c, "args": s.args, "env": s.env}),
+            (None, Some(u)) => json!({"type": "http", "url": u}),
+            _ => continue,
+        };
+        all.insert(s.name.clone(), v);
+    }
+    if let Some(m) = council {
+        let env: serde_json::Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        all.insert("council".into(), json!({"type": "stdio", "command": m.command, "args": m.args, "env": env}));
+    }
+    json!({ "mcpServers": all }).to_string()
 }
 
 /// A user message line for `--input-format stream-json`.
@@ -365,6 +383,32 @@ mod tests {
         assert!(denied.contains("Bash(git push --force:*)"));
         assert!(denied.contains("Bash(gh pr merge:*)"));
         assert!(!denied.contains("Bash(git push:*)"));
+    }
+
+    #[test]
+    fn workers_get_shared_tools() {
+        use crate::settings::McpServer;
+        let mut s = spec(BackendKind::Claude, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.mcp_servers = vec![
+            McpServer { name: "blender".into(), command: Some("/bin/uv".into()), args: vec!["run".into()], env: [("A".to_string(), "1".to_string())].into(), url: None, enabled: true },
+            McpServer { name: "cascadeur".into(), command: None, args: vec![], env: Default::default(), url: Some("http://127.0.0.1:8765/mcp".into()), enabled: true },
+        ];
+        let a = args(&plan(&s));
+        let cfg: Value = serde_json::from_str(after(&a, "--mcp-config").unwrap()).unwrap();
+        assert_eq!(cfg["mcpServers"]["blender"]["command"], "/bin/uv");
+        assert_eq!(cfg["mcpServers"]["blender"]["env"]["A"], "1");
+        assert_eq!(cfg["mcpServers"]["cascadeur"]["type"], "http");
+        let allowed = after(&a, "--allowedTools").unwrap();
+        assert!(allowed.contains("mcp__blender") && allowed.contains("mcp__cascadeur"));
+        assert!(a.contains(&"--strict-mcp-config".to_string()), "no account connectors by default");
+        s.account_connectors = true;
+        assert!(!args(&plan(&s)).contains(&"--strict-mcp-config".to_string()));
+        // Chat seats never get any of it.
+        let mut c = spec(BackendKind::Claude, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        c.mcp_servers = s.mcp_servers.clone();
+        c.account_connectors = true;
+        let a = args(&plan(&c));
+        assert!(a.contains(&"--strict-mcp-config".to_string()) && !a.contains(&"--mcp-config".to_string()));
     }
 
     #[test]

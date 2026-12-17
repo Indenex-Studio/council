@@ -626,3 +626,104 @@ mod tests {
         assert!(super::b64_decode("!!").is_none());
     }
 }
+
+/// Your MCP servers as Codex has them configured, to import as shared tools. Only `codex mcp list
+/// --json` is used (no config files are read). Servers that only work inside the ChatGPT desktop app,
+/// and plugin-provided ones, are skipped.
+#[tauri::command]
+pub async fn mcp_import_candidates(st: State<'_, Shared>) -> R<Vec<crate::settings::McpServer>> {
+    let program = setup::find_cli(BackendKind::Codex, &st.settings(), &st.paths.home).map_err(err)?;
+    let out = tokio::process::Command::new(program).args(["mcp", "list", "--json"]).stdin(std::process::Stdio::null()).output().await.map_err(err)?;
+    if !out.status.success() {
+        return Err(format!("codex mcp list failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(parse_codex_mcp_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_codex_mcp_list(json: &str) -> Vec<crate::settings::McpServer> {
+    let skip = ["cua_repl", "node_repl", "codex_app", "codex_apps"];
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
+        .filter_map(|x| {
+            let name = x["name"].as_str()?.to_string();
+            if skip.contains(&name.as_str()) {
+                return None;
+            }
+            let t = &x["transport"];
+            let m = match t["type"].as_str()? {
+                "stdio" => crate::settings::McpServer {
+                    name,
+                    command: t["command"].as_str().map(String::from),
+                    args: t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
+                    env: t["env"].as_object().into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect(),
+                    url: None,
+                    enabled: true,
+                },
+                "streamable_http" | "http" | "sse" => crate::settings::McpServer { name, command: None, args: vec![], env: Default::default(), url: t["url"].as_str().map(String::from), enabled: true },
+                _ => return None,
+            };
+            m.validate().ok().map(|_| m)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod import_tests {
+    #[test]
+    fn parses_codex_list() {
+        let j = r#"[
+          {"name":"blender","enabled":true,"transport":{"type":"stdio","command":"/bin/uv","args":["run","blender-mcp"],"env":null}},
+          {"name":"cascadeur","enabled":true,"transport":{"type":"streamable_http","url":"http://127.0.0.1:8765/mcp"}},
+          {"name":"rea","enabled":true,"transport":{"type":"stdio","command":"/bin/rea","args":["mcp"],"env":{"JAVA_HOME":"/jdk"}}},
+          {"name":"cua_repl","enabled":true,"transport":{"type":"stdio","command":"/x","args":[]}},
+          {"name":"off","enabled":false,"transport":{"type":"stdio","command":"/x","args":[]}}
+        ]"#;
+        let l = super::parse_codex_mcp_list(j);
+        assert_eq!(l.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["blender", "cascadeur", "rea"]);
+        assert_eq!(l[0].args, ["run", "blender-mcp"]);
+        assert_eq!(l[1].url.as_deref(), Some("http://127.0.0.1:8765/mcp"));
+        assert_eq!(l[2].env.get("JAVA_HOME").map(String::as_str), Some("/jdk"));
+    }
+}
+
+/// Real check: import the user's servers from Codex and see which a Claude worker on another account
+/// connects to. `cargo test real_tools -- --ignored --nocapture`
+#[cfg(test)]
+mod real_tools {
+    use crate::backends::{self, turn, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
+    #[tokio::test]
+    #[ignore]
+    async fn real_tools() {
+        let out = std::process::Command::new("codex").args(["mcp", "list", "--json"]).output().unwrap();
+        let servers = super::parse_codex_mcp_list(&String::from_utf8_lossy(&out.stdout));
+        println!("IMPORTED {:?}", servers.iter().map(|m| &m.name).collect::<Vec<_>>());
+        let home = dirs::home_dir().unwrap();
+        let t = tempfile::tempdir_in(dirs::cache_dir().unwrap()).unwrap();
+        let acct = Account { id: "x".into(), kind: BackendKind::Claude, name: "c2".into(), folder: Some(home.join(".claude-new")) };
+        let mut spec = LaunchSpec::chat_seat(crate::paths::which("claude").unwrap(), acct, t.path().to_path_buf());
+        spec.role = Role::Worker;
+        spec.profile = PermissionProfile::ReadOnly;
+        spec.input = InputMode::OneShot;
+        spec.mcp_servers = servers;
+        spec.model = Some("sonnet".into());
+        let mut init = String::new();
+        let o = turn::run(&spec, "Reply with one word: ready", Default::default(), std::time::Duration::from_secs(180), |l, _| {
+            if l.contains("\"subtype\":\"init\"") {
+                init = l.to_string();
+            }
+        })
+        .await
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&init).unwrap();
+        for m in v["mcp_servers"].as_array().unwrap() {
+            println!("SERVER {} -> {}", m["name"], m["status"]);
+        }
+        let tools: Vec<&str> = v["tools"].as_array().unwrap().iter().filter_map(|x| x.as_str()).filter(|x| x.starts_with("mcp__")).collect();
+        println!("MCP TOOLS {} e.g. {:?}", tools.len(), tools.iter().take(6).collect::<Vec<_>>());
+        println!("REPLY {:?} {:?}", o.status, o.text);
+        let _ = backends::plan(&spec);
+    }
+}

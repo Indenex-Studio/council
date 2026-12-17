@@ -109,6 +109,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX thread_items_thread ON thread_items(thread_id);
     "#,
+    // 5: which tools a project's workers get
+    r#"
+    ALTER TABLE projects ADD COLUMN worker_tools TEXT NOT NULL DEFAULT '{}';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

@@ -5,6 +5,26 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+/// Which tools this project's workers get, on top of their permission profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WorkerTools {
+    /// Shared MCP servers (Settings) switched off for this project. Everything else is on.
+    pub mcp_off: Vec<String>,
+    /// Account connectors: claude.ai's (Slack, Docs…) and ChatGPT's apps (GitHub, wallet…).
+    pub account_connectors: bool,
+    /// Codex's built-in browser.
+    pub codex_browser: bool,
+    /// Codex computer use: controls the whole desktop.
+    pub codex_computer_use: bool,
+}
+
+impl Default for WorkerTools {
+    fn default() -> Self {
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Project {
     pub id: String,
@@ -18,6 +38,7 @@ pub struct Project {
     pub coordinator_backend: String,
     pub coordinator_account_id: Option<String>,
     pub default_worker_accounts: Vec<String>,
+    pub worker_tools: WorkerTools,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -33,6 +54,8 @@ pub struct ProjectInput {
     pub coordinator_backend: Option<String>,
     pub coordinator_account_id: Option<String>,
     pub default_worker_accounts: Vec<String>,
+    #[serde(default)]
+    pub worker_tools: WorkerTools,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -89,11 +112,12 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         coordinator_backend: r.get(7)?,
         coordinator_account_id: r.get(8)?,
         default_worker_accounts: serde_json::from_str(&dwa).unwrap_or_default(),
+        worker_tools: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
     })
 }
-const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at";
+const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     let plan: Option<String> = r.get(21)?;
@@ -180,7 +204,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)"),
+            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)"),
             params![
                 id,
                 p.name.trim(),
@@ -192,7 +216,8 @@ impl Store {
                 p.coordinator_backend.as_deref().unwrap_or("claude"),
                 p.coordinator_account_id,
                 serde_json::to_string(&p.default_worker_accounts)?,
-                t
+                t,
+                serde_json::to_string(&p.worker_tools)?
             ],
         )?;
         self.project(&id)
@@ -201,7 +226,7 @@ impl Store {
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
         let n = self.conn().execute(
-            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10 WHERE id=?11",
+            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12 WHERE id=?11",
             params![
                 p.name.trim(),
                 p.short,
@@ -213,7 +238,8 @@ impl Store {
                 p.coordinator_account_id,
                 serde_json::to_string(&p.default_worker_accounts)?,
                 now_ms(),
-                id
+                id,
+                serde_json::to_string(&p.worker_tools)?
             ],
         )?;
         if n == 0 {
@@ -404,6 +430,7 @@ mod tests {
             coordinator_backend: Some("claude".into()),
             coordinator_account_id: None,
             default_worker_accounts: vec!["a1".into()],
+            worker_tools: WorkerTools { mcp_off: vec!["rea".into()], ..Default::default() },
         }
     }
 
@@ -412,6 +439,8 @@ mod tests {
         let s = Store::in_memory().unwrap();
         let p = s.create_project(&input("Hearthwood")).unwrap();
         assert_eq!(p.default_worker_accounts, ["a1"]);
+        assert_eq!(p.worker_tools.mcp_off, ["rea"]);
+        assert!(p.worker_tools.codex_browser && !p.worker_tools.account_connectors);
         let mut bad = input("x");
         bad.short = "Bad Short".into();
         assert!(s.create_project(&bad).is_err());

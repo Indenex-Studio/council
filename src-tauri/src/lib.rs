@@ -106,6 +106,7 @@ pub fn run() {
             commands::thread_changes,
             commands::workers_list,
             commands::repo_check,
+            commands::mcp_import_candidates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");
