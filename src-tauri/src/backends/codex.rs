@@ -4,6 +4,18 @@
 use super::*;
 use serde_json::json;
 
+/// Features that give a Codex chat seat tools. Intersected with `codex features list` before use.
+pub const CHAT_SEAT_DISABLED_FEATURES: &[&str] = &[
+    "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "computer_use", "image_generation",
+    "goals", "multi_agent", "pets", "in_app_browser", "shell_tool", "unified_exec", "view_image", "tool_suggest",
+    "hooks", "sleep_tool", "skill_mcp_dependency_install", "code_mode_host",
+];
+
+/// Parse `codex features list` output: first column of each line is a feature name.
+pub fn parse_feature_names(out: &str) -> Vec<String> {
+    out.lines().filter_map(|l| l.split_whitespace().next()).filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).map(String::from).collect()
+}
+
 fn sandbox(spec: &LaunchSpec) -> &'static str {
     if spec.role == Role::ChatSeat || spec.role == Role::Coordinator || spec.profile == PermissionProfile::ReadOnly {
         "read-only"
@@ -61,9 +73,16 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
             a.extend(["--json".into(), "--skip-git-repo-check".into()]);
             a.extend(["-c".into(), format!("approval_policy={}", toml_str(approval_policy(spec)))]);
             if spec.role == Role::ChatSeat {
-                // Keeps the user's own MCP servers and plugins out of chat seats. Auth still comes from
-                // CODEX_HOME.
+                // Chat seats get no tools: drop the user's own MCP servers and plugins (auth still comes from
+                // CODEX_HOME), web search, and the built-in tool features (see cli-notes).
                 a.push("--ignore-user-config".into());
+                a.extend(["-c".into(), "web_search=\"disabled\"".into()]);
+                for f in &spec.disable_features {
+                    a.extend(["--disable".into(), f.clone()]);
+                }
+            }
+            if spec.ephemeral {
+                a.push("--ephemeral".into());
             }
             if let Some(m) = &spec.model {
                 a.extend(["-m".into(), m.clone()]);
@@ -258,10 +277,14 @@ mod tests {
     fn chat_seat_exec_exact_arguments() {
         let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
         s.input = InputMode::OneShot;
+        s.disable_features = vec!["apps".into(), "shell_tool".into()];
         let p = plan(&s);
         assert_eq!(
             p.args_str(),
-            ["exec", "-s", "read-only", "-C", "/w", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "--ignore-user-config", "-"]
+            [
+                "exec", "-s", "read-only", "-C", "/w", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"",
+                "--ignore-user-config", "-c", "web_search=\"disabled\"", "--disable", "apps", "--disable", "shell_tool", "-",
+            ]
         );
         assert_eq!(p.env_remove, vec!["CODEX_HOME"]);
         assert_eq!(p.cwd, PathBuf::from("/w"));
@@ -275,7 +298,10 @@ mod tests {
         s.model = Some("gpt-x".into());
         assert_eq!(
             plan(&s).args_str(),
-            ["exec", "resume", "-c", "sandbox_mode=\"read-only\"", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "--ignore-user-config", "-m", "gpt-x", "tid", "-"]
+            [
+                "exec", "resume", "-c", "sandbox_mode=\"read-only\"", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"",
+                "--ignore-user-config", "-c", "web_search=\"disabled\"", "-m", "gpt-x", "tid", "-",
+            ]
         );
     }
 
@@ -344,6 +370,16 @@ mod tests {
         assert!(matches!(&parse_appserver(&v)[0], BackendEvent::Error { error: BackendError::NotSignedIn, .. }));
         let ev = parse_exec_line(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}"#);
         assert!(matches!(&ev[0], BackendEvent::TurnDone { ok: false, error: Some(BackendError::UsageLimit), .. }));
+    }
+
+    #[test]
+    fn ephemeral_and_feature_list() {
+        let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.input = InputMode::OneShot;
+        s.ephemeral = true;
+        assert!(plan(&s).args_str().contains(&"--ephemeral".to_string()));
+        let names = parse_feature_names("apps                stable   true\nshell_tool  stable true\n\nweird-line! x\n");
+        assert_eq!(names, ["apps", "shell_tool"]);
     }
 
     #[test]

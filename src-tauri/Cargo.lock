@@ -372,6 +372,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -379,6 +380,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "uuid",
 ]

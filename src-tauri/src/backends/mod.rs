@@ -7,6 +7,7 @@
 pub mod claude;
 pub mod codex;
 pub mod oneshot;
+pub mod turn;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,10 @@ pub struct LaunchSpec {
     pub allowlist: Vec<String>,
     /// The worker's own branch (Edit and push only).
     pub branch: Option<String>,
+    /// Don't save the session (group-chat turns: the transcript is the only context).
+    pub ephemeral: bool,
+    /// Codex feature flags to turn off (already filtered to ones this Codex knows; unknown names are an error).
+    pub disable_features: Vec<String>,
 }
 
 impl LaunchSpec {
@@ -126,6 +131,8 @@ impl LaunchSpec {
             new_session_id: None,
             allowlist: vec![],
             branch: None,
+            ephemeral: false,
+            disable_features: vec![],
         }
     }
 }

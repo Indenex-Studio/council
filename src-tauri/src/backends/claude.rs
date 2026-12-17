@@ -34,6 +34,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         (None, Some(id)) => a.extend(["--session-id".into(), id.clone()]),
         _ => {}
     }
+    if spec.ephemeral {
+        a.push("--no-session-persistence".into());
+    }
 
     // Never pick up the user's own settings, hooks, plugins or MCP servers.
     a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), String::new()]);

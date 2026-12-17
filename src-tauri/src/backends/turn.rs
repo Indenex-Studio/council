@@ -1,0 +1,289 @@
+//! One turn = one CLI process: prompt on stdin, events streamed back, process exits.
+//! Used for Ask seats (Claude `--resume`, Codex `exec resume`), group-chat turns and setup checks.
+//! Long-running worker sessions (milestone 5) are separate.
+
+use super::*;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Done,
+    Failed,
+    Stopped,
+    UsageLimit,
+    NotSignedIn,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnOutcome {
+    pub status: TurnStatus,
+    /// Final reply text (the CLI's own final answer when it gives one, else the streamed text).
+    pub text: String,
+    pub session_id: Option<String>,
+    pub message: Option<String>,
+    pub elapsed_ms: u64,
+    pub resets_at: Option<i64>,
+}
+
+fn parser(kind: BackendKind) -> fn(&str) -> Vec<BackendEvent> {
+    match kind {
+        BackendKind::Claude => claude::parse_line,
+        BackendKind::Codex => codex::parse_exec_line,
+    }
+}
+
+/// Send SIGTERM to the whole process group (the CLI and anything it started).
+fn terminate_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: plain syscall on a process group we created (`process_group(0)` in `to_command`).
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+}
+
+/// Run one turn. `on_event` gets each raw stdout line and the events parsed from it, as they arrive.
+pub async fn run(
+    spec: &LaunchSpec,
+    prompt: &str,
+    cancel: CancellationToken,
+    timeout: Duration,
+    mut on_event: impl FnMut(&str, &[BackendEvent]),
+) -> Result<TurnOutcome> {
+    let plan = plan(spec);
+    let parse = parser(spec.account.kind);
+    let started = Instant::now();
+    let mut child = plan
+        .to_command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("could not start {}: {e}", plan.program.display()))?;
+    let pid = child.id();
+
+    let mut stdin = child.stdin.take().expect("piped");
+    let prompt = prompt.to_string();
+    // Write in the background: a long prompt must not block reading stdout.
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.shutdown().await;
+    });
+
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let stderr_task = tokio::spawn(async move {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s).await;
+        s
+    });
+
+    let mut acc = Acc::default();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ended_by: Option<TurnStatus> = None;
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(l)) => {
+                    let ev = parse(&l);
+                    acc.take(&ev);
+                    on_event(&l, &ev);
+                }
+                _ => break,
+            },
+            _ = cancel.cancelled() => { ended_by = Some(TurnStatus::Stopped); break; }
+            _ = &mut deadline => { ended_by = Some(TurnStatus::TimedOut); break; }
+        }
+    }
+    if ended_by.is_some() {
+        terminate_group(pid);
+        if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+    }
+    let _ = child.wait().await;
+    writer.abort();
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    Ok(acc.finish(ended_by, &stderr_text, started.elapsed()))
+}
+
+#[derive(Default)]
+struct Acc {
+    session_id: Option<String>,
+    streamed: String,
+    last_message: Option<String>,
+    final_text: Option<String>,
+    done: Option<(bool, Option<BackendError>, Option<String>)>,
+    error: Option<(BackendError, String)>,
+    limited: bool,
+    resets_at: Option<i64>,
+}
+
+impl Acc {
+    fn take(&mut self, events: &[BackendEvent]) {
+        for e in events {
+            match e {
+                BackendEvent::Started { session_id, .. } if !session_id.is_empty() => self.session_id = Some(session_id.clone()),
+                BackendEvent::TextDelta { text } => self.streamed.push_str(text),
+                BackendEvent::AssistantText { text, final_answer } => {
+                    if *final_answer {
+                        self.final_text = Some(text.clone());
+                    }
+                    self.last_message = Some(text.clone());
+                }
+                BackendEvent::TurnDone { ok, text, error, message } => {
+                    if let Some(t) = text {
+                        self.final_text = Some(t.clone());
+                    }
+                    self.done = Some((*ok, error.clone(), message.clone()));
+                }
+                BackendEvent::Error { error, message } => self.error = Some((error.clone(), message.clone())),
+                BackendEvent::RateLimit { limited, resets_at, .. } => {
+                    self.limited |= *limited;
+                    if *limited {
+                        self.resets_at = *resets_at;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(self, ended_by: Option<TurnStatus>, stderr: &str, elapsed: Duration) -> TurnOutcome {
+        let text = self.final_text.or(self.last_message).unwrap_or(self.streamed);
+        let mut out = TurnOutcome { status: TurnStatus::Done, text, session_id: self.session_id, message: None, elapsed_ms: elapsed.as_millis() as u64, resets_at: self.resets_at };
+        if let Some(s) = ended_by {
+            out.status = s;
+            return out;
+        }
+        let (ok, err, msg) = match self.done {
+            Some((ok, err, msg)) => (ok, err, msg),
+            None => {
+                // No verdict on stdout: explain with the JSON error event, else the last useful stderr line.
+                let (e, m) = self.error.unwrap_or_else(|| {
+                    let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited without a reply");
+                    (classify_error_text(last), last.to_string())
+                });
+                (false, Some(e), Some(m))
+            }
+        };
+        if ok {
+            return out;
+        }
+        out.message = msg.or_else(|| Some("The turn failed".into()));
+        out.status = if self.limited {
+            TurnStatus::UsageLimit
+        } else {
+            match err {
+                Some(BackendError::UsageLimit) => TurnStatus::UsageLimit,
+                Some(BackendError::NotSignedIn) => TurnStatus::NotSignedIn,
+                _ => TurnStatus::Failed,
+            }
+        };
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake CLI: a shell script that ignores stdin and prints a file (or sleeps).
+    pub fn fake_cli(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn spec_for(program: PathBuf, kind: BackendKind, cwd: &std::path::Path) -> LaunchSpec {
+        let acct = Account { id: "x".into(), kind, name: "c".into(), folder: None };
+        let mut s = LaunchSpec::chat_seat(program, acct, cwd.to_path_buf());
+        s.input = InputMode::OneShot;
+        s
+    }
+
+    fn sample(name: &str) -> String {
+        format!("{}/../docs/samples/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[tokio::test]
+    async fn streams_events_and_finishes() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = fake_cli(t.path(), "claude", &format!("cat >/dev/null; cat '{}'", sample("claude-chat.jsonl")));
+        let mut deltas = String::new();
+        let o = run(&spec_for(cli, BackendKind::Claude, t.path()), "hi", CancellationToken::new(), Duration::from_secs(10), |_, ev| {
+            for e in ev {
+                if let BackendEvent::TextDelta { text } = e {
+                    deltas.push_str(text);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(o.status, TurnStatus::Done);
+        assert_eq!(o.text, "pong");
+        assert_eq!(deltas, "pong");
+        assert_eq!(o.session_id.as_deref(), Some("b8e9df57-c6de-457a-876d-653272a2ce2f"));
+    }
+
+    #[tokio::test]
+    async fn usage_limit_is_its_own_status() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = fake_cli(t.path(), "claude", &format!("cat >/dev/null; cat '{}'; exit 1", sample("claude-usage-limit.jsonl")));
+        let o = run(&spec_for(cli, BackendKind::Claude, t.path()), "hi", CancellationToken::new(), Duration::from_secs(10), |_, _| {}).await.unwrap();
+        assert_eq!(o.status, TurnStatus::UsageLimit);
+        assert_eq!(o.resets_at, Some(1797649200));
+        assert!(o.message.unwrap().contains("weekly limit"));
+    }
+
+    #[tokio::test]
+    async fn stop_kills_the_process_group() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("child-alive");
+        // The "CLI" starts a grandchild; both must die on Stop.
+        let cli = fake_cli(t.path(), "codex", &format!("(sleep 30; touch '{}') & sleep 30", marker.display()));
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let started = Instant::now();
+        let o = run(&spec_for(cli, BackendKind::Codex, t.path()), "hi", cancel, Duration::from_secs(60), |_, _| {}).await.unwrap();
+        assert_eq!(o.status, TurnStatus::Stopped);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn timeout_and_stderr_explanations() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = fake_cli(t.path(), "codex", "sleep 30");
+        let o = run(&spec_for(cli, BackendKind::Codex, t.path()), "hi", CancellationToken::new(), Duration::from_millis(300), |_, _| {}).await.unwrap();
+        assert_eq!(o.status, TurnStatus::TimedOut);
+
+        let cli = fake_cli(t.path(), "codex2", "echo 'Error: Not logged in' >&2; exit 1");
+        let o = run(&spec_for(cli, BackendKind::Codex, t.path()), "hi", CancellationToken::new(), Duration::from_secs(10), |_, _| {}).await.unwrap();
+        assert_eq!(o.status, TurnStatus::NotSignedIn);
+    }
+
+    #[tokio::test]
+    async fn codex_exec_sample() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = fake_cli(t.path(), "codex", &format!("cat >/dev/null; cat '{}'", sample("codex-chat.jsonl")));
+        let o = run(&spec_for(cli, BackendKind::Codex, t.path()), "hi", CancellationToken::new(), Duration::from_secs(10), |_, _| {}).await.unwrap();
+        assert_eq!((o.status, o.text.as_str()), (TurnStatus::Done, "pong"));
+        assert_eq!(o.session_id.as_deref(), Some("01a28554-36f9-7003-bb81-cba00461671b"));
+    }
+}
