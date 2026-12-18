@@ -46,6 +46,8 @@ export interface WorkerTools {
   codex_computer_use: boolean;
   coordinator_approves: boolean;
   repo_settings: boolean;
+  cloud_default: boolean;
+  codex_cloud_env: string;
 }
 
 export interface Settings {
@@ -264,6 +266,8 @@ export interface Thread {
   extra_allow: string[];
   kind: "worker" | "coordinator" | "reviewer";
   visual: boolean;
+  cloud: boolean;
+  cloud_env: string | null;
 }
 
 export interface Item {
@@ -498,7 +502,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),

@@ -426,6 +426,18 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   confirmation setting) and is validated like the Settings page. Sign-ins, shared tools, installs,
   computer use and account connectors stay with the user. "Set up with the coordinator" in the project
   chat starts the walkthrough.
+- **Cloud workers** (Codex cloud tasks; `projects/cloud.rs`, `worker::spawn_cloud`): started with
+  `codex exec --cloud --json [--env]` from a shallow "launcher" clone of the project's GitHub repo on its
+  base branch (never from an unpushed local branch). No local worktree; the brief tells them to push
+  branch `codex/<ticket>-<slug>` and not open a PR. The stream often ends while the cloud workspace boots
+  ("Cloud stream ended"): the task keeps running, so Council checks back every 2 minutes with
+  `exec resume --cloud <id>` + a check-in asking for a summary ("active turn" = still busy, try later).
+  Follow-ups use the same resume. When a turn ends, Council notes the branch's commit on GitHub. Reviews,
+  sign-offs and `open_pr` use that remote commit (`current_head`); the PR is created for the pushed
+  branch. Cloud workers don't count toward the local worker limit, can't use Council's tools or local
+  apps, and graphical work can't run in the cloud. Claude Code cloud sessions can be started (only
+  interactively, through a pseudo-terminal) and messaged, but their replies can't be read from the CLI,
+  so they aren't wired in yet. Verified for real (`real_cloud`): ~6 minutes, branch pushed.
 
 ## 14. Notes
 

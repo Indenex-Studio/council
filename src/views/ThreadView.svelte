@@ -147,13 +147,14 @@
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
+        {#if t.cloud}<span class="chip cloud" title="A Codex cloud task: runs on OpenAI's machines, not this computer">☁ Cloud</span>{/if}
         <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>
       <div class="row small muted meta">
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
         <span>· {profileLabel[t.profile]}</span>
-        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{v.dirty ? " · uncommitted changes" : ""}</span>{:else}<span>· scratch folder</span>{/if}
+        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{!t.cloud && v.dirty ? " · uncommitted changes" : ""}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
@@ -335,6 +336,7 @@
   .io { margin: 0; padding: 8px 10px; background: var(--code-bg); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow: auto; border-radius: 0 0 6px 6px; }
   .approval { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
   .approval.open { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .chip.cloud { border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; padding: 0 8px; font-size: 12px; }
   .imgitem { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; align-items: flex-start; }
   .review.passed { border-left: 3px solid var(--ok, #2a9d55); }
   .review.failed { border-left: 3px solid var(--danger, #c33); }

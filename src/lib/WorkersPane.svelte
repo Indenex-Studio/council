@@ -24,7 +24,7 @@
       <button class="ghost wrow" class:on={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
         <div class="row">
           <BackendMark kind={t.backend} size={14} />
-          <strong class="grow name">{t.title}</strong>
+          <strong class="grow name">{t.cloud ? "☁ " : ""}{t.title}</strong>
           <span class="dot {statusInfo[t.status]?.dot}" title={statusInfo[t.status]?.label}></span>
         </div>
         <div class="row small muted">

@@ -141,6 +141,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE decisions ADD COLUMN images TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE decisions ADD COLUMN signoff_for TEXT;
     "#,
+    // 9: cloud workers (Codex cloud tasks): no local worktree, a branch on GitHub
+    r#"
+    ALTER TABLE threads ADD COLUMN cloud INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN cloud_env TEXT;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

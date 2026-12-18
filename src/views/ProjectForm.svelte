@@ -22,7 +22,7 @@
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
-    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true }),
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, codex_cloud_env: "" }),
   });
   function toggleTool(name: string) {
     const off = f.worker_tools.mcp_off;
@@ -128,6 +128,8 @@
       {:else}
         <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Shared tools.</span>
       {/each}
+      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.cloud_default} /> <span>Codex workers run in the cloud by default <span class="small muted block">Codex cloud tasks build and test on OpenAI's machines, not this computer, and push their branch; Council reviews it and opens the PR. Needs the project's GitHub repo and a Codex cloud environment for it (chatgpt.com/codex). Graphical work and anything needing your local apps stays on this computer.</span></span></label>
+      <label class="check top"><span class="lbl">Codex cloud environment</span><input type="text" class="narrow" bind:value={f.worker_tools.codex_cloud_env} placeholder="default for the repo" aria-label="Codex cloud environment id" /></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_browser} /> Codex built-in browser</label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>

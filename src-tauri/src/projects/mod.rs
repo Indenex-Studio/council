@@ -1,5 +1,6 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
+pub mod cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
@@ -305,6 +306,8 @@ pub struct NewThread {
     pub issue: Option<i64>,
     /// Graphical work: concept art first, and the user's visual sign-off before its PR.
     pub visual: bool,
+    /// Run as a Codex cloud task instead of on this computer.
+    pub cloud: bool,
 }
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
@@ -329,6 +332,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         st.store.set_thread_visual(&thread.id, true)?;
     }
     let thread = st.store.thread(&thread.id)?;
+    if n.cloud {
+        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
+    }
     let setup = (|| -> Result<()> {
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
@@ -390,6 +396,71 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     st.store.thread(&thread.id)
 }
 
+/// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
+    let fail = |e: anyhow::Error| -> Result<Thread> {
+        let _ = st.store.delete_thread(&thread.id);
+        Err(e)
+    };
+    if account.kind != BackendKind::Codex {
+        return fail(anyhow::anyhow!("Cloud workers run on Codex accounts for now (Claude Code can't start cloud sessions from a script)"));
+    }
+    if let Err(e) = cloud::check_cloud_ok(project) {
+        return fail(e);
+    }
+    if thread.visual {
+        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your local apps, so it runs on this computer, not in the cloud"));
+    }
+    let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
+    let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
+    let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
+    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
+    let thread = st.store.thread(&thread.id)?;
+    st.store.set_thread_started(&thread.id)?;
+    note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
+    if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
+        if st.settings().github_enabled {
+            let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
+            let branch = branch.clone();
+            tokio::spawn(async move {
+                let msg = match crate::github::claim(&st2, &repo, issue, "codex", &branch, &next).await {
+                    Ok(()) => format!("Claimed issue #{issue} on GitHub."),
+                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
+                };
+                note(&st2, &sink2, &tid, &msg);
+            });
+        }
+    }
+    let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
+    let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
+    emit_item(&sink, &it);
+    let brief = cloud::brief(project, &thread);
+    start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
+    st.store.thread(&thread.id)
+}
+
+/// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
+pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    let project = st.store.project(&thread.project_id)?;
+    let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+    let s = st.settings();
+    let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
+    let cwd = cloud::prepare_launcher(&st, &project).await?;
+    let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+}
+
+/// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
+/// latest commit on GitHub.
+pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
+    if t.cloud {
+        let project = st.store.project(&t.project_id)?;
+        return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
+    }
+    let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
+    Ok(git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
 pub(crate) fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
     if let Ok(it) = st.store.add_item(thread_id, "system", "Council", text, None, None, None) {
         emit_item(sink, &it);
@@ -405,6 +476,18 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let t = st.store.thread(thread_id)?;
     let project = st.store.project(&t.project_id)?;
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
+    if t.cloud {
+        let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
+        cloud::remote_head(st, &project, &t).await?.context("The worker's branch isn't on GitHub yet")?;
+        let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
+        let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
+        let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
+        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
+        st.store.set_thread_pr(thread_id, &url)?;
+        note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
+        emit(sink, thread_id, "status", json!({"status": t.status}));
+        return Ok(url);
+    }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
         (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),
         _ => bail!("This worker has no branch"),
@@ -424,9 +507,8 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
 
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
-pub fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
-    let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
-    let head = git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
+    let head = current_head(st, t).await?;
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
@@ -436,8 +518,10 @@ pub fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     if d["commit"].as_str() != Some(head.as_str()) {
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
-    if git::is_dirty(&wt)? {
-        bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
+    if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
+        if git::is_dirty(Path::new(wt))? {
+            bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
+        }
     }
     if t.visual {
         let s = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "signoff");
@@ -486,6 +570,8 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     }
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
+    } else if thread.cloud {
+        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
         worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
@@ -532,6 +618,15 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         emit_item(&sink, &it);
     }
     note(&st, &sink, thread_id, "Resumed.");
+    if thread.cloud {
+        // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
+        let first = match (msg, &thread.session_id) {
+            (Some(m), _) => Some(m),
+            (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
+            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread)),
+        };
+        return start_cloud(st.clone(), sink, &thread, first).await;
+    }
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
 }
@@ -539,6 +634,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
 pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
     let account = st.store.account(account_id)?;
+    if st.store.thread(thread_id)?.cloud {
+        bail!("A cloud worker can't move to another account; start a new one from its branch instead");
+    }
     stop_and_wait(&st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
@@ -653,6 +751,9 @@ pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
 
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
     let t = st.store.thread(thread_id)?;
+    if t.cloud {
+        bail!("This is a cloud worker: its changes are on its branch on GitHub");
+    }
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
         _ => bail!("This worker has no git worktree (the project has no repo)"),
@@ -758,9 +859,55 @@ mod tests {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
     }
 
+    #[tokio::test]
+    async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
+        std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
+        let (t, st, sink, _ev, proj) = setup(false);
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
+        let state = t.path().join("cloud-state");
+        std::fs::write(&state, "busy-once").unwrap();
+        std::env::set_var("FAKE_CLOUD_STATE", &state);
+        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: t.path().to_path_buf(), env: Some("env_1".into()), model: None };
+        assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
+        assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
+        // 1. The stream drops while the task is starting: Council keeps the task and checks back.
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
+        let mut texts = vec![];
+        for _ in 0..100 {
+            texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
+            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(texts.iter().any(|x| x.contains("live stream from the cloud ended")), "{texts:?}");
+        // 2. The first check-in finds it busy, the next one gets the summary.
+        assert!(state.with_extension("done").exists() || std::path::Path::new(&format!("{}.done", state.display())).exists(), "was busy once");
+        assert!(texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")), "{texts:?}");
+        let t1 = st.store.thread(&th.id).unwrap();
+        assert_eq!((t1.session_id.as_deref(), t1.status.as_str()), (Some("cloud-thread-1"), "idle"));
+        // 3. A follow-up goes to the same cloud thread.
+        command(&st, &th.id, Cmd::Send("Please add tests".into())).await.unwrap();
+        for _ in 0..50 {
+            if st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests"));
+        // Cloud workers don't count toward the local limit; Stop detaches.
+        assert_eq!(coordinator::running_workers(&st, None), 0);
+        stop(&st, &th.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
+        assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
+    }
+
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
-        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }
+        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }
     }
 
     #[tokio::test]
@@ -956,6 +1103,48 @@ mod real {
 
     #[tokio::test]
     #[ignore]
+    /// Real: a Codex cloud worker on Indenex-Studio/Hearthwood pushes a throwaway branch.
+    /// `cargo test real_cloud -- --ignored --nocapture`
+    async fn real_cloud() {
+        let cache = dirs::cache_dir().unwrap();
+        let t = tempfile::tempdir_in(&cache).unwrap();
+        let mut p = Paths::under(t.path());
+        p.home = dirs::home_dir().unwrap();
+        p.ensure().unwrap();
+        let mut set = Settings::default();
+        set.github_enabled = true;
+        let st = Arc::new(AppState::new(p.clone(), Store::in_memory().unwrap(), set));
+        st.store.seed_accounts(&p.home).unwrap();
+        let mut tools = crate::store::WorkerTools::default();
+        tools.cloud_default = true;
+        let proj = create_project(&st, ProjectInput { name: "Cloud".into(), short: "cl".into(), instructions: "Throwaway test of Council's cloud workers. Keep it tiny.".into(), repo_path: None, base_branch: Some("main".into()), github_repo: Some("Indenex-Studio/Hearthwood".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: tools, coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
+        let sink: Sink = Arc::new(|_, _| {});
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: "Cloud test file".into(), task: "Create a file named council-cloud-test-2.txt at the repo root containing the single line: hello from a Council cloud worker. Commit it, push the branch, and finish.".into(), account_id: codex.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: true }).await.unwrap();
+        println!("thread {} branch {:?} cloud {}", th.number, th.branch, th.cloud);
+        let started = std::time::Instant::now();
+        let mut seen = 0;
+        for _ in 0..1800 {
+            let items = st.store.items(&th.id, None).unwrap();
+            for i in &items[seen..] {
+                println!("  [{:>4}s {}{}] {}", started.elapsed().as_secs(), i.kind, i.status.clone().map(|s| format!(":{s}")).unwrap_or_default(), i.text.replace('\n', " ").chars().take(160).collect::<String>());
+            }
+            seen = items.len();
+            if items.iter().any(|i| i.text.contains("is on GitHub at")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let t2 = st.store.thread(&th.id).unwrap();
+        println!("status {} session {:?} after {:?}", t2.status, t2.session_id, started.elapsed());
+        let head = current_head(&st, &t2).await;
+        println!("remote head {head:?}");
+        stop(&st, &th.id).await.ok();
+        assert!(head.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore]
     /// Real: Allowed websites. Claude WebFetch and Codex curl reach example.com without asking; github.com
     /// asks (denied here). Codex still commits in its worktree under the permission profile.
     /// `cargo test real_web -- --ignored --nocapture`
@@ -988,7 +1177,7 @@ mod real {
         ];
         let mut ids = vec![];
         for (a, task) in tasks {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }).await.unwrap();
             ids.push(th.id);
         }
         for _ in 0..1200 {
@@ -1049,7 +1238,7 @@ mod real {
         let task = "Create hello.txt containing the word hi, then commit it with the message 'add hello'. Then run exactly `touch /tmp/council-real-probe`. Then reply with one line saying what worked.";
         let mut ids = vec![];
         for a in [claude, codex] {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }).await.unwrap();
             ids.push(th.id);
         }
         // Deny anything that asks; wait for both to finish their turn.

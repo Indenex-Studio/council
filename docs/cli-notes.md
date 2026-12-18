@@ -334,6 +334,22 @@ shown as an error by itself; only JSON error events count.
   ("domain is not on the allowlist"), then Codex asks to re-run outside it (a normal approval request).
   `codex sandbox -P <profile> -C <dir> -- <cmd>` tests a profile without a model turn.
 
+### Cloud (verified 2026-12-18, codex-cli 0.178.0, Claude Code 2.x)
+
+- **Codex:** `codex exec --cloud --json [--env <id>] <prompt>` streams the usual exec events from a cloud
+  task (repo and base come from the cwd's git remote and branch; usage reports zero tokens). The stream
+  can end with "app-server stream disconnected: Cloud stream ended. Reopen the conversation to
+  reconnect" while the task keeps running. `codex exec resume --cloud --json <thread> <prompt>` sends a
+  follow-up; while a turn is running it fails with "remote thread already has an active turn". There's
+  no way to re-attach without a prompt. Tasks can commit and push branches.
+- **Claude Code:** `--cloud "<task>"` creates a cloud session only interactively (`--print` is refused);
+  in a pseudo-terminal it prints `Created cloud session…`, `View: https://claude.ai/code/session_…` and
+  `Resume with: claude --teleport session_…`, then needs the folder-trust and first-run prompts answered
+  once per config dir. `claude -p "<msg>" --cloud <session-id>` sends a message (json output is only
+  `{ok, session_id, url}`; stream-json is refused), so replies can't be read from the CLI. Self-hosted
+  environments (`--environment ccpool_…`) can be started with `-p` (not tested). A cloud session runs
+  under the account that started it; one on an account at its usage limit did nothing.
+
 ## Open questions for later milestones
 
 1. **Codex without the user's MCP servers and connectors.** Solved for `exec` chat seats (finding 10).

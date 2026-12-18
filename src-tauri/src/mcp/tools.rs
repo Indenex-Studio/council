@@ -7,7 +7,6 @@ use crate::state::AppState;
 use crate::store::Thread;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +31,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
-                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"}
+                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
+                "cloud": {"type": "boolean", "description": "Codex only: run as a Codex cloud task (its builds and tests use the cloud, not this computer). Default: the project's setting. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -197,7 +197,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default) },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -323,8 +323,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
-            let wt = PathBuf::from(t.worktree_path.clone().context("That worker has no branch")?);
-            let commit = projects::git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+            let commit = projects::current_head(st, &t).await?;
             let (backend, by) = author(st, g);
             let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
@@ -341,7 +340,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if let Some(url) = &t.pr_url {
                 bail!("This worker already has a pull request: {url}");
             }
-            projects::review_gate(st, &t)?;
+            projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
             if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
                 bail!("The user declined");

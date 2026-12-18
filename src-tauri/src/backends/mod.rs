@@ -213,7 +213,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     }
 }
 
-fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {
+pub(crate) fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {
     let var = account.kind.account_env().to_string();
     match &account.folder {
         Some(f) => (vec![(var, f.to_string_lossy().into_owned())], vec![]),

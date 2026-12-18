@@ -23,11 +23,15 @@ pub struct WorkerTools {
     /// Claude sessions (coordinator and workers) load the repo's own CLAUDE.md, .claude/skills and
     /// .claude/settings.json (`--setting-sources project`). Never the user's ~/.claude settings.
     pub repo_settings: bool,
+    /// New Codex workers run in the cloud (Codex cloud tasks) unless told otherwise.
+    pub cloud_default: bool,
+    /// Codex cloud environment id for this project (empty = the CLI's default for the repo).
+    pub codex_cloud_env: String,
 }
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: String::new() }
     }
 }
 
@@ -108,6 +112,11 @@ pub struct Thread {
     pub kind: String,
     /// Graphical work: concept art first, and the user signs off the visuals before its PR.
     pub visual: bool,
+    /// Runs as a cloud task (Codex cloud), not on this computer: no local worktree; its work arrives
+    /// as a pushed branch.
+    pub cloud: bool,
+    /// Codex cloud environment id (empty = the CLI's default for the repo).
+    pub cloud_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -177,9 +186,11 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         extra_allow: serde_json::from_str(&extra).unwrap_or_default(),
         kind: r.get(23)?,
         visual: r.get(24)?,
+        cloud: r.get(25)?,
+        cloud_env: r.get(26)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -519,6 +530,12 @@ impl Store {
             "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
             params![project_id, data, now_ms()],
         )?;
+        Ok(())
+    }
+
+    /// A cloud worker: no local folder; its branch (on GitHub) and base.
+    pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
+        self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;
         Ok(())
     }
 

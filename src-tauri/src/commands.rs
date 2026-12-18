@@ -497,6 +497,8 @@ pub struct NewThreadReq {
     issue: Option<i64>,
     #[serde(default)]
     visual: bool,
+    #[serde(default)]
+    cloud: bool,
 }
 
 #[tauri::command]
@@ -504,7 +506,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     projects::start_thread(
         st.inner().clone(),
         chats::tauri_sink(app),
-        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual },
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual, cloud: req.cloud },
     )
     .await
     .map_err(err)

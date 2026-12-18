@@ -15,6 +15,10 @@
   let model = $state("");
   let visual = $state(false);
   // svelte-ignore state_referenced_locally
+  let cloud = $state(project.worker_tools.cloud_default);
+  const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
+  const canCloud = $derived(isCodex && !!project.github_repo && !visual);
+  // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
     if (issue && !title) api.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
@@ -32,7 +36,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -68,6 +72,15 @@
       {#each profiles as p (p.id)}
         <label class="check top"><input type="radio" name="prof" value={p.id} bind:group={profile} /><span><b>{profileLabel[p.id]}</b> <span class="small muted">{p.help}</span></span></label>
       {/each}
+    </div>
+    <span>Runs</span>
+    <div class="accts">
+      {#if canCloud}
+        <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex cloud task: builds and tests on OpenAI's machines; pushes its branch</span></span></label>
+        <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
+      {:else}
+        <span class="small muted">On this computer{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work stays local)"}</span>
+      {/if}
     </div>
     <span>Graphical work</span>
     <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>Concept art first, progress images as it goes, and your visual sign-off before its PR <span class="small muted block">For models, textures, animation, UI art and levels.</span></span></label>
