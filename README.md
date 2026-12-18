@@ -198,6 +198,8 @@ Click the mic next to any message box (or press Ctrl+Shift+Space in any text box
 
 Settings → Backup to GitHub copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
 
+**Sync between computers** (same section, on each computer with the same repository): Council saves about a minute after anything changes and when it closes, and when it opens it brings in newer data from your other computer. If both computers changed, it asks which to keep; the other version stays in the backup history. Program paths, Council Remote and each computer's name stay per computer.
+
 ## Council Remote (phone and laptop)
 
 Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.
