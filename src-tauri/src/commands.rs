@@ -901,7 +901,7 @@ pub fn update_status(st: State<'_, Shared>) -> crate::updater::Status {
 #[tauri::command]
 pub async fn update_check(st: State<'_, Shared>, app: AppHandle) -> R<crate::updater::Status> {
     if !crate::updater::supported() {
-        return Err("Updates work in the installed Council AppImage, not in a build run from source".into());
+        return Err("Updates work in the installed Council, not in a build run from source".into());
     }
     Ok(crate::updater::check(&app, st.inner()).await)
 }

@@ -49,8 +49,7 @@
       "icons/icon.png"
     ],
     "category": "Utility",
-    "shortDescription": "Claude and ChatGPT together, locally",
-    "createUpdaterArtifacts": true
+    "shortDescription": "Claude and ChatGPT together, locally"
   },
   "plugins": {
     "updater": {

@@ -1,5 +1,9 @@
-# Builds a signed Council AppImage for each version tag (v1.2.3) and publishes it as a GitHub Release,
-# with latest.json for the app's update check. Start one with scripts/release.sh.
+# Builds Council for each version tag (v1.2.3), signs it and publishes a GitHub Release with
+# latest.json for the app's update check. Start one with scripts/release.sh.
+#
+# Council ships as one signed executable (the web front end is built in), installed into a distrobox
+# by scripts/install.sh. Not an AppImage: its bundled Ubuntu text libraries hang under Bazzite's
+# newer fontconfig and the window stays blank.
 name: Release
 
 on:
@@ -10,7 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  appimage:
+  linux:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -38,16 +42,34 @@ jobs:
       - name: Unit tests
         run: cd src-tauri && cargo test --lib
 
-      - name: Build, sign and publish
-        uses: tauri-apps/tauri-action@v0
+      - name: Build
+        run: npx tauri build --no-bundle
+
+      - name: Sign and write latest.json
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Council ${{ github.ref_name }}
-          releaseBody: See the commits since the last release for what changed.
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir out
+          cp src-tauri/target/release/council out/council-linux-x86_64
+          cp src-tauri/icons/128x128.png out/council.png
+          npx tauri signer sign out/council-linux-x86_64 >/dev/null
+          python3 - <<'PY'
+          import json, os, datetime
+          tag = os.environ["TAG"]
+          json.dump({
+              "version": tag.lstrip("v"),
+              "notes": f"Council {tag}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {"linux-x86_64": {
+                  "signature": open("out/council-linux-x86_64.sig").read().strip(),
+                  "url": f"https://github.com/${{ github.repository }}/releases/download/{tag}/council-linux-x86_64",
+              }},
+          }, open("out/latest.json", "w"), indent=2)
+          PY
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" out/* --title "Council ${{ github.ref_name }}" --notes "See the commits since the last release for what changed."

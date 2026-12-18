@@ -1,6 +1,7 @@
 //! Self-updates. The app (never a coordinator or worker) asks GitHub Releases for `latest.json`
 //! shortly after launch and every 6 hours, and installs only when the user clicks. Every update is
-//! a signed AppImage; the plugin refuses one whose signature doesn't match the public key built in.
+//! a signed executable; the plugin refuses one whose signature doesn't match the public key built in,
+//! then swaps it in for the installed binary (scripts/install.sh puts it in ~/.local/share/council/app).
 //! This is Council's only network call of its own, and Settings can switch it off.
 
 use crate::state::Shared;
@@ -24,7 +25,7 @@ pub struct Available {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Status {
     pub current: String,
-    /// Updates install only into the AppImage; a build run from source can't replace itself.
+    /// Updates install only into the installed copy; a build run from source doesn't replace itself.
     pub supported: bool,
     pub auto: bool,
     pub available: Option<Available>,
@@ -41,7 +42,7 @@ fn with<T>(f: impl FnOnce(&mut Status) -> T) -> T {
 }
 
 pub fn supported() -> bool {
-    std::env::var_os("APPIMAGE").is_some()
+    std::env::current_exe().map(|p| p.ends_with("council/app/council")).unwrap_or(false)
 }
 
 pub fn status(st: &Shared) -> Status {
@@ -73,9 +74,11 @@ pub async fn check(app: &AppHandle, st: &Shared) -> Status {
     s
 }
 
-/// Download, verify, replace the AppImage, restart.
+/// Download, verify, replace the installed binary, restart.
 pub async fn install(app: &AppHandle) -> Result<()> {
-    anyhow::ensure!(supported(), "Updates install into the Council AppImage; this copy was run from a source build");
+    anyhow::ensure!(supported(), "Updates install into the installed Council; this copy was run from a source build");
+    // The installed path, read before the plugin moves the running file aside.
+    let exe = std::env::current_exe()?;
     with(|s| s.installing = true);
     let r: Result<()> = async {
         let u = app.updater()?.check().await?.context("No update available")?;
@@ -90,7 +93,10 @@ pub async fn install(app: &AppHandle) -> Result<()> {
         });
         return Err(e);
     }
-    app.restart();
+    // Start the new copy, then leave. (Tauri's own restart would follow the moved-aside old file.)
+    std::process::Command::new(&exe).spawn().context("Updated, but couldn't start the new version; open Council again")?;
+    app.exit(0);
+    Ok(())
 }
 
 /// Background loop: first check soon after launch, then every 6 hours, while the setting is on.

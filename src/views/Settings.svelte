@@ -244,7 +244,7 @@
           <button onclick={() => updates.checkNow()} disabled={updates.busy}>{updates.busy ? "Checking…" : "Check now"}</button>
           {#if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
         {:else}
-          <span class="muted">This copy was built from source, so it can't update itself. The installed Council AppImage can.</span>
+          <span class="muted">This copy was built from source, so it can't update itself. The installed Council (scripts/install.sh) can.</span>
         {/if}
       </div>
       {#if updates.error || updates.status?.error}<span></span><div class="error-box small">{updates.error ?? updates.status?.error}</div>{/if}

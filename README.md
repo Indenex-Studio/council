@@ -14,17 +14,18 @@ Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/
 
 ## Installing
 
-Run this on the host (it needs `gh`, signed in):
+Run this inside your distrobox (the one with `claude`, `codex`, `git` and `gh`, signed in):
 
 ```bash
 scripts/install.sh
 ```
 
-It puts the latest release at `~/Applications/Council.AppImage` and adds Council to your app menu. From
+It puts the latest release at `~/.local/share/council/app/council` and adds Council to your app menu (it
+starts inside that distrobox, using its WebKit). From
 then on Council updates itself: a banner offers each new version, signed and checked before it installs.
 
 To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actions builds, signs and
-releases the AppImage. The signing key lives outside the repo in `~/.config/council-release/` and as the
+releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the
 `TAURI_SIGNING_PRIVATE_KEY` repo secret.
 
 ## Building on Bazzite

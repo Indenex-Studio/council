@@ -1,38 +1,38 @@
 #!/usr/bin/env bash
-# Install (or reinstall) the latest Council release for this user, on the host:
-#   ~/Applications/Council.AppImage, plus a menu entry and icon.
-# After this, Council updates itself; you don't need to run this again.
+# Install (or reinstall) the latest Council release for this user. Run it inside the distrobox that has
+# claude, codex, git and gh (Council runs there, using the box's WebKit):
 #   scripts/install.sh            # latest release
-#   scripts/install.sh v0.1.0     # a specific one
+#   scripts/install.sh v0.1.3     # a specific one
+# It installs ~/.local/share/council/app/council and an app-menu entry that starts it in this box.
+# After this, Council updates itself; you don't need to run this again.
 set -euo pipefail
 repo="Indenex/council"
 tag="${1:-}"
-dest="$HOME/Applications/Council.AppImage"
-mkdir -p "$HOME/Applications" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/128x128/apps"
+box="${CONTAINER_ID:-}"
+[ -n "$box" ] || { echo "Run this inside your distrobox (distrobox enter <name>)." >&2; exit 1; }
+dir="$HOME/.local/share/council/app"
+mkdir -p "$dir" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/128x128/apps"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-gh release download ${tag:+"$tag"} --repo "$repo" --pattern '*.AppImage' --dir "$tmp"
-app="$(find "$tmp" -name '*.AppImage' | head -n1)"
-[ -n "$app" ] || { echo "no AppImage in the release" >&2; exit 1; }
-chmod +x "$app"
-mv -f "$app" "$dest"
+gh release download ${tag:+"$tag"} --repo "$repo" --pattern 'council-linux-x86_64' --pattern 'council.png' --dir "$tmp"
+chmod +x "$tmp/council-linux-x86_64"
+mv -f "$tmp/council-linux-x86_64" "$dir/council"
+[ -f "$tmp/council.png" ] && cp -f "$tmp/council.png" "$HOME/.local/share/icons/hicolor/128x128/apps/council.png"
 
-# The icon comes from inside the AppImage.
-(cd "$tmp" && "$dest" --appimage-extract >/dev/null 2>&1 || true)
-icon="$(find "$tmp/squashfs-root/usr/share/icons" -path '*128x128/apps/*.png' 2>/dev/null | head -n1)"
-if [ -n "$icon" ]; then cp -fL "$icon" "$HOME/.local/share/icons/hicolor/128x128/apps/council.png"; fi
+# Earlier releases were AppImages; remove that copy so the menu has one Council.
+rm -f "$HOME/Applications/Council.AppImage"
 
-cat > "$HOME/.local/share/applications/council.desktop" <<EOF
+cat > "$HOME/.local/share/applications/council.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Council
 Comment=Claude and ChatGPT together, locally
-Exec=$dest
+Exec=distrobox enter $box -- $dir/council
 Icon=council
 Terminal=false
 Categories=Utility;Development;
 StartupWMClass=council
-EOF
-command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" || true
-echo "Installed $dest. Open Council from your app menu."
+DESK
+command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+echo "Installed $dir/council (runs in distrobox \"$box\"). Open Council from your app menu."
