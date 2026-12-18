@@ -13,6 +13,7 @@
   let accountId = $state<string>(firstDefault ?? app.accounts.find((a) => app.accountHealth(a.id) === "ok")?.id ?? app.accounts[0]?.id ?? "");
   let profile = $state<Profile>("edit_in_worktree");
   let model = $state("");
+  let visual = $state(false);
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
@@ -31,7 +32,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -68,6 +69,8 @@
         <label class="check top"><input type="radio" name="prof" value={p.id} bind:group={profile} /><span><b>{profileLabel[p.id]}</b> <span class="small muted">{p.help}</span></span></label>
       {/each}
     </div>
+    <span>Graphical work</span>
+    <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>Concept art first, progress images as it goes, and your visual sign-off before its PR <span class="small muted block">For models, textures, animation, UI art and levels.</span></span></label>
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>

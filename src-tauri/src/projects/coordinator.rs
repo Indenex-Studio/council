@@ -59,7 +59,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{repo_rules}", &repo_rules(project));
     // Added after any custom template: how review and PRs work.
     if kind == "coordinator" {
-        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; it records its verdict with record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.");
+        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; it records its verdict with record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_image with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.");
     }
     // Added after any custom template so the coordinator always knows what it may approve.
     if kind == "coordinator" && project.worker_tools.coordinator_approves {
@@ -344,6 +344,26 @@ pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
 }
 
 /// The user's answer to an `ask_user` question.
+/// The user answered a visual sign-off: mark its images, and record it on the worker (with the commit it
+/// covers, so open_pr can require a sign-off of the current work).
+pub fn apply_signoff(st: &AppState, sink: &Sink, d: &crate::store::Decision, answer: &str) -> Result<()> {
+    let Some(worker_id) = &d.signoff_for else { return Ok(()) };
+    let approved = answer == "Approve";
+    let feedback = (!approved && answer != "Request changes").then_some(answer);
+    st.store.set_visuals_status(&d.images, if approved { "approved" } else { "changes" }, feedback)?;
+    for v in &d.images {
+        if let Ok(v) = st.store.visual(v) {
+            sink("visual", json!({"visual": v}));
+        }
+    }
+    let t = st.store.thread(worker_id)?;
+    let commit = t.worktree_path.as_deref().and_then(|w| super::git::git(Path::new(w), &["rev-parse", "HEAD"]).ok()).map(|c| c.trim().to_string());
+    let text = if approved { "You approved the visuals.".to_string() } else { format!("You asked for changes{}", feedback.map(|f| format!(": {f}")).unwrap_or_default()) };
+    let it = st.store.add_item(worker_id, "signoff", "You", &text, Some(&json!({"approved": approved, "commit": commit, "images": d.images})), Some(if approved { "approved" } else { "changes" }), None)?;
+    crate::projects::worker::emit(sink, worker_id, "item", json!({"item": it}));
+    Ok(())
+}
+
 pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &str) -> Result<()> {
     let answer = answer.trim();
     if answer.is_empty() || answer.len() > 4000 {
@@ -351,6 +371,9 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     let d = st.store.answer_decision(id, answer)?;
     sink("decision", json!({"decision": d}));
+    if d.signoff_for.is_some() {
+        apply_signoff(&st, &sink, &d, answer)?;
+    }
     if let Some(tx) = st.decision_waiters.lock().await.remove(id) {
         let _ = tx.send(answer.to_string());
         return Ok(());

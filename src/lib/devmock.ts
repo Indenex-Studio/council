@@ -4,7 +4,7 @@ import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, S
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
-const baseThread = { kind: "worker" as const, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
+const baseThread = { kind: "worker" as const, visual: false, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
   { ...baseThread, id: "t2", number: 2, title: "Write save-system docs", task: "Document the save system", backend: "codex", account_id: "a3", profile: "read_only", status: "working", worktree_path: "/w/2", branch: "codex/hw-t2-write-save-system-docs", started_at: Date.now() - 90000, last_activity: "rg -n SaveGame src/", plan: null },
@@ -167,6 +167,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("no chat");
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
       }
+      case "visuals_list": return [
+        { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
+      ];
+      case "visual_delete": return null;
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {
         const id = crypto.randomUUID();

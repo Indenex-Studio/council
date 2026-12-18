@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, type Decision } from "./api";
   import { projects } from "./projects.svelte";
+  import VisualThumb from "./VisualThumb.svelte";
 
   let { d }: { d: Decision } = $props();
   let other = $state("");
@@ -17,10 +18,21 @@
 <div class="card decision" class:open={!d.answer}>
   <div class="small muted">{d.asked_by} asks</div>
   <div class="q">{d.question}</div>
+  {#if d.images?.length}
+    <div class="imgs">{#each d.images as v (v)}<VisualThumb id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
+  {/if}
   {#if d.answer}
     <div class="small">You answered: <b>{d.answer}</b></div>
   {:else}
-    {#if d.options.length}
+    {#if d.signoff_for}
+      <div class="opts">
+        <button class="primary" disabled={busy} onclick={() => answer("Approve")}>Approve</button>
+      </div>
+      <div class="row">
+        <input type="text" class="grow" placeholder="What should change?" bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other.trim() || "Request changes")} aria-label="Changes" />
+        <button disabled={busy} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
+      </div>
+    {:else if d.options.length}
       <div class="opts">
         {#each d.options as o, i (i)}
           <button class:primary={d.recommended === i} disabled={busy} onclick={() => answer(o)}>
@@ -29,10 +41,10 @@
         {/each}
       </div>
     {/if}
-    <div class="row">
+    {#if !d.signoff_for}<div class="row">
       <input type="text" class="grow" placeholder={d.options.length ? "Or answer in your own words…" : "Your answer…"} bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other)} aria-label="Answer" />
       <button disabled={busy || !other.trim()} onclick={() => answer(other)}>Answer</button>
-    </div>
+    </div>{/if}
   {/if}
 </div>
 
@@ -42,4 +54,5 @@
   .q { font-weight: 600; }
   .opts { display: flex; flex-wrap: wrap; gap: 6px; }
   .rec { font-size: 11px; opacity: 0.85; }
+  .imgs { display: flex; flex-wrap: wrap; gap: 6px; }
 </style>

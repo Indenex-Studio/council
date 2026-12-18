@@ -238,6 +238,34 @@ async fn coordinator_runs_workers_through_mcp() {
     projects::git::git(&wt, &["commit", "-qm", "more"]).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("new commits since the review"), "{out}");
+    // Graphical work also needs the user's visual sign-off of the current commit.
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Re-reviewed."}));
+    assert!(!err, "{out}");
+    st.store.set_thread_visual(&w1id, true).unwrap();
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("hasn't signed off"), "{out}");
+    let home = st.paths.home.clone();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("bridge.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+    let (err, out) = h.tool("share_image", json!({"id": "1", "path": home.join("bridge.png"), "kind": "final", "caption": "Bridge, final"}));
+    assert!(!err, "{out}");
+    let vid = serde_json::from_str::<Value>(&out).unwrap()["visual"].as_str().unwrap().to_string();
+    assert!(st.store.items(&w1id, None).unwrap().iter().any(|i| i.kind == "image" && i.data.as_ref().unwrap()["visual"] == vid.as_str()));
+    let (err, out) = h.tool("share_image", json!({"path": "/etc/hostname", "kind": "final", "caption": "x"}));
+    assert!(err && out.contains("home folder"), "{out}");
+    // The user asks for changes, then approves.
+    let coord_thread = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
+    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id).unwrap();
+    projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "More cracks on the arches").await.unwrap();
+    assert_eq!(st.store.visual(&vid).unwrap().status, "changes");
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("asked for changes") && out.contains("More cracks"), "{out}");
+    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", &[vid.clone()], &w1id).unwrap();
+    projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Approve").await.unwrap();
+    assert_eq!(st.store.visual(&vid).unwrap().status, "approved");
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("GitHub repo"), "review and sign-off both pass: {out}");
+    st.store.set_thread_visual(&w1id, false).unwrap();
     // A worker may only open its own PR; it can't review itself.
     let w2spec = projects::worker_spec(&st, &st.store.thread(&w2id).unwrap()).await.unwrap();
     let mut wk = Helper::start(&w2spec.mcp.unwrap().env);
@@ -250,6 +278,8 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(err && out.contains("own branch"), "{out}");
     let (err, out) = wk.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
     assert!(err && out.contains("Only read-only workers"), "{out}");
+    let (err, out) = wk.tool("request_visual_signoff", json!({"id": "1", "question": "ok?"}));
+    assert!(err && out.contains("only ask about their own"), "{out}");
     st.settings.write().unwrap().github_confirm_writes = true;
 
     // Artifacts.

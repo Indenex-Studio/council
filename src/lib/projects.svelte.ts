@@ -5,6 +5,8 @@ class ProjectStore {
   list = $state<Project[]>([]);
   threads = $state<Record<string, Thread[]>>({});
   groupChats = $state<Record<string, Chat[]>>({});
+  /** Bumped when an image is shared or signed off, so the Visuals view reloads. */
+  visualsTick = $state(0);
 
   async loadGroupChats(projectId: string) {
     try {
@@ -34,6 +36,9 @@ class ProjectStore {
     if (this.started) return;
     this.started = true;
     await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
+    await onEvent<unknown>("visual", () => {
+      this.visualsTick++;
+    });
     await onEvent<{ decision: Decision }>("decision", () => {
       void this.loadDecisions();
       this.scheduleChat();

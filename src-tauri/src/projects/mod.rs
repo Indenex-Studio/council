@@ -166,6 +166,9 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile) -> Stri
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
+    if thread.visual {
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_image` tool (an image file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot or render as kind \"progress\" with a caption saying what changed.\n  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+    }
     s.push_str("- Follow the repository's own rules (COORDINATION.md, AGENTS.md or CLAUDE.md at its root) if it has them.\n");
     s.push_str("- Keep a short checklist of steps with your TODO/plan tool and keep it up to date.\n");
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n");
@@ -300,6 +303,8 @@ pub struct NewThread {
     pub model: Option<String>,
     pub created_by: String,
     pub issue: Option<i64>,
+    /// Graphical work: concept art first, and the user's visual sign-off before its PR.
+    pub visual: bool,
 }
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
@@ -319,6 +324,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             bail!("Issue numbers are positive");
         }
         st.store.set_thread_issue(&thread.id, i)?;
+    }
+    if n.visual {
+        st.store.set_thread_visual(&thread.id, true)?;
     }
     let thread = st.store.thread(&thread.id)?;
     let setup = (|| -> Result<()> {
@@ -430,6 +438,17 @@ pub fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     }
     if git::is_dirty(&wt)? {
         bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
+    }
+    if t.visual {
+        let s = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "signoff");
+        let Some(s) = s else { bail!("This is graphical work: the user hasn't signed off its visuals yet. Share the final images and call request_visual_signoff") };
+        let d = s.data.clone().unwrap_or_default();
+        if d["approved"] != true {
+            bail!("The user asked for changes to the visuals: {}", s.text);
+        }
+        if d["commit"].as_str() != Some(head.as_str()) {
+            bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
+        }
     }
     Ok(())
 }
@@ -741,7 +760,7 @@ mod tests {
 
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
-        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }
+        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }
     }
 
     #[tokio::test]
@@ -969,7 +988,7 @@ mod real {
         ];
         let mut ids = vec![];
         for (a, task) in tasks {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }).await.unwrap();
             ids.push(th.id);
         }
         for _ in 0..1200 {
@@ -1030,7 +1049,7 @@ mod real {
         let task = "Create hello.txt containing the word hi, then commit it with the message 'add hello'. Then run exactly `touch /tmp/council-real-probe`. Then reply with one line saying what worked.";
         let mut ids = vec![];
         for a in [claude, codex] {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false }).await.unwrap();
             ids.push(th.id);
         }
         // Deny anything that asks; wait for both to finish their turn.

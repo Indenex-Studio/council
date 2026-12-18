@@ -106,6 +106,8 @@ pub struct Thread {
     pub extra_allow: Vec<String>,
     /// worker | coordinator | reviewer
     pub kind: String,
+    /// Graphical work: concept art first, and the user signs off the visuals before its PR.
+    pub visual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -174,9 +176,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         plan: plan.and_then(|p| serde_json::from_str(&p).ok()),
         extra_allow: serde_json::from_str(&extra).unwrap_or_default(),
         kind: r.get(23)?,
+        visual: r.get(24)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -500,6 +503,10 @@ pub struct Decision {
     pub recommended: Option<i64>,
     pub answer: Option<String>,
     pub ts: i64,
+    /// Visual ids shown with the question.
+    pub images: Vec<String>,
+    /// A visual sign-off for this worker thread: "Approve" approves its visuals.
+    pub signoff_for: Option<String>,
 }
 
 impl Store {
@@ -512,6 +519,11 @@ impl Store {
             "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
             params![project_id, data, now_ms()],
         )?;
+        Ok(())
+    }
+
+    pub fn set_thread_visual(&self, id: &str, visual: bool) -> Result<()> {
+        self.conn().execute("UPDATE threads SET visual = ?1 WHERE id = ?2", params![visual, id])?;
         Ok(())
     }
 
@@ -528,16 +540,23 @@ impl Store {
         self.decision(&id)
     }
 
+    /// A sign-off question with images, for a worker's visuals.
+    pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
+        let d = self.add_decision(project_id, thread_id, asked_by, question, &["Approve".to_string(), "Request changes".to_string()], Some(0))?;
+        self.conn().execute("UPDATE decisions SET images = ?1, signoff_for = ?2 WHERE id = ?3", params![serde_json::to_string(images)?, worker_id, d.id])?;
+        self.decision(&d.id)
+    }
+
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -545,7 +564,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -577,6 +596,8 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         recommended: r.get(6)?,
         answer: r.get(7)?,
         ts: r.get(8)?,
+        images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        signoff_for: r.get(10)?,
     })
 }
 

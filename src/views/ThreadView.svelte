@@ -6,6 +6,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
+  import VisualThumb from "../lib/VisualThumb.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -246,6 +247,17 @@
               <pre class="io">{i.text}</pre>
               {#if i.status === "denied"}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
             </div>
+          {:else if i.kind === "image"}
+            <div class="card imgitem">
+              <div class="small muted">{i.label} shared {i.data?.kind === "concept" ? "concept art" : i.data?.kind === "final" ? "the final look" : "a progress image"}</div>
+              <VisualThumb id={String(i.data?.visual)} caption={i.text} size={320} />
+              {#if i.text}<div class="small">{i.text}</div>{/if}
+            </div>
+          {:else if i.kind === "signoff"}
+            <div class="approval card review" class:passed={i.status === "approved"} class:failed={i.status === "changes"}>
+              <div class="small muted">Visual sign-off · {i.status === "approved" ? "approved" : "changes requested"}</div>
+              <div>{i.text}</div>
+            </div>
           {:else if i.kind === "review"}
             <div class="approval card review" class:passed={i.status === "passed"} class:failed={i.status === "failed"}>
               <div class="small muted">Review by {i.label} · {i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
@@ -323,6 +335,7 @@
   .io { margin: 0; padding: 8px 10px; background: var(--code-bg); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow: auto; border-radius: 0 0 6px 6px; }
   .approval { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
   .approval.open { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .imgitem { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; align-items: flex-start; }
   .review.passed { border-left: 3px solid var(--ok, #2a9d55); }
   .review.failed { border-left: 3px solid var(--danger, #c33); }
   .system { text-align: center; }

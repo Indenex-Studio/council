@@ -405,6 +405,15 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   and the second seat's models, seeded with the last 20 project-chat messages. Each turn gets the
   project's instructions and shared text files in its prompt (seats still have no tools). "Send summary
   to coordinator" posts the latest summary into the project chat. Listed under the project, not in Ask.
+- **Visuals:** `share_image` (any session) copies a PNG/JPEG/WebP/GIF from under the home folder into
+  `<data>/projects/<id>/visuals/` (checked by its first bytes, max 25 MB); the window loads it from
+  `council-visual://localhost/<id>` (CSP `img-src` allows that scheme only for images). Images show in the
+  worker's timeline, the project's Visuals gallery, and a desktop notification.
+- **Graphical workers** (`visual`, set at start): brief says concept art first (Tripo when the project uses
+  it) → `request_visual_signoff` → build with progress images → final images, review and sign-off.
+  A sign-off is a decision card with images (Approve / Request changes + what to change); the answer
+  marks the images and records a `signoff` item with the commit. `open_pr` for graphical workers also
+  needs an approved sign-off of the current commit. Only the user signs off.
 
 ## 14. Notes
 

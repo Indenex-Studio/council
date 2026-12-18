@@ -495,6 +495,8 @@ pub struct NewThreadReq {
     profile: String,
     model: Option<String>,
     issue: Option<i64>,
+    #[serde(default)]
+    visual: bool,
 }
 
 #[tauri::command]
@@ -502,7 +504,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     projects::start_thread(
         st.inner().clone(),
         chats::tauri_sink(app),
-        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue },
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual },
     )
     .await
     .map_err(err)
@@ -928,4 +930,14 @@ pub fn project_group_chats(st: State<'_, Shared>, project_id: String) -> R<Vec<c
 #[tauri::command]
 pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String) -> R<()> {
     chats::project_group_to_coordinator(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn visuals_list(st: State<'_, Shared>, project_id: String, thread_id: Option<String>) -> R<Vec<crate::store::Visual>> {
+    st.store.visuals(&project_id, thread_id.as_deref()).map_err(err)
+}
+
+#[tauri::command]
+pub fn visual_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    crate::visuals::remove(&st, &id).map_err(err)
 }

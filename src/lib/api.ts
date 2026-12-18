@@ -263,12 +263,13 @@ export interface Thread {
   plan: { text: string; status: string }[] | null;
   extra_allow: string[];
   kind: "worker" | "coordinator" | "reviewer";
+  visual: boolean;
 }
 
 export interface Item {
   id: string;
   thread_id: string;
-  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system" | "note" | "review";
+  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system" | "note" | "review" | "image" | "signoff";
   label: string;
   text: string;
   data: any;
@@ -287,6 +288,32 @@ export interface Decision {
   recommended: number | null;
   answer: string | null;
   ts: number;
+  images: string[];
+  signoff_for: string | null;
+}
+
+export interface Visual {
+  id: string;
+  project_id: string;
+  thread_id: string | null;
+  kind: "concept" | "progress" | "final";
+  caption: string;
+  file: string;
+  mime: string;
+  by_label: string;
+  by_backend: string;
+  status: "new" | "approved" | "changes";
+  feedback: string | null;
+  created_at: number;
+}
+
+/** Where the window loads a shared image from (a placeholder drawing in the browser dev mock). */
+export function visualUrl(id: string): string {
+  if (import.meta.env.DEV && !inTauri) {
+    const hue = [...id].reduce((h, c) => h + c.charCodeAt(0), 0) % 360;
+    return "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="hsl(${hue},35%,35%)"/><path d="M0 300 L160 180 L300 260 L460 120 L640 280 V400 H0Z" fill="hsl(${hue},40%,22%)"/><circle cx="520" cy="90" r="40" fill="hsl(${hue},60%,75%)"/></svg>`);
+  }
+  return `council-visual://localhost/${id}`;
 }
 
 export interface ProjectChat {
@@ -418,6 +445,8 @@ export const api = {
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
   projectGroupChats: (projectId: string) => invoke<Chat[]>("project_group_chats", { projectId }),
   projectGroupToCoordinator: (chatId: string) => invoke<void>("project_group_to_coordinator", { chatId }),
+  visualsList: (projectId: string, threadId: string | null = null) => invoke<Visual[]>("visuals_list", { projectId, threadId }),
+  visualDelete: (id: string) => invoke<void>("visual_delete", { id }),
   accountLimits: () => invoke<AccountLimit[]>("account_limits"),
   artifactsList: (projectId: string | null = null) => invoke<Artifact[]>("artifacts_list", { projectId }),
   artifactGet: (id: string) => invoke<{ artifact: Artifact; versions: ArtifactVersion[] }>("artifact_get", { id }),
@@ -462,7 +491,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),

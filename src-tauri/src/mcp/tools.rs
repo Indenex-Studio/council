@@ -31,7 +31,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"}
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
+                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"}
             }),
             &["title", "task"],
         ));
@@ -82,6 +83,20 @@ pub fn list(owner: Owner) -> Vec<Value> {
             "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
+        ));
+    }
+    t.push(tool(
+        "share_image",
+        "Show the user an image in Council: concept art, a progress screenshot or render, or a final result. Give the image file's absolute path (PNG, JPEG, WebP or GIF under the home folder, e.g. in your worktree or ~/TripoAssets). It appears in the worker's timeline and the project's Visuals.",
+        json!({"path": {"type": "string"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
+        &["path", "kind", "caption"],
+    ));
+    if owner != Owner::Reviewer {
+        t.push(tool(
+            "request_visual_signoff",
+            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Waits for the answer. Workers may only ask about their own work (leave id out).",
+            json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_image; default: the worker's images not yet approved"}}),
+            &["question"],
         ));
     }
     t.push(tool(
@@ -151,7 +166,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false) },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -193,6 +208,50 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
+        "share_image" => {
+            let worker = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
+                (Owner::Coordinator, Some(id)) => Some(worker_of(st, g, id)?),
+                (Owner::Worker, _) => Some(st.store.thread(&g.thread_id)?),
+                _ => None,
+            };
+            let (backend, by) = author(st, g);
+            let kind = s(args, "kind")?;
+            let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
+            let v = crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(s(args, "path")?), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?;
+            let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind})), None, None)?;
+            emit(&sink, &thread, "item", json!({"item": it}));
+            sink("visual", json!({"visual": v}));
+            let what = match kind { "concept" => "New concept art", "final" => "Final visuals", _ => "Progress update" };
+            projects::coordinator::notify_desktop(st, &format!("{what} from {by}"), &v.caption);
+            if g.owner == Owner::Worker {
+                let t = st.store.thread(&g.thread_id)?;
+                projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] Thread {} \"{}\" shared {} image {}: {}", t.number, t.title, v.kind, v.id, v.caption)).await;
+            }
+            Ok(json!({"visual": v.id, "kind": v.kind}).to_string())
+        }
+        "request_visual_signoff" => {
+            let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
+                (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only ask about their own visuals"),
+                (Owner::Worker, _) => st.store.thread(&g.thread_id)?,
+                (_, Some(id)) => worker_of(st, g, id)?,
+                (_, None) => bail!("`id` is required"),
+            };
+            let mut images: Vec<String> = args["images"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            if images.is_empty() {
+                images = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new").map(|v| v.id).collect();
+                images.reverse();
+            }
+            if images.is_empty() {
+                bail!("No images to sign off: share them with share_image first");
+            }
+            if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id).unwrap_or(true)) {
+                bail!("No image {bad} in this project");
+            }
+            let (_, label) = author(st, g);
+            let question = s(args, "question")?.chars().take(2000).collect::<String>();
+            let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
+            wait_decision(st, g, d, &question).await
+        }
         "record_review" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             if t.id == g.thread_id {
@@ -406,6 +465,11 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
     let (_, label) = author(st, g);
     let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)?;
+    wait_decision(st, g, d, &question).await
+}
+
+/// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
+async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();
@@ -414,7 +478,7 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
     emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you"}));
     projects::status_changed(st, &g.thread_id, &before, "waiting_for_you");
     sink("decision", json!({"decision": d}));
-    projects::coordinator::notify_desktop(st, "Council needs a decision", &question);
+    projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
     let answer = tokio::time::timeout(ASK_WAIT, rx).await;
     st.decision_waiters.lock().await.remove(&d.id);
     let _ = st.store.set_thread_status(&g.thread_id, "working", None);

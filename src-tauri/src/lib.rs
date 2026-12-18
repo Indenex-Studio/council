@@ -16,6 +16,7 @@ pub mod setup;
 pub mod state;
 pub mod store;
 pub mod updater;
+pub mod visuals;
 
 use state::{AppState, Shared};
 use tauri::Manager;
@@ -48,6 +49,21 @@ pub fn run() {
             let path = request.uri().path().to_string();
             tauri::async_runtime::spawn(async move {
                 responder.respond(serve_artifact(&st, &path));
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol(visuals::SCHEME, |ctx, request, responder| {
+            let st: Shared = ctx.app_handle().state::<Shared>().inner().clone();
+            let path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                let resp = match visuals::bytes(&st, &path) {
+                    Some((body, mime)) => tauri::http::Response::builder()
+                        .header("Content-Type", mime)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Cache-Control", "private, max-age=31536000, immutable")
+                        .body(body),
+                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
+                };
+                responder.respond(resp.expect("valid response"));
             });
         })
         .manage(state.clone())
@@ -154,6 +170,8 @@ pub fn run() {
             commands::project_group_start,
             commands::project_group_chats,
             commands::project_group_to_coordinator,
+            commands::visuals_list,
+            commands::visual_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

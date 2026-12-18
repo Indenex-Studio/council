@@ -126,6 +126,21 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE projects ADD COLUMN board TEXT;
     CREATE TABLE board_cache(project_id TEXT PRIMARY KEY, data TEXT NOT NULL, fetched_at INTEGER NOT NULL);
     "#,
+    // 8: visuals (concept art, progress shots, finals), graphical workers, sign-off cards with images
+    r#"
+    CREATE TABLE visuals(
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        thread_id TEXT, kind TEXT NOT NULL CHECK(kind IN ('concept','progress','final')),
+        caption TEXT NOT NULL DEFAULT '', file TEXT NOT NULL, mime TEXT NOT NULL,
+        by_label TEXT NOT NULL, by_backend TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','approved','changes')),
+        feedback TEXT, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX visuals_project ON visuals(project_id, created_at);
+    ALTER TABLE threads ADD COLUMN visual INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE decisions ADD COLUMN images TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE decisions ADD COLUMN signoff_for TEXT;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
