@@ -4,6 +4,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
   import RemoteSettings from "../lib/RemoteSettings.svelte";
+  import BackupSettings from "../lib/BackupSettings.svelte";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import { isRemote } from "../lib/api.svelte";
 
@@ -293,8 +294,11 @@
     <RemoteSettings />
   {/if}
 
+  <h2>Backup to GitHub</h2>
+  <BackupSettings />
+
   <h2>Privacy</h2>
-  <p class="small muted">Council's only network call of its own is the update check above (switch it off there). Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+  <p class="small muted">Council's only network calls of its own are the update check above (switch it off there) and, when you set one up, backups to your private GitHub repo through <code>gh</code>. Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
 </div>
 
 <style>

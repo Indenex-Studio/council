@@ -17,6 +17,7 @@ mod selftest;
 pub mod setup;
 pub mod state;
 pub mod store;
+pub mod backup;
 pub mod updater;
 pub mod visuals;
 
@@ -31,6 +32,11 @@ pub fn run() {
         eprintln!("council: settings unreadable ({e}); using defaults");
         settings::Settings::default()
     });
+    match backup::apply_pending(&paths) {
+        Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
+    }
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
     let interrupted = store.mark_threads_interrupted().unwrap_or_default();
@@ -74,6 +80,7 @@ pub fn run() {
                 }
                 projects::start_supervisor(st.clone());
                 projects::heartbeat::start(st.clone());
+                backup::start(st.clone());
                 projects::resume_interrupted(&st).await;
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
@@ -183,6 +190,13 @@ pub fn run() {
             commands::knowledge_update,
             commands::knowledge_delete,
             commands::knowledge_ask,
+            commands::repo_clone,
+            commands::backup_status,
+            commands::backup_configure,
+            commands::backup_create_repo,
+            commands::backup_now,
+            commands::backup_list,
+            commands::backup_restore,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,

@@ -480,6 +480,18 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   Verified in the real app: pairing, phone layout, media ranges, uploads, live events, refusal of
   desktop-only commands, device removal → 401 and the pairing screen.
 
+### Knowledge (v0.1.21)
+
+Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`; migration 13). Kinds: decision, design, work, review, signoff, note, summary, doc. Repo docs are indexed incrementally by mtime (`knowledge.rs`), split by headings (levels 1–3), and are read-only in Council. Automatic records come from answered decisions, finished workers and recorded reviews (deduped). The view (`views/Knowledge.svelte`) has instant search across entries, chats and worker items; kind chips; cards; a docs outline with section-by-section reading; and Ask (one ephemeral seat on the coordinator's account, sources cited).
+
+### Backup to GitHub (v0.1.21)
+
+`backup.rs`: VACUUM INTO snapshot + redacted settings + project files/visuals/artifacts, mirrored into a local clone (data/backup/repo, partial clone) and pushed as one commit per backup. The repo must be private (checked through `gh api` every time). Restore = checkout into data/restore-pending + restart; `apply_pending` swaps it in before the database opens and keeps the old data. Configuration and restore are desktop-only.
+
+### Clone from GitHub (v0.1.21)
+
+Project settings: with a GitHub repo set and no usable folder, "Clone from GitHub" clones it (default `~/Council/<repo>`, into an empty or new folder only).
+
 ## 14. Notes
 
 * Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.

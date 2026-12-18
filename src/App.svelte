@@ -23,6 +23,7 @@
   import BoardView from "./views/BoardView.svelte";
   import ProjectGroup from "./views/ProjectGroup.svelte";
   import Visuals from "./views/Visuals.svelte";
+  import Knowledge from "./views/Knowledge.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
   import { layout, startRemote } from "./lib/remote.svelte";
 
@@ -111,6 +112,7 @@
         {:else if app.view.section === "board"}<BoardView project={currentProject} />
         {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
         {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
+        {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />
         {:else if app.view.section === "files"}<Files project={currentProject} />
         {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
         {:else}<ProjectChat project={currentProject} />{/if}

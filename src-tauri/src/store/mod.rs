@@ -44,6 +44,13 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// A consistent copy of the whole database (for backups), written to a new file.
+    pub fn snapshot_to(&self, path: &std::path::Path) -> Result<()> {
+        let p = path.to_str().context("backup path is not UTF-8")?;
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).execute("VACUUM INTO ?1", [p])?;
+        Ok(())
+    }
+
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -162,6 +169,17 @@ fn clean_name(name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_is_a_full_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::open(&t.path().join("a.db")).unwrap();
+        s.add_account(BackendKind::Claude, "Claude", None).unwrap();
+        let out = t.path().join("snap.db");
+        s.snapshot_to(&out).unwrap();
+        let c = Store::open(&out).unwrap();
+        assert_eq!(c.accounts().unwrap().len(), s.accounts().unwrap().len());
+    }
 
     #[test]
     fn account_crud() {

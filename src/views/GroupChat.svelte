@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { saveMessage } from "../lib/knowledge";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { api } from "../lib/api.svelte";
@@ -64,6 +65,14 @@
   }
   const linked = $derived(projects.list.find((p) => p.id === v.chat.project_id) ?? null);
   const hasSummary = $derived(v.messages.some((m) => m.speaker === "summary" && m.status === "done" && m.text.trim()));
+  let summarySaved = $state(false);
+  async function saveSummary() {
+    const pid = v.chat.project_id;
+    const last = [...v.messages].reverse().find((m) => m.speaker === "summary" && m.status === "done" && m.text.trim());
+    if (!pid || !last) return;
+    const ok = await chat.run(() => saveMessage(pid, last.text, "summary", "chat", v.chat.id));
+    if (ok !== undefined) summarySaved = true;
+  }
   async function toCoordinator() {
     const pid = v.chat.project_id;
     if (!pid) return;
@@ -97,7 +106,7 @@
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
-        <div class="turn"><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} /></div>
+        <div class="turn"><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
   </div>
@@ -132,6 +141,7 @@
           </select>
         </span>
         {#if v.chat.project_id}
+          <button onclick={saveSummary} disabled={!hasSummary || summarySaved} title={hasSummary ? "Save the latest summary to the project's Knowledge" : "Summarize first"}>{summarySaved ? "Summary saved" : "Save summary to Knowledge"}</button>
           <button onclick={toCoordinator} disabled={!hasSummary} title={hasSummary ? "Send the latest summary to the project's coordinator, so it can act on it" : "Summarize first"}>Send summary to coordinator</button>
         {/if}
       {/if}

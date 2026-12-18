@@ -102,6 +102,12 @@ pub struct Settings {
     pub stall_minutes: u32,
     /// After Council restarts, resume the workers it cut off.
     pub resume_after_restart: bool,
+    /// Private GitHub repo (owner/name) Council backs its data up to; empty = no backups.
+    pub backup_repo: String,
+    /// Back up every this many hours; 0 = only when asked.
+    pub backup_hours: u32,
+    /// Include visuals (images, videos, models) in backups.
+    pub backup_media: bool,
 }
 
 impl Default for Settings {
@@ -141,6 +147,9 @@ impl Default for Settings {
             heartbeat_minutes: 5,
             stall_minutes: 20,
             resume_after_restart: false,
+            backup_repo: String::new(),
+            backup_hours: 24,
+            backup_media: true,
         }
     }
 }
@@ -205,6 +214,12 @@ impl Settings {
         }
         if self.heartbeat_minutes > 1440 || !(5..=1440).contains(&self.stall_minutes) {
             bail!("Heartbeat must be 0–1440 minutes, and the stall time 5–1440 minutes");
+        }
+        if !self.backup_repo.is_empty() && crate::github::check_repo(&self.backup_repo).is_err() {
+            bail!("The backup repository should look like owner/name");
+        }
+        if self.backup_hours > 24 * 30 {
+            bail!("Back up at least once a month (or turn scheduled backups off)");
         }
         if self.coordinator_rules.len() > 20_000 {
             bail!("Coordinator rules are limited to 20,000 characters");

@@ -1,9 +1,9 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { Account, Artifact, Chat, Item, KnowledgeEntry, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
-const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "" }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
+const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 const baseThread = { kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
@@ -127,6 +127,21 @@ let accounts: Account[] = [
   { id: "a2", kind: "claude", name: "Claude 2 (claude-new)", folder: "/home/user/.claude-new" },
   { id: "a3", kind: "codex", name: "ChatGPT", folder: null },
 ];
+let knN = 0;
+function knE(kind: string, title: string, body: string, extra: Partial<KnowledgeEntry> = {}): KnowledgeEntry {
+  return { id: `k${++knN}`, project_id: "p1", kind: kind as KnowledgeEntry["kind"], title, body, tags: [], source_kind: null, source_id: null, source_url: null, by_label: "Coordinator", pinned: false, created_at: Date.now() - knN * 3_600_000, updated_at: Date.now() - knN * 3_600_000, ...extra };
+}
+const kn: KnowledgeEntry[] = [
+  knE("decision", "Loot rarity is rolled per drop", "**Question:** roll rarity per drop or per chest?\n\n**Answer:** per drop, weighted by zone level.", { tags: ["loot", "economy"], pinned: true }),
+  knE("design", "Boss-only legendaries", "Legendary items only drop from bosses, so world drops never feel like a jackpot.", { tags: ["loot"] }),
+  knE("work", "Thread 4: Inventory grid", "Added a 6×8 grid with drag and drop, stacking and split. Tests: 14 new, all pass.", { source_kind: "thread", source_id: "t2" }),
+  knE("review", "Review of thread 4", "Changes asked: stacking ignores max stack size for potions.", { source_kind: "thread", source_id: "t2" }),
+  knE("note", "Netcode budget", "Target 20 Hz server tick; interpolate at 100 ms.", { by_label: "You" }),
+  knE("doc", "Combat › Damage formula", "## Damage formula\n\n`dmg = atk * (100 / (100 + def))`", { source_kind: "file", source_id: "docs/combat.md" }),
+  knE("doc", "Combat › Crits", "## Crits\n\nCrit chance caps at 50%.", { source_kind: "file", source_id: "docs/combat.md" }),
+  knE("doc", "Hearthwood", "# Hearthwood\n\nA cozy MMORPG.", { source_kind: "file", source_id: "README.md" }),
+];
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -167,6 +182,19 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("no chat");
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
       }
+      case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "Indenex/council-backup", hours: 24, media: true };
+      case "backup_configure": case "backup_restore": return null;
+      case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };
+      case "backup_list": return [{ commit: "aa11bb22cc33dd44", at: Date.now() - 3_600_000, message: "Backup" }, { commit: "bb22cc33dd44ee55", at: Date.now() - 90_000_000, message: "Backup" }];
+      case "backup_create_repo": return "Indenex/" + args.name;
+      case "knowledge_overview": return { counts: kn.reduce((a, e) => { const f = a.find((x) => x[0] === e.kind); if (f) f[1]++; else a.push([e.kind, 1]); return a; }, [] as [string, number][]), recent: kn.filter((e) => e.kind !== "doc"), docs: [["docs/combat.md", 2], ["README.md", 1]] };
+      case "knowledge_list": return args.file ? kn.filter((e) => e.source_id === args.file) : kn.filter((e) => !args.kind || e.kind === args.kind);
+      case "knowledge_get": return kn.find((e) => e.id === args.id);
+      case "knowledge_search": return kn.filter((e) => (e.title + e.body).toLowerCase().includes(String(args.query).toLowerCase())).map((e) => ({ source: "entry", id: e.id, kind: e.kind, title: e.title, snippet: e.body.slice(0, 80).replace(String(args.query), `⟦${args.query}⟧`), parent_id: null, at: e.updated_at }));
+      case "knowledge_save": { const n = args.entry as KnowledgeEntry; const e = { ...knE(n.kind, n.title, n.body), tags: n.tags ?? [] }; kn.unshift(e); return e; }
+      case "knowledge_update": { const e = kn.find((x) => x.id === args.id)!; Object.assign(e, { title: args.title, body: args.body, tags: args.tags, pinned: args.pinned, updated_at: Date.now() }); return { ...e }; }
+      case "knowledge_delete": kn.splice(kn.findIndex((x) => x.id === args.id), 1); return null;
+      case "knowledge_ask": return { answer: "Loot rarity rolls once per drop, weighted by zone level [1]. Legendaries need a boss kill [2].", sources: [{ n: 1, id: kn[0].id, kind: kn[0].kind, title: kn[0].title }, { n: 2, id: kn[1].id, kind: kn[1].kind, title: kn[1].title }], account: "Claude" };
       case "visuals_list": return [
         { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
         { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },

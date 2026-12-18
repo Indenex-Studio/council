@@ -118,6 +118,8 @@ export interface WorkerTools {
   repo_settings: boolean;
   cloud_default: boolean;
   codex_cloud_env: string;
+  /** Extra repo folders (or .md files) indexed into Knowledge, besides the root, docs/ and wiki/. */
+  knowledge_paths: string[];
 }
 
 export interface Settings {
@@ -526,6 +528,60 @@ export type ThreadEvent =
   | { thread_id: string; kind: "delta" | "activity"; text: string }
   | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] };
 
+export type KnowledgeKind = "decision" | "design" | "work" | "review" | "signoff" | "note" | "summary" | "doc";
+
+export interface KnowledgeEntry {
+  id: string;
+  project_id: string;
+  kind: KnowledgeKind;
+  title: string;
+  body: string;
+  tags: string[];
+  /** "thread", "file" (repo doc; source_id is the path), "chat" … */
+  source_kind: string | null;
+  source_id: string | null;
+  source_url: string | null;
+  by_label: string;
+  pinned: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface KnowledgeHit {
+  source: "entry" | "message" | "item";
+  id: string;
+  kind: string;
+  title: string;
+  /** Matched words wrapped in ⟦ ⟧. */
+  snippet: string;
+  parent_id: string | null;
+  at: number;
+}
+
+export interface KnowledgeOverview {
+  counts: [string, number][];
+  recent: KnowledgeEntry[];
+  docs: [string, number][];
+}
+
+export interface KnowledgeAnswer {
+  answer: string;
+  sources: { n: number; id: string; kind: string; title: string }[];
+  account: string;
+}
+
+export interface BackupState {
+  last_at: number | null;
+  last_commit: string | null;
+  last_error: string | null;
+  skipped: string[];
+  files: number;
+  bytes: number;
+  restored_from: string | null;
+}
+export interface BackupStatus { state: BackupState; running: boolean; repo: string; hours: number; media: boolean }
+export interface BackupEntry { commit: string; at: number; message: string }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -627,6 +683,7 @@ export const api = {
     return invoke<void>("open_github", { url });
   },
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
+  repoClone: (path: string, repo: string, branch: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<string>("repo_clone", { path, repo, branch }),
   filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
   fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
@@ -650,6 +707,21 @@ export const api = {
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
+  knowledgeOverview: (projectId: string) => invoke<KnowledgeOverview>("knowledge_overview", { projectId }),
+  knowledgeList: (projectId: string, kind: string | null, file: string | null = null) => invoke<KnowledgeEntry[]>("knowledge_list", { projectId, kind, file }),
+  knowledgeSearch: (projectId: string, query: string) => invoke<KnowledgeHit[]>("knowledge_search", { projectId, query }),
+  knowledgeGet: (id: string) => invoke<KnowledgeEntry>("knowledge_get", { id }),
+  knowledgeSave: (entry: { project_id: string; kind: "decision" | "design" | "note" | "summary"; title: string; body: string; tags?: string[]; source_kind?: string | null; source_id?: string | null }) =>
+    invoke<KnowledgeEntry>("knowledge_save", { entry }),
+  knowledgeUpdate: (id: string, title: string, body: string, tags: string[], pinned: boolean) => invoke<KnowledgeEntry>("knowledge_update", { id, title, body, tags, pinned }),
+  knowledgeDelete: (id: string) => invoke<void>("knowledge_delete", { id }),
+  knowledgeAsk: (projectId: string, question: string) => invoke<KnowledgeAnswer>("knowledge_ask", { projectId, question }),
+  backupStatus: () => invoke<BackupStatus>("backup_status"),
+  backupConfigure: (repo: string, hours: number, media: boolean) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("backup_configure", { repo, hours, media }),
+  backupCreateRepo: (name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<string>("backup_create_repo", { name }),
+  backupNow: () => invoke<BackupState>("backup_now"),
+  backupList: () => invoke<BackupEntry[]>("backup_list"),
+  backupRestore: (commit: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("backup_restore", { commit }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

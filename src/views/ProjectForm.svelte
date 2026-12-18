@@ -2,7 +2,7 @@
   // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
-  import { api, type Project, type ProjectInput } from "../lib/api.svelte";
+  import { isRemote, api, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
 
   let { project = null }: { project?: Project | null } = $props();
@@ -24,7 +24,7 @@
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
-    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, codex_cloud_env: "" }),
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, codex_cloud_env: "", knowledge_paths: [] }),
   });
   // The project as saved now (the list in memory may be older), before the user edits anything.
   let edited = false;
@@ -59,6 +59,18 @@
       repoNote = await api.repoCheck(f.repo_path);
     } catch (e) {
       repoErr = String(e);
+    }
+  }
+  let cloning = $state(false);
+  async function cloneRepo() {
+    cloning = true;
+    try {
+      f.repo_path = await api.repoClone(f.repo_path ?? "", f.github_repo ?? "", f.base_branch ?? "");
+      await checkRepo();
+    } catch (e) {
+      repoErr = String(e);
+    } finally {
+      cloning = false;
     }
   }
   function toggleWorker(id: string) {
@@ -112,15 +124,18 @@
     <input id="ps" type="text" class="narrow mono" bind:value={f.short} oninput={() => (touchedShort = true)} />
     <label for="pi">Instructions<span class="small muted block">Shown to every chat, coordinator and worker in this project.</span></label>
     <textarea id="pi" rows="6" bind:value={f.instructions} placeholder="House rules, tech stack, what to avoid…"></textarea>
-    <label for="pr">Git repository<span class="small muted block">Optional. Without one, workers get a scratch folder and there's no Changes tab.</span></label>
+    <label for="pr">Git repository<span class="small muted block">Optional. A local checkout; or fill in the GitHub repo below and clone it. Without one, workers get a scratch folder and there's no Changes tab.</span></label>
     <div>
       <input id="pr" type="text" class="mono" bind:value={f.repo_path} placeholder="~/Hearthwood" onblur={checkRepo} />
       {#if repoNote}<div class="small ok-text">✓ {repoNote}</div>{/if}
       {#if repoErr}<div class="small bad-text">{repoErr}</div>{/if}
+      {#if (repoErr || !f.repo_path?.trim()) && f.github_repo?.trim() && !isRemote}
+        <div class="small row"><button class="small" onclick={cloneRepo} disabled={cloning}>{cloning ? "Cloning…" : `Clone ${f.github_repo.trim()} from GitHub`}</button><span class="muted">{f.repo_path?.trim() ? "Into this folder (it must be empty or not exist yet)." : `Into ~/Council/${f.github_repo.trim().split("/").pop()}, or type a folder first.`} Uses your gh sign-in.</span></div>
+      {/if}
     </div>
     <label for="pb">Base branch<span class="small muted block">New worker branches start here. Empty = the repo's current branch.</span></label>
     <input id="pb" type="text" class="narrow mono" bind:value={f.base_branch} placeholder="main" />
-    <label for="pg">GitHub repo<span class="small muted block">Optional, owner/repo. Used from milestone 7.</span></label>
+    <label for="pg">GitHub repo<span class="small muted block">Optional, owner/repo. For issues, PRs, cloud workers, and cloning the repo.</span></label>
     <input id="pg" type="text" class="mono" bind:value={f.github_repo} placeholder="Indenex-Studio/Hearthwood" />
     <label for="pbd">GitHub board<span class="small muted block">Optional, owner/number, shown as the project's Board.</span></label>
     <div>
@@ -143,6 +158,8 @@
       {/each}
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.cloud_default} /> <span>Codex workers run in the cloud by default <span class="small muted block">Codex cloud tasks build and test on OpenAI's machines, not this computer, and push their branch; Council reviews it and opens the PR. Needs the project's GitHub repo and a Codex cloud environment for it (chatgpt.com/codex). Graphical work and anything needing your local apps stays on this computer.</span></span></label>
       <label class="check top"><span class="lbl">Codex cloud environment</span><input type="text" class="narrow" bind:value={f.worker_tools.codex_cloud_env} placeholder="default for the repo" aria-label="Codex cloud environment id" /></label>
+      <label class="check top"><span class="lbl">Extra Knowledge folders</span><input type="text" class="narrow" value={f.worker_tools.knowledge_paths.join(", ")} onchange={(e) => (f.worker_tools.knowledge_paths = e.currentTarget.value.split(",").map((x) => x.trim()).filter(Boolean))} placeholder="e.g. tickets, design/notes" aria-label="Extra Knowledge folders" /></label>
+      <span class="small muted">Knowledge always indexes the repo's root .md files, docs/ and wiki/. Add other folders here (comma separated, relative to the repo).</span>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_browser} /> Codex built-in browser</label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>

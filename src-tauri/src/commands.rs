@@ -38,6 +38,8 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     // Council Remote is switched only through remote_set.
     let cur = st.settings();
     (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
+    // Backups are set only through backup_configure (desktop only).
+    (s.backup_repo, s.backup_hours, s.backup_media) = (cur.backup_repo, cur.backup_hours, cur.backup_media);
     s.validate().map_err(err)?;
     s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
     for p in [&s.claude_path, &s.codex_path] {
@@ -588,6 +590,39 @@ pub fn repo_check(st: State<'_, Shared>, path: String) -> R<String> {
     let root = projects::git::repo_root(&p).map_err(err)?;
     let branch = projects::git::current_branch(&root).map_err(err)?;
     Ok(format!("{} · on {branch}", root.display()))
+}
+
+/// Clone a project's GitHub repo into an empty (or new) folder; returns the folder.
+#[tauri::command]
+pub async fn repo_clone(st: State<'_, Shared>, path: String, repo: String, branch: String) -> R<String> {
+    let repo = repo.trim();
+    crate::github::check_repo(repo).map_err(err)?;
+    // No folder given: ~/Council/<repo name>.
+    let dir = if path.trim().is_empty() { st.paths.home.join("Council").join(repo.rsplit('/').next().unwrap_or(repo)) } else { crate::paths::expand_tilde(path.trim(), &st.paths.home) };
+    if !dir.is_absolute() {
+        return Err("Enter the full folder path to clone into".into());
+    }
+    if dir.exists() && std::fs::read_dir(&dir).map(|mut r| r.next().is_some()).unwrap_or(true) {
+        return Err(format!("{} isn't empty; pick an empty or new folder", dir.display()));
+    }
+    let parent = dir.parent().ok_or("no parent folder")?;
+    std::fs::create_dir_all(parent).map_err(err)?;
+    let branch = branch.trim();
+    if !branch.is_empty() && (branch.starts_with('-') || branch.contains("..") || branch.contains(char::is_whitespace)) {
+        return Err("Base branch name isn't valid".into());
+    }
+    let gh = crate::github::gh_program(&st).map_err(err)?;
+    let mut c = tokio::process::Command::new("git");
+    c.args(["-c", "credential.helper=", "-c", &format!("credential.helper=!{} auth git-credential", gh.display()), "clone", "--quiet"]);
+    if !branch.is_empty() {
+        c.args(["--branch", branch]);
+    }
+    c.arg(format!("https://github.com/{repo}.git")).arg("--").arg(&dir).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = c.output().await.map_err(err)?;
+    if !out.status.success() {
+        return Err(format!("git clone failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(dir.to_string_lossy().into_owned())
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1193,4 +1228,53 @@ pub fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Opti
         st.store.project(p).map_err(err)?;
     }
     st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)
+}
+
+// ---- Backup to GitHub ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct BackupStatus {
+    state: crate::backup::BackupState,
+    running: bool,
+    repo: String,
+    hours: u32,
+    media: bool,
+}
+
+#[tauri::command]
+pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
+    let s = st.settings();
+    Ok(BackupStatus { state: crate::backup::load_state(&st.paths), running: crate::backup::is_running(), repo: s.backup_repo, hours: s.backup_hours, media: s.backup_media })
+}
+
+#[tauri::command]
+pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool) -> R<()> {
+    let mut s = st.settings();
+    (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
+    s.validate().map_err(err)?;
+    s.save(&st.paths.settings_file()).map_err(err)?;
+    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn backup_create_repo(st: State<'_, Shared>, name: String) -> R<String> {
+    crate::backup::create_repo(st.inner(), &name).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn backup_now(st: State<'_, Shared>) -> R<crate::backup::BackupState> {
+    Ok(crate::backup::backup_now(st.inner()).await)
+}
+
+#[tauri::command]
+pub async fn backup_list(st: State<'_, Shared>) -> R<Vec<crate::backup::BackupEntry>> {
+    crate::backup::list(st.inner()).await.map_err(err)
+}
+
+/// Restore a backup: Council checks it out, restarts, and swaps it in before the database opens.
+#[tauri::command]
+pub async fn backup_restore(app: AppHandle, st: State<'_, Shared>, commit: String) -> R<()> {
+    crate::backup::prepare_restore(st.inner(), &commit).await.map_err(err)?;
+    app.restart();
 }

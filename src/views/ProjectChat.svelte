@@ -5,6 +5,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
+  import { saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
   let text = $state("");
@@ -72,6 +73,11 @@
       e.preventDefault();
       void send();
     }
+  }
+  let savedItems = $state<Record<string, boolean>>({});
+  async function saveItem(i: Item) {
+    const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
+    if (ok !== undefined) savedItems[i.id] = true;
   }
   function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
     const isRev = c?.reviewer?.id === i.thread_id;
@@ -157,7 +163,7 @@
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
         <div class="assistant">
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted">{s.name}</span></div>
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button></div>
           <Markdown text={i.text} />
         </div>
       {:else if i.kind === "note"}
@@ -217,6 +223,9 @@
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; padding: 2px 4px; }
+  .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
+  .assistant:hover .save, .save:focus-visible, .save:disabled { opacity: 1; }
+  @media (hover: none) { .save { opacity: 0.7; } }
   .live { opacity: 0.85; }
   .note { border-left: 3px solid var(--border); padding: 2px 10px; }
   .tool { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; text-align: left; max-width: 900px; }

@@ -29,7 +29,14 @@ pub fn chunk_markdown(file_title: &str, text: &str) -> Vec<(String, String)> {
     let flush = |out: &mut Vec<(String, String)>, path: &[String], body: &mut String| {
         let b = body.trim();
         if !b.is_empty() {
-            let title = std::iter::once(file_title.to_string()).chain(path.iter().cloned()).collect::<Vec<_>>().join(" › ");
+            let mut segs: Vec<String> = vec![file_title.to_string()];
+            for h in path.iter() {
+                // "DECISIONS › DECISIONS": a file whose first heading repeats its name.
+                if !segs.last().map(|l| l.eq_ignore_ascii_case(h) || l.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(h))).unwrap_or(false) {
+                    segs.push(h.clone());
+                }
+            }
+            let title = segs.join(" › ");
             let chars: Vec<char> = b.chars().collect();
             let parts = chars.chunks(SECTION_CHARS).count();
             for (i, part) in chars.chunks(SECTION_CHARS).enumerate() {
@@ -110,6 +117,10 @@ fn walk(repo: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Bumped when the way files are split changes, so every file is read again once (it's added to
+/// the stored modification time).
+const INDEX_VERSION: i64 = 1;
+
 fn mtime(p: &Path) -> Option<i64> {
     let m = std::fs::metadata(p).ok()?;
     if m.len() > MAX_FILE_BYTES {
@@ -136,6 +147,7 @@ pub fn index_repo(st: &AppState, project: &Project) -> Result<(usize, usize)> {
     let mut changed = 0;
     for rel in &files {
         let Some(m) = mtime(&repo.join(rel)) else { continue };
+        let m = m + INDEX_VERSION;
         if known.get(rel) == Some(&m) {
             continue;
         }
@@ -156,7 +168,8 @@ pub fn index_repo(st: &AppState, project: &Project) -> Result<(usize, usize)> {
 
 /// Re-index in the background (the view calls this when it opens).
 pub fn refresh_in_background(st: std::sync::Arc<AppState>, project_id: String) {
-    tokio::task::spawn_blocking(move || {
+    // Tauri runs sync commands on the main thread, outside Tokio: use its runtime handle.
+    tauri::async_runtime::spawn_blocking(move || {
         if let Ok(p) = st.store.project(&project_id) {
             if let Err(e) = index_repo(&st, &p) {
                 eprintln!("council: indexing docs for {}: {e:#}", p.name);
@@ -336,7 +349,7 @@ mod tests {
         std::fs::remove_file(repo.join("DECISIONS.md")).unwrap();
         assert_eq!(index_repo(&st, &p).unwrap(), (1, 1));
         let titles: Vec<String> = st.store.entries(&p.id, Some("doc"), 100).unwrap().into_iter().map(|e| e.title).collect();
-        assert!(titles.contains(&"docs/net/sync › Sync › Interp".to_string()), "{titles:?}");
+        assert!(titles.contains(&"docs/net/sync › Interp".to_string()), "{titles:?}");
         assert!(titles.contains(&"tickets/T1 › Ticket".to_string()));
         assert!(!titles.iter().any(|t| t.starts_with("DECISIONS")));
         assert_eq!(st.store.search(&p.id, "snapshots", 10).unwrap().len(), 1);

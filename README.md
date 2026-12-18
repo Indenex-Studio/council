@@ -171,6 +171,19 @@ no network at all. An artifact's scripts can draw and animate, but can't reach t
 Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
 `docs/PLAN.md` §8).
 
+## Knowledge
+
+Each project has a **Knowledge** page: one place to look things up quickly.
+
+* **The repo is the source of truth.** Council reads the repo's root `.md` files, `docs/` and `wiki/` (add folders in Project → Settings → Extra Knowledge folders) and splits them into sections you can read one at a time.
+* **Recorded automatically**: decisions you answer, work workers finish, reviews and sign-offs. The coordinator can record decisions and design choices too.
+* **Saved by you**: notes, decisions, design choices, and any chat reply or group-chat summary ("Save to Knowledge").
+* **Search** (`/`) covers Knowledge, docs and every chat and worker. **Ask** gives a short answer with numbered sources, using the coordinator's account.
+
+## Backup to GitHub
+
+Settings → Backup to GitHub copies Council's data (database, settings, project files, visuals, artifacts) to a **private** repository with your `gh` sign-in, daily by default. Council refuses public repos, leaves shared tools' secret environment values out, skips files over 95 MB, and never touches the CLIs' sign-ins. Restore any backup from the same place: Council restarts, and keeps your previous data in a `before-restore-…` folder.
+
 ## Council Remote (phone and laptop)
 
 Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.
