@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
@@ -6,6 +7,7 @@
   import RemoteSettings from "../lib/RemoteSettings.svelte";
   import BackupSettings from "../lib/BackupSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
+  import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import { isRemote } from "../lib/api.svelte";
 
@@ -78,6 +80,13 @@
   const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
   let baseline = $state("");
   const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
+  // Font, text size and zoom show as you change them; Discard (or leaving unsaved) puts them back.
+  $effect(() => {
+    if (draft) applyLook({ font: draft.font, text_size: draft.text_size, ui_zoom: draft.ui_zoom });
+  });
+  $effect(() => () => {
+    if (app.settings) applyLook(app.settings);
+  });
   function discard() {
     if (!app.settings) return;
     draft = structuredClone($state.snapshot(app.settings));
@@ -119,6 +128,7 @@
   let newName = $state("");
   let newFolder = $state("");
   let acctErr = $state<string | null>(null);
+  autoClear(() => acctErr, () => (acctErr = null));
   let editing = $state<string | null>(null);
   let editName = $state("");
 
@@ -238,6 +248,29 @@
       <span>Notifications</span>
       <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
     </div>
+          <h3>Reading</h3>
+          <div class="fonts" role="radiogroup" aria-label="Font">
+            {#each FONTS as f (f.id)}
+              <button type="button" class="fontcard" class:on={draft.font === f.id} role="radio" aria-checked={draft.font === f.id} onclick={() => (draft!.font = f.id)} style="font-family: {f.stack}">
+                <span class="fname">{f.label}</span>
+                <span class="fsample">The quick brown fox jumps over 0Oo 1lI</span>
+                <span class="small muted fnote">{f.note}</span>
+              </button>
+            {/each}
+          </div>
+          <div class="grid sizes">
+            <label for="ts">Message text size</label>
+            <div class="row small"><input id="ts" type="range" min="12" max="22" step="1" bind:value={draft.text_size} /> <span class="val">{draft.text_size} px</span></div>
+            {#if !isRemote}
+              <label for="zm">Zoom (whole window)</label>
+              <div class="row small"><input id="zm" type="range" min="70" max="175" step="5" bind:value={draft.ui_zoom} /> <span class="val">{draft.ui_zoom}%</span><button class="ghost small" onclick={() => (draft!.ui_zoom = 100)} disabled={draft.ui_zoom === 100}>Reset</button></div>
+            {/if}
+            <span>Replies</span>
+            <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
+          </div>
+          <div class="preview card" style="font-size: {draft.text_size}px">
+            <strong>Preview.</strong> Loot rolls once per drop, weighted by zone level. <strong>Legendaries</strong> only drop from bosses, so world drops never feel like a jackpot.
+          </div>
 
           <h3>Programs</h3>
     <div class="grid">
@@ -379,6 +412,15 @@
   .body { min-width: 0; }
   .title { margin-top: 0; }
   h3 { margin: 24px 0 8px; font-size: 14px; }
+  .fonts { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .fontcard { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  .fontcard.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .fname { font-weight: 600; }
+  .fsample { font-size: 15px; }
+  .fnote { font-family: var(--font); }
+  .sizes input[type="range"] { width: 220px; }
+  .val { min-width: 4em; font-variant-numeric: tabular-nums; }
+  .preview { margin-top: 10px; line-height: 1.62; max-width: 60ch; }
   .savebar { position: sticky; bottom: 0; margin-top: 20px; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(0 0 0 / 0.08); }
   .savebar.dirty { border-color: var(--accent); }
   .bad-text { color: var(--bad); }

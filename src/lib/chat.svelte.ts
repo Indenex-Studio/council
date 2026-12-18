@@ -1,5 +1,6 @@
 // The open chat (Ask or group) and live updates from the Rust side.
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
+import { Flash } from "./flash.svelte";
 
 class ChatStore {
   recent = $state<Chat[]>([]);
@@ -10,7 +11,14 @@ class ChatStore {
   activity = $state<Record<string, string>>({});
   group = $state<GroupState | null>(null);
   limits = $state<Record<string, AccountLimit>>({});
-  error = $state<string | null>(null);
+  #err = new Flash();
+  /** The last error; clears itself after a few seconds. */
+  get error(): string | null {
+    return this.#err.text;
+  }
+  set error(v: string | null) {
+    this.#err.set(v);
+  }
   now = $state(Date.now());
   /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
   onFinished: ((messageId: string) => void) | null = null;

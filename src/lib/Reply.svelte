@@ -125,7 +125,7 @@
 </article>
 
 <style>
-  .reply { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); display: flex; flex-direction: column; min-width: 0; }
+  .reply { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; min-width: 0; }
   .reply.bad { border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); }
   header { padding: 8px 12px; border-bottom: 1px solid var(--border); gap: 6px; }
   .name { white-space: nowrap; }
@@ -137,7 +137,7 @@
   .time { min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
   .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.3; } }
-  .body { padding: 10px 12px; flex: 1; overflow: auto; }
+  .body { padding: 10px 16px 12px; flex: 1; overflow: auto; }
   .compact .body { max-height: none; }
   footer { padding: 2px 6px 6px; gap: 2px; }
   footer button { padding: 2px 8px; }

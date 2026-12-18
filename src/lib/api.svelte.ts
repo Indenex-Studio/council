@@ -152,6 +152,10 @@ export interface Settings {
   resume_after_restart: boolean;
   parking_auto: boolean;
   index_auto: boolean;
+  font: string;
+  text_size: number;
+  ui_zoom: number;
+  chunked_replies: boolean;
 }
 
 export interface RemoteDevice {
@@ -762,8 +766,9 @@ export const api = {
   voiceDownload: () => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("voice_download"),
   voiceArm: () => invoke<void>("voice_arm"),
   /** 16 kHz mono samples → text, transcribed on the computer running Council. */
-  voiceTranscribe: async (pcm: Float32Array, hint: string): Promise<string> => {
-    const headers = { "x-hint": encodeURIComponent(hint) };
+  voiceTranscribe: async (pcm: Float32Array, hint: string, fast = false): Promise<string> => {
+    const headers: Record<string, string> = { "x-hint": encodeURIComponent(hint) };
+    if (fast) headers["x-fast"] = "1";
     if (import.meta.env.DEV && !inTauri) return invoke<string>("voice_transcribe", {});
     if (isRemote) {
       const r = await fetch("/api/upload/voice", { method: "POST", headers: { "x-council": "1", ...headers }, body: new Blob([new Float32Array(pcm)]) });

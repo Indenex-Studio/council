@@ -29,6 +29,7 @@
   import { isRemote, remoteState } from "./lib/api.svelte";
   import { layout, startRemote } from "./lib/remote.svelte";
   import { installShortcut } from "./lib/voice.svelte";
+  import LiveCaption from "./lib/LiveCaption.svelte";
 
   const currentProject = $derived(
     app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
@@ -134,6 +135,7 @@
 {#if app.switcherOpen}
   <QuickSwitcher />
 {/if}
+<LiveCaption />
 {/if}
 
 <style>

@@ -1,9 +1,14 @@
 // Dictation: record the microphone, transcribe on this computer (Whisper large-v3), hand back text.
-// One recording at a time, from a mic button or Ctrl+Shift+Space in any text box.
+// While you talk, a quick pass every second shows the words live (LiveCaption); when you stop, a
+// careful pass produces the text that goes into the box. One recording at a time, from a mic button
+// or Ctrl+Shift+Space in any text box.
 import { api } from "./api.svelte";
 import { projects } from "./projects.svelte";
 
 type Sink = (text: string) => void;
+
+/** Live passes cover at most this much audio; older audio is settled into `committed`. */
+const WINDOW_S = 24;
 
 class Dictation {
   state = $state<"idle" | "recording" | "working">("idle");
@@ -12,13 +17,24 @@ class Dictation {
   level = $state(0);
   seconds = $state(0);
   error = $state<string | null>(null);
+  /** What has been heard so far (settled text + the latest live guess). */
+  live = $state("");
 
   #sink: Sink | null = null;
   #stream: MediaStream | null = null;
   #ctx: AudioContext | null = null;
+  #rate = 48000;
   #chunks: Float32Array[] = [];
   #timer: ReturnType<typeof setInterval> | undefined;
   #started = 0;
+  /** Settled text and the sample offset (at the input rate) it covers up to. */
+  #committed = "";
+  #offset = 0;
+  #inFlight = false;
+
+  #hint() {
+    return ["Council", ...projects.list.map((p) => p.name)].join(", ") + ".";
+  }
 
   async start(owner: string, sink: Sink) {
     if (this.state !== "idle") return;
@@ -35,10 +51,14 @@ class Dictation {
     }
     const ctx = new AudioContext();
     this.#ctx = ctx;
+    this.#rate = ctx.sampleRate;
     const src = ctx.createMediaStreamSource(this.#stream);
     // ScriptProcessor is old but works everywhere Council runs (WebKitGTK, Safari, Chrome).
     const proc = ctx.createScriptProcessor(4096, 1, 1);
     this.#chunks = [];
+    this.#committed = "";
+    this.#offset = 0;
+    this.live = "";
     proc.onaudioprocess = (e) => {
       const d = e.inputBuffer.getChannelData(0);
       this.#chunks.push(new Float32Array(d));
@@ -51,10 +71,48 @@ class Dictation {
     this.state = "recording";
     this.#started = Date.now();
     this.seconds = 0;
+    let tick = 0;
     this.#timer = setInterval(() => {
       this.seconds = Math.floor((Date.now() - this.#started) / 1000);
       if (this.seconds >= 600) void this.stop();
+      if (++tick % 4 === 0) void this.#livePass();
     }, 250);
+  }
+
+  #all(): Float32Array {
+    const n = this.#chunks.reduce((a, c) => a + c.length, 0);
+    const all = new Float32Array(n);
+    let o = 0;
+    for (const c of this.#chunks) {
+      all.set(c, o);
+      o += c.length;
+    }
+    return all;
+  }
+
+  /** A quick pass over the audio not yet settled; settles it once it passes the window. */
+  async #livePass() {
+    if (this.#inFlight || this.state !== "recording") return;
+    const all = this.#all();
+    const part = all.subarray(this.#offset);
+    if (part.length < this.#rate * 0.8) return;
+    this.#inFlight = true;
+    const end = all.length;
+    try {
+      const text = (await api.voiceTranscribe(await to16k([part], this.#rate), this.#hint(), true)).trim();
+      if (this.state !== "recording") return;
+      if (part.length >= this.#rate * WINDOW_S) {
+        this.#committed = join(this.#committed, text);
+        this.#offset = end;
+        this.live = this.#committed;
+      } else {
+        this.live = join(this.#committed, text);
+      }
+    } catch {
+      /* the final pass reports errors */
+    } finally {
+      this.#inFlight = false;
+    }
   }
 
   #release() {
@@ -72,19 +130,19 @@ class Dictation {
     void this.#release()?.close();
     this.state = "idle";
     this.owner = null;
+    this.live = "";
   }
 
   async stop() {
     if (this.state !== "recording") return;
-    const ctx = this.#release();
-    const rate = ctx?.sampleRate ?? 48000;
-    void ctx?.close();
+    void this.#release()?.close();
     this.state = "working";
     try {
-      const pcm = await to16k(this.#chunks, rate);
+      // The careful pass over what isn't settled yet; settled text came from earlier windows.
+      const rest = this.#all().subarray(this.#offset);
+      const tail = rest.length > this.#rate * 0.25 ? (await api.voiceTranscribe(await to16k([rest], this.#rate), this.#hint())).trim() : "";
+      const text = join(this.#committed, tail).trim();
       this.#chunks = [];
-      const hint = ["Council", ...projects.list.map((p) => p.name)].join(", ") + ".";
-      const text = (await api.voiceTranscribe(pcm, hint)).trim();
       if (text) this.#sink?.(text);
       else this.error = "Didn't catch anything. Try again a little closer to the mic.";
     } catch (e) {
@@ -92,6 +150,7 @@ class Dictation {
     } finally {
       this.state = "idle";
       this.owner = null;
+      this.live = "";
     }
   }
 
@@ -99,6 +158,10 @@ class Dictation {
     if (this.state === "recording") return this.owner === owner ? this.stop() : undefined;
     return this.start(owner, sink);
   }
+}
+
+function join(a: string, b: string) {
+  return !a ? b : !b ? a : `${a} ${b}`;
 }
 
 async function to16k(chunks: Float32Array[], rate: number): Promise<Float32Array> {

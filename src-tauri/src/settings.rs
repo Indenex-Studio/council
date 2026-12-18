@@ -113,6 +113,14 @@ pub struct Settings {
     pub parking_auto: bool,
     /// Index conversations: a one-line summary, category and tags for each question (same model call).
     pub index_auto: bool,
+    /// Interface font: an id from the front end's list ("inter", "atkinson", "lexend", …, "system").
+    pub font: String,
+    /// Message text size in px.
+    pub text_size: u32,
+    /// Whole-interface zoom, percent.
+    pub ui_zoom: u32,
+    /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
+    pub chunked_replies: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +165,10 @@ impl Default for Settings {
             backup_media: true,
             parking_auto: true,
             index_auto: true,
+            font: "inter".into(),
+            text_size: 15,
+            ui_zoom: 100,
+            chunked_replies: true,
         }
     }
 }
@@ -227,6 +239,9 @@ impl Settings {
         }
         if self.backup_hours > 24 * 30 {
             bail!("Back up at least once a month (or turn scheduled backups off)");
+        }
+        if !(12..=22).contains(&self.text_size) || !(70..=175).contains(&self.ui_zoom) || self.font.len() > 40 {
+            bail!("Text size must be 12–22 px and zoom 70–175%");
         }
         if self.coordinator_rules.len() > 20_000 {
             bail!("Coordinator rules are limited to 20,000 characters");

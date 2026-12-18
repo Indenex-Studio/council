@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { autoClear } from "./flash.svelte";
   // Settings → Backup to GitHub: where, how often, back up now, restore.
   import { onMount } from "svelte";
   import { api, isRemote, onEvent, type BackupEntry, type BackupStatus } from "./api.svelte";
 
   let st = $state<BackupStatus | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let repo = $state("");
   let hours = $state(24);
   let media = $state(true);

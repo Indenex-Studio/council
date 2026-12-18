@@ -388,8 +388,9 @@ async fn upload_visual(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) 
 /// Dictation from a paired device: 16 kHz mono f32 samples, transcribed on this computer.
 async fn upload_voice(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
     let hint = headers.get("x-hint").and_then(|v| v.to_str().ok()).map(crate::commands::urlencoding_decode).unwrap_or_default();
+    let fast = headers.get("x-fast").is_some();
     let st = ctx.st.clone();
-    match tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &body, &hint)).await {
+    match tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &body, &hint, fast)).await {
         Ok(Ok(t)) => Json(json!({"ok": t})).into_response(),
         Ok(Err(e)) => Json(json!({"error": e.to_string()})).into_response(),
         Err(e) => Json(json!({"error": e.to_string()})).into_response(),

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   // A project's parking lot: side ideas, tangents and "later"s from conversations, on a small board.
   // Drag cards between columns (or use the arrows); each card links back to where it came from.
   import { app } from "../lib/state.svelte";
@@ -20,6 +21,7 @@
 
   let cards = $state<Parked[]>([]);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let showDropped = $state(false);
   let title = $state("");
   let detail = $state("");

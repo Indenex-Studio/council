@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
@@ -44,6 +45,7 @@
   let repoNote = $state<string | null>(null);
   let repoErr = $state<string | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let saving = $state(false);
 
   // Suggest a short code from the name (new projects only).

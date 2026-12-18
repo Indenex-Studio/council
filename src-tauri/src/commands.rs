@@ -1318,10 +1318,11 @@ pub fn voice_arm(st: State<'_, Shared>) -> R<()> {
 #[tauri::command]
 pub async fn voice_transcribe(st: State<'_, Shared>, request: tauri::ipc::Request<'_>) -> R<String> {
     let hint = request.headers().get("x-hint").and_then(|v| v.to_str().ok()).map(urlencoding_decode).unwrap_or_default();
+    let fast = request.headers().get("x-fast").is_some();
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("Send the audio samples".into()) };
     let bytes = bytes.clone();
     let st = st.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &bytes, &hint)).await.map_err(err)?.map_err(err)
+    tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &bytes, &hint, fast)).await.map_err(err)?.map_err(err)
 }
 
 // ---- Parking lot ----------------------------------------------------------------------------------

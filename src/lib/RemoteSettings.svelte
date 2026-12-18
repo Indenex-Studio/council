@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { autoClear } from "./flash.svelte";
   import { onMount } from "svelte";
   import { api, onEvent, type RemoteStatus } from "./api.svelte";
 
   let st = $state<RemoteStatus | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let busy = $state(false);
   let port = $state(47613);
   let host = $state("");

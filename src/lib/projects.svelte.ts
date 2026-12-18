@@ -1,5 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { Flash } from "./flash.svelte";
 
 class ProjectStore {
   list = $state<Project[]>([]);
@@ -31,7 +32,14 @@ class ProjectStore {
   files = $state<Record<string, FileInfo[]>>({});
   /** File shown in the right pane. */
   openFile = $state<{ projectId: string; name: string } | null>(null);
-  error = $state<string | null>(null);
+  #err = new Flash();
+  /** The last error; clears itself after a few seconds. */
+  get error(): string | null {
+    return this.#err.text;
+  }
+  set error(v: string | null) {
+    this.#err.set(v);
+  }
   /** The open project chat (coordinator + reviewer). */
   chat = $state<ProjectChat | null>(null);
   chatProject = $state<string | null>(null);

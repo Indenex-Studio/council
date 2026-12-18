@@ -158,7 +158,7 @@ pub fn warm_up(st: Arc<AppState>) {
 
 /// 16 kHz mono f32 samples (little-endian bytes) → text. `hint` is a few words the speaker is likely
 /// to use (project and people names), which helps with spelling.
-pub fn transcribe(st: &AppState, bytes: &[u8], hint: &str) -> Result<String> {
+pub fn transcribe(st: &AppState, bytes: &[u8], hint: &str, fast: bool) -> Result<String> {
     if bytes.len() % 4 != 0 || bytes.is_empty() {
         bail!("No audio");
     }
@@ -171,7 +171,8 @@ pub fn transcribe(st: &AppState, bytes: &[u8], hint: &str) -> Result<String> {
     }
     let ctx = context(st)?;
     let mut state = ctx.create_state().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut p = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
+    // Live captions while recording use greedy decoding (several times faster); the final pass beams.
+    let mut p = if fast { FullParams::new(SamplingStrategy::Greedy { best_of: 1 }) } else { FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 }) };
     p.set_language(Some("en"));
     p.set_n_threads(std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).min(8));
     p.set_print_special(false);
@@ -271,7 +272,7 @@ mod tests {
         let st = crate::state::AppState::new(paths, store, crate::settings::Settings::default());
         let samples: Vec<u8> = (0..16_000 * 2).flat_map(|i| ((i as f32 * 0.05).sin() * 0.01).to_le_bytes()).collect();
         let t = std::time::Instant::now();
-        let r = transcribe(&st, &samples, "").unwrap();
+        let r = transcribe(&st, &samples, "", false).unwrap();
         eprintln!("{r:?} in {:?}", t.elapsed());
     }
 }

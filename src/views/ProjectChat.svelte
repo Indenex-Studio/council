@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ToolRun from "../lib/ToolRun.svelte";
+  import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -95,7 +97,28 @@
     return { name: isRev ? `Reviewer · ${acct?.name ?? ""}` : `Coordinator · ${acct?.name ?? ""}`, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
   }
   const SETUP = "Please walk me through setting up Council for this project: check what's configured, explain what's missing or worth changing, and propose the changes one topic at a time.";
+  // The setup prompt is offered until it's been used once or dismissed (remembered per project).
+  const setupKey = $derived(`council.setupDone.${project.id}`);
+  let setupDone = $state(false);
+  $effect(() => {
+    try {
+      setupDone = localStorage.getItem(setupKey) === "1";
+    } catch {
+      setupDone = false;
+    }
+  });
+  function dismissSetup() {
+    setupDone = true;
+    try {
+      localStorage.setItem(setupKey, "1");
+    } catch {
+      /* private window */
+    }
+  }
+  let menuOpen = $state(false);
   async function setupWalkthrough() {
+    menuOpen = false;
+    dismissSetup();
     const ok = await projects.run(() => api.projectChatSend(project.id, SETUP));
     // A new project has no coordinator thread yet: load the one this just started, so its reply shows.
     if (ok !== undefined) await projects.openChat(project.id);
@@ -109,13 +132,22 @@
 </script>
 
 <div class="chat">
-  <header class="row wrap">
-    <div class="grow">
+  <header class="row">
+    <div class="grow head">
       <h1 class="title">{project.name}</h1>
-      <div class="small muted">Project chat. The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.</div>
+      <span class="small muted sub" title="The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.">Project chat</span>
     </div>
-    {#if app.settings?.github_enabled && project.github_repo}<button onclick={() => { picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>From issue</button>{/if}
-    <button onclick={setupWalkthrough} disabled={!project.coordinator_account_id} title="The coordinator checks Council's setup for this project and walks you through it; you approve every change">Set up with the coordinator</button>
+    <div class="menu-wrap">
+      <button class="ghost more" onclick={() => (menuOpen = !menuOpen)} aria-expanded={menuOpen} aria-label="More" title="More">⋯</button>
+      {#if menuOpen}
+        <button class="scrim" aria-label="Close menu" onclick={() => (menuOpen = false)}></button>
+        <div class="menu card" role="menu">
+          {#if app.settings?.github_enabled && project.github_repo}<button class="ghost" role="menuitem" onclick={() => { menuOpen = false; picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>Start from a GitHub issue…</button>{/if}
+          <button class="ghost" role="menuitem" onclick={setupWalkthrough} disabled={!project.coordinator_account_id}>Set up with the coordinator</button>
+          <button class="ghost" role="menuitem" onclick={() => { menuOpen = false; app.view = { kind: "project", id: project.id, section: "settings" }; }}>Project settings</button>
+        </div>
+      {/if}
+    </div>
     <button onclick={openGroup} disabled={!project.coordinator_account_id || !project.reviewer_account_id} title={project.reviewer_account_id ? "Let the coordinator's and the second seat's models discuss, starting from this chat" : "Pick a second seat first"}>Group chat</button>
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
@@ -144,6 +176,14 @@
     </span>
   </div>
 
+  {#if !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
+    <div class="setup-tip row small">
+      <span class="grow">New project? The coordinator can check your accounts, GitHub, tools and project switches and walk you through them (you approve every change).</span>
+      <button onclick={setupWalkthrough}>Set up</button>
+      <button class="ghost" onclick={dismissSetup} aria-label="Dismiss" title="Don't show again">×</button>
+    </div>
+  {/if}
+
   {#if picking}
     <div class="card picker">
       <div class="row"><input type="text" class="grow" placeholder="Search issues (GitHub search syntax)" bind:value={issueSearch} onkeydown={(e) => e.key === "Enter" && loadIssues()} aria-label="Search issues" /><button onclick={loadIssues}>Search</button><button class="ghost" onclick={() => (picking = false)}>×</button></div>
@@ -166,7 +206,11 @@
         {#if project.reviewer_account_id}<br /><span class="small">Mention <code>@reviewer</code> to ask the second seat{project.both_reply ? " (both reply to every message now)" : ""}.</span>{/if}
       </div>
     {/if}
-    {#each c?.items ?? [] as i (i.id)}
+    {#each groupItems(c?.items ?? []) as b, bi (b.id)}
+      {#if b.tools}
+        <ToolRun tools={b.tools} active={bi === groupItems(c?.items ?? []).length - 1 && !!(c?.coordinator_running || c?.reviewer_running)} />
+      {:else}
+      {@const i = b.item}
       {#if i.kind === "user"}
         <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
       {:else if i.kind === "assistant"}
@@ -198,6 +242,7 @@
       {:else if i.kind === "system"}
         <div class="note small muted">{i.text}</div>
       {/if}
+      {/if}
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
       {#if th && projects.chatLive[th.id]}
@@ -224,6 +269,15 @@
   .title { font-size: 18px; margin: 0; }
   .wrap { flex-wrap: wrap; }
   .seats { gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .head .title { margin: 0; }
+  .sub { white-space: nowrap; }
+  .menu-wrap { position: relative; }
+  .more { font-size: 18px; padding: 2px 10px; line-height: 1; }
+  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; padding: 4px; min-width: 240px; }
+  .menu button { text-align: left; padding: 6px 10px; }
+  .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
+  .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
   .seat { gap: 6px; }
   .seat select { width: auto; padding: 3px 6px; }
   .seat button { padding: 2px 8px; }
@@ -232,7 +286,7 @@
   .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; gap: 6px; }
-  .assistant { max-width: 900px; padding: 2px 4px; }
+  .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
   .assistant:hover .save, .save:focus-visible, .save:disabled { opacity: 1; }
   @media (hover: none) { .save { opacity: 0.7; } }

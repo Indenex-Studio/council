@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   // A project's knowledge base: decisions, design choices, work done, reviews, notes, chat summaries
@@ -17,6 +18,7 @@
   let filter = $state<string>(""); // "" = everything recent, a kind, or "doc"
   let list = $state<KnowledgeEntry[]>([]);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
 
   // Search
   let q = $state("");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -26,6 +27,7 @@
     if (issue && !title) api.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
   });
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let starting = $state(false);
 
   const profiles: { id: Profile; help: string }[] = [

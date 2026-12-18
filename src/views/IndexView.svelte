@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   // The index: one line per question or topic in every conversation, with a category and tags.
   // Search it, filter by category, tag or project, and click a line to jump to that message.
   import { onMount, untrack } from "svelte";
@@ -14,6 +15,7 @@
   let project = $state<string>("");
   let data = $state<IndexData | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let busy = $state(false);
   let backfillMsg = $state<string | null>(null);
   let editing = $state<string | null>(null);

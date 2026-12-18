@@ -146,6 +146,9 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
         let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        if st.settings().chunked_replies {
+            spec.system_append = Some(CHUNKED_REPLIES.to_string());
+        }
         // In a project group chat, seats read the project's repo (read-only).
         if let Some(repo) = project_repo(&st, &chat_id) {
             spec.cwd = repo;
@@ -237,7 +240,7 @@ pub struct AskSent {
     pub chat_id: String,
 }
 
-fn title_from(prompt: &str) -> String {
+pub(crate) fn title_from(prompt: &str) -> String {
     let one = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut t: String = one.chars().take(60).collect();
     if one.chars().count() > 60 {
@@ -459,6 +462,9 @@ fn project_repo(st: &AppState, chat_id: &str) -> Option<std::path::PathBuf> {
 
 /// What a group chat inside a project knows: the project's instructions and its shared text files.
 /// (Chat seats have no tools, so the files go into the prompt, up to ~40,000 characters.)
+/// How replies should be laid out when "short, skimmable replies" is on (Settings → General).
+pub const CHUNKED_REPLIES: &str = "Reply format: the reader skims and loses track in walls of text. Start with the answer or the bottom line in one or two sentences. Then, if more is needed, use short sections with a bold lead-in or a small heading, bullets for lists and steps, at most 2–3 sentences per paragraph, and bold the key terms. Put optional detail last. Never pad.";
+
 pub fn project_context(st: &AppState, project_id: &str) -> String {
     let Ok(p) = st.store.project(project_id) else { return String::new() };
     let mut out = format!("This discussion is about the project \"{}\".\n", p.name);

@@ -67,6 +67,10 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
     }
+    if st.settings().chunked_replies {
+        out.push_str("\n\n");
+        out.push_str(crate::chats::CHUNKED_REPLIES);
+    }
     // The user's own rules for the coordinator: last, so they take precedence over Council's defaults.
     if kind == "coordinator" {
         let global = st.settings().coordinator_rules;

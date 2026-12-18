@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ToolRun from "../lib/ToolRun.svelte";
+  import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -237,7 +239,11 @@
 
     {#if tab === "timeline"}
       <div class="scroll" bind:this={scroller}>
-        {#each v.items as i (i.id)}
+        {#each groupItems(v.items) as b, bi (b.id)}
+          {#if b.tools}
+            <ToolRun tools={b.tools} active={v.running && bi === groupItems(v.items).length - 1} />
+          {:else}
+          {@const i = b.item}
           {#if i.kind === "user"}
             <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
@@ -300,6 +306,7 @@
           {:else}
             <div class="system small muted">{i.text}</div>
           {/if}
+          {/if}
         {/each}
         {#if projects.live}
           <div class="assistant live"><Markdown text={projects.live} /></div>
@@ -359,7 +366,7 @@
   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; }
-  .assistant { max-width: 900px; padding: 2px 4px; }
+  .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .live { opacity: 0.85; }
   .tool { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
   .tool.err { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }

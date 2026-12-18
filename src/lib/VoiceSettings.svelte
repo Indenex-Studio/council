@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { autoClear } from "./flash.svelte";
   import { onMount } from "svelte";
   import { api, isRemote, onEvent, type VoiceStatus } from "./api.svelte";
 
   let st = $state<VoiceStatus | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   async function load() {
     try {
       st = await api.voiceStatus();

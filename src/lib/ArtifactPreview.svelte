@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "./flash.svelte";
   import { save } from "@tauri-apps/plugin-dialog";
   import { api, isRemote, type Artifact, type ArtifactVersion } from "./api.svelte";
   import { artifacts, kindLabel } from "./artifacts.svelte";
@@ -23,6 +24,7 @@
   let note = $state("");
   let msg = $state<string | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => (a ? err : null), () => (err = null));
 
   async function load(keepVersion = false) {
     err = null;

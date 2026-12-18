@@ -20,15 +20,26 @@
 <div class="md" onclick={onClick}>{@html html}</div>
 
 <style>
-  .md { overflow-wrap: anywhere; }
-  .md :global(p) { margin: 0 0 0.7em; }
-  .md :global(p:last-child) { margin-bottom: 0; }
-  .md :global(pre) { background: var(--code-bg); border-radius: 6px; padding: 10px 12px; overflow: auto; font-size: 12.5px; }
-  .md :global(pre code) { background: none; padding: 0; }
-  .md :global(ul), .md :global(ol) { padding-left: 1.4em; margin: 0 0 0.7em; }
-  .md :global(blockquote) { border-left: 3px solid var(--border); margin: 0 0 0.7em; padding-left: 10px; color: var(--muted); }
-  .md :global(table) { border-collapse: collapse; margin: 0 0 0.7em; }
-  .md :global(th), .md :global(td) { border: 1px solid var(--border); padding: 3px 8px; }
-  .md :global(h1), .md :global(h2), .md :global(h3) { font-size: 1.05em; margin: 0.8em 0 0.4em; }
+  /* Messages: the user's text size, roomy lines, and structure that stands out so long answers read
+     in chunks: headings with space above, list items spaced apart, bold in the text colour. */
+  .md { overflow-wrap: anywhere; font-size: var(--text-size, 15px); line-height: 1.62; max-width: 78ch; }
+  .md :global(p) { margin: 0 0 0.85em; }
+  .md :global(p:last-child), .md :global(ul:last-child), .md :global(ol:last-child) { margin-bottom: 0; }
+  .md :global(strong) { font-weight: 650; color: var(--text); }
+  .md :global(pre) { background: var(--code-bg); border-radius: 8px; padding: 10px 12px; overflow: auto; font-size: 0.85em; line-height: 1.5; margin: 0 0 0.85em; }
+  .md :global(code) { font-size: 0.88em; }
+  .md :global(pre code) { background: none; padding: 0; font-size: 1em; }
+  .md :global(ul), .md :global(ol) { padding-left: 1.35em; margin: 0 0 0.85em; }
+  .md :global(li) { margin: 0.3em 0; }
+  .md :global(li::marker) { color: var(--accent); }
+  .md :global(li > p) { margin: 0 0 0.3em; }
+  .md :global(blockquote) { border-left: 3px solid var(--accent); margin: 0 0 0.85em; padding: 2px 0 2px 12px; color: var(--muted); }
+  .md :global(table) { border-collapse: collapse; margin: 0 0 0.85em; font-size: 0.92em; }
+  .md :global(th), .md :global(td) { border: 1px solid var(--border); padding: 4px 9px; }
+  .md :global(th) { background: var(--hover); }
+  .md :global(h1), .md :global(h2), .md :global(h3), .md :global(h4) { font-size: 1.08em; font-weight: 650; margin: 1.1em 0 0.45em; line-height: 1.35; }
+  .md :global(h1:first-child), .md :global(h2:first-child), .md :global(h3:first-child), .md :global(h4:first-child) { margin-top: 0; }
+  .md :global(h1), .md :global(h2) { font-size: 1.15em; padding-bottom: 0.2em; border-bottom: 1px solid var(--border); }
+  .md :global(hr) { border: 0; border-top: 1px solid var(--border); margin: 1em 0; }
   .md :global(a) { color: var(--accent); cursor: copy; }
 </style>

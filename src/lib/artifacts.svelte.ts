@@ -1,5 +1,6 @@
 // Artifacts: the list, the one open in the preview, and "Ask to change" follow-ups.
 import { api, type Artifact, type ArtifactKind } from "./api.svelte";
+import { Flash } from "./flash.svelte";
 import { app } from "./state.svelte";
 import { chat } from "./chat.svelte";
 import { codeBlocks } from "./markdown";
@@ -8,7 +9,14 @@ class ArtifactStore {
   list = $state<Artifact[]>([]);
   /** The artifact open in the preview pane. */
   openId = $state<string | null>(null);
-  error = $state<string | null>(null);
+  #err = new Flash();
+  /** The last error; clears itself after a few seconds. */
+  get error(): string | null {
+    return this.#err.text;
+  }
+  set error(v: string | null) {
+    this.#err.set(v);
+  }
   /** Reply message id → artifact id: when that reply finishes, its code becomes a new version. */
   pendingChanges = $state<Record<string, string>>({});
 

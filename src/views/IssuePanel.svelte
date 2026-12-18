@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Issue, type Project } from "../lib/api.svelte";
@@ -8,6 +9,7 @@
 
   let issue = $state<Issue | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let busy = $state<string | null>(null);
   let comment = $state("");
   let label = $state("");

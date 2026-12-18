@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Project } from "../lib/api.svelte";
@@ -7,6 +8,7 @@
   let { project }: { project: Project } = $props();
   let board = $state<Board | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   let loading = $state(false);
   let mode = $state<"board" | "table">("board");
   let filter = $state("");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, isRemote, type Project } from "../lib/api.svelte";
@@ -7,6 +8,7 @@
   let over = $state(false);
   let busy = $state<string | null>(null);
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
   const files = $derived(projects.files[project.id] ?? []);
 
   $effect(() => {

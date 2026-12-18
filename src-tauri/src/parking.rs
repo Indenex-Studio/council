@@ -123,6 +123,14 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     let in_project = project.as_ref().map(|p| format!(" in the project \"{}\"", p.name)).unwrap_or_default();
 
     let mut asks = vec![];
+    // An Ask chat still named after the start of its first message gets a real title.
+    let retitle = kind == "chat"
+        && st.store.chat(source_id).ok().is_some_and(|c| {
+            c.kind == "ask" && st.store.messages(source_id).ok().and_then(|ms| ms.into_iter().find(|m| m.speaker == "user")).is_some_and(|m| crate::chats::title_from(&m.text) == c.title)
+        });
+    if retitle {
+        asks.push("\"chat_title\": a short, specific title for this whole conversation (at most 60 characters; name the subject, not \"Question about…\")".to_string());
+    }
     if do_index {
         let mut cats: Vec<String> = st.store.topic_categories()?.into_iter().take(25).map(|c| c.0).collect();
         if cats.len() < 6 {
@@ -148,6 +156,14 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     );
     let (text, _) = crate::knowledge::quick_any(st, Some(&account_id), &prompt, Duration::from_secs(240)).await?;
     let found = parse(&text).context("the model's answer wasn't the expected JSON")?;
+    if retitle {
+        if let Some(t) = found.chat_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let t: String = t.trim_matches('"').chars().take(80).collect();
+            if st.store.rename_chat(source_id, &t).is_ok() {
+                crate::chats::emit_raw(st, "chat-event", serde_json::json!({"kind": "changed", "chat_id": source_id}));
+            }
+        }
+    }
 
     let find = |quote: &str, user_only: bool| -> Option<&Line> {
         let q = quote.trim().to_lowercase();
@@ -202,6 +218,8 @@ struct Found {
     topics: Vec<TopicOut>,
     #[serde(default)]
     ideas: Vec<Idea>,
+    #[serde(default)]
+    chat_title: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

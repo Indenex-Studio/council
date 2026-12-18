@@ -1,6 +1,8 @@
 // App-wide state (Svelte 5 runes). One instance, imported where needed.
 import { chat } from "./chat.svelte";
+import { Flash } from "./flash.svelte";
 import { projects } from "./projects.svelte";
+import { applyLook } from "./fonts";
 import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api.svelte";
 
 export type View =
@@ -29,7 +31,14 @@ class AppState {
   accountStatus = $state<Record<string, AccountStatus>>({});
   tests = $state<Record<string, TestResult | "running">>({});
   checking = $state(false);
-  error = $state<string | null>(null);
+  #err = new Flash();
+  /** The last error; clears itself after a few seconds. */
+  get error(): string | null {
+    return this.#err.text;
+  }
+  set error(v: string | null) {
+    this.#err.set(v);
+  }
 
   async load() {
     try {
@@ -37,6 +46,7 @@ class AppState {
       this.settings = settings;
       this.accounts = accounts;
       applyTheme(settings.theme);
+      applyLook(settings);
     } catch (e) {
       this.error = String(e);
     }
@@ -75,6 +85,7 @@ class AppState {
   async saveSettings(s: Settings) {
     this.settings = await api.settingsSet(s);
     applyTheme(this.settings.theme);
+    applyLook(this.settings);
   }
 
   /** "limited" wins over "ok" when a test said so; "unknown" until checked. */

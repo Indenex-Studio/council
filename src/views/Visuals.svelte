@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   // A project's shared images: concept art, progress shots and finals, newest first.
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
@@ -10,6 +11,7 @@
   let kind = $state<"" | Visual["kind"]>("");
   let thread = $state("");
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
 
   $effect(() => {
     void projects.visualsTick;

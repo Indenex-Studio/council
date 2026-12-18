@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { autoClear } from "../lib/flash.svelte";
   import { artifacts, kindLabel } from "../lib/artifacts.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { api, type Artifact, type ArtifactKind } from "../lib/api.svelte";
@@ -13,6 +14,7 @@
   let lang = $state("");
   let content = $state("");
   let err = $state<string | null>(null);
+  autoClear(() => err, () => (err = null));
 
   $effect(() => {
     if (projectId) void api.artifactsList(projectId).then((l) => (projectList = l));
