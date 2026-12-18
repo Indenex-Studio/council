@@ -1,6 +1,7 @@
 <script lang="ts">
   import { autoClear } from "../lib/flash.svelte";
-  import { app } from "../lib/state.svelte";
+  import { app, applyTheme } from "../lib/state.svelte";
+  import { THEMES, GROUPS, resolveTheme, type Theme } from "../lib/themes";
   import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
@@ -93,6 +94,40 @@
     allowText = draft.command_allowlist.join("\n");
     sitesText = (draft.allowed_sites ?? []).join("\n");
     baseline = current();
+  }
+
+  // ---- theme (applied and saved on click, apart from the Save bar) ----
+  type ThemePatch = Partial<Pick<Settings, "theme" | "theme_light" | "theme_dark">>;
+  const followSystem = $derived(draft?.theme === "system");
+  const shown = $derived(draft ? resolveTheme(draft) : null);
+  async function setTheme(patch: ThemePatch) {
+    if (!draft || !app.settings) return;
+    Object.assign(draft, patch);
+    applyTheme(draft);
+    try {
+      const b = JSON.parse(baseline);
+      Object.assign(b, patch);
+      baseline = JSON.stringify(b);
+    } catch {
+      /* no baseline yet */
+    }
+    try {
+      await app.saveSettings({ ...$state.snapshot(app.settings), ...patch });
+    } catch (e) {
+      saveErr = String(e);
+    }
+  }
+  function pickTheme(t: Theme) {
+    if (!followSystem) void setTheme({ theme: t.id });
+    else void setTheme(t.dark ? { theme_dark: t.id } : { theme_light: t.id });
+  }
+  /** Role of a theme in the current choice, for its card's badge. */
+  function themeRole(t: Theme): string | null {
+    if (!draft) return null;
+    if (!followSystem) return shown?.id === t.id ? "In use" : null;
+    if (t.id === draft.theme_light && !t.dark) return "Light";
+    if (t.id === draft.theme_dark && t.dark) return "Dark";
+    return null;
   }
 
   // ---- shared tools (MCP servers) ----
@@ -239,14 +274,38 @@
     <div class="grid">
       <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
       <input id="un" type="text" bind:value={draft.user_name} />
-      <label for="th">Theme</label>
-      <select id="th" bind:value={draft.theme} class="narrow">
-        <option value="system">Follow system</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </select>
       <span>Notifications</span>
       <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
+      <span>Theme</span>
+      <div>
+        <div class="seg" role="radiogroup" aria-label="Theme mode">
+          <button role="radio" aria-checked={followSystem} class:on={followSystem} onclick={() => setTheme({ theme: "system" })}>Follow system</button>
+          <button role="radio" aria-checked={!followSystem} class:on={!followSystem} onclick={() => shown && setTheme({ theme: shown.id })}>One theme</button>
+        </div>
+        <p class="small muted hint">{followSystem ? "Pick one light and one dark theme; Council switches with your desktop." : "Click a theme to use it all the time."} Changes apply and save at once.</p>
+      </div>
+    </div>
+    <div class="themes">
+      {#each GROUPS as g (g.id)}
+        <h4 class="small muted">{g.label}</h4>
+        <div class="swatches">
+          {#each THEMES.filter((t) => t.group === g.id) as t (t.id)}
+            {@const role = themeRole(t)}
+            {@const k = t.tokens}
+            <button class="swatch" class:on={!!role} aria-pressed={!!role} title={t.name} onclick={() => pickTheme(t)}
+              style="--s-bg:{k.bg};--s-surface:{k.surface};--s-sidebar:{k.sidebar};--s-border:{k.border};--s-text:{k.text};--s-muted:{k.muted};--s-accent:{k.accent};--s-ok:{k.ok};--s-bad:{k.bad}">
+              <span class="mini" aria-hidden="true">
+                <span class="mini-side"><i></i><i></i><i></i></span>
+                <span class="mini-main">
+                  <span class="mini-card"><b>Aa</b><span class="mini-line"></span><span class="mini-line short"></span></span>
+                  <span class="mini-row"><span class="mini-btn"></span><span class="mini-dot ok"></span><span class="mini-dot bad"></span></span>
+                </span>
+              </span>
+              <span class="swatch-name">{t.name}{#if role}<span class="badge">{role}</span>{/if}</span>
+            </button>
+          {/each}
+        </div>
+      {/each}
     </div>
           <h3>Reading</h3>
           <div class="fonts" role="radiogroup" aria-label="Font">
@@ -439,6 +498,32 @@
   .grid > label, .grid > span { padding-top: 6px; }
   .block { display: block; }
   .narrow { max-width: 200px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button.on { background: var(--selected); color: var(--text); font-weight: 600; }
+  .hint { margin: 6px 0 0; }
+  .themes { margin: 8px 0 4px; }
+  .themes h4 { margin: 14px 0 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+  .swatch { display: flex; flex-direction: column; gap: 6px; padding: 6px; text-align: left; border-radius: 10px; }
+  .swatch.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .mini { display: flex; height: 64px; border-radius: 6px; overflow: hidden; background: var(--s-bg); border: 1px solid var(--s-border); }
+  .mini-side { width: 22%; background: var(--s-sidebar); border-right: 1px solid var(--s-border); display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; }
+  .mini-side i { display: block; height: 3px; border-radius: 2px; background: var(--s-muted); opacity: 0.6; }
+  .mini-side i:first-child { background: var(--s-accent); opacity: 1; }
+  .mini-main { flex: 1; display: flex; flex-direction: column; gap: 5px; padding: 6px; min-width: 0; }
+  .mini-card { display: flex; flex-direction: column; gap: 3px; background: var(--s-surface); border: 1px solid var(--s-border); border-radius: 4px; padding: 3px 5px; }
+  .mini-card b { color: var(--s-text); font-size: 11px; line-height: 1.1; }
+  .mini-line { height: 3px; border-radius: 2px; background: var(--s-muted); width: 80%; }
+  .mini-line.short { width: 50%; }
+  .mini-row { display: flex; align-items: center; gap: 4px; }
+  .mini-btn { width: 26px; height: 8px; border-radius: 3px; background: var(--s-accent); }
+  .mini-dot { width: 6px; height: 6px; border-radius: 50%; }
+  .mini-dot.ok { background: var(--s-ok); }
+  .mini-dot.bad { background: var(--s-bad); }
+  .swatch-name { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+  .badge { margin-left: auto; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--accent); color: var(--accent-text); }
   .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
   .tool { padding: 8px 12px; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

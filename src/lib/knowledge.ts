@@ -5,11 +5,11 @@ export const KINDS = ["decision", "design", "work", "review", "signoff", "note",
 
 const INFO: Record<string, { label: string; one: string; color: string }> = {
   decision: { label: "Decisions", one: "Decision", color: "var(--accent)" },
-  design: { label: "Design", one: "Design", color: "#a371f7" },
+  design: { label: "Design", one: "Design", color: "var(--kind-design)" },
   work: { label: "Work done", one: "Work", color: "var(--ok)" },
   review: { label: "Reviews", one: "Review", color: "var(--warn)" },
-  signoff: { label: "Sign-offs", one: "Sign-off", color: "#2a9d8f" },
-  note: { label: "Notes", one: "Note", color: "#8a8f98" },
+  signoff: { label: "Sign-offs", one: "Sign-off", color: "var(--kind-signoff)" },
+  note: { label: "Notes", one: "Note", color: "var(--kind-note)" },
   summary: { label: "Summaries", one: "Summary", color: "var(--claude)" },
   doc: { label: "Docs", one: "Doc", color: "var(--codex)" },
 };
