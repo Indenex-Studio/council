@@ -40,6 +40,8 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
     // Backups are set only through backup_configure (desktop only).
     (s.backup_repo, s.backup_hours, s.backup_media, s.sync, s.device_name) = (cur.backup_repo, cur.backup_hours, cur.backup_media, cur.sync, cur.device_name);
+    // Devices are set only through devices_set (desktop only): they decide where commands run.
+    s.devices = cur.devices;
     s.validate().map_err(err)?;
     s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
     for p in [&s.claude_path, &s.codex_path] {
@@ -504,6 +506,9 @@ pub struct NewThreadReq {
     visual: bool,
     #[serde(default)]
     cloud: bool,
+    /// None = the default computer; "" = this one; else a device name.
+    #[serde(default)]
+    device: Option<String>,
 }
 
 #[tauri::command]
@@ -511,7 +516,7 @@ pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThread
     projects::start_thread(
         st.inner().clone(),
         chats::tauri_sink(app),
-        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual, cloud: req.cloud },
+        projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual, cloud: req.cloud, device: req.device, start_from: None },
     )
     .await
     .map_err(err)
@@ -1465,4 +1470,60 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
     }
     crate::chats::emit_raw(&st, "backup-changed", serde_json::json!({}));
     Ok(())
+}
+
+// ---- Devices (other computers that run workers) ----------------------------------------------------
+
+/// Save the device list and where new local workers run. Desktop only.
+#[tauri::command]
+pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String) -> R<()> {
+    let mut s = st.settings();
+    s.devices = devices;
+    s.default_device = default_device;
+    s.validate().map_err(err)?;
+    s.save(&st.paths.settings_file()).map_err(err)?;
+    crate::devices::set(&s.devices, &st.paths.runtime);
+    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
+    Ok(())
+}
+
+/// Where new local workers run ("" = this computer): the quick "Move local work to …" switch.
+#[tauri::command]
+pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
+    let mut s = st.settings();
+    s.default_device = device;
+    s.validate().map_err(err)?;
+    s.save(&st.paths.settings_file()).map_err(err)?;
+    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
+    Ok(())
+}
+
+/// Check a device: can Council log in, and what's installed there.
+#[tauri::command]
+pub async fn device_check(device: crate::devices::DeviceConfig) -> R<serde_json::Value> {
+    crate::devices::validate(&device).map_err(err)?;
+    crate::devices::hello(device).await.map_err(err)
+}
+
+/// Clone a project's GitHub repo on a device (into `path` there), so its workers have a checkout.
+#[tauri::command]
+pub async fn device_clone(st: State<'_, Shared>, device: String, project_id: String, path: String) -> R<()> {
+    let project = st.store.project(&project_id).map_err(err)?;
+    let repo = project.github_repo.clone().ok_or("Set the project's GitHub repo first")?;
+    crate::github::check_repo(&repo).map_err(err)?;
+    if !(path.starts_with('/') || path.starts_with("~/")) {
+        return Err("Use a full path (or one starting with ~/)".into());
+    }
+    let url = format!("https://github.com/{repo}.git");
+    tauri::async_runtime::spawn_blocking(move || {
+        let d = crate::devices::get(&device)?;
+        let parent = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
+        // `gh` on the device supplies its GitHub sign-in.
+        crate::devices::run_blocking(&d, &serde_json::json!({"op": "run", "program": "git", "args": ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone", "-q", url, path], "cwd": parent, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), std::time::Duration::from_secs(900)).map(|_| ())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }

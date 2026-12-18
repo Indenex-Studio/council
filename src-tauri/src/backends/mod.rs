@@ -127,6 +127,8 @@ pub struct LaunchSpec {
     pub allowed_sites: Vec<String>,
     /// Claude: load the repo's CLAUDE.md, skills and .claude/settings.json (`--setting-sources project`).
     pub repo_settings: bool,
+    /// Runs on another computer (Settings → Devices).
+    pub remote: Option<RemoteTarget>,
     /// Chat seat in a project group chat: may read (never change) the repo it runs in.
     pub read_repo: bool,
 }
@@ -158,6 +160,7 @@ impl LaunchSpec {
             allowed_sites: vec![],
             repo_settings: false,
             read_repo: false,
+            remote: None,
         }
     }
 }
@@ -171,6 +174,8 @@ pub struct CommandPlan {
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
     pub cwd: PathBuf,
+    /// Written to stdin first (a request to `council node` on another computer).
+    pub preamble: Option<String>,
 }
 
 impl CommandPlan {
@@ -184,6 +189,13 @@ impl CommandPlan {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Ok(mut child) => {
+                    if let (Some(p), Some(stdin)) = (&self.preamble, child.stdin.as_mut()) {
+                        use tokio::io::AsyncWriteExt;
+                        stdin.write_all(p.as_bytes()).await?;
+                    }
+                    return Ok(child);
                 }
                 r => return r,
             }
@@ -210,10 +222,46 @@ impl CommandPlan {
 }
 
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
-    match spec.account.kind {
+    let p = match spec.account.kind {
         BackendKind::Claude => claude::plan(spec),
         BackendKind::Codex => codex::plan(spec),
+    };
+    match &spec.remote {
+        Some(r) => remote_plan(spec, p, r),
+        None => p,
     }
+}
+
+/// The same CLI, started on another computer through `council node` over SSH (see devices.rs). The
+/// device's own CLI and sign-ins are used: the account's config-folder variable is left unset there.
+fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPlan {
+    let var = spec.account.kind.account_env().to_string();
+    let env_set: Vec<(String, String)> = p.env_set.into_iter().filter(|(k, _)| *k != var).collect();
+    let mut env_remove = p.env_remove;
+    env_remove.push(var);
+    let program = match spec.account.kind {
+        BackendKind::Claude => "claude",
+        BackendKind::Codex => "codex",
+    };
+    let req = serde_json::json!({
+        "op": "run",
+        "program": program,
+        "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "cwd": r.cwd,
+        "env_set": env_set,
+        "env_remove": env_remove,
+    });
+    crate::devices::node_plan(&r.device, &req, &r.forwards)
+}
+
+/// Where a worker runs when it isn't this computer.
+#[derive(Debug, Clone)]
+pub struct RemoteTarget {
+    pub device: crate::devices::DeviceConfig,
+    /// The working folder there.
+    pub cwd: String,
+    /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
+    pub forwards: Vec<(String, PathBuf)>,
 }
 
 pub(crate) fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {

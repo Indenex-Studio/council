@@ -6,5 +6,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         std::process::exit(council_lib::mcp::helper::run());
     }
+    // `council node` is what another computer's Council runs here over SSH (Settings → Devices).
+    if std::env::args().nth(1).as_deref() == Some("node") {
+        std::process::exit(council_lib::node::run());
+    }
     council_lib::run()
 }

@@ -3,6 +3,19 @@
   import { chat } from "./chat.svelte";
   import { projects, statusInfo, elapsed } from "./projects.svelte";
   import BackendMark from "./BackendMark.svelte";
+  import { api } from "./api.svelte";
+
+  const devices = $derived(app.settings?.devices ?? []);
+  const where = $derived(app.settings?.default_device ?? "");
+  async function setWhere(d: string) {
+    try {
+      await api.devicesDefault(d);
+      await app.load();
+    } catch (e) {
+      app.error = String(e);
+    }
+  }
+  const deviceOf = (wt: string | null | undefined) => (wt?.startsWith("@") ? wt.slice(1).split(":")[0] : null);
 
   // The open project's workers first; done ones last.
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
@@ -15,6 +28,15 @@
   );
 </script>
 
+{#if devices.length}
+  <label class="row small whereto" title="Where new local workers run (the coordinator follows this too)">
+    <span class="muted">New work on</span>
+    <select value={where} onchange={(e) => setWhere(e.currentTarget.value)} aria-label="Where new local workers run">
+      <option value="">this computer</option>
+      {#each devices as d (d.name)}<option value={d.name}>{d.name}</option>{/each}
+    </select>
+  </label>
+{/if}
 {#if rows.length === 0}
   <p class="muted small">No workers yet. Open a project and start a thread.</p>
 {:else}
@@ -25,6 +47,7 @@
         <div class="row">
           <BackendMark kind={t.backend} size={14} />
           <strong class="grow name">{t.cloud ? "☁ " : ""}{t.title}</strong>
+          {#if deviceOf(t.worktree_path)}<span class="devtag small" title="Runs on {deviceOf(t.worktree_path)}">{deviceOf(t.worktree_path)}</span>{/if}
           <span class="dot {statusInfo[t.status]?.dot}" title={statusInfo[t.status]?.label}></span>
         </div>
         <div class="row small muted">
@@ -47,4 +70,7 @@
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .act { font-style: italic; }
   .br { color: var(--muted); font-size: 11.5px; }
+  .whereto { gap: 6px; margin-bottom: 8px; }
+  .whereto select { width: auto; padding: 2px 6px; }
+  .devtag { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; color: var(--muted); font-size: 11px; }
 </style>

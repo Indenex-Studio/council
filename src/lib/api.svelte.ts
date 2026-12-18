@@ -159,6 +159,8 @@ export interface Settings {
   text_size: number;
   ui_zoom: number;
   chunked_replies: boolean;
+  devices: DeviceConfig[];
+  default_device: string;
 }
 
 export interface RemoteDevice {
@@ -629,6 +631,9 @@ export interface IndexTopic {
 }
 export interface IndexData { items: IndexTopic[]; categories: [string, number][]; tags: [string, number][]; unindexed: number }
 
+export interface DeviceConfig { name: string; host: string; council: string; repos: Record<string, string> }
+export interface DeviceHello { ok: boolean; version: string; host: string; home: string; programs: Record<string, string | null> }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -736,7 +741,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),
@@ -796,6 +801,10 @@ export const api = {
   indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),
   indexDelete: (id: string) => invoke<void>("index_delete", { id }),
   indexBackfill: (limit: number) => invoke<number>("index_backfill", { limit }),
+  devicesSet: (devices: DeviceConfig[], defaultDevice: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("devices_set", { devices, defaultDevice }),
+  devicesDefault: (device: string) => invoke<void>("devices_default", { device }),
+  deviceCheck: (device: DeviceConfig) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<DeviceHello>("device_check", { device }),
+  deviceClone: (device: string, projectId: string, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("device_clone", { device, projectId, path }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

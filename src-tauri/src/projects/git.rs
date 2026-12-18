@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    // A worker's folder on another computer ("@laptop:~/…"): run git there.
+    if let Some((device, path)) = dir.to_str().and_then(crate::devices::split) {
+        return crate::devices::git(device, path, args);
+    }
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

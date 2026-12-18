@@ -18,6 +18,8 @@ pub mod setup;
 pub mod state;
 pub mod store;
 pub mod backup;
+pub mod devices;
+pub mod node;
 pub mod parking;
 pub mod voice;
 pub mod updater;
@@ -48,6 +50,7 @@ pub fn run() {
     if let Ok(s) = settings::Settings::load(&paths.settings_file()) {
         settings = s;
     }
+    devices::set(&settings.devices, &paths.runtime);
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
     let interrupted = store.mark_threads_interrupted().unwrap_or_default();
@@ -218,6 +221,10 @@ pub fn run() {
             commands::voice_download,
             commands::voice_arm,
             commands::voice_transcribe,
+            commands::devices_set,
+            commands::devices_default,
+            commands::device_check,
+            commands::device_clone,
             commands::backup_status,
             commands::sync_resolve,
             commands::backup_configure,

@@ -162,7 +162,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         }
     }
     let (env_set, env_remove) = account_env(&spec.account);
-    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone() }
+    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone(), preamble: None }
 }
 
 // ---- app-server JSON-RPC messages -------------------------------------------------------------

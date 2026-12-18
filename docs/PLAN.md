@@ -508,6 +508,12 @@ Migration 14 (`parked`, `park_scans`). `parking.rs` scans a conversation's new m
 
 Settings is split into sections with a sticky save bar. Chats open at the bottom; `lib/JumpNav.svelte` jumps between your own messages.
 
+### Sync and devices (v0.1.26–27)
+
+Sync: `backup.rs` tracks changes (`Store::change_count`), syncs 40 s after things go quiet (or every 5 min while busy) and on exit, and pulls newer data at start-up before the database opens (`sync_on_start`) when this computer has no unsynced changes; otherwise it records a conflict the user settles (`sync_resolve`). Per-computer settings (paths, Remote, devices, name) never travel.
+
+Devices: `devices.rs` + `node.rs`. A worker's folder on a device is `@device:path`; `git::git` runs git there through `council node` over SSH (BatchMode, ControlMaster), so Changes, delivery, reviews and PRs work unchanged. Workers start through `ssh … council node` with the CLI request as the first stdin line (read byte by byte, then `exec`); Council's MCP socket is forwarded with `ssh -R` to `/tmp/council-fwd-<thread>.sock`. `council node` starts only claude/codex/git/gh and reads files only under its home. Tested end to end with a stand-in ssh (tests/devices.rs).
+
 ## 14. Notes
 
 * Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.

@@ -173,6 +173,12 @@ no network at all. An artifact's scripts can draw and animate, but can't reach t
 Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
 `docs/PLAN.md` §8).
 
+## Devices (workers on your other computers)
+
+Settings → Devices: add another computer (Linux, on your tailnet) and Council can run workers there, for example the laptop doing builds and tests while you play on the desktop. Council reaches it over Tailscale SSH and runs only the fixed command `council node` there; each worker's Claude or Codex runs on that computer, in a worktree of its copy of the repo (set the folder per project, or Clone from GitHub), with its own sign-ins. Pick where new local work runs (Settings → Devices, the Workers pane, or New thread), or tell the coordinator ("move my local work to the laptop"). Graphical work stays on this computer.
+
+Setting up a computer: install Council there, sign in to `claude`, `codex` and `gh`, and run `sudo tailscale up --ssh`.
+
 ## Index
 
 **Index** in the sidebar lists every question and topic from every conversation (Ask, group chats, project chat, workers) as a one-line summary with a category and tags. Search it from the sidebar box or the Index page, filter by category, tag or project, and click a line to open that conversation at that message. It's written automatically after each conversation turn (the same short model call as the parking lot's; any account at its usage limit is skipped). Saved Knowledge entries and parked messages get a proper title the same way.

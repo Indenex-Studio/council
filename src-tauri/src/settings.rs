@@ -124,6 +124,10 @@ pub struct Settings {
     pub sync: bool,
     /// This computer's name for sync and devices; empty = its hostname.
     pub device_name: String,
+    /// Other computers that can run workers (Settings → Devices).
+    pub devices: Vec<crate::devices::DeviceConfig>,
+    /// Where new local workers run: "" = this computer, else a device name ("Move local work to …").
+    pub default_device: String,
     /// Catch side ideas from conversations into each project's parking lot (a short model call on the
     /// coordinator's account after a conversation turn).
     pub parking_auto: bool,
@@ -183,6 +187,8 @@ impl Default for Settings {
             backup_media: true,
             sync: false,
             device_name: String::new(),
+            devices: vec![],
+            default_device: String::new(),
             parking_auto: true,
             index_auto: true,
             font: "inter".into(),
@@ -259,6 +265,12 @@ impl Settings {
         }
         if self.backup_hours > 24 * 30 {
             bail!("Back up at least once a month (or turn scheduled backups off)");
+        }
+        for d in &self.devices {
+            crate::devices::validate(d)?;
+        }
+        if !self.default_device.is_empty() && !self.devices.iter().any(|d| d.name == self.default_device) {
+            bail!("Unknown device {:?}", self.default_device);
         }
         if !(12..=22).contains(&self.text_size) || !(70..=175).contains(&self.ui_zoom) || self.font.len() > 40 {
             bail!("Text size must be 12–22 px and zoom 70–175%");

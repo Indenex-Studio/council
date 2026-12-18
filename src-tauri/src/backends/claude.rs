@@ -103,7 +103,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         // ask_user may wait minutes for the user.
         env_set.push(("MCP_TOOL_TIMEOUT".into(), "900000".into()));
     }
-    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone() }
+    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone(), preamble: None }
 }
 
 /// (tools, allowed rules, denied rules) for a coordinator or worker.

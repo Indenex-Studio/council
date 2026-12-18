@@ -19,6 +19,8 @@
   let visual = $state(false);
   // svelte-ignore state_referenced_locally
   let cloud = $state(project.worker_tools.cloud_default);
+  // Which computer: starts at the default from Settings → Devices.
+  let device = $state(app.settings?.default_device ?? "");
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
   const canCloud = $derived(isCodex && !!project.github_repo && !visual);
   // svelte-ignore state_referenced_locally
@@ -40,7 +42,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -86,7 +88,15 @@
         <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex cloud task: builds and tests on OpenAI's machines; pushes its branch</span></span></label>
         <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
       {:else}
-        <span class="small muted">On this computer{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work stays local)"}</span>
+        <span class="small muted">Locally{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work stays local)"}</span>
+      {/if}
+      {#if !(canCloud && cloud) && !visual && (app.settings?.devices ?? []).length}
+        <label class="row small dev"><span class="muted">Computer</span>
+          <select bind:value={device} aria-label="Which computer runs it">
+            <option value="">this computer</option>
+            {#each app.settings?.devices ?? [] as d (d.name)}<option value={d.name} disabled={!d.repos[project.id]}>{d.name}{d.repos[project.id] ? "" : " (no repo set)"}</option>{/each}
+          </select>
+        </label>
       {/if}
     </div>
     <span>Graphical work</span>
@@ -114,4 +124,6 @@
   .dim { opacity: 0.5; }
   .actions { margin-top: 20px; }
   .error-box { margin-top: 12px; }
+  .dev { gap: 8px; margin-top: 4px; }
+  .dev select { width: auto; }
 </style>

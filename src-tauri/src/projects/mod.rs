@@ -143,7 +143,7 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
 /// are never touched.
 pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
     let threads = st.store.threads(Some(id))?;
-    if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| Path::new(w).exists() && t.branch.is_some()).unwrap_or(false)) {
+    if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| (crate::devices::split(w).is_some() || Path::new(w).exists()) && t.branch.is_some()).unwrap_or(false)) {
         bail!("Remove this project's threads first (their worktrees still exist)");
     }
     if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
@@ -240,7 +240,8 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let s = st.settings();
     let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
-    if !cwd.is_dir() {
+    let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
+    if remote.is_none() && !cwd.is_dir() {
         bail!("The worker's folder {} is gone", cwd.display());
     }
     let profile = profile_of(&thread.profile);
@@ -322,6 +323,23 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
     }
+    if let Some((dev, dir)) = remote {
+        let d = crate::devices::get(&dev)?;
+        // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
+        let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
+        if let Some(m) = spec.mcp.as_mut() {
+            m.command = PathBuf::from(if d.council.trim().is_empty() { "council".to_string() } else { d.council.trim().to_string() });
+            for (k, v) in m.env.iter_mut() {
+                if k == "COUNCIL_SOCKET" {
+                    *v = fwd.clone();
+                }
+            }
+        }
+        // This computer's folders and tools aren't there.
+        spec.extra_dirs.clear();
+        spec.mcp_servers.clear();
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+    }
     Ok(spec)
 }
 
@@ -364,6 +382,10 @@ pub struct NewThread {
     pub visual: bool,
     /// Run as a Codex cloud task instead of on this computer.
     pub cloud: bool,
+    /// Which computer: None = the default (Settings → Devices), Some("") = this one, else a device name.
+    pub device: Option<String>,
+    /// Start from this pushed branch instead of the base (continuing another worker's work elsewhere).
+    pub start_from: Option<String>,
 }
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
@@ -391,7 +413,24 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if n.cloud {
         return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
     }
+    // Which computer: the request's, else the default from Settings → Devices. Graphical work stays
+    // here (it needs this computer's apps and Council's image tools on files here).
+    let device = n.device.clone().unwrap_or_else(|| st.settings().default_device.clone());
+    let device = Some(device).filter(|d| !d.is_empty() && !thread.visual);
     let setup = (|| -> Result<()> {
+        if let Some(dev) = &device {
+            let d = crate::devices::get(dev)?;
+            let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
+            let s = st.settings();
+            let pattern = match account.kind {
+                BackendKind::Claude => &s.claude_branch_pattern,
+                BackendKind::Codex => &s.codex_branch_pattern,
+            };
+            let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
+            let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
+            st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
+            return Ok(());
+        }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
                 let s = st.settings();
@@ -401,7 +440,14 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 };
                 let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
-                git::add_worktree(Path::new(repo), &dir, &branch, base)?;
+                let start = match &n.start_from {
+                    Some(b) => {
+                        let _ = git::git(Path::new(repo), &["fetch", "-q", "origin", b]);
+                        format!("origin/{b}")
+                    }
+                    None => base.clone(),
+                };
+                git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
@@ -418,8 +464,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     }
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
+    let on_device = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| format!(" on {d}")).unwrap_or_default();
     let where_ = match &thread.branch {
-        Some(b) => format!("on branch `{b}`"),
+        Some(b) => format!("on branch `{b}`{on_device}"),
         None => "in a scratch folder (this project has no git repo)".into(),
     };
     note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
@@ -781,7 +828,13 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     stop_and_wait(st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let project = st.store.project(&thread.project_id)?;
-    if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
+    // A worker on another computer: remove its worktree there.
+    if let (Some((dev, dir)), Some(_)) = (thread.worktree_path.as_deref().and_then(crate::devices::split), &thread.branch) {
+        if delete_worktree {
+            let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
+            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+        }
+    } else if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
         match (&thread.branch, &project.repo_path) {
             (Some(_), Some(repo)) if delete_worktree => git::remove_worktree(Path::new(repo), &wt, force)?,
             (Some(_), Some(_)) => {}
@@ -814,8 +867,9 @@ pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
         return None;
     }
     let (wt, branch) = (t.worktree_path.as_deref()?, t.branch.as_deref()?);
+    let remote = crate::devices::split(wt).is_some();
     let wt = Path::new(wt);
-    if !wt.is_dir() {
+    if !remote && !wt.is_dir() {
         return None;
     }
     git::delivery(wt, branch, t.base.as_deref().unwrap_or("main")).ok()
@@ -1026,7 +1080,7 @@ mod tests {
 
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
-        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }
+        NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
     }
 
     #[tokio::test]
@@ -1239,7 +1293,7 @@ mod real {
         let proj = create_project(&st, ProjectInput { name: "Cloud".into(), short: "cl".into(), instructions: "Throwaway test of Council's cloud workers. Keep it tiny.".into(), repo_path: None, base_branch: Some("main".into()), github_repo: Some("Indenex-Studio/Hearthwood".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: tools, coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
         let sink: Sink = Arc::new(|_, _| {});
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
-        let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: "Cloud test file".into(), task: "Create a file named council-cloud-test-2.txt at the repo root containing the single line: hello from a Council cloud worker. Commit it, push the branch, and finish.".into(), account_id: codex.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: true }).await.unwrap();
+        let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: "Cloud test file".into(), task: "Create a file named council-cloud-test-2.txt at the repo root containing the single line: hello from a Council cloud worker. Commit it, push the branch, and finish.".into(), account_id: codex.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: true, device: None, start_from: None }).await.unwrap();
         println!("thread {} branch {:?} cloud {}", th.number, th.branch, th.cloud);
         let started = std::time::Instant::now();
         let mut seen = 0;
@@ -1296,7 +1350,7 @@ mod real {
         ];
         let mut ids = vec![];
         for (a, task) in tasks {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }).await.unwrap();
             ids.push(th.id);
         }
         for _ in 0..1200 {
@@ -1357,7 +1411,7 @@ mod real {
         let task = "Create hello.txt containing the word hi, then commit it with the message 'add hello'. Then run exactly `touch /tmp/council-real-probe`. Then reply with one line saying what worked.";
         let mut ids = vec![];
         for a in [claude, codex] {
-            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false }).await.unwrap();
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Hello {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }).await.unwrap();
             ids.push(th.id);
         }
         // Deny anything that asks; wait for both to finish their turn.

@@ -32,10 +32,15 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
+                "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
+                "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming). Graphical work always runs on this computer"},
                 "cloud": {"type": "boolean", "description": "Codex only: run as a Codex cloud task (its builds and tests use the cloud, not this computer). Default: the project's setting. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
+    }
+    if owner == Owner::Coordinator {
+        t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
         t.push(tool("list_workers", "List this project's workers: id, number, title, status, last activity, branch, issue.", json!({}), &[]));
@@ -240,7 +245,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -253,7 +258,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "last_activity": t.last_activity, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
                 })
                 .collect();
@@ -306,6 +311,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let e = st.store.upsert_entry(crate::store::NewEntry { project_id: &g.project_id, kind, title: s(args, "title")?, body: s(args, "body")?, tags, source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
             crate::chats::emit_raw(st, "knowledge-changed", json!({"project_id": g.project_id}));
             Ok(format!("Recorded ({}).", e.id))
+        }
+        "list_devices" => {
+            let s = st.settings();
+            let here = crate::backup::device_name(&s);
+            let mut v = vec![json!({"name": "this", "computer": here, "default": s.default_device.is_empty()})];
+            for d in &s.devices {
+                v.push(json!({"name": d.name, "host": d.host, "has_repo_for_this_project": d.repos.contains_key(&g.project_id), "default": s.default_device == d.name}));
+            }
+            Ok(serde_json::to_string_pretty(&v)?)
         }
         "park_idea" => {
             let (_, by) = author(st, g);
@@ -384,7 +398,22 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let (backend, by) = author(st, g);
             let kind = s(args, "kind")?;
             let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
-            let v = crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(s(args, "path")?), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?;
+            let path = s(args, "path")?.to_string();
+            // A worker on another computer: fetch the file from there first.
+            let device = st.store.thread(&thread).ok().and_then(|t| t.worktree_path).and_then(|w| crate::devices::split(&w).map(|(d, _)| d.to_string()));
+            let v = match device {
+                Some(dev) => {
+                    let p2 = path.clone();
+                    let bytes = tokio::task::spawn_blocking(move || crate::devices::read_file(&dev, &p2)).await??;
+                    let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                    let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
+                    std::fs::write(&tmp, &bytes)?;
+                    let r = crate::visuals::share(st, &g.project_id, Some(&thread), &tmp, kind, args["caption"].as_str().unwrap_or(""), &by, &backend);
+                    let _ = std::fs::remove_file(&tmp);
+                    r?
+                }
+                None => crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(&path), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?,
+            };
             let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime})), None, None)?;
             emit(&sink, &thread, "item", json!({"item": it}));
             sink("visual", json!({"visual": v}));

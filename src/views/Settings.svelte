@@ -7,6 +7,7 @@
   import { updates } from "../lib/updates.svelte";
   import RemoteSettings from "../lib/RemoteSettings.svelte";
   import BackupSettings from "../lib/BackupSettings.svelte";
+  import DeviceSettings from "../lib/DeviceSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
   import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
@@ -54,6 +55,7 @@
     { id: "tools", label: "Shared tools", icon: "⛭" },
     { id: "github", label: "Git and GitHub", icon: "⑂" },
     { id: "backup", label: "Backup", icon: "⛁" },
+    { id: "devices", label: "Devices", icon: "🖥" },
     { id: "voice", label: "Voice to text", icon: "🎙" },
     { id: "remote", label: "Council Remote", icon: "📱" },
     { id: "updates", label: "Updates and privacy", icon: "↻" },
@@ -274,6 +276,8 @@
         <VoiceSettings />
       {:else if tab === "backup"}
         <BackupSettings />
+      {:else if tab === "devices"}
+        <DeviceSettings />
       {:else if draft}
         {#if tab === "general"}
     <div class="grid">
