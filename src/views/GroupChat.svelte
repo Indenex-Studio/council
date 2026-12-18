@@ -31,6 +31,7 @@
     return v.seats.find((s) => s.id === seatId)?.backend ?? "claude";
   }
   function accountName(seatId: string | null) {
+    if (!seatId) return "from the project chat";
     const s = v.seats.find((x) => x.id === seatId);
     return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
   }
@@ -56,6 +57,13 @@
       await chat.open(null);
       await chat.loadRecent();
     }
+  }
+  const hasSummary = $derived(v.messages.some((m) => m.speaker === "summary" && m.status === "done" && m.text.trim()));
+  async function toCoordinator() {
+    const pid = v.chat.project_id;
+    if (!pid) return;
+    const ok = await chat.run(() => api.projectGroupToCoordinator(v.chat.id));
+    if (ok !== undefined) app.view = { kind: "project", id: pid, section: "chat" };
   }
 </script>
 
@@ -110,6 +118,9 @@
             {#each seats as s (s.id)}<option value={s.account_id}>{s.label}</option>{/each}
           </select>
         </span>
+        {#if v.chat.project_id}
+          <button onclick={toCoordinator} disabled={!hasSummary} title={hasSummary ? "Send the latest summary to the project's coordinator, so it can act on it" : "Summarize first"}>Send summary to coordinator</button>
+        {/if}
       {/if}
     </div>
     <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={text} onkeydown={onKey} aria-label="Message"></textarea>

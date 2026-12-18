@@ -914,3 +914,18 @@ pub async fn update_install(st: State<'_, Shared>, app: AppHandle) -> R<()> {
     }
     crate::updater::restart(&app).map_err(|e| format!("{e:#}"))
 }
+
+#[tauri::command]
+pub async fn project_group_start(st: State<'_, Shared>, app: AppHandle, project_id: String, account_ids: Vec<String>) -> R<String> {
+    chats::project_group_start(st.inner().clone(), chats::tauri_sink(app), project_id, account_ids).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn project_group_chats(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::store::Chat>> {
+    st.store.project_group_chats(&project_id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String) -> R<()> {
+    chats::project_group_to_coordinator(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
+}

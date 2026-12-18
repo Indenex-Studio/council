@@ -1,9 +1,16 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api";
+import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api";
 
 class ProjectStore {
   list = $state<Project[]>([]);
   threads = $state<Record<string, Thread[]>>({});
+  groupChats = $state<Record<string, Chat[]>>({});
+
+  async loadGroupChats(projectId: string) {
+    try {
+      this.groupChats[projectId] = await api.projectGroupChats(projectId);
+    } catch {}
+  }
   workers = $state<WorkerRow[]>([]);
   /** The open thread. */
   view = $state<ThreadView | null>(null);

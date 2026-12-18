@@ -21,6 +21,7 @@
   import ThreadView from "./views/ThreadView.svelte";
   import Files from "./views/Files.svelte";
   import BoardView from "./views/BoardView.svelte";
+  import ProjectGroup from "./views/ProjectGroup.svelte";
 
   const currentProject = $derived(
     app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
@@ -82,6 +83,7 @@
         {#if app.view.section === "settings"}<ProjectForm project={currentProject} />
         {:else if app.view.section === "new_thread"}<NewThread project={currentProject} issue={app.view.issue ?? null} />
         {:else if app.view.section === "board"}<BoardView project={currentProject} />
+        {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
         {:else if app.view.section === "files"}<Files project={currentProject} />
         {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
         {:else}<ProjectChat project={currentProject} />{/if}

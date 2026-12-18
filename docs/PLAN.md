@@ -401,6 +401,10 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   worker: only its own) pushes and opens the PR through Council only when the latest review passed on
   the current commit and the worktree is clean, after the usual GitHub Allow/Deny unless that's off.
   The user's repo may auto-merge PRs when CI passes; Council itself never merges.
+- **Project group chats:** "Group chat" in the project chat opens a group chat between the coordinator's
+  and the second seat's models, seeded with the last 20 project-chat messages. Each turn gets the
+  project's instructions and shared text files in its prompt (seats still have no tools). "Send summary
+  to coordinator" posts the latest summary into the project chat. Listed under the project, not in Ask.
 
 ## 14. Notes
 

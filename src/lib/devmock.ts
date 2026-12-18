@@ -3,7 +3,7 @@
 import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api";
 
 let arts: (Artifact & { contents: string[] })[] = [];
-const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: null, default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
+const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 const baseThread = { kind: "worker" as const, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
@@ -167,6 +167,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("no chat");
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
       }
+      case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
+      case "project_group_start": {
+        const id = crypto.randomUUID();
+        chats.push({ id, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
+        seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: "a1", backend: "claude", label: "Claude", session_id: null, role: "group" } as never, { id: crypto.randomUUID(), chat_id: id, account_id: "a3", backend: "codex", label: "ChatGPT", session_id: null, role: "group" } as never);
+        messages.push({ id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "user", label: "You", text: "Plan the bridge level", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "seat", label: "Coordinator", text: "Two workers: terrain and props.", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "system", label: "", text: "Group chat opened from the project chat, with its last 2 messages. Everyone sees the project's instructions and files.", status: "done", exchange: 0, created_at: Date.now() } as never);
+        return id;
+      }
+      case "project_group_to_coordinator": return null;
       case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
       case "chat_rename": return null;
       case "account_limits": return [];

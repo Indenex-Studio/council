@@ -55,10 +55,12 @@
     {#if m.speaker === "summary"}<span class="chip">Summary</span>{/if}
     {#if !compact}<span class="small muted acct" title="Account">{account}</span>{/if}
     <span class="grow"></span>
-    <span class="state small {m.status}">
-      {#if running}<span class="pulse" aria-hidden="true"></span>{/if}{statusLabel[m.status] ?? m.status}
-    </span>
-    <span class="small muted time">{fmtSecs(elapsed)}</span>
+    {#if m.seat_id || running}
+      <span class="state small {m.status}">
+        {#if running}<span class="pulse" aria-hidden="true"></span>{/if}{statusLabel[m.status] ?? m.status}
+      </span>
+      <span class="small muted time">{fmtSecs(elapsed)}</span>
+    {/if}
   </header>
 
   <div class="body">

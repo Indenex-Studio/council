@@ -8,7 +8,7 @@ export type View =
   | { kind: "settings" }
   | { kind: "setup" }
   | { kind: "artifacts" }
-  | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board"; issue?: number }
+  | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board" | "group"; issue?: number; chat?: string }
   | { kind: "project_new" }
   | { kind: "thread"; id: string; projectId: string };
 

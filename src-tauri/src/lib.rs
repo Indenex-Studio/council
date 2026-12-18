@@ -151,6 +151,9 @@ pub fn run() {
             commands::update_status,
             commands::update_check,
             commands::update_install,
+            commands::project_group_start,
+            commands::project_group_chats,
+            commands::project_group_to_coordinator,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

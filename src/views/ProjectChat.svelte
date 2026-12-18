@@ -78,6 +78,12 @@
     const th = isRev ? c?.reviewer : c?.coordinator;
     return { name: isRev ? `Reviewer · ${acct?.name ?? ""}` : `Coordinator · ${acct?.name ?? ""}`, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
   }
+  async function openGroup() {
+    const id = await projects.run(() => api.projectGroupStart(project.id));
+    if (!id) return;
+    void projects.loadGroupChats(project.id);
+    app.view = { kind: "project", id: project.id, section: "group", chat: id };
+  }
 </script>
 
 <div class="chat">
@@ -87,6 +93,7 @@
       <div class="small muted">Project chat. The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.</div>
     </div>
     {#if app.settings?.github_enabled && project.github_repo}<button onclick={() => { picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>From issue</button>{/if}
+    <button onclick={openGroup} disabled={!project.coordinator_account_id || !project.reviewer_account_id} title={project.reviewer_account_id ? "Let the coordinator's and the second seat's models discuss, starting from this chat" : "Pick a second seat first"}>Group chat</button>
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
 

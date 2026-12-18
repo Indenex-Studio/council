@@ -7,6 +7,11 @@
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
   const sec = $derived(app.view.kind === "project" ? app.view.section : app.view.kind === "thread" ? "thread" : null);
 
+  // Load the open project's group chats.
+  $effect(() => {
+    if (openProject && !projects.groupChats[openProject]) void projects.loadGroupChats(openProject);
+  });
+
   function openChat(id: string | null) {
     app.view = { kind: "ask" };
     void chat.open(id);
@@ -49,6 +54,9 @@
           <button class="item sub thr" class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {statusInfo[t.status]?.label}">
             <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{t.title}</span>
           </button>
+        {/each}
+        {#each projects.groupChats[p.id] ?? [] as g (g.id)}
+          <button class="item sub" class:active={app.view.kind === "project" && app.view.section === "group" && app.view.chat === g.id} onclick={() => (app.view = { kind: "project", id: p.id, section: "group", chat: g.id })} title={g.title}><span class="icon small">⁂</span> <span class="t">{g.title.replace(/^.*?: /, "") || "Group chat"}</span></button>
         {/each}
         {#if p.board}<button class="item sub" class:active={sec === "board"} onclick={() => (app.view = { kind: "project", id: p.id, section: "board" })}><span class="icon small">▦</span> Board</button>{/if}
         <button class="item sub" class:active={sec === "files"} onclick={() => (app.view = { kind: "project", id: p.id, section: "files" })}><span class="icon small">🗀</span> Files</button>

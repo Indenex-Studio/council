@@ -103,6 +103,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn set_chat_project(&self, id: &str, project_id: &str) -> Result<()> {
+        self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
+        Ok(())
+    }
+
+    /// A project's group chats, newest first.
+    pub fn project_group_chats(&self, project_id: &str) -> Result<Vec<Chat>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {CHAT_COLS} FROM chats WHERE project_id = ?1 AND kind = 'group' ORDER BY updated_at DESC"))?;
+        let rows = st.query_map(params![project_id], chat_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_chat_kind(&self, id: &str, kind: &str) -> Result<()> {
         self.conn().execute("UPDATE chats SET kind = ?1, updated_at = ?2 WHERE id = ?3", params![kind, now_ms(), id])?;
         Ok(())

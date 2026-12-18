@@ -355,6 +355,7 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
     }
     let rounds = groupchat::clamp_rounds(rounds);
     let seats: Vec<Seat> = st.store.seats(&chat_id)?.into_iter().filter(|s| s.role == "group").collect();
+    let ctx = chat.project_id.as_deref().map(|p| project_context(&st, p)).unwrap_or_default();
     let cancel = {
         let mut engines = st.engines.lock().await;
         if engines.contains_key(&chat_id) {
@@ -382,6 +383,7 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
                     }
                 };
                 let (prompt, trimmed) = groupchat::turn_prompt(&seat.label, &others, &lines);
+                let prompt = format!("{ctx}{prompt}");
                 g.trimmed = trimmed;
                 g.speaker = Some(seat.label.clone());
                 emit_group(&app, &g);
@@ -415,6 +417,88 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
     Ok(())
 }
 
+/// What a group chat inside a project knows: the project's instructions and its shared text files.
+/// (Chat seats have no tools, so the files go into the prompt, up to ~40,000 characters.)
+pub fn project_context(st: &AppState, project_id: &str) -> String {
+    let Ok(p) = st.store.project(project_id) else { return String::new() };
+    let mut out = format!("This discussion is about the project \"{}\".\n", p.name);
+    if !p.instructions.trim().is_empty() {
+        out.push_str(&format!("\nProject instructions:\n{}\n", p.instructions.trim()));
+    }
+    let dir = crate::projects::files::dir(&st.paths.data, project_id);
+    let mut budget: usize = 40_000;
+    let mut listed = vec![];
+    for f in crate::projects::files::list(&dir).unwrap_or_default() {
+        let readable = matches!(f.kind.as_str(), "text" | "markdown");
+        match readable.then(|| std::fs::read_to_string(dir.join(&f.name)).ok()).flatten() {
+            Some(t) if t.len() <= budget => {
+                budget -= t.len();
+                out.push_str(&format!("\n--- Project file: {} ---\n{}\n", f.name, t.trim_end()));
+            }
+            _ => listed.push(f.name),
+        }
+    }
+    if !listed.is_empty() {
+        out.push_str(&format!("\nOther project files (not shown): {}\n", listed.join(", ")));
+    }
+    out.push_str("\n--- End of project context ---\n\n");
+    out
+}
+
+/// Open a group chat from a project's chat: the given accounts (default: the coordinator's and the
+/// second seat's), seeded with the last messages of the project chat. Returns the chat id.
+pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: String, account_ids: Vec<String>) -> Result<String> {
+    let project = st.store.project(&project_id)?;
+    let mut ids = account_ids;
+    if ids.is_empty() {
+        ids = [project.coordinator_account_id.clone(), project.reviewer_account_id.clone()].into_iter().flatten().collect();
+    }
+    ids.dedup();
+    if ids.len() < 2 {
+        bail!("A group chat needs two models: pick a second seat in the project chat, or choose the models");
+    }
+    let accounts: Vec<Account> = ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
+    // Titled after the user's latest message in the project chat, when there is one.
+    let topic = st.store.seat_thread(&project_id, "coordinator")?.and_then(|c| st.store.items(&c.id, None).ok()?.into_iter().rev().find(|i| i.kind == "user" && i.label != "Council").map(|i| title_from(&i.text)));
+    let chat = st.store.create_chat("group", &format!("{}: {}", project.name, topic.unwrap_or_else(|| "group chat".into())))?;
+    st.store.set_chat_project(&chat.id, &project_id)?;
+    for a in &accounts {
+        st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "group")?;
+    }
+    // The project chat so far: the user's messages and the seats' answers, in order (last 20).
+    let mut lines: Vec<(i64, &'static str, String, String)> = vec![];
+    for (kind, who) in [("coordinator", "Coordinator"), ("reviewer", "Second seat")] {
+        if let Some(t) = st.store.seat_thread(&project_id, kind)? {
+            for i in st.store.items(&t.id, None)? {
+                match i.kind.as_str() {
+                    "user" if kind == "coordinator" && i.label != "Council" => lines.push((i.created_at, "user", i.label.clone(), i.text.clone())),
+                    "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    lines.sort_by_key(|l| l.0);
+    let seeded = lines.len().min(20);
+    for (_, speaker, label, text) in lines.into_iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+        let text: String = text.chars().take(4000).collect();
+        st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker, label: &label, text: &text, status: "done", exchange: 0 })?;
+    }
+    let note = if seeded > 0 { format!("Group chat opened from the project chat, with its last {seeded} messages. Everyone sees the project's instructions and files.") } else { "Group chat for the project. Everyone sees the project's instructions and files.".into() };
+    st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "system", label: "", text: &note, status: "done", exchange: 0 })?;
+    emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
+    Ok(chat.id)
+}
+
+/// Send a project group chat's latest summary to the project's coordinator.
+pub async fn project_group_to_coordinator(st: Arc<AppState>, app: Sink, chat_id: String) -> Result<()> {
+    let chat = st.store.chat(&chat_id)?;
+    let project_id = chat.project_id.clone().context("This group chat isn't part of a project")?;
+    let summary = st.store.messages(&chat_id)?.into_iter().rev().find(|m| m.speaker == "summary" && m.status == "done" && !m.text.trim().is_empty()).context("Summarize the discussion first, then send the summary")?;
+    let text = format!("Summary of the group chat \"{}\" ({}):\n\n{}", chat.title, summary.label, summary.text.trim());
+    crate::projects::coordinator::chat_send(st, app, &project_id, &text).await
+}
+
 pub async fn group_stop(st: &AppState, chat_id: &str) -> Result<()> {
     match st.engines.lock().await.get(chat_id) {
         Some(c) => {
@@ -441,6 +525,10 @@ pub async fn group_summarize(st: Arc<AppState>, app: Sink, chat_id: String, acco
         .context("That model isn't in this group chat")?;
     let lines = groupchat::transcript_lines(&st.store.messages(&chat_id)?);
     let (prompt, _) = groupchat::summary_prompt(&seat.label, &lines);
+    let prompt = match chat.project_id.as_deref() {
+        Some(p) => format!("{}{prompt}", project_context(&st, p)),
+        None => prompt,
+    };
     let m = st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: Some(&seat.id), speaker: "summary", label: &seat.label, text: "", status: "running", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id });
     start_reply(st, app, seat, m.id, prompt, Mode::Fresh, CancellationToken::new()).await;
@@ -515,6 +603,49 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("chat did not settle");
+    }
+
+    #[tokio::test]
+    async fn project_group_chat_from_the_project_chat() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let (sink, _) = collector();
+        let accts = st.store.accounts().unwrap();
+        let (claude, codex) = (accts[0].id.clone(), accts[1].id.clone());
+        let p = crate::projects::create_project(&st, crate::store::ProjectInput { name: "Hearthwood".into(), short: "hw".into(), instructions: "Godot 4 game.".into(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: Some(claude.clone()), default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: Some(codex.clone()), both_reply: false, board: None }).unwrap();
+        let dir = crate::projects::files::dir(&st.paths.data, &p.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("style.md"), "# Style\nCel shading.").unwrap();
+        std::fs::write(dir.join("ref.png"), [0u8; 4]).unwrap();
+        let ctx = project_context(&st, &p.id);
+        assert!(ctx.contains("Godot 4 game.") && ctx.contains("--- Project file: style.md ---\n# Style\nCel shading.") && ctx.contains("not shown): ref.png"), "{ctx}");
+
+        let c = crate::projects::coordinator::seat(&st, &p, "coordinator").unwrap();
+        st.store.add_item(&c.id, "user", "You", "Plan the bridge level", None, None, None).unwrap();
+        st.store.add_item(&c.id, "note", "Council", "[Council] Thread 1 finished", None, None, None).unwrap();
+        st.store.add_item(&c.id, "assistant", "Coordinator", "Two workers: terrain and props.", None, None, None).unwrap();
+
+        let chat_id = project_group_start(st.clone(), sink.clone(), p.id.clone(), vec![]).await.unwrap();
+        let chat = st.store.chat(&chat_id).unwrap();
+        assert_eq!((chat.kind.as_str(), chat.project_id.as_deref()), ("group", Some(p.id.as_str())));
+        assert!(st.store.recent_chats(10).unwrap().iter().all(|c| c.id != chat_id), "not in the Ask list");
+        assert_eq!(st.store.project_group_chats(&p.id).unwrap()[0].id, chat_id);
+        let lines = groupchat::transcript_lines(&st.store.messages(&chat_id).unwrap());
+        assert_eq!(lines.iter().map(|l| (l.speaker.as_str(), l.text.as_str())).collect::<Vec<_>>(), [("User", "Plan the bridge level"), ("Coordinator", "Two workers: terrain and props.")]);
+        assert_eq!(st.store.seats(&chat_id).unwrap().iter().filter(|s| s.role == "group").count(), 2);
+
+        assert!(project_group_to_coordinator(st.clone(), sink.clone(), chat_id.clone()).await.unwrap_err().to_string().contains("Summarize"));
+        group_run(st.clone(), sink.clone(), chat_id.clone(), 1).await.unwrap();
+        settle(&st, &chat_id).await;
+        group_summarize(st.clone(), sink.clone(), chat_id.clone(), claude.clone()).await.unwrap();
+        settle(&st, &chat_id).await;
+        project_group_to_coordinator(st.clone(), sink.clone(), chat_id.clone()).await.unwrap();
+        let sent = st.store.items(&c.id, None).unwrap();
+        assert!(sent.iter().any(|i| i.kind == "user" && i.text.starts_with("Summary of the group chat \"Hearthwood: Plan the bridge level\"")), "{sent:?}");
+        crate::projects::stop(&st, &c.id).await.ok();
+
+        st.store.update_project(&p.id, &{ let mut i = crate::projects::project_input(&p); i.reviewer_account_id = None; i }).unwrap();
+        assert!(project_group_start(st.clone(), sink, p.id.clone(), vec![]).await.unwrap_err().to_string().contains("two models"));
     }
 
     #[tokio::test]
