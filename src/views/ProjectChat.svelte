@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
@@ -204,7 +206,7 @@
 
   <div class="composer card">
     <textarea rows="3" bind:value={text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done?" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Ctrl+Enter to send{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
+    <div class="row"><span class="grow small muted">Ctrl+Enter to send{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 

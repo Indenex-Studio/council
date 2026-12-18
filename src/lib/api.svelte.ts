@@ -582,6 +582,8 @@ export interface BackupState {
 export interface BackupStatus { state: BackupState; running: boolean; repo: string; hours: number; media: boolean }
 export interface BackupEntry { commit: string; at: number; message: string }
 
+export interface VoiceStatus { ready: boolean; downloading: boolean; progress: number; error: string | null; model_bytes: number; loaded: boolean }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -603,7 +605,7 @@ export const api = {
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
   groupPost: (chatId: string, text: string) => invoke<void>("group_post", { chatId, text }),
-  groupRun: (chatId: string, rounds: number) => invoke<void>("group_run", { chatId, rounds }),
+  groupRun: (chatId: string, rounds: number, only: string | null = null) => invoke<void>("group_run", { chatId, rounds, only }),
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
@@ -722,6 +724,21 @@ export const api = {
   backupNow: () => invoke<BackupState>("backup_now"),
   backupList: () => invoke<BackupEntry[]>("backup_list"),
   backupRestore: (commit: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("backup_restore", { commit }),
+  voiceStatus: () => invoke<VoiceStatus>("voice_status"),
+  voiceDownload: () => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("voice_download"),
+  voiceArm: () => invoke<void>("voice_arm"),
+  /** 16 kHz mono samples → text, transcribed on the computer running Council. */
+  voiceTranscribe: async (pcm: Float32Array, hint: string): Promise<string> => {
+    const headers = { "x-hint": encodeURIComponent(hint) };
+    if (import.meta.env.DEV && !inTauri) return invoke<string>("voice_transcribe", {});
+    if (isRemote) {
+      const r = await fetch("/api/upload/voice", { method: "POST", headers: { "x-council": "1", ...headers }, body: new Blob([new Float32Array(pcm)]) });
+      const j = await r.json().catch(() => ({ error: `Council answered ${r.status}` }));
+      if ("error" in j) throw j.error;
+      return j.ok as string;
+    }
+    return tauriInvoke<string>("voice_transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers });
+  },
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

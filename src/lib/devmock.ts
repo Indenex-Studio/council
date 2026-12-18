@@ -182,6 +182,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("no chat");
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
       }
+      case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
+      case "voice_arm": case "voice_download": return null;
+      case "voice_transcribe": return "This is dictated text from the mock.";
       case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "Indenex/council-backup", hours: 24, media: true };
       case "backup_configure": case "backup_restore": return null;
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };

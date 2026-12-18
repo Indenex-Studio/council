@@ -18,6 +18,7 @@ pub mod setup;
 pub mod state;
 pub mod store;
 pub mod backup;
+pub mod voice;
 pub mod updater;
 pub mod visuals;
 
@@ -73,6 +74,7 @@ pub fn run() {
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
             updater::start(app.handle().clone(), state.clone());
             remote::apply(app.handle(), &state);
+            voice::setup_webview(app.handle());
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = mcp::serve(st.clone()) {
@@ -191,6 +193,10 @@ pub fn run() {
             commands::knowledge_delete,
             commands::knowledge_ask,
             commands::repo_clone,
+            commands::voice_status,
+            commands::voice_download,
+            commands::voice_arm,
+            commands::voice_transcribe,
             commands::backup_status,
             commands::backup_configure,
             commands::backup_create_repo,

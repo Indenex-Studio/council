@@ -16,7 +16,7 @@ DESKTOP_ONLY = {
     "selftest_mode", "selftest_artifact", "selftest_probe", "selftest_report", "file_open_external",
     "open_github", "update_install", "update_check", "visual_upload",
     "remote_status", "remote_set", "remote_pair", "remote_revoke",
-    "backup_configure", "backup_create_repo", "backup_restore", "repo_clone",
+    "backup_configure", "backup_create_repo", "backup_restore", "repo_clone", "voice_download", "voice_transcribe",
 }
 
 def camel(n):

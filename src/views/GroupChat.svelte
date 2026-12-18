@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   import { saveMessage } from "../lib/knowledge";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
@@ -38,14 +40,20 @@
     return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
   }
 
+  /** Who answers the next message: "" = everyone, else a seat id. */
+  let to = $state("");
   async function post() {
     if (!text.trim()) return;
     const t = text;
+    // "@Claude …" (a seat's name, or its first word) is for that model only.
+    const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
+    const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
+    const only = named?.id ?? (to || null);
     const ok = await chat.run(() => api.groupPost(v.chat.id, t));
     if (ok === undefined) return;
     text = "";
     // Posting while idle starts a round; while running, the message joins the next turns.
-    if (!running) await chat.run(() => api.groupRun(v.chat.id, 1));
+    if (!running) await chat.run(() => api.groupRun(v.chat.id, 1, only));
   }
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -148,7 +156,12 @@
     </div>
     <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
-      <span class="grow small muted">Ctrl+Enter to send</span>
+      <span class="grow small muted">Ctrl+Enter to send · @name for one model</span>
+      <MicButton onText={(t) => (text = joinText(text, t))} />
+      <select bind:value={to} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
+        <option value="">Everyone answers</option>
+        {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
+      </select>
       <button class="primary" onclick={post} disabled={!text.trim()}>Send</button>
     </div>
   </div>
@@ -171,4 +184,5 @@
   .who-sel { width: auto; max-width: 200px; }
   .notice { background: color-mix(in srgb, var(--warn) 12%, transparent); border-radius: 6px; padding: 6px 10px; }
   textarea { resize: vertical; }
+  .to { width: auto; }
 </style>

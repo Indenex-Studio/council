@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
@@ -318,7 +320,7 @@
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
       <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Ctrl+Enter to send · messages are labelled with your name</span><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      <div class="row"><span class="grow small muted">Ctrl+Enter to send · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

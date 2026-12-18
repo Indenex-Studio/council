@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   // A project's knowledge base: decisions, design choices, work done, reviews, notes, chat summaries
   // and the repo's own docs (the source of truth), split into small sections. Search, browse, or ask.
   import { onMount } from "svelte";
@@ -259,6 +261,7 @@
     <form class="ask row" onsubmit={(e) => { e.preventDefault(); void ask(); }}>
       <span class="spark" aria-hidden="true">✦</span>
       <input class="grow" type="text" placeholder="Ask a quick question, e.g. “how does loot rarity work?”" bind:value={question} aria-label="Ask Knowledge" />
+      <MicButton onText={(t) => (question = joinText(question, t))} />
       <button class="primary" disabled={!question.trim() || asking}>{asking ? "Thinking…" : "Ask"}</button>
     </form>
 
@@ -285,7 +288,7 @@
           <input class="grow" type="text" placeholder="Title" bind:value={fresh.title} aria-label="Title" />
         </div>
         <textarea rows="6" placeholder="Markdown. Keep it short: one idea per entry is easiest to find later." bind:value={fresh.body} aria-label="Body"></textarea>
-        <div class="row"><input class="grow" type="text" placeholder="Tags, comma separated (combat, ui, netcode…)" bind:value={fresh.tags} aria-label="Tags" /><button class="primary" disabled={!fresh.title.trim() || !fresh.body.trim()}>Save</button></div>
+        <div class="row"><input class="grow" type="text" placeholder="Tags, comma separated (combat, ui, netcode…)" bind:value={fresh.tags} aria-label="Tags" /><MicButton onText={(t) => (fresh.body = joinText(fresh.body, t))} /><button class="primary" disabled={!fresh.title.trim() || !fresh.body.trim()}>Save</button></div>
       </form>
     {/if}
 

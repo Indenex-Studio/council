@@ -182,8 +182,8 @@ pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, 
 }
 
 #[tauri::command]
-pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32) -> R<()> {
-    chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds).await.map_err(err)
+pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>) -> R<()> {
+    chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds, only).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1277,4 +1277,37 @@ pub async fn backup_list(st: State<'_, Shared>) -> R<Vec<crate::backup::BackupEn
 pub async fn backup_restore(app: AppHandle, st: State<'_, Shared>, commit: String) -> R<()> {
     crate::backup::prepare_restore(st.inner(), &commit).await.map_err(err)?;
     app.restart();
+}
+
+// ---- Voice to text --------------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn voice_status(st: State<'_, Shared>) -> R<crate::voice::VoiceStatus> {
+    Ok(crate::voice::status(&st))
+}
+
+/// Fetch the voice model once (3.1 GB, checked against its published checksum).
+#[tauri::command]
+pub fn voice_download(st: State<'_, Shared>) -> R<()> {
+    crate::voice::start_download(st.inner().clone()).map_err(err)
+}
+
+/// A mic button was pressed: allow the next microphone request and start loading the model.
+#[tauri::command]
+pub fn voice_arm(st: State<'_, Shared>) -> R<()> {
+    crate::voice::arm();
+    if crate::voice::status(&st).ready {
+        crate::voice::warm_up(st.inner().clone());
+    }
+    Ok(())
+}
+
+/// Raw 16 kHz mono f32 samples from the window; `x-hint` (URL-encoded) holds likely words.
+#[tauri::command]
+pub async fn voice_transcribe(st: State<'_, Shared>, request: tauri::ipc::Request<'_>) -> R<String> {
+    let hint = request.headers().get("x-hint").and_then(|v| v.to_str().ok()).map(urlencoding_decode).unwrap_or_default();
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("Send the audio samples".into()) };
+    let bytes = bytes.clone();
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &bytes, &hint)).await.map_err(err)?.map_err(err)
 }

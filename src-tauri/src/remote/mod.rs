@@ -223,6 +223,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/events", get(events))
         .route("/api/visual/{id}", get(visual))
         .route("/api/upload/visual", post(upload_visual))
+        .route("/api/upload/voice", post(upload_voice))
         .route("/api/whoami", get(whoami))
         .route("/artifact/{*path}", get(artifact))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), require_device));
@@ -380,6 +381,17 @@ async fn upload_visual(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) 
             crate::chats::emit_raw(&ctx.st, "visual", json!({"visual": v}));
             Json(json!({"ok": v})).into_response()
         }
+        Err(e) => Json(json!({"error": e.to_string()})).into_response(),
+    }
+}
+
+/// Dictation from a paired device: 16 kHz mono f32 samples, transcribed on this computer.
+async fn upload_voice(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    let hint = headers.get("x-hint").and_then(|v| v.to_str().ok()).map(crate::commands::urlencoding_decode).unwrap_or_default();
+    let st = ctx.st.clone();
+    match tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &body, &hint)).await {
+        Ok(Ok(t)) => Json(json!({"ok": t})).into_response(),
+        Ok(Err(e)) => Json(json!({"error": e.to_string()})).into_response(),
         Err(e) => Json(json!({"error": e.to_string()})).into_response(),
     }
 }

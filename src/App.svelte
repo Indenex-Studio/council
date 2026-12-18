@@ -26,6 +26,7 @@
   import Knowledge from "./views/Knowledge.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
   import { layout, startRemote } from "./lib/remote.svelte";
+  import { installShortcut } from "./lib/voice.svelte";
 
   const currentProject = $derived(
     app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
@@ -43,6 +44,7 @@
 
   onMount(() => {
     startRemote();
+    installShortcut();
     if (layout.narrow) app.rightOpen = false;
     if (popoutId) {
       void app.load();

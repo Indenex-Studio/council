@@ -50,7 +50,12 @@
       "icons/icon.png"
     ],
     "category": "Utility",
-    "shortDescription": "Claude and ChatGPT together, locally"
+    "shortDescription": "Claude and ChatGPT together, locally",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    }
   },
   "plugins": {
     "updater": {

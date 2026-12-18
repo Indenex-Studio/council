@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { api, type Message } from "../lib/api.svelte";
@@ -120,6 +122,7 @@
       <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={prompt} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Ctrl+Enter to send · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
+        <MicButton onText={(t) => (prompt = joinText(prompt, t))} />
         <button class="primary" onclick={send} disabled={!prompt.trim() || chosen.length === 0 || sending}>Send</button>
       </div>
     </div>

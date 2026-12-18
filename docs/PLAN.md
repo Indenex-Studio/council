@@ -492,6 +492,14 @@ Per-project knowledge base (`knowledge`, `knowledge_files`, FTS5 `knowledge_fts`
 
 Project settings: with a GitHub repo set and no usable folder, "Clone from GitHub" clones it (default `~/Council/<repo>`, into an empty or new folder only).
 
+### Voice to text (v0.1.22)
+
+`voice.rs`: whisper-rs 0.16 (whisper.cpp, `vulkan` feature) with ggml-large-v3 in data/models, fetched once on request with curl and SHA-256-checked. The window records via getUserMedia (ScriptProcessor, resampled to 16 kHz with OfflineAudioContext) and sends raw f32 samples (`voice_transcribe`, or `/api/upload/voice` from Council Remote). WebKitGTK's microphone permission is granted only for audio-only requests within 10 s of `voice_arm` (a mic button press). The AppImage bundles GStreamer (`bundleMediaFramework`) so capture works on any host. Measured: RX 9070 XT, first clip 3.9 s including model load, about 1 s after.
+
+### One model in a group chat (v0.1.22)
+
+`group_run(…, only)`: one seat replies. The composer has a "who answers" picker and understands a leading `@name`.
+
 ## 14. Notes
 
 * Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.

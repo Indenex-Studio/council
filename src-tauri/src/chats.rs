@@ -358,14 +358,24 @@ fn emit_group(app: &Sink, g: &GroupState) {
 }
 
 /// Each participant replies once per round, in seat order, for `rounds` rounds (clamped 1..=5), then
-/// waits for the user. Stops at the first error.
-pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u32) -> Result<()> {
+/// waits for the user. Stops at the first error. `only` (a seat id) has just that participant reply.
+pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u32, only: Option<String>) -> Result<()> {
     let chat = st.store.chat(&chat_id)?;
     if chat.kind != "group" {
         bail!("Not a group chat");
     }
     let rounds = groupchat::clamp_rounds(rounds);
-    let seats: Vec<Seat> = st.store.seats(&chat_id)?.into_iter().filter(|s| s.role == "group").collect();
+    let all: Vec<Seat> = st.store.seats(&chat_id)?.into_iter().filter(|s| s.role == "group").collect();
+    let seats: Vec<Seat> = match &only {
+        Some(id) => {
+            let one: Vec<Seat> = all.iter().filter(|s| &s.id == id).cloned().collect();
+            if one.is_empty() {
+                bail!("That model isn't in this chat");
+            }
+            one
+        }
+        None => all.clone(),
+    };
     let ctx = chat.project_id.as_deref().map(|p| project_context(&st, p)).unwrap_or_default();
     let cancel = {
         let mut engines = st.engines.lock().await;
@@ -385,7 +395,7 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
                 if cancel.is_cancelled() {
                     break 'outer;
                 }
-                let others: Vec<String> = seats.iter().filter(|s| s.id != seat.id).map(|s| s.label.clone()).collect();
+                let others: Vec<String> = all.iter().filter(|s| s.id != seat.id).map(|s| s.label.clone()).collect();
                 let lines = match st.store.messages(&chat_id) {
                     Ok(ms) => groupchat::transcript_lines(&ms),
                     Err(e) => {
@@ -662,7 +672,7 @@ mod tests {
         assert_eq!(st.store.seats(&chat_id).unwrap().iter().filter(|s| s.role == "group").count(), 2);
 
         assert!(project_group_to_coordinator(st.clone(), sink.clone(), chat_id.clone()).await.unwrap_err().to_string().contains("Summarize"));
-        group_run(st.clone(), sink.clone(), chat_id.clone(), 1).await.unwrap();
+        group_run(st.clone(), sink.clone(), chat_id.clone(), 1, None).await.unwrap();
         settle(&st, &chat_id).await;
         group_summarize(st.clone(), sink.clone(), chat_id.clone(), claude.clone()).await.unwrap();
         settle(&st, &chat_id).await;
@@ -702,14 +712,14 @@ mod tests {
         group_start(st.clone(), sink.clone(), sent.chat_id.clone()).await.unwrap();
         assert!(ask_send(st.clone(), sink.clone(), Some(sent.chat_id.clone()), "x".into(), ids.clone()).await.is_err(), "Ask is closed once grouped");
         group_post(st.clone(), sink.clone(), sent.chat_id.clone(), "Discuss.".into()).await.unwrap();
-        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 99).await.unwrap(); // clamped to 5
-        assert!(group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 1).await.is_err(), "one engine per chat");
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 99, None).await.unwrap(); // clamped to 5
+        assert!(group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 1, None).await.is_err(), "one engine per chat");
         group_stop(&st, &sent.chat_id).await.unwrap(); // stop straight away
         settle(&st, &sent.chat_id).await;
         let group_replies = st.store.messages(&sent.chat_id).unwrap().into_iter().filter(|m| m.exchange >= 2 && m.speaker == "seat").count();
         assert!(group_replies <= 1, "Stop ends the round straight away, got {group_replies}");
 
-        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 2).await.unwrap();
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 2, None).await.unwrap();
         settle(&st, &sent.chat_id).await;
         let ms = st.store.messages(&sent.chat_id).unwrap();
         let done_group: Vec<_> = ms.iter().filter(|m| m.speaker == "seat" && m.exchange >= 2 && m.status == "done").collect();
@@ -740,7 +750,7 @@ mod tests {
         assert!(st.store.seats(&sent.chat_id).unwrap()[0].session_id.is_none());
 
         group_start(st.clone(), sink.clone(), sent.chat_id.clone()).await.unwrap();
-        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 3).await.unwrap();
+        group_run(st.clone(), sink.clone(), sent.chat_id.clone(), 3, None).await.unwrap();
         settle(&st, &sent.chat_id).await;
         let last = events.lock().unwrap().iter().filter(|(n, _)| n == "group-state").last().unwrap().1.clone();
         assert_eq!(last["running"], false);
@@ -797,7 +807,7 @@ mod tests {
         let g = ask_send(st.clone(), sink.clone(), None, "Is a hot dog a sandwich? One sentence.".into(), working.clone()).await.unwrap();
         settle_long(&st, &g.chat_id).await;
         group_start(st.clone(), sink.clone(), g.chat_id.clone()).await.unwrap();
-        group_run(st.clone(), sink.clone(), g.chat_id.clone(), 1).await.unwrap();
+        group_run(st.clone(), sink.clone(), g.chat_id.clone(), 1, None).await.unwrap();
         settle_long(&st, &g.chat_id).await;
         group_summarize(st.clone(), sink.clone(), g.chat_id.clone(), working[0].clone()).await.unwrap();
         settle_long(&st, &g.chat_id).await;

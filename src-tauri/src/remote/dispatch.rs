@@ -6,7 +6,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 /// Commands a paired device may call.
-pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_answer", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list"];
+pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_answer", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm"];
 
 pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String> {
     match cmd {
@@ -26,7 +26,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "reply_retry" => res(commands::reply_retry(app.state(), app.clone(), arg(&a, "messageId")?).await),
         "group_start" => res(commands::group_start(app.state(), app.clone(), arg(&a, "chatId")?).await),
         "group_post" => res(commands::group_post(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "text")?).await),
-        "group_run" => res(commands::group_run(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "rounds")?).await),
+        "group_run" => res(commands::group_run(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "rounds")?, arg(&a, "only")?).await),
         "group_stop" => res(commands::group_stop(app.state(), arg(&a, "chatId")?).await),
         "group_summarize" => res(commands::group_summarize(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "accountId")?).await),
         "account_limits" => ok(commands::account_limits(app.state())),
@@ -100,6 +100,8 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "backup_status" => res(commands::backup_status(app.state())),
         "backup_now" => res(commands::backup_now(app.state()).await),
         "backup_list" => res(commands::backup_list(app.state()).await),
+        "voice_status" => res(commands::voice_status(app.state())),
+        "voice_arm" => res(commands::voice_arm(app.state())),
         _ => Err(format!("{cmd} isn't available from a paired device")),
     }
 }

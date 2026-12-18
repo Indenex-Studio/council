@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MicButton from "../lib/MicButton.svelte";
+  import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, profileLabel } from "../lib/projects.svelte";
   import { api, type Profile, type Project } from "../lib/api.svelte";
@@ -56,7 +58,10 @@
     <label for="tt">Title</label>
     <input id="tt" type="text" bind:value={title} placeholder="Fix the login bug" />
     <label for="tk">Task<span class="small muted block">A self-contained brief. It's the worker's first message.</span></label>
-    <textarea id="tk" rows="8" bind:value={task} placeholder="What to do, where, how to check it's done…"></textarea>
+    <div class="taskbox">
+      <textarea id="tk" rows="8" bind:value={task} placeholder="What to do, where, how to check it's done…"></textarea>
+      <div class="row"><span class="grow"></span><MicButton onText={(t) => (task = joinText(task, t))} /></div>
+    </div>
     <span>Worker</span>
     <div class="accts">
       {#each app.accounts as a (a.id)}

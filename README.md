@@ -86,6 +86,8 @@ in these folders; it only runs `claude auth status` and `codex login status`, an
 
 ## Ask and group chat
 
+In a group chat, start a message with `@Claude` (any participant's name) or pick "Only …" next to Send to have just that model answer.
+
 * **Ask** sends one prompt to every chosen seat at once. Each model sees only your prompts and its own
   answers, and runs with no tools and no file access, in an empty folder Council owns. For Codex that
   means `--ignore-user-config`, web search off, and its built-in connector/shell/browser features
@@ -179,6 +181,10 @@ Each project has a **Knowledge** page: one place to look things up quickly.
 * **Recorded automatically**: decisions you answer, work workers finish, reviews and sign-offs. The coordinator can record decisions and design choices too.
 * **Saved by you**: notes, decisions, design choices, and any chat reply or group-chat summary ("Save to Knowledge").
 * **Search** (`/`) covers Knowledge, docs and every chat and worker. **Ask** gives a short answer with numbered sources, using the coordinator's account.
+
+## Voice to text
+
+Click the mic next to any message box (or press Ctrl+Shift+Space in any text box), talk, and click again. The text lands in the box for you to edit. Transcribed on this computer by Whisper large-v3 (whisper.cpp, on the GPU through Vulkan when there is one); audio never leaves it. The 3.1 GB model is downloaded once (Settings → Voice to text) and checked against its published checksum. On Council Remote, the phone records and the computer transcribes.
 
 ## Backup to GitHub
 
