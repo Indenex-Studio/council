@@ -892,3 +892,21 @@ pub fn open_github(url: String) -> R<()> {
     std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
     Ok(())
 }
+
+#[tauri::command]
+pub fn update_status(st: State<'_, Shared>) -> crate::updater::Status {
+    crate::updater::status(st.inner())
+}
+
+#[tauri::command]
+pub async fn update_check(st: State<'_, Shared>, app: AppHandle) -> R<crate::updater::Status> {
+    if !crate::updater::supported() {
+        return Err("Updates work in the installed Council AppImage, not in a build run from source".into());
+    }
+    Ok(crate::updater::check(&app, st.inner()).await)
+}
+
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> R<()> {
+    crate::updater::install(&app).await.map_err(|e| format!("{e:#}"))
+}

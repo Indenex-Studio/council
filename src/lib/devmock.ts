@@ -120,7 +120,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true,
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true,
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -133,6 +133,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
   await wait(150);
   const r = ((): unknown => {
     switch (cmd) {
+      case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: { version: "0.2.0", notes: "Example release notes.", date: null }, checked_at: Date.now(), error: null, installing: false };
+      case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
       case "settings_get": return settings;
       case "settings_set": settings = args.settings as Settings; return settings;

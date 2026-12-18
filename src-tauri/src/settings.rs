@@ -75,6 +75,8 @@ pub struct Settings {
     pub user_name: String,
     /// Shared tools: MCP servers every worker gets (projects can switch some off).
     pub mcp_servers: Vec<McpServer>,
+    /// Check GitHub Releases for a new Council (the app's only network call of its own).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +104,7 @@ impl Default for Settings {
             codex_model: String::new(),
             user_name: "User".into(),
             mcp_servers: vec![],
+            auto_update: true,
         }
     }
 }

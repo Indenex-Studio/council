@@ -62,6 +62,7 @@ export interface Settings {
   mcp_servers: McpServer[];
   gh_path: string;
   github_confirm_writes: boolean;
+  auto_update: boolean;
 }
 
 export interface CliStatus {
@@ -363,6 +364,16 @@ export interface FileInfo {
   kind: "text" | "markdown" | "image" | "pdf" | "other";
 }
 
+export interface UpdateStatus {
+  current: string;
+  supported: boolean;
+  auto: boolean;
+  available: { version: string; notes: string | null; date: string | null } | null;
+  checked_at: number | null;
+  error: string | null;
+  installing: boolean;
+}
+
 export interface WorkerRow {
   thread: Thread;
   project_name: string;
@@ -459,6 +470,9 @@ export const api = {
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   workersList: () => invoke<WorkerRow[]>("workers_list"),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<UpdateStatus>("update_check"),
+  updateInstall: () => invoke<void>("update_install"),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

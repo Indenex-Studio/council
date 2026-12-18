@@ -2,6 +2,7 @@
   import { app } from "../lib/state.svelte";
   import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api";
   import BackendMark from "../lib/BackendMark.svelte";
+  import { updates } from "../lib/updates.svelte";
 
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
@@ -227,6 +228,28 @@
       <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
     </div>
 
+    <h2>Updates</h2>
+    <div class="grid">
+      <span>Version</span>
+      <div class="small">
+        Council {updates.status?.current ?? ""}
+        {#if updates.status?.available} · <b>{updates.status.available.version} is available</b>{:else if updates.status?.checked_at} · up to date{/if}
+        {#if updates.status?.checked_at}<span class="muted"> (checked {new Date(updates.status.checked_at).toLocaleString()})</span>{/if}
+      </div>
+      <span>Automatic</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.auto_update} /> Check GitHub for a new Council at launch and every 6 hours. Nothing installs until you click Update.</label>
+      <span></span>
+      <div class="row small">
+        {#if updates.status?.supported}
+          <button onclick={() => updates.checkNow()} disabled={updates.busy}>{updates.busy ? "Checking…" : "Check now"}</button>
+          {#if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
+        {:else}
+          <span class="muted">This copy was built from source, so it can't update itself. The installed Council AppImage can.</span>
+        {/if}
+      </div>
+      {#if updates.error || updates.status?.error}<span></span><div class="error-box small">{updates.error ?? updates.status?.error}</div>{/if}
+    </div>
+
     <div class="row save">
       <button class="primary" onclick={save}>Save settings</button>
       {#if saveMsg}<span class="small ok-text">{saveMsg}</span>{/if}
@@ -235,7 +258,7 @@
   {/if}
 
   <h2>Privacy</h2>
-  <p class="small muted">Council makes no network connections of its own: no telemetry, analytics, crash reports or update checks. Only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+  <p class="small muted">Council's only network call of its own is the update check above (switch it off there). No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
 </div>
 
 <style>

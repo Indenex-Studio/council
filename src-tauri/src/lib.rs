@@ -1,5 +1,5 @@
 //! Council: Claude and ChatGPT side by side, through their own signed-in CLIs.
-//! No API keys, no network calls of our own. See docs/PLAN.md.
+//! No API keys. The only network call of its own is the update check (updater.rs). See docs/PLAN.md.
 
 pub mod artifacts;
 pub mod backends;
@@ -15,6 +15,7 @@ mod selftest;
 pub mod setup;
 pub mod state;
 pub mod store;
+pub mod updater;
 
 use state::{AppState, Shared};
 use tauri::Manager;
@@ -41,6 +42,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol(artifacts::protocol::SCHEME, |ctx, request, responder| {
             let st: Shared = ctx.app_handle().state::<Shared>().inner().clone();
             let path = request.uri().path().to_string();
@@ -51,6 +53,7 @@ pub fn run() {
         .manage(state.clone())
         .setup(move |app| {
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
+            updater::start(app.handle().clone(), state.clone());
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = mcp::serve(st.clone()) {
@@ -145,6 +148,9 @@ pub fn run() {
             commands::thread_pr_state,
             commands::from_issue,
             commands::open_github,
+            commands::update_status,
+            commands::update_check,
+            commands::update_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

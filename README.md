@@ -4,9 +4,11 @@ A Linux desktop app that works like Claude Projects, with ChatGPT beside Claude 
 models **only** through the official `claude` (Claude Code) and `codex` (Codex CLI) programs, signed in
 with your own subscriptions. No API keys, no API credits.
 
-**Council makes no network connections of its own.** No telemetry, analytics, crash reports or update
-checks. The only traffic comes from `claude` and `codex`, plus `git` and `gh` when you turn on GitHub
-features.
+**Council makes one network call of its own: the update check.** The installed app asks GitHub Releases
+for a newer Council at launch and every 6 hours, and installs only when you click **Update and restart**
+(updates are signed; a download whose signature doesn't match is refused). Turn it off in Settings →
+Updates. No telemetry, analytics or crash reports. All other traffic comes from `claude` and `codex`, plus
+`git` and `gh` when you turn on GitHub features.
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
 

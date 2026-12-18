@@ -49,6 +49,15 @@
       "icons/icon.png"
     ],
     "category": "Utility",
-    "shortDescription": "Claude and ChatGPT together, locally"
+    "shortDescription": "Claude and ChatGPT together, locally",
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRERjM0QzdBNjZEMTUyODIKUldTQ1V0Rm1la3p6VFZsY09hNFdUZHFVV1Y3Zm9WSHlkUGVCc1orL21jc2xPZHFWRXVFYVk2V3kK",
+      "endpoints": [
+        "https://github.com/Indenex/council/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

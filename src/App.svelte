@@ -12,6 +12,8 @@
   import SandboxSelfTest from "./lib/SandboxSelfTest.svelte";
   import { artifacts } from "./lib/artifacts.svelte";
   import { api } from "./lib/api";
+  import UpdateBanner from "./lib/UpdateBanner.svelte";
+  import { updates } from "./lib/updates.svelte";
   import { projects } from "./lib/projects.svelte";
   import ProjectForm from "./views/ProjectForm.svelte";
   import ProjectChat from "./views/ProjectChat.svelte";
@@ -35,6 +37,7 @@
     }
     void app.load();
     void artifacts.load();
+    void updates.load();
     void api.selftestMode().then((m) => (selftest = m)).catch(() => {});
   });
 
@@ -55,6 +58,7 @@
 <div class="shell" class:no-right={!app.rightOpen}>
   <Sidebar />
   <main class="centre">
+    <UpdateBanner />
     {#if app.error}
       <div class="error-box small banner">{app.error} <button class="ghost" onclick={() => (app.error = null)}>Dismiss</button></div>
     {/if}
