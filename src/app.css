@@ -1,21 +1,31 @@
 /* System fonts only: nothing is fetched. */
 :root {
-  --bg: #f7f6f3;
+  /* Colours come from src/lib/themes.ts (applyThemeChoice); these are the
+     defaults ("Paper" / "Deep navy") shown before settings load. */
+  --bg: #faf8f3;
   --surface: #ffffff;
-  --sidebar: #efede8;
-  --border: #dedbd3;
-  --text: #22211f;
-  --muted: #6d6a63;
-  --accent: #b8572f;
+  --sidebar: #f1eee6;
+  --border: #e0dbcf;
+  --text: #24221e;
+  --muted: #68635a;
+  --accent: #2a64cf;
   --accent-text: #ffffff;
   --hover: rgba(0, 0, 0, 0.05);
-  --selected: rgba(184, 87, 47, 0.12);
-  --ok: #2f8a4d;
-  --warn: #b07c12;
-  --bad: #c2412d;
-  --claude: #d97757;
-  --codex: #10a37f;
-  --code-bg: #f0eee9;
+  --selected: rgba(42, 100, 207, 0.12);
+  --ok: #1a7f3c;
+  --warn: #9a6100;
+  --bad: #c0362c;
+  --claude: #ab4520;
+  --codex: #07735a;
+  --code-bg: #f2efe8;
+  --syn-keyword: #9b2fae;
+  --syn-string: #336a25;
+  --syn-number: #9a5b00;
+  --syn-title: #2b62d9;
+  --syn-type: #875300;
+  --kind-design: #7c3aed;
+  --kind-signoff: #0f766e;
+  --kind-note: var(--muted);
   --radius: 8px;
   --font: system-ui, -apple-system, "Segoe UI", "Noto Sans", "Cantarell", sans-serif;
   --mono: ui-monospace, "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
@@ -23,34 +33,32 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #1c1c1e;
-    --surface: #252527;
-    --sidebar: #18181a;
-    --border: #38383b;
-    --text: #ececec;
-    --muted: #9b9a97;
-    --accent: #e0835e;
-    --accent-text: #1c1c1e;
+  :root {
+    --bg: #0e1525;
+    --surface: #151e33;
+    --sidebar: #0a101d;
+    --border: #28344f;
+    --text: #e4e9f2;
+    --muted: #97a3ba;
+    --accent: #5b9cf5;
+    --accent-text: #0b1220;
     --hover: rgba(255, 255, 255, 0.06);
-    --selected: rgba(224, 131, 94, 0.16);
-    --code-bg: #2d2d30;
+    --selected: rgba(91, 156, 245, 0.18);
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --claude: #e08a6a;
+    --codex: #1fb58e;
+    --code-bg: #1b2640;
+    --syn-keyword: #c792ea;
+    --syn-string: #a5d68a;
+    --syn-number: #f2b36f;
+    --syn-title: #7ab8f5;
+    --syn-type: #e5c07b;
+    --kind-design: #b794f6;
+    --kind-signoff: #38c9b4;
     color-scheme: dark;
   }
-}
-:root[data-theme="dark"] {
-  --bg: #1c1c1e;
-  --surface: #252527;
-  --sidebar: #18181a;
-  --border: #38383b;
-  --text: #ececec;
-  --muted: #9b9a97;
-  --accent: #e0835e;
-  --accent-text: #1c1c1e;
-  --hover: rgba(255, 255, 255, 0.06);
-  --selected: rgba(224, 131, 94, 0.16);
-  --code-bg: #2d2d30;
-  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }

@@ -2,6 +2,7 @@
 import { chat } from "./chat.svelte";
 import { projects } from "./projects.svelte";
 import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api.svelte";
+import { applyThemeChoice } from "./themes";
 
 export type View =
   | { kind: "ask" }
@@ -36,7 +37,7 @@ class AppState {
       const [settings, accounts] = await Promise.all([api.settingsGet(), api.accountsList()]);
       this.settings = settings;
       this.accounts = accounts;
-      applyTheme(settings.theme);
+      applyTheme(settings);
     } catch (e) {
       this.error = String(e);
     }
@@ -74,7 +75,7 @@ class AppState {
 
   async saveSettings(s: Settings) {
     this.settings = await api.settingsSet(s);
-    applyTheme(this.settings.theme);
+    applyTheme(this.settings);
   }
 
   /** "limited" wins over "ok" when a test said so; "unknown" until checked. */
@@ -88,10 +89,8 @@ class AppState {
   }
 }
 
-export function applyTheme(theme: string) {
-  const root = document.documentElement;
-  if (theme === "light" || theme === "dark") root.dataset.theme = theme;
-  else delete root.dataset.theme;
+export function applyTheme(s: Pick<Settings, "theme" | "theme_light" | "theme_dark">) {
+  applyThemeChoice(s);
 }
 
 export const app = new AppState();

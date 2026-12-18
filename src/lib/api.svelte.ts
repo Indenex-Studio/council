@@ -127,7 +127,10 @@ export interface Settings {
   codex_path: string;
   max_workers: number;
   command_allowlist: string[];
-  theme: "system" | "light" | "dark";
+  /** "system" (follow the OS between theme_light and theme_dark) or a theme id from themes.ts. "light"/"dark" are older values meaning theme_light/theme_dark. */
+  theme: string;
+  theme_light: string;
+  theme_dark: string;
   github_enabled: boolean;
   notifications: boolean;
   claude_branch_pattern: string;

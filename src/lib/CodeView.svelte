@@ -28,18 +28,10 @@
   pre { margin: 0; padding: 10px 12px; }
   .nums { text-align: right; color: var(--muted); user-select: none; border-right: 1px solid var(--border); flex: none; }
   .src { flex: 1; min-width: 0; }
-  .code :global(.hljs-keyword), .code :global(.hljs-selector-tag), .code :global(.hljs-built_in) { color: #a626a4; }
-  .code :global(.hljs-string), .code :global(.hljs-attr) { color: #50a14f; }
-  .code :global(.hljs-number), .code :global(.hljs-literal) { color: #986801; }
+  .code :global(.hljs-keyword), .code :global(.hljs-selector-tag), .code :global(.hljs-built_in) { color: var(--syn-keyword); }
+  .code :global(.hljs-string), .code :global(.hljs-attr) { color: var(--syn-string); }
+  .code :global(.hljs-number), .code :global(.hljs-literal) { color: var(--syn-number); }
   .code :global(.hljs-comment) { color: var(--muted); font-style: italic; }
-  .code :global(.hljs-title), .code :global(.hljs-function) { color: #4078f2; }
-  .code :global(.hljs-type), .code :global(.hljs-tag), .code :global(.hljs-name) { color: #c18401; }
-  :global(:root[data-theme="dark"]) .code :global(.hljs-keyword) { color: #c678dd; }
-  :global(:root[data-theme="dark"]) .code :global(.hljs-string) { color: #98c379; }
-  :global(:root[data-theme="dark"]) .code :global(.hljs-title) { color: #61afef; }
-  @media (prefers-color-scheme: dark) {
-    :global(:root:not([data-theme="light"])) .code :global(.hljs-keyword) { color: #c678dd; }
-    :global(:root:not([data-theme="light"])) .code :global(.hljs-string) { color: #98c379; }
-    :global(:root:not([data-theme="light"])) .code :global(.hljs-title) { color: #61afef; }
-  }
+  .code :global(.hljs-title), .code :global(.hljs-function) { color: var(--syn-title); }
+  .code :global(.hljs-type), .code :global(.hljs-tag), .code :global(.hljs-name) { color: var(--syn-type); }
 </style>
