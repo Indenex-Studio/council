@@ -125,6 +125,8 @@ pub struct LaunchSpec {
     pub account_connectors: bool,
     /// Websites the session may fetch without asking (Settings → Allowed websites).
     pub allowed_sites: Vec<String>,
+    /// Claude: load the repo's CLAUDE.md, skills and .claude/settings.json (`--setting-sources project`).
+    pub repo_settings: bool,
 }
 
 impl LaunchSpec {
@@ -152,6 +154,7 @@ impl LaunchSpec {
             mcp_servers: vec![],
             account_connectors: false,
             allowed_sites: vec![],
+            repo_settings: false,
         }
     }
 }

@@ -23,8 +23,8 @@
 
   const profiles: { id: Profile; help: string }[] = [
     { id: "read_only", help: "Read files and run read-only commands." },
-    { id: "edit_in_worktree", help: "Edit files in its worktree and run your allowed commands (build, test, git commit). No push, no network." },
-    { id: "edit_and_push", help: "As above, plus push its own branch and open a PR. Never merges." },
+    { id: "edit_in_worktree", help: "Edit files in its worktree and run your allowed commands (build, test, git commit). Its PR opens through Council after a reviewer passes it." },
+    { id: "edit_and_push", help: "As above, but it can push and open a PR itself, without review. If your repo auto-merges, unreviewed work can merge. Never merges itself." },
   ];
 
   async function start() {

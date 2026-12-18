@@ -212,6 +212,46 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(err && out.contains("isn't routine"), "{out}");
     st.store.update_item(&push.id, None, None, Some("denied")).unwrap();
 
+    // Reviews gate open_pr.
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("No review yet"), "{out}");
+    let (err, out) = h.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
+    assert!(err && out.contains("isn't available"), "the coordinator can't review: {out}");
+    let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &coord.id).unwrap();
+    let mut rv = Helper::start(&rl.env);
+    rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": false, "summary": "Missing tests for the login path."}));
+    assert!(!err, "{out}");
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Looks good; tests pass."}));
+    assert!(!err, "{out}");
+    let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
+    assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
+    st.settings.write().unwrap().github_confirm_writes = false;
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("GitHub repo"), "past the review gate, stopped only by the missing repo: {out}");
+    // A new commit after the review needs a new review.
+    let wt = std::path::PathBuf::from(st.store.thread(&w1id).unwrap().worktree_path.unwrap());
+    std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+    projects::git::git(&wt, &["add", "."]).unwrap();
+    projects::git::git(&wt, &["commit", "-qm", "more"]).unwrap();
+    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("new commits since the review"), "{out}");
+    // A worker may only open its own PR; it can't review itself.
+    let w2spec = projects::worker_spec(&st, &st.store.thread(&w2id).unwrap()).await.unwrap();
+    let mut wk = Helper::start(&w2spec.mcp.unwrap().env);
+    wk.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let (err, out) = wk.tool("open_pr", json!({"id": "1"}));
+    assert!(err && out.contains("only open their own"), "{out}");
+    let (err, out) = wk.tool("open_pr", json!({}));
+    assert!(err && out.contains("No review yet"), "{out}");
+    let (err, out) = wk.tool("record_review", json!({"id": "2", "passed": true, "summary": "me"}));
+    assert!(err && out.contains("own branch"), "{out}");
+    let (err, out) = wk.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
+    assert!(err && out.contains("Only read-only workers"), "{out}");
+    st.settings.write().unwrap().github_confirm_writes = true;
+
     // Artifacts.
     let (err, out) = h.tool("create_artifact", json!({"title": "Plan", "kind": "md", "content": "# Plan"}));
     assert!(!err, "{out}");

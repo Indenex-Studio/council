@@ -159,8 +159,8 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile) -> Stri
             }
             s.push_str(". Never merge, and never add a `cleared` label.\n");
         }
-        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n"),
-        PermissionProfile::EditInWorktree => s.push_str("- Don't push; the user decides what happens to the branch.\n"),
+        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
+        PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
     if let Some(n) = thread.issue {
@@ -199,6 +199,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         _ => crate::mcp::Owner::Worker,
     };
     spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
+    spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
         BackendKind::Codex => Some(s.codex_model.clone()),
@@ -411,6 +412,26 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
     emit(sink, thread_id, "status", json!({"status": t.status}));
     Ok(url)
+}
+
+/// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
+/// passed and covers the branch's current commit, and nothing is left uncommitted.
+pub fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
+    let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
+    let head = git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+    let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
+    let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
+    let d = r.data.clone().unwrap_or_default();
+    if d["passed"] != true {
+        bail!("The latest review failed: {}", r.text);
+    }
+    if d["commit"].as_str() != Some(head.as_str()) {
+        bail!("The branch has new commits since the review passed; it needs a new review");
+    }
+    if git::is_dirty(&wt)? {
+        bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
+    }
+    Ok(())
 }
 
 /// Release a claimed issue: remove the labels and comment where the work stands.

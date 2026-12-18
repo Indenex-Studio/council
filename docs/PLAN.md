@@ -393,6 +393,14 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   network, privileges, process control, substitution or writes outside the worktree. It answers through
   `approve_worker_request`; the worker's timeline notes who decided. Everything else stays with the user,
   who can always answer first.
+- **Repo settings for Claude** (project switch): `--setting-sources project`, so the coordinator and
+  Claude workers load the repo's CLAUDE.md, `.claude/skills` and `.claude/settings.json`. Without it
+  (`""`) none of these load (verified). Never the user's `~/.claude`; never for chat seats.
+- **Review before PRs:** a read-only worker (or the second seat) calls `record_review` on another
+  worker; it's stored on that worker with the reviewed commit. `open_pr` (coordinator: any worker;
+  worker: only its own) pushes and opens the PR through Council only when the latest review passed on
+  the current commit and the worktree is clean, after the usual GitHub Allow/Deny unless that's off.
+  The user's repo may auto-merge PRs when CI passes; Council itself never merges.
 
 ## 14. Notes
 

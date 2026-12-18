@@ -57,6 +57,10 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{instructions}", &instructions)
         .replace("{cap}", &st.settings().max_workers.to_string())
         .replace("{repo_rules}", &repo_rules(project));
+    // Added after any custom template: how review and PRs work.
+    if kind == "coordinator" {
+        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; it records its verdict with record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.");
+    }
     // Added after any custom template so the coordinator always knows what it may approve.
     if kind == "coordinator" && project.worker_tools.coordinator_approves {
         out.push_str("\n\nWorker requests: this project lets you answer workers' routine command requests. When Council's note says a request is routine, decide it with approve_worker_request: allow what the worker's task plainly needs (builds, tests, git add/commit, running the project's tools), deny anything off-task or surprising and tell the worker why. Requests that push, delete, use the network or need sudo stay with the user; don't ask the user to approve those through you.");

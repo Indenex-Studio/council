@@ -7,6 +7,7 @@ use crate::state::AppState;
 use crate::store::Thread;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"]}
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"}
             }),
             &["title", "task"],
         ));
@@ -66,6 +67,22 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("github_issue_create", "Create an issue in the project's repo (and put it on the board, optionally in a Status column). The user confirms first.", json!({"title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}}), &["title"]));
         t.push(tool("board_list", "List the project's GitHub board: columns, and the cards (number, title, status, assignees, labels). Optionally only one Status column.", json!({"status": {"type": "string"}}), &[]));
         t.push(tool("board_set_status", "Move an issue's card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
+    }
+    if owner != Owner::Coordinator {
+        t.push(tool(
+            "record_review",
+            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
+            json!({"id": id, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            &["id", "passed", "summary"],
+        ));
+    }
+    if owner != Owner::Reviewer {
+        t.push(tool(
+            "open_pr",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. Workers may only open their own (leave id out). Never merges.",
+            json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
+            &[],
+        ));
     }
     t.push(tool(
         "ask_user",
@@ -176,6 +193,45 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
+        "record_review" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            if t.id == g.thread_id {
+                bail!("A worker can't review its own branch");
+            }
+            if g.owner == Owner::Worker {
+                let me = st.store.thread(&g.thread_id)?;
+                if me.profile != "read_only" {
+                    bail!("Only read-only workers can record reviews");
+                }
+            }
+            let passed = args["passed"].as_bool().context("`passed` is required")?;
+            let summary = s(args, "summary")?;
+            let wt = PathBuf::from(t.worktree_path.clone().context("That worker has no branch")?);
+            let commit = projects::git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+            let (backend, by) = author(st, g);
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            emit(&sink, &t.id, "item", json!({"item": it}));
+            projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
+            Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &commit[..commit.len().min(8)]))
+        }
+        "open_pr" => {
+            let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
+                (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only open their own pull request"),
+                (Owner::Worker, _) => st.store.thread(&g.thread_id)?,
+                (_, Some(id)) => worker_of(st, g, id)?,
+                (_, None) => bail!("`id` is required"),
+            };
+            if let Some(url) = &t.pr_url {
+                bail!("This worker already has a pull request: {url}");
+            }
+            projects::review_gate(st, &t)?;
+            let title = args["title"].as_str().unwrap_or("");
+            if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+                bail!("The user declined");
+            }
+            let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
+            Ok(format!("Opened {url}"))
+        }
         "approve_worker_request" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             if !st.store.project(&g.project_id)?.worker_tools.coordinator_approves {
@@ -336,7 +392,8 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     if !st.settings().github_confirm_writes {
         return Ok(true);
     }
-    let a = ask_user(st, g, &json!({"question": format!("The coordinator wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
+    let (_, who) = author(st, g);
+    let a = ask_user(st, g, &json!({"question": format!("{who} wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
     Ok(a.starts_with("The user answered: Allow"))
 }
 

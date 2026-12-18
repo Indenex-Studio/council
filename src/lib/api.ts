@@ -45,6 +45,7 @@ export interface WorkerTools {
   codex_browser: boolean;
   codex_computer_use: boolean;
   coordinator_approves: boolean;
+  repo_settings: boolean;
 }
 
 export interface Settings {
@@ -267,7 +268,7 @@ export interface Thread {
 export interface Item {
   id: string;
   thread_id: string;
-  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system" | "note";
+  kind: "user" | "assistant" | "tool" | "approval" | "denied" | "error" | "system" | "note" | "review";
   label: string;
   text: string;
   data: any;

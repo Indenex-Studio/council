@@ -43,7 +43,10 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     if spec.role == Role::ChatSeat || !spec.account_connectors {
         a.push("--strict-mcp-config".into());
     }
-    a.extend(["--setting-sources".into(), String::new()]);
+    // The repo's own CLAUDE.md, skills and .claude/settings.json only when the project asks for them
+    // (and never for chat seats).
+    let sources = if spec.repo_settings && spec.role != Role::ChatSeat { "project" } else { "" };
+    a.extend(["--setting-sources".into(), sources.into()]);
 
     if spec.role == Role::ChatSeat {
         a.extend(["--tools".into(), String::new(), "--permission-prompts".into(), "none".into()]);
@@ -436,6 +439,13 @@ mod tests {
         }
         assert!(after(&a, "--tools").unwrap().contains("WebFetch"));
         assert!(!after(&a, "--disallowedTools").unwrap().split(',').any(|r| r == "WebFetch"), "a bare deny would override the domain rules");
+        assert_eq!(after(&a, "--setting-sources").unwrap(), "", "no settings files unless the project asks");
+        let mut r = s.clone();
+        r.repo_settings = true;
+        assert_eq!(after(&plan(&r).args_str(), "--setting-sources").unwrap(), "project");
+        let mut c = LaunchSpec::chat_seat(r.program.clone(), r.account.clone(), r.cwd.clone());
+        c.repo_settings = true;
+        assert_eq!(after(&plan(&c).args_str(), "--setting-sources").unwrap(), "", "never for chat seats");
         assert!(!allowed.contains("bad"));
     }
 
