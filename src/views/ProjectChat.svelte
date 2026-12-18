@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Item, type Project, type ProjectInput } from "../lib/api";
+  import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
@@ -11,7 +11,7 @@
   let scroller: HTMLElement | undefined = $state();
   let expanded = $state<Record<string, boolean>>({});
   let picking = $state(false);
-  let issues = $state<import("../lib/api").Issue[] | null>(null);
+  let issues = $state<import("../lib/api.svelte").Issue[] | null>(null);
   let issueSearch = $state("");
   async function loadIssues() {
     issues = null;

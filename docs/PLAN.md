@@ -439,6 +439,22 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   apps, and graphical work can't run in the cloud. Claude Code cloud sessions can be started (only
   interactively, through a pseudo-terminal) and messaged, but their replies can't be read from the CLI,
   so they aren't wired in yet. Verified for real (`real_cloud`): ~6 minutes, branch pushed.
+- **Council Remote** (opt-in, off by default; the user approved it as the one exception to "no network of
+  its own" besides the update check, and it only listens, never calls out). `remote/`: axum on
+  127.0.0.1:`remote_port`; `tailscale serve --bg <port>` (run once by the user) gives tailnet-only HTTPS.
+  Pairing: a one-time 256-bit code in a QR/link fragment (10 min, single use, 20 wrong tries cancel it)
+  → a random device key in an HttpOnly, Secure, SameSite=Strict cookie; only SHA-256(key) is stored
+  (`remote_devices`, migration 10). Every change needs the `x-council` header; the Host header must be
+  the tailnet name or localhost (DNS rebinding); the window's CSP. The page is the same Svelte app:
+  `api.svelte.ts` switches to `POST /api/invoke/<cmd>` and one `EventSource` (`/api/events`), fed by
+  `remote::publish` from the window's event sink. `remote/dispatch.rs` is generated from commands.rs by
+  `scripts/gen-remote-dispatch.py` (a test fails when stale); desktop-only commands (accounts, Remote,
+  updates, local apps, self-test) are left out. Visuals at `/api/visual/<id>` (ranges), artifacts at
+  `/artifact/<token>` with their sandbox CSP, uploads at `/api/upload/visual`. Phone layout below 760px
+  (drawer sidebar, full-screen side pane), PWA manifest and a service worker that caches nothing;
+  Council's notifications are forwarded as `notify` events and shown while the page is open.
+  Verified in the real app: pairing, phone layout, media ranges, uploads, live events, refusal of
+  desktop-only commands, device removal → 401 and the pairing screen.
 
 ## 14. Notes
 

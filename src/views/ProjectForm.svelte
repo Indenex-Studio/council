@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
-  import { api, type Project, type ProjectInput } from "../lib/api";
+  import { api, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
 
   let { project = null }: { project?: Project | null } = $props();

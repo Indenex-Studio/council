@@ -51,8 +51,14 @@ pub type Sink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub fn tauri_sink(app: tauri::AppHandle) -> Sink {
     use tauri::Emitter;
     Arc::new(move |name, payload| {
+        crate::remote::publish(name, &payload);
         let _ = app.emit(name, payload);
     })
+}
+
+/// Send an event to the window (and paired devices) by name.
+pub fn emit_raw(st: &crate::state::AppState, name: &str, payload: serde_json::Value) {
+    (st.sink())(name, payload);
 }
 
 fn send<T: Serialize>(sink: &Sink, name: &str, payload: T) {

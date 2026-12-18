@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
-  import { backendLabel } from "../lib/api";
+  import { backendLabel } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
 
   function fmtExpiry(iso: string | null): string {

@@ -1,6 +1,6 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api";
+import type { Account, Artifact, Chat, Item, Message, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "" }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
@@ -120,7 +120,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613,
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },

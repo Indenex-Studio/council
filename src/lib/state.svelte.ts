@@ -1,7 +1,7 @@
 // App-wide state (Svelte 5 runes). One instance, imported where needed.
 import { chat } from "./chat.svelte";
 import { projects } from "./projects.svelte";
-import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api";
+import { api, type Account, type AccountStatus, type CliStatus, type Settings, type TestResult } from "./api.svelte";
 
 export type View =
   | { kind: "ask" }

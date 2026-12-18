@@ -80,6 +80,10 @@ pub struct Settings {
     /// Websites workers may fetch without asking: `example.com` covers it and its subdomains;
     /// `*.example.com` only the subdomains. Others still ask the user.
     pub allowed_sites: Vec<String>,
+    /// Council Remote: serve Council to the user's own devices through `tailscale serve` (off by default).
+    pub remote_enabled: bool,
+    /// The local port Council Remote listens on (127.0.0.1 only).
+    pub remote_port: u16,
 }
 
 impl Default for Settings {
@@ -109,6 +113,8 @@ impl Default for Settings {
             mcp_servers: vec![],
             auto_update: true,
             allowed_sites: vec![],
+            remote_enabled: false,
+            remote_port: 47613,
         }
     }
 }
@@ -164,6 +170,9 @@ impl Settings {
 
     /// Reject values the UI should never be able to set.
     pub fn validate(&self) -> Result<()> {
+        if self.remote_port < 1024 {
+            bail!("Council Remote's port must be 1024 or higher");
+        }
         if !(1..=16).contains(&self.max_workers) {
             bail!("Workers at once must be between 1 and 16");
         }

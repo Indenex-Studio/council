@@ -146,6 +146,16 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN cloud INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE threads ADD COLUMN cloud_env TEXT;
     "#,
+    // 10: Council Remote: devices the user paired (only a hash of each device's key is kept)
+    r#"
+    CREATE TABLE remote_devices(
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

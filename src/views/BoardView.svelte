@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Board, type Card, type Project } from "../lib/api";
+  import { api, type Board, type Card, type Project } from "../lib/api.svelte";
   import IssuePanel from "./IssuePanel.svelte";
 
   let { project }: { project: Project } = $props();

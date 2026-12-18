@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Decision } from "./api";
+  import { api, type Decision } from "./api.svelte";
   import { projects } from "./projects.svelte";
   import VisualThumb from "./VisualThumb.svelte";
 

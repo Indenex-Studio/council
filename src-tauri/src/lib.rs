@@ -9,6 +9,7 @@ pub mod github;
 pub mod groupchat;
 pub mod mcp;
 pub mod projects;
+pub mod remote;
 pub mod paths;
 pub mod settings;
 mod selftest;
@@ -63,6 +64,7 @@ pub fn run() {
         .setup(move |app| {
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
             updater::start(app.handle().clone(), state.clone());
+            remote::apply(app.handle(), &state);
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = mcp::serve(st.clone()) {
@@ -167,13 +169,17 @@ pub fn run() {
             commands::visual_delete,
             commands::visual_get,
             commands::visual_upload,
+            commands::remote_status,
+            commands::remote_set,
+            commands::remote_pair,
+            commands::remote_revoke,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");
 }
 
 /// Serve one artifact version for its token, or 404. Never anything else.
-fn serve_artifact(st: &AppState, path: &str) -> tauri::http::Response<Vec<u8>> {
+pub(crate) fn serve_artifact(st: &AppState, path: &str) -> tauri::http::Response<Vec<u8>> {
     use artifacts::protocol;
     let Some(target) = protocol::token_from_path(path).and_then(|t| st.tokens.resolve(t)) else {
         return protocol::not_found();

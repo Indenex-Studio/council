@@ -1,6 +1,6 @@
 <script lang="ts">
   import { save } from "@tauri-apps/plugin-dialog";
-  import { api, type Artifact, type ArtifactVersion } from "./api";
+  import { api, isRemote, type Artifact, type ArtifactVersion } from "./api.svelte";
   import { artifacts, kindLabel } from "./artifacts.svelte";
   import { app } from "./state.svelte";
   import { chat } from "./chat.svelte";
@@ -71,6 +71,15 @@
   async function download() {
     if (!a) return;
     const ext = { html: "html", md: "md", svg: "svg", mermaid: "mmd", csv: "csv", code: "txt" }[a.kind];
+    if (isRemote) {
+      // On a paired device: the browser's own download.
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([content], { type: "text/plain" }));
+      link.download = `${a.title.replace(/[^\w.-]+/g, "_")}.${ext}`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+      return;
+    }
     const path = await save({ defaultPath: `${a.title.replace(/[^\w.-]+/g, "_")}.${ext}` });
     if (!path) return;
     await run(() => api.artifactExport(a!.id, n, path), "Saved");
@@ -139,8 +148,8 @@
         <span class="grow"></span>
         <button class="ghost" onclick={copy} title="Copy">Copy</button>
         <button class="ghost" onclick={download} title="Save a copy">Download</button>
-        <button class="ghost" onclick={() => run(() => api.artifactOpenExternal(a!.id, n), "Opened")} title="Open a copy in your browser or default app">Open</button>
-        {#if !popout}<button class="ghost" onclick={() => run(() => api.panePopout(a!.id), "Opened in a window")} title="Open in its own window">⧉</button>{/if}
+        {#if !isRemote}<button class="ghost" onclick={() => run(() => api.artifactOpenExternal(a!.id, n), "Opened")} title="Open a copy in your browser or default app">Open</button>{/if}
+        {#if !popout && !isRemote}<button class="ghost" onclick={() => run(() => api.panePopout(a!.id), "Opened in a window")} title="Open in its own window">⧉</button>{/if}
       </div>
     </div>
 

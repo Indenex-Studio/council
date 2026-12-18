@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { api, type Message } from "../lib/api";
+  import { api, type Message } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Reply from "../lib/Reply.svelte";
   import Markdown from "../lib/Markdown.svelte";

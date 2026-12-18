@@ -1,6 +1,6 @@
 <script lang="ts">
   // A small coloured mark per backend (not the vendors' logos).
-  import type { BackendKind } from "./api";
+  import type { BackendKind } from "./api.svelte";
   let { kind, size = 16 }: { kind: BackendKind; size?: number } = $props();
 </script>
 

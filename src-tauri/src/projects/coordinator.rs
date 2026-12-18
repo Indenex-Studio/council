@@ -96,6 +96,8 @@ pub fn notify_desktop(st: &AppState, title: &str, body: &str) {
         return;
     }
     let body: String = body.chars().take(200).collect();
+    // Paired devices show it too (Council Remote).
+    crate::remote::publish("notify", &serde_json::json!({"title": title, "body": body}));
     let _ = std::process::Command::new("notify-send")
         .args(["-a", "Council", title, &body])
         .stdin(std::process::Stdio::null())

@@ -2,7 +2,7 @@
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
-  import { api, type FileChange, type Item } from "../lib/api";
+  import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";

@@ -1,6 +1,6 @@
 <script lang="ts">
   // One model's answer: header (seat, account, state, time), body, actions.
-  import { api, type Message, type BackendKind } from "./api";
+  import { api, type Message, type BackendKind } from "./api.svelte";
   import { chat, fmtSecs, statusLabel } from "./chat.svelte";
   import BackendMark from "./BackendMark.svelte";
   import Markdown from "./Markdown.svelte";

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { artifacts, kindLabel } from "../lib/artifacts.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
-  import { api, type Artifact, type ArtifactKind } from "../lib/api";
+  import { api, type Artifact, type ArtifactKind } from "../lib/api.svelte";
 
   let { projectId = null }: { projectId?: string | null } = $props();
   let projectList = $state<Artifact[]>([]);

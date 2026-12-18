@@ -2,7 +2,7 @@
   // Only mounted when the app was started with COUNCIL_SELFTEST=sandbox. Loads the probe page in the
   // same sandboxed iframe the preview uses and hands its report to Rust, which judges it and exits.
   import { onMount } from "svelte";
-  import { api } from "./api";
+  import { api } from "./api.svelte";
 
   // The control run loosens the iframe on purpose (same origin) to prove the probe notices.
   let { control = false }: { control?: boolean } = $props();

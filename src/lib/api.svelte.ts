@@ -4,12 +4,75 @@ import { listen as tauriListen } from "@tauri-apps/api/event";
 
 // In `npm run dev` outside Tauri, use a mock so the UI can be worked on in a browser.
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+/** Council Remote: this page is served by Council to a paired phone or laptop (see remote/mod.rs). */
+export const isRemote = !inTauri && !import.meta.env.DEV;
+
+/** Set when this browser isn't (or is no longer) paired; App shows how to pair. */
+export const remoteState = $state({ unpaired: false, offline: false });
+
+const DESKTOP_ONLY = "That only works in Council on your computer.";
+
+async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
+  } catch {
+    remoteState.offline = true;
+    throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
+  }
+  remoteState.offline = false;
+  if (r.status === 401) {
+    remoteState.unpaired = true;
+    throw "This device isn't paired with Council.";
+  }
+  const j = await r.json().catch(() => ({ error: `Council answered ${r.status}` }));
+  if ("error" in j) throw j.error;
+  return j.ok as T;
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (import.meta.env.DEV && !inTauri) {
     const { mockInvoke } = await import("./devmock");
     return mockInvoke<T>(cmd, args);
   }
+  if (isRemote) return remoteInvoke<T>(cmd, args);
   return tauriInvoke<T>(cmd, args);
+}
+
+// One event stream for the whole page, shared by every listener.
+type Listener = (payload: unknown) => void;
+const listeners = new Map<string, Set<Listener>>();
+let source: EventSource | null = null;
+function ensureSource() {
+  if (source) return;
+  let lostAt = 0;
+  source = new EventSource("/api/events");
+  source.onmessage = (e) => {
+    try {
+      const { name, payload } = JSON.parse(e.data) as { name: string; payload: unknown };
+      listeners.get(name)?.forEach((cb) => cb(payload));
+    } catch {
+      /* ignore */
+    }
+  };
+  source.onopen = () => {
+    remoteState.offline = false;
+    // Back after a while away (phone asleep): reload rather than show stale state.
+    if (lostAt && Date.now() - lostAt > 20_000) location.reload();
+    lostAt = 0;
+  };
+  source.addEventListener("resync", () => location.reload());
+  source.onerror = () => {
+    if (!lostAt) lostAt = Date.now();
+    remoteState.offline = true;
+    // A 401 closes the stream for good: check whether we're still paired, then retry.
+    if (source?.readyState === EventSource.CLOSED) {
+      source = null;
+      setTimeout(() => {
+        void remoteInvoke("app_info").then(ensureSource, () => {});
+      }, 5000);
+    }
+  };
 }
 
 /** Subscribe to an event from the Rust side. Returns an unsubscribe function. */
@@ -17,6 +80,13 @@ export async function onEvent<T>(name: string, cb: (payload: T) => void): Promis
   if (import.meta.env.DEV && !inTauri) {
     const { mockListen } = await import("./devmock");
     return mockListen(name, cb as (p: unknown) => void);
+  }
+  if (isRemote) {
+    if (!listeners.has(name)) listeners.set(name, new Set());
+    const l = cb as Listener;
+    listeners.get(name)!.add(l);
+    ensureSource();
+    return () => listeners.get(name)?.delete(l);
   }
   return tauriListen<T>(name, (e) => cb(e.payload));
 }
@@ -68,6 +138,26 @@ export interface Settings {
   github_confirm_writes: boolean;
   auto_update: boolean;
   allowed_sites: string[];
+  remote_enabled: boolean;
+  remote_port: number;
+}
+
+export interface RemoteDevice {
+  id: string;
+  name: string;
+  created_at: number;
+  last_seen: number;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  port: number;
+  listening: boolean;
+  error: string | null;
+  tailscale: { installed: boolean; running: boolean; state: string; dns_name: string | null; served: boolean };
+  serve_command: string;
+  url: string | null;
+  devices: RemoteDevice[];
 }
 
 export interface CliStatus {
@@ -317,7 +407,7 @@ export function visualUrl(id: string): string {
     const hue = [...id].reduce((h, c) => h + c.charCodeAt(0), 0) % 360;
     return "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="hsl(${hue},35%,35%)"/><path d="M0 300 L160 180 L300 260 L460 120 L640 280 V400 H0Z" fill="hsl(${hue},40%,22%)"/><circle cx="520" cy="90" r="40" fill="hsl(${hue},60%,75%)"/></svg>`);
   }
-  return `council-visual://localhost/${id}`;
+  return isRemote ? `/api/visual/${id}` : `council-visual://localhost/${id}`;
 }
 
 export interface ProjectChat {
@@ -455,6 +545,12 @@ export const api = {
   /** Add an image, video or model from the user's disk (raw bytes, no base64). */
   visualUpload: async (projectId: string, file: File, kind: Visual["kind"], caption: string): Promise<Visual> => {
     if (import.meta.env.DEV && !inTauri) return invoke<Visual>("visual_upload", { projectId, name: file.name, kind, caption });
+    if (isRemote) {
+      const r = await fetch("/api/upload/visual", { method: "POST", headers: { "x-council": "1", "x-project": encodeURIComponent(projectId), "x-kind": kind, "x-caption": encodeURIComponent(caption) }, body: file });
+      const j = await r.json().catch(() => ({ error: `Council answered ${r.status}` }));
+      if ("error" in j) throw j.error;
+      return j.ok as Visual;
+    }
     const bytes = new Uint8Array(await file.arrayBuffer());
     return tauriInvoke<Visual>("visual_upload", bytes, { headers: { "x-project": encodeURIComponent(projectId), "x-kind": kind, "x-caption": encodeURIComponent(caption) } });
   },
@@ -468,10 +564,13 @@ export const api = {
     invoke<number>("artifact_save", { id, content, note, author }),
   artifactRename: (id: string, title: string) => invoke<void>("artifact_rename", { id, title }),
   artifactDiff: (id: string, a: number, b: number) => invoke<string>("artifact_diff", { id, a, b }),
-  artifactPreviewUrl: (id: string, n: number) => invoke<string>("artifact_preview_url", { id, n }),
-  artifactExport: (id: string, n: number, path: string) => invoke<void>("artifact_export", { id, n, path }),
-  artifactOpenExternal: (id: string, n: number) => invoke<void>("artifact_open_external", { id, n }),
-  panePopout: (id: string) => invoke<void>("pane_popout", { id }),
+  artifactPreviewUrl: async (id: string, n: number) => {
+    const u = await invoke<string>("artifact_preview_url", { id, n });
+    return isRemote ? u.replace(/^council-artifact:\/\/localhost\//, "/artifact/") : u;
+  },
+  artifactExport: (id: string, n: number, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("artifact_export", { id, n, path }),
+  artifactOpenExternal: (id: string, n: number) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("artifact_open_external", { id, n }),
+  panePopout: (id: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("pane_popout", { id }),
   projectsList: () => invoke<Project[]>("projects_list"),
   projectGet: (id: string) => invoke<Project>("project_get", { id }),
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
@@ -495,13 +594,28 @@ export const api = {
   threadRelease: (id: string, note: string) => invoke<void>("thread_release", { id, note }),
   threadPrState: (id: string) => invoke<{ state: string; url: string } | null>("thread_pr_state", { id }),
   fromIssue: (projectId: string, number: number, note: string) => invoke<void>("from_issue", { projectId, number, note }),
-  openGithub: (url: string) => invoke<void>("open_github", { url }),
+  remoteStatus: () => invoke<RemoteStatus>("remote_status"),
+  remoteSet: (enabled: boolean, port: number) => invoke<void>("remote_set", { enabled, port }),
+  remotePair: () => invoke<{ url: string; qr_svg: string; expires_in_secs: number }>("remote_pair"),
+  remoteRevoke: (id: string) => invoke<void>("remote_revoke", { id }),
+  /** On a paired device: which one this is. */
+  remoteWhoami: async (): Promise<RemoteDevice | null> => {
+    const r = await fetch("/api/whoami");
+    return r.ok ? ((await r.json()).device as RemoteDevice) : null;
+  },
+  openGithub: async (url: string) => {
+    if (isRemote) {
+      if (/^https:\/\/github\.com\//.test(url)) window.open(url, "_blank", "noopener");
+      return;
+    }
+    return invoke<void>("open_github", { url });
+  },
   repoCheck: (path: string) => invoke<string>("repo_check", { path }),
   filesList: (projectId: string) => invoke<FileInfo[]>("files_list", { projectId }),
   fileUpload: (projectId: string, name: string, base64: string) => invoke<FileInfo>("file_upload", { projectId, name, base64 }),
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
-  fileOpenExternal: (projectId: string, name: string) => invoke<void>("file_open_external", { projectId, name }),
+  fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),

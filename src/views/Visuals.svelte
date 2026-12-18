@@ -2,7 +2,7 @@
   // A project's shared images: concept art, progress shots and finals, newest first.
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
-  import { api, type Project, type Visual } from "../lib/api";
+  import { api, type Project, type Visual } from "../lib/api.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
 
   let { project }: { project: Project } = $props();

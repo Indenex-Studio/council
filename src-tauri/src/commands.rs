@@ -35,6 +35,9 @@ pub fn settings_get(st: State<'_, Shared>) -> Settings {
 #[tauri::command]
 pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     let mut s = settings;
+    // Council Remote is switched only through remote_set.
+    let cur = st.settings();
+    (s.remote_enabled, s.remote_port) = (cur.remote_enabled, cur.remote_port);
     s.validate().map_err(err)?;
     s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
     for p in [&s.claude_path, &s.codex_path] {
@@ -956,11 +959,12 @@ pub fn visual_upload(st: State<'_, Shared>, app: AppHandle, request: tauri::ipc:
     let h = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(urlencoding_decode).unwrap_or_default();
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("Send the file's bytes".into()) };
     let v = crate::visuals::add_bytes(&st, &h("x-project"), bytes, &h("x-kind"), &h("x-caption"), &st.settings().user_name).map_err(err)?;
-    let _ = tauri::Emitter::emit(&app, "visual", serde_json::json!({"visual": v}));
+    crate::chats::emit_raw(&st, "visual", serde_json::json!({"visual": v}));
+    let _ = &app;
     Ok(v)
 }
 
-fn urlencoding_decode(s: &str) -> String {
+pub(crate) fn urlencoding_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -986,4 +990,78 @@ mod upload_tests {
         assert_eq!(super::urlencoding_decode("100%"), "100%");
         assert_eq!(super::urlencoding_decode("%zz"), "%zz");
     }
+}
+
+// ---- Council Remote (desktop only: a paired device can't call these) ---------------------------
+
+#[derive(Serialize)]
+pub struct RemoteStatus {
+    enabled: bool,
+    port: u16,
+    listening: bool,
+    error: Option<String>,
+    tailscale: crate::remote::tailscale::Status,
+    /// The one command that carries Council to the user's tailnet.
+    serve_command: String,
+    url: Option<String>,
+    devices: Vec<crate::store::Device>,
+}
+
+#[tauri::command]
+pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
+    let st = st.inner().clone();
+    let s = st.settings();
+    let ts = crate::remote::tailscale::refresh(&st).await;
+    Ok(RemoteStatus {
+        enabled: s.remote_enabled,
+        port: s.remote_port,
+        listening: crate::remote::listening() == Some(s.remote_port),
+        error: crate::remote::error(),
+        url: ts.dns_name.as_ref().map(|n| format!("https://{n}/")),
+        serve_command: format!("sudo tailscale serve --bg {}", s.remote_port),
+        tailscale: ts,
+        devices: st.store.devices().map_err(err)?,
+    })
+}
+
+#[tauri::command]
+pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16) -> R<()> {
+    let mut s = st.settings();
+    (s.remote_enabled, s.remote_port) = (enabled, port);
+    s.validate().map_err(err)?;
+    s.save(&st.paths.settings_file()).map_err(err)?;
+    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    crate::remote::apply(&app, st.inner());
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct RemotePairing {
+    /// The link to open on the device (its code is after the #, so it never reaches a server log).
+    url: String,
+    qr_svg: String,
+    expires_in_secs: u64,
+}
+
+#[tauri::command]
+pub async fn remote_pair(st: State<'_, Shared>) -> R<RemotePairing> {
+    let st = st.inner().clone();
+    if crate::remote::listening().is_none() {
+        return Err("Turn on Council Remote first".into());
+    }
+    let ts = crate::remote::tailscale::refresh(&st).await;
+    let base = match ts.dns_name {
+        Some(n) if ts.served => format!("https://{n}"),
+        _ => format!("http://127.0.0.1:{}", st.settings().remote_port),
+    };
+    let (code, _) = crate::remote::new_pairing_code();
+    let url = format!("{base}/pair#{code}");
+    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(err)?;
+    let qr_svg = qr.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).dark_color(qrcode::render::svg::Color("#000")).light_color(qrcode::render::svg::Color("#fff")).build();
+    Ok(RemotePairing { url, qr_svg, expires_in_secs: 600 })
+}
+
+#[tauri::command]
+pub fn remote_revoke(st: State<'_, Shared>, id: String) -> R<()> {
+    st.store.remove_device(&id).map_err(err)
 }

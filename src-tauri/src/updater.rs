@@ -73,6 +73,9 @@ pub fn status(st: &Shared) -> Status {
 
 fn announce(app: &AppHandle, st: &Shared) -> Status {
     let s = status(st);
+    if let Ok(v) = serde_json::to_value(&s) {
+        crate::remote::publish("update-status", &v);
+    }
     let _ = app.emit("update-status", &s);
     s
 }

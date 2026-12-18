@@ -1,5 +1,5 @@
 // Artifacts: the list, the one open in the preview, and "Ask to change" follow-ups.
-import { api, type Artifact, type ArtifactKind } from "./api";
+import { api, type Artifact, type ArtifactKind } from "./api.svelte";
 import { app } from "./state.svelte";
 import { chat } from "./chat.svelte";
 import { codeBlocks } from "./markdown";

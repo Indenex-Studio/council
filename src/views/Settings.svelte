@@ -1,8 +1,11 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
-  import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api";
+  import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
+  import RemoteSettings from "../lib/RemoteSettings.svelte";
+  import { notify, askNotifications } from "../lib/remote.svelte";
+  import { isRemote } from "../lib/api.svelte";
 
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
@@ -263,8 +266,23 @@
     {#if saveErr}<div class="error-box small">{saveErr}</div>{/if}
   {/if}
 
+  {#if isRemote}
+    <h2>Council Remote</h2>
+    <p class="small muted">You're on a paired device. Turn Council Remote on or off, pair devices and remove them in Council on your computer.</p>
+    {#if notify.supported}
+      <p class="small">
+        {#if notify.permission === "granted"}Notifications are on for this device while Council is open in the background.
+        {:else if notify.permission === "denied"}Notifications are blocked for this site in your browser's settings.
+        {:else}<button onclick={askNotifications}>Turn on notifications</button> when a worker needs you or finishes (while Council is open in the background).{/if}
+      </p>
+      <p class="small muted">On iPhone, add Council to your Home Screen first (Share → Add to Home Screen), then turn notifications on from there.</p>
+    {/if}
+  {:else}
+    <RemoteSettings />
+  {/if}
+
   <h2>Privacy</h2>
-  <p class="small muted">Council's only network call of its own is the update check above (switch it off there). No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+  <p class="small muted">Council's only network call of its own is the update check above (switch it off there). Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
 </div>
 
 <style>

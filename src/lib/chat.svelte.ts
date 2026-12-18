@@ -1,5 +1,5 @@
 // The open chat (Ask or group) and live updates from the Rust side.
-import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api";
+import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
 
 class ChatStore {
   recent = $state<Chat[]>([]);

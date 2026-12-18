@@ -171,6 +171,19 @@ no network at all. An artifact's scripts can draw and animate, but can't reach t
 Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
 `docs/PLAN.md` §8).
 
+## Council Remote (phone and laptop)
+
+Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.
+
+1. On this computer, start Tailscale and sign in (`sudo systemctl enable --now tailscaled`, then `sudo tailscale up`). Install Tailscale on your phone/laptop and sign in with the same account.
+2. Turn Council Remote on. Council listens on `127.0.0.1` only (port 47613 by default).
+3. Run the command Settings shows, once: `sudo tailscale serve --bg 47613`. Tailscale then serves Council at `https://<this computer>.<tailnet>.ts.net/` to your tailnet only, with a real HTTPS certificate (it may ask you to turn certificates on for your tailnet first).
+4. Click **Pair a device** and scan the QR code with the phone (or open the link on the laptop). The link works once, for 10 minutes. Remove a device any time in the same place.
+
+On a phone, add the page to the Home Screen to use it like an app, and turn notifications on in Settings on the device (they arrive while Council is open in the background; true push notifications would need Council to contact Apple's or Google's servers, which it doesn't). Everything else works as on the desktop, except things that belong to this computer: adding or removing accounts, Council Remote itself, updates, and opening files in local apps.
+
+Council never changes Tailscale's settings or signs in for you; it only reads `tailscale status`.
+
 ## Where data lives
 
 * `~/.local/share/council/` (mode 0700): `council.db` (SQLite), `artifacts/<id>/v<n>.<ext>`, `seats/` (one empty working folder per chat seat), and `projects/<id>/` with `files/`, `worktrees/<branch>/` (the workers' git worktrees) and `scratch/` (for projects without a repo).
@@ -195,6 +208,9 @@ Rust crates:
 | `libc` | Ending a CLI's whole process group on Stop |
 | `similar` | Diffs between artifact versions |
 | `tauri-plugin-dialog` | The Save dialog for Download (only `dialog:allow-save` is granted) |
+| `axum`, `futures-util` | Council Remote's local web server and its event stream (only when turned on) |
+| `sha2` | Council Remote: stores a hash of each paired device's key, never the key |
+| `qrcode` | Council Remote: the pairing QR code (SVG) |
 | `tempfile` (tests only) | Temp folders in tests |
 
 npm packages:

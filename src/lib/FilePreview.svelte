@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from "./api";
+  import { api, isRemote } from "./api.svelte";
   import Markdown from "./Markdown.svelte";
   import CodeView from "./CodeView.svelte";
 
@@ -16,7 +16,7 @@
 </script>
 
 <div class="fp">
-  <div class="row"><strong class="grow">{name}</strong><button class="ghost small" onclick={() => api.fileOpenExternal(projectId, name)}>Open</button></div>
+  <div class="row"><strong class="grow">{name}</strong>{#if !isRemote}<button class="ghost small" onclick={() => api.fileOpenExternal(projectId, name)}>Open</button>{/if}</div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   {#if f}
     {#if f.kind === "image"}

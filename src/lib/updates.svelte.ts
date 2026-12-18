@@ -1,5 +1,5 @@
 // The app's own update check (Rust side: updater.rs). Nothing here involves a coordinator or worker.
-import { api, onEvent, type UpdateStatus } from "./api";
+import { api, onEvent, type UpdateStatus } from "./api.svelte";
 
 class Updates {
   status = $state<UpdateStatus | null>(null);

@@ -1,6 +1,6 @@
 <script lang="ts">
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
-  import { api, visualUrl } from "./api";
+  import { api, visualUrl } from "./api.svelte";
   import ModelViewer from "./ModelViewer.svelte";
 
   let { id, caption = "", size = 160, mime = null }: { id: string; caption?: string; size?: number; mime?: string | null } = $props();

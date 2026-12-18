@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Board, type Card, type Issue, type Project } from "../lib/api";
+  import { api, type Board, type Card, type Issue, type Project } from "../lib/api.svelte";
   import Markdown from "../lib/Markdown.svelte";
 
   let { project, card, board, onclose, onchanged }: { project: Project; card: Card; board: Board | null; onclose: () => void; onchanged: (b?: Board) => void } = $props();
