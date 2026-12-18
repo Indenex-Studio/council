@@ -169,6 +169,7 @@ pub fn run() {
             commands::visual_delete,
             commands::visual_get,
             commands::visual_upload,
+            commands::chat_set_project,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,

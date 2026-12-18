@@ -4,6 +4,7 @@
   import { api } from "../lib/api.svelte";
   import Reply from "../lib/Reply.svelte";
   import Markdown from "../lib/Markdown.svelte";
+  import { projects } from "../lib/projects.svelte";
 
   const v = $derived(chat.view!);
   const seats = $derived(v.seats.filter((s) => s.role === "group"));
@@ -58,6 +59,10 @@
       await chat.loadRecent();
     }
   }
+  async function link(projectId: string) {
+    if ((await chat.run(() => api.chatSetProject(v.chat.id, projectId || null))) !== undefined) await chat.open(v.chat.id);
+  }
+  const linked = $derived(projects.list.find((p) => p.id === v.chat.project_id) ?? null);
   const hasSummary = $derived(v.messages.some((m) => m.speaker === "summary" && m.status === "done" && m.text.trim()));
   async function toCoordinator() {
     const pid = v.chat.project_id;
@@ -72,6 +77,14 @@
     <div class="grow">
       <h1 class="title">{v.chat.title}</h1>
       <div class="small muted">Group chat · {seats.map((s) => s.label).join(", ")} and you</div>
+      <label class="small muted proj">
+        Project
+        <select value={v.chat.project_id ?? ""} disabled={running} onchange={(e) => link((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="">None (no files, no repo)</option>
+          {#each projects.list as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+        </select>
+        {#if linked}{linked.repo_path ? `· they can read ${linked.repo_path}` : "· this project has no repo folder"}{:else if !projects.list.length}· create a project (with its repo folder) to let them read the code{/if}
+      </label>
     </div>
     <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
     <button class="ghost danger" onclick={remove} disabled={running}>Delete</button>
@@ -132,6 +145,8 @@
 </div>
 
 <style>
+  .proj { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+  .proj select { width: auto; }
   .group { height: 100%; display: flex; flex-direction: column; padding: 18px 28px; gap: 10px; }
   .top { padding-right: 36px; gap: 6px; }
   .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

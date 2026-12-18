@@ -1079,3 +1079,17 @@ pub async fn remote_pair(st: State<'_, Shared>, via: Option<String>) -> R<Remote
 pub fn remote_revoke(st: State<'_, Shared>, id: String) -> R<()> {
     st.store.remove_device(&id).map_err(err)
 }
+
+/// Link a group chat to a project (or unlink it): its seats then get the project's instructions and
+/// files, and read its repo.
+#[tauri::command]
+pub fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>) -> R<()> {
+    let chat = st.store.chat(&chat_id).map_err(err)?;
+    if chat.kind != "group" {
+        return Err("Only group chats can belong to a project".into());
+    }
+    if let Some(p) = &project_id {
+        st.store.project(p).map_err(err)?;
+    }
+    st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)
+}

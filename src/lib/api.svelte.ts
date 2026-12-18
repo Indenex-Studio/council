@@ -540,6 +540,7 @@ export const api = {
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
+  chatSetProject: (chatId: string, projectId: string | null) => invoke<void>("chat_set_project", { chatId, projectId }),
   projectGroupChats: (projectId: string) => invoke<Chat[]>("project_group_chats", { projectId }),
   projectGroupToCoordinator: (chatId: string) => invoke<void>("project_group_to_coordinator", { chatId }),
   visualsList: (projectId: string, threadId: string | null = null) => invoke<Visual[]>("visuals_list", { projectId, threadId }),

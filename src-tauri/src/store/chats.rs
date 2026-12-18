@@ -103,6 +103,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
+        Ok(())
+    }
+
     pub fn set_chat_project(&self, id: &str, project_id: &str) -> Result<()> {
         self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
         Ok(())
