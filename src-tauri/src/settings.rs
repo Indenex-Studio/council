@@ -108,6 +108,9 @@ pub struct Settings {
     pub backup_hours: u32,
     /// Include visuals (images, videos, models) in backups.
     pub backup_media: bool,
+    /// Catch side ideas from conversations into each project's parking lot (a short model call on the
+    /// coordinator's account after a conversation turn).
+    pub parking_auto: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +153,7 @@ impl Default for Settings {
             backup_repo: String::new(),
             backup_hours: 24,
             backup_media: true,
+            parking_auto: true,
         }
     }
 }

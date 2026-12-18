@@ -173,6 +173,10 @@ no network at all. An artifact's scripts can draw and animate, but can't reach t
 Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
 `docs/PLAN.md` §8).
 
+## Parking lot
+
+Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.
+
 ## Knowledge
 
 Each project has a **Knowledge** page: one place to look things up quickly.

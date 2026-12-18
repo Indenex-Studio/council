@@ -6,10 +6,20 @@
   import Markdown from "./Markdown.svelte";
   import { codeBlocks } from "./markdown";
   import { artifacts } from "./artifacts.svelte";
-  import { saveMessage } from "./knowledge";
+  import { parkMessage, saveMessage } from "./knowledge";
 
   let { m, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
   let saved = $state(false);
+  let parked = $state(false);
+  async function park() {
+    if (!projectId || !chatId) return;
+    try {
+      await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id });
+      parked = true;
+    } catch (e) {
+      chat.error = String(e);
+    }
+  }
   async function save() {
     if (!projectId) return;
     try {
@@ -96,6 +106,7 @@
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
       {#if retry}<button class="ghost" onclick={() => chat.run(() => api.replyRetry(m.id))}>Retry</button>{/if}
       {#if projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}
+      {#if projectId && chatId && text}<button class="ghost" onclick={park} disabled={parked} title="Put this on the project's parking lot">{parked ? "Parked" : "Park"}</button>{/if}
       {#if text}
         <span class="menu-wrap">
           <button class="ghost" onclick={() => (blocks.length ? (menu = !menu) : openAs(null))} aria-expanded={menu}>Open as artifact{blocks.length ? " ▾" : ""}</button>

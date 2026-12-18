@@ -434,6 +434,9 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
         g.running = false;
         g.speaker = None;
         emit_group(&app, &g);
+        if let Some(pid) = st.store.chat(&chat_id).ok().and_then(|c| c.project_id) {
+            crate::parking::trigger(&st, &pid, "chat", &chat_id);
+        }
     });
     Ok(())
 }

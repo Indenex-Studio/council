@@ -500,6 +500,14 @@ Project settings: with a GitHub repo set and no usable folder, "Clone from GitHu
 
 `group_run(…, only)`: one seat replies. The composer has a "who answers" picker and understands a leading `@name`.
 
+### Parking lot (v0.1.23)
+
+Migration 14 (`parked`, `park_scans`). `parking.rs` scans a conversation's new messages (cursor per source, at most every 90 s, one scan at a time) after a worker or the coordinator goes idle and after a project group-chat round; one ephemeral seat on the coordinator's account returns JSON ideas, deduplicated by normalized title. MCP: `park_idea` (everyone), `list_parked` and `update_parked` (not workers). View: `views/ParkingLot.svelte`; "Park" on project-chat, worker and group-chat messages.
+
+### Settings sections, chat navigation (v0.1.23)
+
+Settings is split into sections with a sticky save bar. Chats open at the bottom; `lib/JumpNav.svelte` jumps between your own messages.
+
 ## 14. Notes
 
 * Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.

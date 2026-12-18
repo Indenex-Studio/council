@@ -7,6 +7,16 @@ class ProjectStore {
   groupChats = $state<Record<string, Chat[]>>({});
   /** Bumped when an image is shared or signed off, so the Visuals view reloads. */
   visualsTick = $state(0);
+  /** Open parking-lot cards (parked + next) per project, for the sidebar. */
+  parkedCount = $state<Record<string, number>>({});
+  /** Bumped when a project's parking lot changes. */
+  parkedTick = $state(0);
+
+  async loadParked(projectId: string) {
+    try {
+      this.parkedCount[projectId] = (await api.parkedList(projectId)).filter((p) => p.status === "parked" || p.status === "next").length;
+    } catch {}
+  }
 
   async loadGroupChats(projectId: string) {
     try {
@@ -41,6 +51,10 @@ class ProjectStore {
       const { app } = await import("./state.svelte");
       void app.load();
     });
+    await onEvent<{ project_id: string }>("parked-changed", (p) => {
+      this.parkedTick++;
+      if (p?.project_id) void this.loadParked(p.project_id);
+    });
     await onEvent<unknown>("visual", () => {
       this.visualsTick++;
     });
@@ -55,6 +69,7 @@ class ProjectStore {
   async load() {
     try {
       this.list = await api.projectsList();
+      for (const p of this.list) void this.loadParked(p.id);
       await this.loadWorkers();
     } catch (e) {
       this.error = String(e);

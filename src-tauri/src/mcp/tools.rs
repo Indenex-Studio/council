@@ -131,6 +131,21 @@ pub fn list(owner: Owner) -> Vec<Value> {
         &["query"],
     ));
     t.push(tool("read_knowledge", "Read one Knowledge entry in full by its id.", json!({"id": {"type": "string"}}), &["id"]));
+    t.push(tool(
+        "park_idea",
+        "Put a side idea on the project's parking lot so it isn't lost: something the user or you raised that isn't part of the current task (a tangent, a 'later', an idea for another system, a question you set aside). One short title and a sentence of context. Don't chase it now.",
+        json!({"title": {"type": "string", "description": "Short, e.g. 'Day/night cycle for the hub town'"}, "detail": {"type": "string", "description": "One or two sentences: what, and why it came up"}}),
+        &["title"],
+    ));
+    if owner != Owner::Worker {
+        t.push(tool("list_parked", "The project's parking lot: parked side ideas and where they stand (parked, next, doing, done, dropped).", json!({}), &[]));
+        t.push(tool(
+            "update_parked",
+            "Move a parking-lot card (e.g. to doing when you start a worker on it, done when it's finished, dropped if the user says so).",
+            json!({"id": {"type": "string"}, "status": {"type": "string", "enum": ["parked", "next", "doing", "done", "dropped"]}}),
+            &["id", "status"],
+        ));
+    }
     if owner != Owner::Worker {
         t.push(tool(
             "record_knowledge",
@@ -291,6 +306,28 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let e = st.store.upsert_entry(crate::store::NewEntry { project_id: &g.project_id, kind, title: s(args, "title")?, body: s(args, "body")?, tags, source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
             crate::chats::emit_raw(st, "knowledge-changed", json!({"project_id": g.project_id}));
             Ok(format!("Recorded ({}).", e.id))
+        }
+        "park_idea" => {
+            let (_, by) = author(st, g);
+            let p = st.store.add_parked(crate::store::NewParked { project_id: &g.project_id, title: s(args, "title")?, detail: args["detail"].as_str().unwrap_or(""), source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
+            crate::parking::changed(st, &g.project_id);
+            Ok(match p {
+                Some(p) => format!("Parked ({}).", p.id),
+                None => "Already on the parking lot.".into(),
+            })
+        }
+        "list_parked" => {
+            let v: Vec<Value> = st.store.parked(&g.project_id)?.into_iter().filter(|p| p.status != "dropped").map(|p| json!({"id": p.id, "title": p.title, "detail": p.detail, "status": p.status, "by": p.by_label})).collect();
+            Ok(serde_json::to_string_pretty(&v)?)
+        }
+        "update_parked" => {
+            let cur = st.store.parked_one(s(args, "id")?)?;
+            if cur.project_id != g.project_id {
+                bail!("No such card in this project");
+            }
+            let p = st.store.update_parked(&cur.id, &cur.title, &cur.detail, s(args, "status")?)?;
+            crate::parking::changed(st, &g.project_id);
+            Ok(format!("Moved to {}.", p.status))
         }
         "schedule_followup" => {
             let minutes = args["minutes"].as_i64().filter(|m| (1..=10080).contains(m)).context("minutes must be 1 to 10080")?;

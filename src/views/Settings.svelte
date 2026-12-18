@@ -259,6 +259,8 @@
       <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
       <span>After a restart</span>
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
+      <span>Parking lot</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.parking_auto} /> Catch side ideas automatically: after a conversation turn, a short model call on the coordinator's account picks out tangents and "later"s for the project's parking lot</label>
       <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
       <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
       <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>

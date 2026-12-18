@@ -7,6 +7,7 @@ mod visuals;
 mod devices;
 mod followups;
 mod knowledge;
+mod parked;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
 pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
@@ -14,6 +15,7 @@ pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
+pub use parked::{NewParked, Parked, PARK_STATUSES};
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};

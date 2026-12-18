@@ -18,6 +18,7 @@ pub mod setup;
 pub mod state;
 pub mod store;
 pub mod backup;
+pub mod parking;
 pub mod voice;
 pub mod updater;
 pub mod visuals;
@@ -193,6 +194,11 @@ pub fn run() {
             commands::knowledge_delete,
             commands::knowledge_ask,
             commands::repo_clone,
+            commands::parked_list,
+            commands::parked_add,
+            commands::parked_update,
+            commands::parked_delete,
+            commands::parked_scan,
             commands::voice_status,
             commands::voice_download,
             commands::voice_arm,

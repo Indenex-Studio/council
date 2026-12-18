@@ -8,7 +8,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
-  import { saveMessage } from "../lib/knowledge";
+  import { parkMessage, saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
   let text = $state("");
@@ -78,6 +78,11 @@
     }
   }
   let savedItems = $state<Record<string, boolean>>({});
+  let parkedItems = $state<Record<string, boolean>>({});
+  async function parkItem(i: Item) {
+    const ok = await projects.run(() => parkMessage(project.id, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
+    if (ok !== undefined) parkedItems[i.id] = true;
+  }
   async function saveItem(i: Item) {
     const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
     if (ok !== undefined) savedItems[i.id] = true;
@@ -166,7 +171,7 @@
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
         <div class="assistant">
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button></div>
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
         </div>
       {:else if i.kind === "note"}

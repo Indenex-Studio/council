@@ -210,6 +210,26 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO knowledge_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
     END;
     "#,
+    // 14: Parking lot: side ideas, tangents and loose ends, caught from conversations or parked by hand
+    r#"
+    CREATE TABLE parked (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'parked',
+        source_kind TEXT,
+        source_id TEXT,
+        source_item TEXT,
+        by_label TEXT NOT NULL DEFAULT '',
+        dedupe TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX parked_project ON parked(project_id, status);
+    CREATE UNIQUE INDEX parked_dedupe ON parked(project_id, dedupe) WHERE dedupe IS NOT NULL;
+    CREATE TABLE park_scans (source_id TEXT PRIMARY KEY, scanned_to INTEGER NOT NULL, scanned_at INTEGER NOT NULL);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

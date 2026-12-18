@@ -1311,3 +1311,43 @@ pub async fn voice_transcribe(st: State<'_, Shared>, request: tauri::ipc::Reques
     let st = st.inner().clone();
     tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe(&st, &bytes, &hint)).await.map_err(err)?.map_err(err)
 }
+
+// ---- Parking lot ----------------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::store::Parked>> {
+    st.store.parked(&project_id).map_err(err)
+}
+
+/// Park something by hand (a card, or "Park this" on a message).
+#[tauri::command]
+pub fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>) -> R<Option<crate::store::Parked>> {
+    let by = st.settings().user_name;
+    let p = st
+        .store
+        .add_parked(crate::store::NewParked { project_id: &project_id, title: &title, detail: &detail, source_kind: source_kind.as_deref(), source_id: source_id.as_deref(), source_item: source_item.as_deref(), by_label: &by })
+        .map_err(err)?;
+    crate::parking::changed(&st, &project_id);
+    Ok(p)
+}
+
+#[tauri::command]
+pub fn parked_update(st: State<'_, Shared>, id: String, title: String, detail: String, status: String) -> R<crate::store::Parked> {
+    let p = st.store.update_parked(&id, &title, &detail, &status).map_err(err)?;
+    crate::parking::changed(&st, &p.project_id);
+    Ok(p)
+}
+
+#[tauri::command]
+pub fn parked_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    let p = st.store.parked_one(&id).map_err(err)?;
+    st.store.delete_parked(&id).map_err(err)?;
+    crate::parking::changed(&st, &p.project_id);
+    Ok(())
+}
+
+/// Look through the project's recent conversations for side ideas now. Returns how many were added.
+#[tauri::command]
+pub async fn parked_scan(st: State<'_, Shared>, project_id: String) -> R<usize> {
+    crate::parking::scan_project(st.inner(), &project_id).await.map_err(err)
+}

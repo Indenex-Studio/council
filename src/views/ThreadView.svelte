@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
@@ -57,6 +58,13 @@
     void projects.openThread(id);
   });
   const v = $derived(projects.view?.thread.id === id ? projects.view : null);
+  let parked = $state<Record<string, boolean>>({});
+  async function park(i: { id: string; text: string; thread_id: string }) {
+    const pid = v?.thread.project_id;
+    if (!pid) return;
+    const ok = await projects.run(() => parkMessage(pid, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
+    if (ok !== undefined) parked[i.id] = true;
+  }
   const t = $derived(v?.thread);
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
@@ -232,7 +240,7 @@
           {#if i.kind === "user"}
             <div class="user"><div class="who small muted">{i.label}</div><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
-            <div class="assistant"><Markdown text={i.text} /></div>
+            <div class="assistant"><Markdown text={i.text} /><div class="mact"><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -375,4 +383,8 @@
   .diff .h { color: var(--muted); display: block; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   textarea { resize: vertical; }
+  .mact { display: flex; justify-content: flex-end; opacity: 0; }
+  .assistant:hover .mact, .mact:focus-within { opacity: 1; }
+  .mact button { font-size: 11.5px; padding: 0 6px; }
+  @media (hover: none) { .mact { opacity: 0.7; } }
 </style>

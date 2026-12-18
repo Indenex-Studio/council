@@ -150,6 +150,7 @@ export interface Settings {
   heartbeat_minutes: number;
   stall_minutes: number;
   resume_after_restart: boolean;
+  parking_auto: boolean;
 }
 
 export interface RemoteDevice {
@@ -584,6 +585,21 @@ export interface BackupEntry { commit: string; at: number; message: string }
 
 export interface VoiceStatus { ready: boolean; downloading: boolean; progress: number; error: string | null; model_bytes: number; loaded: boolean }
 
+export type ParkStatus = "parked" | "next" | "doing" | "done" | "dropped";
+export interface Parked {
+  id: string;
+  project_id: string;
+  title: string;
+  detail: string;
+  status: ParkStatus;
+  source_kind: "thread" | "chat" | null;
+  source_id: string | null;
+  source_item: string | null;
+  by_label: string;
+  created_at: number;
+  updated_at: number;
+}
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -739,6 +755,12 @@ export const api = {
     }
     return tauriInvoke<string>("voice_transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers });
   },
+  parkedList: (projectId: string) => invoke<Parked[]>("parked_list", { projectId }),
+  parkedAdd: (projectId: string, title: string, detail: string, source: { kind: "thread" | "chat"; id: string; item?: string | null } | null = null) =>
+    invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null }),
+  parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
+  parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
+  parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

@@ -52,3 +52,10 @@ export function titleFrom(text: string): string {
 export function saveMessage(projectId: string, text: string, kind: "note" | "summary", sourceKind: "thread" | "chat", sourceId: string | null) {
   return api.knowledgeSave({ project_id: projectId, kind, title: titleFrom(text), body: text, source_kind: sourceKind, source_id: sourceId });
 }
+
+/** Put a message on a project's parking lot ("Park"). */
+export function parkMessage(projectId: string, text: string, source: { kind: "thread" | "chat"; id: string; item: string }) {
+  const body = text.trim();
+  const detail = body.length > 600 ? body.slice(0, 599) + "…" : body;
+  return api.parkedAdd(projectId, titleFrom(body), detail === titleFrom(body) ? "" : detail, source);
+}

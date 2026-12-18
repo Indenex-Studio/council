@@ -24,6 +24,7 @@
   import ProjectGroup from "./views/ProjectGroup.svelte";
   import Visuals from "./views/Visuals.svelte";
   import Knowledge from "./views/Knowledge.svelte";
+  import ParkingLot from "./views/ParkingLot.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
   import { layout, startRemote } from "./lib/remote.svelte";
   import { installShortcut } from "./lib/voice.svelte";
@@ -115,6 +116,7 @@
         {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
         {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
         {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />
+        {:else if app.view.section === "parking"}<ParkingLot project={currentProject} />
         {:else if app.view.section === "files"}<Files project={currentProject} />
         {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
         {:else}<ProjectChat project={currentProject} />{/if}
