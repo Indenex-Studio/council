@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -199,7 +200,8 @@
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
-  </div>
+    <JumpNav {scroller} key={project.id} mine=".user" />
+    </div>
 
   {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}

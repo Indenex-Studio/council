@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -296,7 +297,8 @@
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
-      </div>
+        <JumpNav {scroller} key={id} mine=".user" />
+    </div>
     {:else}
       <div class="scroll">
         {#if changesErr}<div class="error-box small">{changesErr}</div>{/if}

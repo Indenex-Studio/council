@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -103,6 +104,7 @@
           </div>
         {/each}
       {/if}
+      <JumpNav {scroller} key={v?.chat.id ?? ""} mine=".prompt" />
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}

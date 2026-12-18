@@ -23,6 +23,7 @@
       draft = structuredClone($state.snapshot(app.settings));
       allowText = draft.command_allowlist.join("\n");
       sitesText = (draft.allowed_sites ?? []).join("\n");
+      baseline = current();
     }
   });
 
@@ -33,10 +34,56 @@
     try {
       await app.saveSettings(s);
       saveMsg = "Saved.";
+      baseline = current();
       void app.refreshStatus();
     } catch (e) {
       saveErr = String(e);
     }
+  }
+
+
+  // ---- sections ----
+  const TABS = [
+    { id: "general", label: "General", icon: "⚙" },
+    { id: "accounts", label: "Accounts", icon: "◉" },
+    { id: "workers", label: "Workers", icon: "⚒" },
+    { id: "rules", label: "Rules", icon: "§" },
+    { id: "tools", label: "Shared tools", icon: "⛭" },
+    { id: "github", label: "Git and GitHub", icon: "⑂" },
+    { id: "backup", label: "Backup", icon: "⛁" },
+    { id: "voice", label: "Voice to text", icon: "🎙" },
+    { id: "remote", label: "Council Remote", icon: "📱" },
+    { id: "updates", label: "Updates and privacy", icon: "↻" },
+  ] as const;
+  type Tab = (typeof TABS)[number]["id"];
+  /** Sections edited through the Save bar (the others save as you go). */
+  const DRAFT_TABS: string[] = ["general", "workers", "rules", "tools", "github", "updates"];
+  const stored = (() => {
+    try {
+      return localStorage.getItem("council.settingsTab");
+    } catch {
+      return null;
+    }
+  })();
+  let tab = $state<Tab>(TABS.some((t) => t.id === stored) ? (stored as Tab) : "general");
+  function pick(t: Tab) {
+    tab = t;
+    saveMsg = saveErr = null;
+    try {
+      localStorage.setItem("council.settingsTab", t);
+    } catch {
+      /* private window */
+    }
+  }
+  const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
+  let baseline = $state("");
+  const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
+  function discard() {
+    if (!app.settings) return;
+    draft = structuredClone($state.snapshot(app.settings));
+    allowText = draft.command_allowlist.join("\n");
+    sitesText = (draft.allowed_sites ?? []).join("\n");
+    baseline = current();
   }
 
   // ---- shared tools (MCP servers) ----
@@ -108,11 +155,18 @@
   }
 </script>
 
-<div class="page">
+<div class="page settings">
+  <div class="cq">
   <h1>Settings</h1>
-  <p class="muted small">Saved in <span class="mono">~/.config/council/settings.toml</span>. Accounts are saved in Council’s database.</p>
-
-  <h2>Accounts</h2>
+  <div class="layout">
+    <nav class="tabs" aria-label="Settings sections">
+      {#each TABS as t (t.id)}
+        <button class="ghost tab" class:on={tab === t.id} onclick={() => pick(t.id)} aria-current={tab === t.id ? "page" : undefined}><span class="ic" aria-hidden="true">{t.icon}</span> {t.label}</button>
+      {/each}
+    </nav>
+    <section class="body">
+      <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
+      {#if tab === "accounts"}
   <p class="small muted">
     Each account is one CLI config folder. Leave the folder empty for the CLI’s default
     (<span class="mono">~/.claude</span> or <span class="mono">~/.codex</span>). To add a second Claude account, sign in once in a terminal with
@@ -151,8 +205,41 @@
   </div>
   {#if acctErr}<div class="error-box small">{acctErr}</div>{/if}
 
-  {#if draft}
-    <h2>Programs</h2>
+      {:else if tab === "remote"}
+  {#if isRemote}
+    <p class="small muted">You're on a paired device. Turn Council Remote on or off, pair devices and remove them in Council on your computer.</p>
+    {#if notify.supported}
+      <p class="small">
+        {#if notify.permission === "granted"}Notifications are on for this device while Council is open in the background.
+        {:else if notify.permission === "denied"}Notifications are blocked for this site in your browser's settings.
+        {:else}<button onclick={askNotifications}>Turn on notifications</button> when a worker needs you or finishes (while Council is open in the background).{/if}
+      </p>
+      <p class="small muted">On iPhone, add Council to your Home Screen first (Share → Add to Home Screen), then turn notifications on from there.</p>
+    {/if}
+  {:else}
+    <RemoteSettings />
+  {/if}
+
+      {:else if tab === "voice"}
+        <VoiceSettings />
+      {:else if tab === "backup"}
+        <BackupSettings />
+      {:else if draft}
+        {#if tab === "general"}
+    <div class="grid">
+      <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
+      <input id="un" type="text" bind:value={draft.user_name} />
+      <label for="th">Theme</label>
+      <select id="th" bind:value={draft.theme} class="narrow">
+        <option value="system">Follow system</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+      <span>Notifications</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
+    </div>
+
+          <h3>Programs</h3>
     <div class="grid">
       <label for="cp">Claude Code path</label>
       <input id="cp" type="text" placeholder="Empty = find claude on PATH" bind:value={draft.claude_path} />
@@ -164,7 +251,33 @@
       <input id="xm" type="text" placeholder="Empty = Codex’s default" bind:value={draft.codex_model} />
     </div>
 
-    <h2>Shared tools</h2>
+        {:else if tab === "workers"}
+    <div class="grid">
+      <label for="mw">Workers at once</label>
+      <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
+      <label for="hb">Check on workers every<span class="small muted block">Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on. 0 = off.</span></label>
+      <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
+      <span>After a restart</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
+      <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
+      <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
+      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>
+      <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
+    </div>
+
+        {:else if tab === "rules"}
+          <p class="small muted">Rules added to what each role is told, whatever the provider, account or project. Projects add their own on top (Project → Settings).</p>
+    <div class="grid">
+      <label for="hr">House rules<span class="small muted block">Every worker gets these, whatever the provider, account, project or role (before the project's instructions and its task).</span></label>
+      <textarea id="hr" rows="5" bind:value={draft.worker_rules} placeholder="e.g. Write tests for every change. Never commit generated files."></textarea>
+      <label for="hrr">Reviewer rules<span class="small muted block">Added for read-only (review) workers.</span></label>
+      <textarea id="hrr" rows="3" bind:value={draft.reviewer_rules}></textarea>
+      <label for="hrv">Graphical work rules<span class="small muted block">Added for graphical workers.</span></label>
+      <textarea id="hrv" rows="3" bind:value={draft.visual_rules}></textarea>
+      <label for="crg">Coordinator rules<span class="small muted block">Rules every project's coordinator follows, added to its prompt. Each project can add its own in its settings. Workers don't see these.</span></label>
+      <textarea id="crg" rows="5" bind:value={draft.coordinator_rules} placeholder="e.g. Prefer cloud workers for coding. Summarize what every worker did when it finishes."></textarea>
+    </div>
+        {:else if tab === "tools"}
     <p class="small muted">
       MCP servers every worker gets, on any account and either CLI (projects can switch some off). Claude workers may use their
       tools without asking. Ask and group-chat seats never get tools. Saved in settings.toml, environment values included.
@@ -199,33 +312,8 @@
       </div>
     {/if}
     {#if toolErr}<div class="small muted">{toolErr}</div>{/if}
-    <p class="small muted">Remember to press Save settings below.</p>
 
-    <h2>Workers</h2>
-    <div class="grid">
-      <label for="mw">Workers at once</label>
-      <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
-      <label for="hb">Check on workers every<span class="small muted block">Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on. 0 = off.</span></label>
-      <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
-      <span>After a restart</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
-      <label for="hr">House rules<span class="small muted block">Every worker gets these, whatever the provider, account, project or role (before the project's instructions and its task).</span></label>
-      <textarea id="hr" rows="5" bind:value={draft.worker_rules} placeholder="e.g. Write tests for every change. Never commit generated files."></textarea>
-      <label for="hrr">Reviewer rules<span class="small muted block">Added for read-only (review) workers.</span></label>
-      <textarea id="hrr" rows="3" bind:value={draft.reviewer_rules}></textarea>
-      <label for="hrv">Graphical work rules<span class="small muted block">Added for graphical workers.</span></label>
-      <textarea id="hrv" rows="3" bind:value={draft.visual_rules}></textarea>
-      <label for="crg">Coordinator rules<span class="small muted block">Rules every project's coordinator follows, added to its prompt. Each project can add its own in its settings. Workers don't see these.</span></label>
-      <textarea id="crg" rows="5" bind:value={draft.coordinator_rules} placeholder="e.g. Prefer cloud workers for coding. Summarize what every worker did when it finishes."></textarea>
-      <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
-      <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
-      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>
-      <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
-      <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
-      <input id="un" type="text" bind:value={draft.user_name} />
-    </div>
-
-    <h2>Git and GitHub</h2>
+        {:else if tab === "github"}
     <div class="grid">
       <label for="cb">Claude branch pattern</label>
       <input id="cb" type="text" class="mono" bind:value={draft.claude_branch_pattern} />
@@ -239,19 +327,7 @@
       <input id="ghp" type="text" placeholder="Empty = find gh on PATH" bind:value={draft.gh_path} />
     </div>
 
-    <h2>Appearance and notifications</h2>
-    <div class="grid">
-      <label for="th">Theme</label>
-      <select id="th" bind:value={draft.theme} class="narrow">
-        <option value="system">Follow system</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </select>
-      <span>Notifications</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
-    </div>
-
-    <h2>Updates</h2>
+        {:else if tab === "updates"}
     <div class="grid">
       <span>Version</span>
       <div class="small">
@@ -273,39 +349,42 @@
       {#if updates.error || updates.status?.error}<span></span><div class="error-box small">{updates.error ?? updates.status?.error}</div>{/if}
     </div>
 
-    <div class="row save">
-      <button class="primary" onclick={save}>Save settings</button>
-      {#if saveMsg}<span class="small ok-text">{saveMsg}</span>{/if}
-    </div>
-    {#if saveErr}<div class="error-box small">{saveErr}</div>{/if}
-  {/if}
-
-  {#if isRemote}
-    <h2>Council Remote</h2>
-    <p class="small muted">You're on a paired device. Turn Council Remote on or off, pair devices and remove them in Council on your computer.</p>
-    {#if notify.supported}
-      <p class="small">
-        {#if notify.permission === "granted"}Notifications are on for this device while Council is open in the background.
-        {:else if notify.permission === "denied"}Notifications are blocked for this site in your browser's settings.
-        {:else}<button onclick={askNotifications}>Turn on notifications</button> when a worker needs you or finishes (while Council is open in the background).{/if}
-      </p>
-      <p class="small muted">On iPhone, add Council to your Home Screen first (Share → Add to Home Screen), then turn notifications on from there.</p>
-    {/if}
-  {:else}
-    <RemoteSettings />
-  {/if}
-
-  <h2>Voice to text</h2>
-  <VoiceSettings />
-
-  <h2>Backup to GitHub</h2>
-  <BackupSettings />
-
-  <h2>Privacy</h2>
+          <h3>Privacy</h3>
   <p class="small muted">Council's only network calls of its own are the update check above (switch it off there) and, when you set one up, backups to your private GitHub repo through <code>gh</code>, plus the one-time voice model download. Dictation is transcribed on this computer; audio never leaves it. Council Remote, when you turn it on, only listens on this computer for Tailscale to pass on; it never calls out. No telemetry, analytics or crash reports. Otherwise only the <code>claude</code> and <code>codex</code> programs (and <code>git</code>/<code>gh</code> when GitHub features are on) talk to the internet.</p>
+        {/if}
+      {/if}
+      {#if draft && DRAFT_TABS.includes(tab) && (dirty || saveMsg || saveErr)}
+        <div class="savebar" class:dirty>
+          {#if saveErr}<span class="small bad-text grow">{saveErr}</span>{:else if dirty}<span class="small grow">Unsaved changes</span>{:else}<span class="small ok-text grow">{saveMsg}</span>{/if}
+          {#if dirty}<button class="ghost" onclick={discard}>Discard</button><button class="primary" onclick={save}>Save</button>{/if}
+        </div>
+      {/if}
+    </section>
+  </div>
+  </div>
 </div>
 
 <style>
+  .settings { max-width: 1060px; }
+  .cq { container-type: inline-size; }
+  .layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 24px; align-items: start; }
+  .tabs { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; }
+  .tab { text-align: left; padding: 7px 10px; border-radius: 6px; display: flex; gap: 8px; align-items: center; }
+  .tab.on { background: var(--selected); font-weight: 600; }
+  .ic { width: 1.2em; text-align: center; opacity: 0.8; }
+  .body { min-width: 0; }
+  .title { margin-top: 0; }
+  h3 { margin: 24px 0 8px; font-size: 14px; }
+  .savebar { position: sticky; bottom: 0; margin-top: 20px; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(0 0 0 / 0.08); }
+  .savebar.dirty { border-color: var(--accent); }
+  .bad-text { color: var(--bad); }
+  @container (max-width: 760px) {
+    .layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    .tabs { flex-direction: row; overflow-x: auto; position: static; padding-bottom: 4px; }
+    .tab { white-space: nowrap; }
+    .grid { grid-template-columns: minmax(0, 1fr) !important; }
+  }
+
   .list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
   .add { padding: 10px; }
   .wrap { flex-wrap: wrap; }
@@ -315,7 +394,6 @@
   .block { display: block; }
   .narrow { max-width: 200px; }
   .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
-  .save { margin-top: 24px; }
   .tool { padding: 8px 12px; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tname { width: 140px; }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { saveMessage } from "../lib/knowledge";
@@ -117,7 +118,8 @@
         <div class="turn"><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
-  </div>
+    <JumpNav {scroller} key={v.chat.id} mine=".user" />
+    </div>
 
   {#if chat.group?.trimmed}
     <div class="small notice">The {chat.group.trimmed} oldest messages are no longer sent to the models (the conversation is over about 60,000 characters). Your first message is always kept.</div>
