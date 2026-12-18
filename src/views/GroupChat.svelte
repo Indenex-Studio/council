@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
@@ -111,11 +112,11 @@
   <div class="scroll" bind:this={scroller}>
     {#each v.messages as m (m.id)}
       {#if m.speaker === "user"}
-        <div class="user"><div class="who small muted">{m.label}</div><Markdown text={m.text} /></div>
+        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div><Markdown text={m.text} /></div>
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
-        <div class="turn"><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
+        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
     <JumpNav {scroller} key={v.chat.id} mine=".user" />
@@ -187,4 +188,7 @@
   .notice { background: color-mix(in srgb, var(--warn) 12%, transparent); border-radius: 6px; padding: 6px 10px; }
   textarea { resize: vertical; }
   .to { width: auto; }
+  .hov { opacity: 0; }
+  .user:hover .hov, .hov:focus-within { opacity: 1; }
+  @media (hover: none) { .hov { opacity: 0.7; } }
 </style>

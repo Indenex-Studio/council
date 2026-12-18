@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
@@ -167,11 +168,11 @@
     {/if}
     {#each c?.items ?? [] as i (i.id)}
       {#if i.kind === "user"}
-        <div class="user"><div class="who small muted">{i.label}</div><Markdown text={i.text} /></div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
-        <div class="assistant">
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
+        <div class="assistant" data-item={i.id}>
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
         </div>
       {:else if i.kind === "note"}
@@ -247,4 +248,7 @@
   .irow { text-align: left; gap: 8px; padding: 4px 6px; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   textarea { resize: vertical; }
+  .hov { opacity: 0; }
+  .user:hover .hov, .hov:focus-within { opacity: 1; }
+  @media (hover: none) { .hov { opacity: 0.7; } }
 </style>

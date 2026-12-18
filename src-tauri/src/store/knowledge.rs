@@ -163,6 +163,22 @@ impl Store {
         Ok(v)
     }
 
+    /// Everything but repo docs (decisions, work, notes …), pinned first, then newest.
+    pub fn recent_entries(&self, project_id: &str, limit: i64) -> Result<Vec<Entry>> {
+        let c = self.conn();
+        let mut q = c.prepare(&format!("SELECT {COLS} FROM knowledge WHERE project_id = ?1 AND kind != 'doc' ORDER BY pinned DESC, updated_at DESC LIMIT ?2"))?;
+        let v = q.query_map(params![project_id, limit], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    /// Indexed repo files with their number of sections.
+    pub fn doc_file_counts(&self, project_id: &str) -> Result<Vec<(String, i64)>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT COALESCE(source_id, ''), COUNT(*) FROM knowledge WHERE project_id = ?1 AND kind = 'doc' GROUP BY source_id ORDER BY source_id")?;
+        let v = q.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
     /// One repo file's sections, in document order.
     pub fn file_entries(&self, project_id: &str, path: &str) -> Result<Vec<Entry>> {
         let c = self.conn();
@@ -332,6 +348,14 @@ mod tests {
         let pinned = s.update_entry(&e.id, "Networking: ENet", "ENet.", &["net".into()], true).unwrap();
         assert_eq!(s.entries(&p, None, 50).unwrap()[0].id, pinned.id, "pinned first");
         assert!(s.upsert_entry(NewEntry { project_id: &p, kind: "bogus", title: "x", by_label: "x", ..Default::default() }).is_err());
+        // Many newer doc sections must not push notes out of Recent.
+        for i in 0..50 {
+            s.upsert_entry(NewEntry { project_id: &p, kind: "doc", title: &format!("D › {i}"), body: "x", by_label: "Repo", source_kind: Some("file"), source_id: Some("D.md"), dedupe: Some(format!("doc:D.md#{i}")), ..Default::default() }).unwrap();
+        }
+        let recent = s.recent_entries(&p, 3).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().all(|e| e.kind != "doc"));
+        assert_eq!(s.doc_file_counts(&p).unwrap(), vec![("".to_string(), 1), ("D.md".to_string(), 50)]);
     }
 
     #[test]

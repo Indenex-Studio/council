@@ -1,6 +1,6 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
@@ -120,7 +120,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true,
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true, index_auto: true,
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -146,6 +146,12 @@ const parkedMock: Parked[] = [
   { id: "pk1", project_id: "p1", title: "Day/night cycle for the hub town", detail: "Came up while fixing lantern lighting; would change the mood a lot.", status: "parked", source_kind: "thread", source_id: "t1", source_item: null, by_label: "Caught automatically", created_at: Date.now() - 3_600_000, updated_at: Date.now() - 3_600_000 },
   { id: "pk2", project_id: "p1", title: "Guild bank tabs", detail: "You mentioned wanting per-rank permissions later.", status: "next", source_kind: "chat", source_id: "c1", source_item: null, by_label: "Coordinator", created_at: Date.now() - 7_200_000, updated_at: Date.now() - 7_200_000 },
   { id: "pk3", project_id: "p1", title: "Check netcode budget on 100 players", detail: "", status: "doing", source_kind: null, source_id: null, source_item: null, by_label: "You", created_at: Date.now() - 9_000_000, updated_at: Date.now() - 9_000_000 },
+];
+const indexMock: IndexTopic[] = [
+  { id: "ix1", project_id: "p1", source_kind: "thread", source_id: "t1", item_id: null, title: "How loot rarity should roll per zone level", category: "Gameplay", tags: ["loot", "economy"], created_at: Date.now() - 600_000, updated_at: 0, source_label: "Project chat", project_name: "Hearthwood", open_as: "project_chat" },
+  { id: "ix2", project_id: "p1", source_kind: "thread", source_id: "t2", item_id: null, title: "Water shader foam at shorelines looks banded", category: "Art", tags: ["shaders"], created_at: Date.now() - 3_600_000, updated_at: 0, source_label: "Thread 2: Write save-system docs", project_name: "Hearthwood", open_as: "thread" },
+  { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
+  { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -195,6 +201,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
       case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
       case "parked_scan": return 1;
+      case "index_list": {
+        const f = args.filter as { q: string; category?: string | null; tag?: string | null };
+        const items = indexMock.filter((t) => (!f.category || t.category === f.category) && (!f.tag || t.tags.includes(f.tag)) && (t.title + " " + t.category + " " + t.tags.join(" ")).toLowerCase().includes((f.q || "").toLowerCase()));
+        return { items, categories: [["Gameplay", 2], ["Art", 1], ["Council", 1]], tags: [["loot", 2], ["shaders", 1], ["economy", 1], ["voice", 1]], unindexed: 12 };
+      }
+      case "index_update": case "index_delete": return null;
+      case "index_backfill": return 3;
       case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "Indenex/council-backup", hours: 24, media: true };
       case "backup_configure": case "backup_restore": return null;
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };
@@ -204,7 +217,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "knowledge_list": return args.file ? kn.filter((e) => e.source_id === args.file) : kn.filter((e) => !args.kind || e.kind === args.kind);
       case "knowledge_get": return kn.find((e) => e.id === args.id);
       case "knowledge_search": return kn.filter((e) => (e.title + e.body).toLowerCase().includes(String(args.query).toLowerCase())).map((e) => ({ source: "entry", id: e.id, kind: e.kind, title: e.title, snippet: e.body.slice(0, 80).replace(String(args.query), `⟦${args.query}⟧`), parent_id: null, at: e.updated_at }));
-      case "knowledge_save": { const n = args.entry as KnowledgeEntry; const e = { ...knE(n.kind, n.title, n.body), tags: n.tags ?? [] }; kn.unshift(e); return e; }
+      case "knowledge_save": { const n = args.entry as KnowledgeEntry; const e = { ...knE(n.kind, n.title || n.body.split("\n")[0].slice(0, 80), n.body), tags: n.tags ?? [] }; kn.unshift(e); return e; }
       case "knowledge_update": { const e = kn.find((x) => x.id === args.id)!; Object.assign(e, { title: args.title, body: args.body, tags: args.tags, pinned: args.pinned, updated_at: Date.now() }); return { ...e }; }
       case "knowledge_delete": kn.splice(kn.findIndex((x) => x.id === args.id), 1); return null;
       case "knowledge_ask": return { answer: "Loot rarity rolls once per drop, weighted by zone level [1]. Legendaries need a boss kill [2].", sources: [{ n: 1, id: kn[0].id, kind: kn[0].kind, title: kn[0].title }, { n: 2, id: kn[1].id, kind: kn[1].kind, title: kn[1].title }], account: "Claude" };

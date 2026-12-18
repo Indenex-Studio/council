@@ -216,12 +216,126 @@ pub async fn ask(st: &std::sync::Arc<AppState>, project_id: &str, question: &str
         project.name,
         if ctx.is_empty() { "(none matched)\n".to_string() } else { ctx }
     );
-    let dir = st.paths.new_scratch("knowledge")?;
-    let mut spec = crate::chats::seat_spec(st, &account, dir).await?;
-    spec.ephemeral = true;
-    let out = crate::backends::turn::run(&spec, &prompt, tokio_util::sync::CancellationToken::new(), std::time::Duration::from_secs(300), |_, _| {}).await?;
-    anyhow::ensure!(out.status == crate::backends::turn::TurnStatus::Done, "{}", out.message.unwrap_or_else(|| "The model didn't answer".into()));
-    Ok(Answer { answer: out.text, sources, account: account.name })
+    let (answer, used) = quick_any(st, Some(&account.id), &prompt, std::time::Duration::from_secs(300)).await?;
+    Ok(Answer { answer, sources, account: used })
+}
+
+// ---- automatic titles ---------------------------------------------------------------------------------
+
+/// One short model call on the project's coordinator account (or the first account), ephemeral.
+pub async fn quick(st: &std::sync::Arc<AppState>, project_id: Option<&str>, prompt: &str) -> Result<String> {
+    let preferred = project_id.and_then(|p| st.store.project(p).ok()).and_then(|p| p.coordinator_account_id);
+    Ok(quick_any(st, preferred.as_deref(), prompt, std::time::Duration::from_secs(120)).await?.0)
+}
+
+/// A background model call (index, parking lot, titles, Ask Knowledge): the preferred account first,
+/// then any other account, skipping accounts known to be at their usage limit. An account that hits
+/// its limit here is marked limited (as in Ask) and the next one is tried. Returns (text, account name).
+pub async fn quick_any(st: &std::sync::Arc<AppState>, preferred: Option<&str>, prompt: &str, timeout: std::time::Duration) -> Result<(String, String)> {
+    use crate::backends::turn::TurnStatus;
+    let accounts = st.store.accounts()?;
+    anyhow::ensure!(!accounts.is_empty(), "Add an account first");
+    let now = crate::store::now_ms();
+    let limited = |id: &str| st.limits.lock().unwrap_or_else(|p| p.into_inner()).get(id).map(|l| l.limited && l.resets_at.map(|r| r > now).unwrap_or(true)).unwrap_or(false);
+    let mut order: Vec<_> = accounts.iter().filter(|a| Some(a.id.as_str()) == preferred).collect();
+    order.extend(accounts.iter().filter(|a| Some(a.id.as_str()) != preferred));
+    let mut last = anyhow::anyhow!("Every account is at its usage limit right now");
+    for account in order.into_iter().filter(|a| !limited(&a.id)) {
+        let dir = st.paths.new_scratch("quick")?;
+        let mut spec = match crate::chats::seat_spec(st, account, dir).await {
+            Ok(s) => s,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        spec.ephemeral = true;
+        let out = match crate::backends::turn::run(&spec, prompt, tokio_util::sync::CancellationToken::new(), timeout, |_, _| {}).await {
+            Ok(o) => o,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        match out.status {
+            TurnStatus::Done => return Ok((out.text, account.name.clone())),
+            TurnStatus::UsageLimit => {
+                crate::chats::set_limit(st, &st.sink(), &account.id, true, out.resets_at);
+                last = anyhow::anyhow!("{}", out.message.unwrap_or_else(|| "usage limit".into()));
+            }
+            TurnStatus::NotSignedIn => last = anyhow::anyhow!("{} isn't signed in", account.name),
+            _ => return Err(anyhow::anyhow!("{}", out.message.unwrap_or_else(|| "The model didn't answer".into()))),
+        }
+    }
+    Err(last)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct Titled {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    detail: String,
+}
+
+fn parse_titled(s: &str) -> Option<Titled> {
+    let a = s.find('{')?;
+    let b = s.rfind('}')?;
+    let t: Titled = serde_json::from_str(s.get(a..=b)?).ok()?;
+    (!t.title.trim().is_empty()).then_some(t)
+}
+
+const TITLE_RULES: &str = "The title must say specifically what it is about (name the system, feature, decision or problem), at most 80 characters, no quotes, no trailing period. Not generic like 'Discussion', 'Notes' or 'Question about the game'.";
+
+/// Give a Knowledge entry a proper title (and tags if it has none), in the background. Only applied
+/// if the title is still the provisional one (the user may have renamed it meanwhile).
+pub fn auto_title_entry(st: std::sync::Arc<AppState>, id: String) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(e) = st.store.entry(&id) else { return };
+        let provisional = e.title.clone();
+        let body: String = e.body.chars().take(6000).collect();
+        let prompt = format!("Write a title and tags for this saved {} in a game developer's knowledge base. {TITLE_RULES} Tags: 1 to 4 lowercase topic words.\n\nReturn only JSON: {{\"title\": \"...\", \"tags\": [\"...\"]}}\n\nText:\n{body}", e.kind);
+        match quick(&st, Some(&e.project_id), &prompt).await.map(|t| parse_titled(&t)) {
+            Ok(Some(t)) => {
+                let Ok(cur) = st.store.entry(&id) else { return };
+                if cur.title != provisional {
+                    return;
+                }
+                let tags = if cur.tags.is_empty() { t.tags } else { cur.tags.clone() };
+                if st.store.update_entry(&id, t.title.trim(), &cur.body, &tags, cur.pinned).is_ok() {
+                    emit(&st, &cur.project_id);
+                }
+            }
+            Ok(None) => eprintln!("council: no usable title for entry {id}"),
+            Err(e) => eprintln!("council: titling entry {id}: {e:#}"),
+        }
+    });
+}
+
+/// Same for a parking-lot card made from a message: a title and a one-sentence detail.
+pub fn auto_title_parked(st: std::sync::Arc<AppState>, id: String) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(p) = st.store.parked_one(&id) else { return };
+        let provisional = p.title.clone();
+        let text: String = p.detail.chars().take(6000).collect();
+        let prompt = format!("This message was put on a solo game developer's parking lot (side ideas to come back to). Name the idea in it. {TITLE_RULES} Detail: one or two sentences of context, what and why.\n\nReturn only JSON: {{\"title\": \"...\", \"detail\": \"...\"}}\n\nMessage:\n{text}");
+        match quick(&st, Some(&p.project_id), &prompt).await.map(|t| parse_titled(&t)) {
+            Ok(Some(t)) => {
+                let Ok(cur) = st.store.parked_one(&id) else { return };
+                if cur.title != provisional {
+                    return;
+                }
+                let detail = if t.detail.trim().is_empty() { cur.detail.clone() } else { t.detail };
+                if st.store.update_parked(&id, t.title.trim(), &detail, &cur.status).is_ok() {
+                    crate::parking::changed(&st, &cur.project_id);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("council: titling card {id}: {e:#}"),
+        }
+    });
 }
 
 // ---- automatic records (the backup of what happens in Council) ---------------------------------

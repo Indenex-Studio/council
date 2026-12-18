@@ -8,6 +8,7 @@ mod devices;
 mod followups;
 mod knowledge;
 mod parked;
+mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
 pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
@@ -16,6 +17,7 @@ pub use devices::Device;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
 pub use parked::{NewParked, Parked, PARK_STATUSES};
+pub use topics::{NewTopic, Topic, TopicFilter};
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};

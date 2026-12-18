@@ -111,6 +111,8 @@ pub struct Settings {
     /// Catch side ideas from conversations into each project's parking lot (a short model call on the
     /// coordinator's account after a conversation turn).
     pub parking_auto: bool,
+    /// Index conversations: a one-line summary, category and tags for each question (same model call).
+    pub index_auto: bool,
 }
 
 impl Default for Settings {
@@ -154,6 +156,7 @@ impl Default for Settings {
             backup_hours: 24,
             backup_media: true,
             parking_auto: true,
+            index_auto: true,
         }
     }
 }

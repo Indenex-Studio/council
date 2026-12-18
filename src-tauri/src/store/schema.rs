@@ -230,6 +230,25 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX parked_dedupe ON parked(project_id, dedupe) WHERE dedupe IS NOT NULL;
     CREATE TABLE park_scans (source_id TEXT PRIMARY KEY, scanned_to INTEGER NOT NULL, scanned_at INTEGER NOT NULL);
     "#,
+    // 15: The index: one line per question or topic in any conversation, with a category and tags
+    r#"
+    CREATE TABLE topics (
+        id TEXT PRIMARY KEY,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        item_id TEXT,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Other',
+        tags TEXT NOT NULL DEFAULT '[]',
+        dedupe TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX topics_time ON topics(created_at DESC);
+    CREATE INDEX topics_source ON topics(source_id);
+    CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

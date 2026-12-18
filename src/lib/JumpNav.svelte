@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { app } from "./state.svelte";
   // Goes inside a chat's scroll area (as its last child). Opens the chat at the bottom, and floats
   // ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
 
@@ -26,12 +27,32 @@
     else if (dir > 0) bottom(true);
   }
 
-  // Opening (or switching) a chat: stay pinned to the bottom while its messages load in.
+  // Opening (or switching) a chat: stay pinned to the bottom while its messages load in, unless the
+  // Index asked for a particular message, which is then scrolled to and highlighted.
+  let want: string | null = null;
+  let wantUntil = 0;
   $effect(() => {
     void key;
-    pinUntil = Date.now() + 2500;
-    queueMicrotask(() => bottom());
+    if (app.focusItem) {
+      want = app.focusItem;
+      wantUntil = Date.now() + 4000;
+      app.focusItem = null;
+      pinUntil = 0;
+      queueMicrotask(seek);
+    } else {
+      pinUntil = Date.now() + 2500;
+      queueMicrotask(() => bottom());
+    }
   });
+  function seek() {
+    if (!want || !scroller || Date.now() > wantUntil) return;
+    const el = scroller.querySelector<HTMLElement>(`[data-item="${CSS.escape(want)}"]`);
+    if (!el) return;
+    want = null;
+    el.scrollIntoView({ block: "center" });
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 2200);
+  }
 
   // (An effect, not onMount: the scroll element may be bound after this mounts.)
   $effect(() => {
@@ -39,7 +60,8 @@
     const s = scroller;
     const stopPin = () => (pinUntil = 0);
     const mo = new MutationObserver(() => {
-      if (Date.now() < pinUntil) bottom();
+      if (want) seek();
+      else if (Date.now() < pinUntil) bottom();
       refresh();
     });
     mo.observe(s, { childList: true, subtree: true, characterData: true });

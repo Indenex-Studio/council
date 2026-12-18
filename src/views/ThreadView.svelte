@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from "../lib/CopyButton.svelte";
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -238,9 +239,9 @@
       <div class="scroll" bind:this={scroller}>
         {#each v.items as i (i.id)}
           {#if i.kind === "user"}
-            <div class="user"><div class="who small muted">{i.label}</div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
-            <div class="assistant"><Markdown text={i.text} /><div class="mact"><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
+            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -387,4 +388,7 @@
   .assistant:hover .mact, .mact:focus-within { opacity: 1; }
   .mact button { font-size: 11.5px; padding: 0 6px; }
   @media (hover: none) { .mact { opacity: 0.7; } }
+  .hov { opacity: 0; }
+  .user:hover .hov, .hov:focus-within { opacity: 1; }
+  @media (hover: none) { .hov { opacity: 0.7; } }
 </style>

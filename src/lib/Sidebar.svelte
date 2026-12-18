@@ -12,6 +12,7 @@
     if (openProject && !projects.groupChats[openProject]) void projects.loadGroupChats(openProject);
   });
 
+  let indexQ = $state("");
   function openChat(id: string | null) {
     app.view = { kind: "ask" };
     void chat.open(id);
@@ -27,6 +28,12 @@
   <button class="item" class:active={app.view.kind === "ask" && !chat.view} onclick={() => openChat(null)}>
     <span class="icon" aria-hidden="true">✦</span> Ask
   </button>
+  <button class="item" class:active={app.view.kind === "index"} onclick={() => (app.view = { kind: "index" })}>
+    <span class="icon" aria-hidden="true">☰</span> Index
+  </button>
+  <form class="isearch" onsubmit={(e) => { e.preventDefault(); app.view = { kind: "index", q: indexQ }; indexQ = ""; }}>
+    <input type="search" bind:value={indexQ} placeholder="Find a question or topic…" aria-label="Search the index" />
+  </form>
   {#if chat.recent.length}
     <div class="recent">
       {#each chat.recent.slice(0, 12) as c (c.id)}
@@ -125,4 +132,6 @@
   .empty { margin: 2px 10px; }
   .spacer { flex: 1; }
   .count { background: var(--hover); border-radius: 999px; padding: 0 6px; font-size: 11px; color: var(--muted); }
+  .isearch { padding: 0 8px 6px 30px; }
+  .isearch input { width: 100%; font-size: 12px; padding: 3px 8px; }
 </style>

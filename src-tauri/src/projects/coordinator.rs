@@ -289,7 +289,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     let was_running = status::RUNNING.contains(&ch.old.as_str());
     let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
-        crate::parking::trigger(st, &t.project_id, "thread", &t.id);
+        crate::parking::trigger(st, Some(&t.project_id), "thread", &t.id, std::time::Duration::from_secs(5));
     }
     match t.kind.as_str() {
         "worker" => {

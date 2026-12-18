@@ -25,6 +25,7 @@
   import Visuals from "./views/Visuals.svelte";
   import Knowledge from "./views/Knowledge.svelte";
   import ParkingLot from "./views/ParkingLot.svelte";
+  import IndexView from "./views/IndexView.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
   import { layout, startRemote } from "./lib/remote.svelte";
   import { installShortcut } from "./lib/voice.svelte";
@@ -104,6 +105,8 @@
       <CheckSetup />
     {:else if app.view.kind === "artifacts"}
       <Artifacts />
+    {:else if app.view.kind === "index"}
+      {#key app.view.q}<IndexView q={app.view.q ?? ""} />{/key}
     {:else if app.view.kind === "project_new"}
       <ProjectForm />
     {:else if app.view.kind === "thread"}

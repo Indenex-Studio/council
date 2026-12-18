@@ -173,6 +173,10 @@ no network at all. An artifact's scripts can draw and animate, but can't reach t
 Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in the real app window (see
 `docs/PLAN.md` §8).
 
+## Index
+
+**Index** in the sidebar lists every question and topic from every conversation (Ask, group chats, project chat, workers) as a one-line summary with a category and tags. Search it from the sidebar box or the Index page, filter by category, tag or project, and click a line to open that conversation at that message. It's written automatically after each conversation turn (the same short model call as the parking lot's; any account at its usage limit is skipped). Saved Knowledge entries and parked messages get a proper title the same way.
+
 ## Parking lot
 
 Each project has a **Parking lot**: a small board (Parked → Next → Doing → Done) for side ideas, tangents and "later"s, so they aren't lost when a conversation moves on. Council catches them by itself after each conversation turn in the project chat, workers and group chats (a short model call on the coordinator's account; Settings → Workers turns it off). The coordinator and workers park ideas with `park_idea`, and any message has a **Park** button. Each card links back to where it came from; **Pick up** hands it to the coordinator.

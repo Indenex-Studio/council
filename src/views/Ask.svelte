@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
@@ -95,7 +96,7 @@
       {:else}
         {#each exchanges as ex, i (i)}
           {#if ex.user}
-            <div class="prompt"><Markdown text={ex.user.text} /></div>
+            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><Markdown text={ex.user.text} /></div>
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
@@ -145,4 +146,9 @@
   .seat.off { opacity: 0.55; }
   .lim { font-size: 11px; color: var(--warn); }
   textarea { resize: vertical; min-height: 64px; }
+  .prompt { position: relative; }
+  .pc { position: absolute; top: 2px; right: 2px; }
+  .hov { opacity: 0; }
+  .prompt:hover .hov, .hov:focus-within { opacity: 1; }
+  @media (hover: none) { .hov { opacity: 0.7; } }
 </style>

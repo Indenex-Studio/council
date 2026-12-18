@@ -151,6 +151,7 @@ export interface Settings {
   stall_minutes: number;
   resume_after_restart: boolean;
   parking_auto: boolean;
+  index_auto: boolean;
 }
 
 export interface RemoteDevice {
@@ -600,6 +601,23 @@ export interface Parked {
   updated_at: number;
 }
 
+export interface IndexTopic {
+  id: string;
+  project_id: string | null;
+  source_kind: "thread" | "chat";
+  source_id: string;
+  item_id: string | null;
+  title: string;
+  category: string;
+  tags: string[];
+  created_at: number;
+  updated_at: number;
+  source_label: string;
+  project_name: string | null;
+  open_as: "thread" | "project_chat" | "group" | "ask" | "none";
+}
+export interface IndexData { items: IndexTopic[]; categories: [string, number][]; tags: [string, number][]; unindexed: number }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -729,7 +747,7 @@ export const api = {
   knowledgeList: (projectId: string, kind: string | null, file: string | null = null) => invoke<KnowledgeEntry[]>("knowledge_list", { projectId, kind, file }),
   knowledgeSearch: (projectId: string, query: string) => invoke<KnowledgeHit[]>("knowledge_search", { projectId, query }),
   knowledgeGet: (id: string) => invoke<KnowledgeEntry>("knowledge_get", { id }),
-  knowledgeSave: (entry: { project_id: string; kind: "decision" | "design" | "note" | "summary"; title: string; body: string; tags?: string[]; source_kind?: string | null; source_id?: string | null }) =>
+  knowledgeSave: (entry: { project_id: string; kind: "decision" | "design" | "note" | "summary"; title: string; body: string; tags?: string[]; source_kind?: string | null; source_id?: string | null; auto_title?: boolean }) =>
     invoke<KnowledgeEntry>("knowledge_save", { entry }),
   knowledgeUpdate: (id: string, title: string, body: string, tags: string[], pinned: boolean) => invoke<KnowledgeEntry>("knowledge_update", { id, title, body, tags, pinned }),
   knowledgeDelete: (id: string) => invoke<void>("knowledge_delete", { id }),
@@ -756,11 +774,15 @@ export const api = {
     return tauriInvoke<string>("voice_transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers });
   },
   parkedList: (projectId: string) => invoke<Parked[]>("parked_list", { projectId }),
-  parkedAdd: (projectId: string, title: string, detail: string, source: { kind: "thread" | "chat"; id: string; item?: string | null } | null = null) =>
-    invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null }),
+  parkedAdd: (projectId: string, title: string, detail: string, source: { kind: "thread" | "chat"; id: string; item?: string | null } | null = null, autoTitle = false) =>
+    invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle }),
   parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
   parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
   parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),
+  indexList: (filter: { q?: string; category?: string | null; tag?: string | null; project_id?: string | null; limit?: number }) => invoke<IndexData>("index_list", { filter: { q: "", ...filter } }),
+  indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),
+  indexDelete: (id: string) => invoke<void>("index_delete", { id }),
+  indexBackfill: (limit: number) => invoke<number>("index_backfill", { limit }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

@@ -1049,12 +1049,10 @@ pub struct KnowledgeOverview {
 #[tauri::command]
 pub fn knowledge_overview(st: State<'_, Shared>, project_id: String) -> R<KnowledgeOverview> {
     crate::knowledge::refresh_in_background(st.inner().clone(), project_id.clone());
-    let mut docs: std::collections::BTreeMap<String, i64> = Default::default();
-    for e in st.store.entries(&project_id, Some("doc"), 100_000).map_err(err)? {
-        *docs.entry(e.source_id.unwrap_or_default()).or_default() += 1;
-    }
-    let recent = st.store.entries(&project_id, None, 400).map_err(err)?.into_iter().filter(|e| e.kind != "doc").take(200).collect();
-    Ok(KnowledgeOverview { counts: st.store.entry_counts(&project_id).map_err(err)?, recent, docs: docs.into_iter().collect() })
+    // (Asked of the database directly: thousands of doc sections must not crowd notes out of Recent.)
+    let recent = st.store.recent_entries(&project_id, 200).map_err(err)?;
+    let docs = st.store.doc_file_counts(&project_id).map_err(err)?;
+    Ok(KnowledgeOverview { counts: st.store.entry_counts(&project_id).map_err(err)?, recent, docs })
 }
 
 #[tauri::command]
@@ -1085,6 +1083,9 @@ pub struct NewKnowledge {
     tags: Vec<String>,
     source_kind: Option<String>,
     source_id: Option<String>,
+    /// Have Council write a proper title (the one given is a placeholder, or empty).
+    #[serde(default)]
+    auto_title: bool,
 }
 
 /// A note, decision or design choice the user writes, or a chat message / summary they save.
@@ -1094,11 +1095,22 @@ pub fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::st
         return Err("kind must be decision, design, note or summary".into());
     }
     let by = st.settings().user_name;
+    let auto = entry.auto_title || entry.title.trim().is_empty();
+    let placeholder;
+    let title = if entry.title.trim().is_empty() {
+        placeholder = entry.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Note").trim_start_matches(['#', ' ']).chars().take(80).collect::<String>();
+        placeholder.as_str()
+    } else {
+        entry.title.as_str()
+    };
     let e = st
         .store
-        .upsert_entry(crate::store::NewEntry { project_id: &entry.project_id, kind: &entry.kind, title: &entry.title, body: &entry.body, tags: entry.tags, source_kind: entry.source_kind.as_deref(), source_id: entry.source_id.as_deref(), by_label: &by, ..Default::default() })
+        .upsert_entry(crate::store::NewEntry { project_id: &entry.project_id, kind: &entry.kind, title, body: &entry.body, tags: entry.tags, source_kind: entry.source_kind.as_deref(), source_id: entry.source_id.as_deref(), by_label: &by, ..Default::default() })
         .map_err(err)?;
     crate::chats::emit_raw(&st, "knowledge-changed", serde_json::json!({"project_id": entry.project_id}));
+    if auto {
+        crate::knowledge::auto_title_entry(st.inner().clone(), e.id.clone());
+    }
     Ok(e)
 }
 
@@ -1321,13 +1333,16 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 
 /// Park something by hand (a card, or "Park this" on a message).
 #[tauri::command]
-pub fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>) -> R<Option<crate::store::Parked>> {
+pub fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>) -> R<Option<crate::store::Parked>> {
     let by = st.settings().user_name;
     let p = st
         .store
         .add_parked(crate::store::NewParked { project_id: &project_id, title: &title, detail: &detail, source_kind: source_kind.as_deref(), source_id: source_id.as_deref(), source_item: source_item.as_deref(), by_label: &by })
         .map_err(err)?;
     crate::parking::changed(&st, &project_id);
+    if let (Some(p), Some(true)) = (&p, auto_title) {
+        crate::knowledge::auto_title_parked(st.inner().clone(), p.id.clone());
+    }
     Ok(p)
 }
 
@@ -1350,4 +1365,84 @@ pub fn parked_delete(st: State<'_, Shared>, id: String) -> R<()> {
 #[tauri::command]
 pub async fn parked_scan(st: State<'_, Shared>, project_id: String) -> R<usize> {
     crate::parking::scan_project(st.inner(), &project_id).await.map_err(err)
+}
+
+// ---- Index ----------------------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct IndexRow {
+    #[serde(flatten)]
+    topic: crate::store::Topic,
+    /// Where it was: "Hearthwood · Thread 4: Inventory grid", "Ask: loot ideas" …
+    source_label: String,
+    project_name: Option<String>,
+    /// How to open it: "thread", "project_chat", "group" (a project's group chat) or "ask".
+    open_as: String,
+}
+
+#[derive(Serialize)]
+pub struct IndexView {
+    items: Vec<IndexRow>,
+    categories: Vec<(String, i64)>,
+    tags: Vec<(String, i64)>,
+    /// Conversations not indexed yet (for the backfill button).
+    unindexed: usize,
+}
+
+#[tauri::command]
+pub fn index_list(st: State<'_, Shared>, filter: crate::store::TopicFilter) -> R<IndexView> {
+    let topics = st.store.topics(&filter).map_err(err)?;
+    let projects: std::collections::HashMap<String, String> = st.store.projects().map_err(err)?.into_iter().map(|p| (p.id, p.name)).collect();
+    let mut labels: std::collections::HashMap<String, (String, String)> = Default::default();
+    let items = topics
+        .into_iter()
+        .map(|t| {
+            let label = labels
+                .entry(t.source_id.clone())
+                .or_insert_with(|| match t.source_kind.as_str() {
+                    "thread" => st
+                        .store
+                        .thread(&t.source_id)
+                        .map(|th| if th.kind == "coordinator" { ("Project chat".to_string(), "project_chat".to_string()) } else { (format!("Thread {}: {}", th.number, th.title), "thread".to_string()) })
+                        .unwrap_or_else(|_| ("Removed thread".into(), "none".into())),
+                    _ => st.store.chat(&t.source_id).map(|c| (c.title, if c.kind == "group" && c.project_id.is_some() { "group".to_string() } else { "ask".to_string() })).unwrap_or_else(|_| ("Deleted chat".into(), "none".into())),
+                })
+                .clone();
+            let project_name = t.project_id.as_ref().and_then(|p| projects.get(p).cloned());
+            IndexRow { topic: t, source_label: label.0, project_name, open_as: label.1 }
+        })
+        .collect();
+    let mut unindexed = 0;
+    for c in st.store.recent_chats(200).map_err(err)? {
+        if c.kind != "project" && st.store.park_scan(&c.id).ok().flatten().is_none() {
+            unindexed += 1;
+        }
+    }
+    for t in st.store.threads(None).map_err(err)? {
+        if (t.kind == "coordinator" || t.kind == "worker") && st.store.park_scan(&t.id).ok().flatten().is_none() {
+            unindexed += 1;
+        }
+    }
+    Ok(IndexView { items, categories: st.store.topic_categories().map_err(err)?, tags: st.store.topic_tags(40).map_err(err)?, unindexed })
+}
+
+#[tauri::command]
+pub fn index_update(st: State<'_, Shared>, id: String, title: String, category: String, tags: Vec<String>) -> R<crate::store::Topic> {
+    let t = st.store.update_topic(&id, &title, &category, tags).map_err(err)?;
+    crate::chats::emit_raw(&st, "index-changed", serde_json::json!({}));
+    Ok(t)
+}
+
+#[tauri::command]
+pub fn index_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    st.store.delete_topic(&id).map_err(err)?;
+    crate::chats::emit_raw(&st, "index-changed", serde_json::json!({}));
+    Ok(())
+}
+
+/// Index older conversations that were never read (up to `limit`, newest first). One short model
+/// call per conversation. Returns topics added.
+#[tauri::command]
+pub async fn index_backfill(st: State<'_, Shared>, limit: usize) -> R<usize> {
+    crate::parking::backfill(st.inner(), limit.clamp(1, 100)).await.map_err(err)
 }

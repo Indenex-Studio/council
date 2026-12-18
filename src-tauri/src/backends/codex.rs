@@ -68,6 +68,11 @@ fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
         // ask_user may wait minutes for the user.
         "-c".into(),
         "mcp_servers.council.tool_timeout_sec=900".into(),
+        // Codex otherwise asks (an MCP elicitation) before every call, which a headless session can't
+        // answer, so every Council tool call failed. Council's tools check with the user themselves
+        // before changing anything (ask_user, approvals), so they are trusted here.
+        "-c".into(),
+        "mcp_servers.council.default_tools_approval_mode=\"approve\"".into(),
     ]
 }
 
@@ -86,8 +91,10 @@ fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
             }
         }
         (None, Some(u)) => v.extend(["-c".into(), format!("mcp_servers.{n}.url={}", toml_str(u))]),
-        _ => {}
+        _ => return v,
     }
+    // As for Claude workers: shared tools are used without asking (see Settings → Shared tools).
+    v.extend(["-c".into(), format!("mcp_servers.{n}.default_tools_approval_mode=\"approve\"")]);
     v
 }
 
@@ -436,6 +443,7 @@ mod tests {
         assert!(a.contains(&"mcp_servers.council.command=\"/bin/council\"".to_string()));
         assert!(a.contains(&"mcp_servers.council.args=[\"mcp\"]".to_string()));
         assert!(a.iter().any(|x| x.starts_with("mcp_servers.council.env=") && x.contains("COUNCIL_TOKEN")));
+        assert!(a.contains(&"mcp_servers.council.default_tools_approval_mode=\"approve\"".to_string()), "tool calls would otherwise wait for an approval nobody can give");
         assert!(!a.iter().any(|x| x.contains("ws://") || x.contains("unix://")), "never a socket or port");
         let t = thread_start_params(&s);
         assert_eq!(t["config"]["sandbox_workspace_write"]["exclude_slash_tmp"], true);

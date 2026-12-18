@@ -206,6 +206,12 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         }
     };
     st.replies.lock().await.remove(&message_id);
+    // Ask chats: index the exchange once the other seats have had time to finish too.
+    if let Ok(c) = st.store.chat(&chat_id) {
+        if c.kind == "ask" {
+            crate::parking::trigger(&st, c.project_id.as_deref(), "chat", &chat_id, std::time::Duration::from_secs(30));
+        }
+    }
     emit(&app, ChatEvent::Finished { chat_id, message_id });
     status
 }
@@ -434,9 +440,8 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
         g.running = false;
         g.speaker = None;
         emit_group(&app, &g);
-        if let Some(pid) = st.store.chat(&chat_id).ok().and_then(|c| c.project_id) {
-            crate::parking::trigger(&st, &pid, "chat", &chat_id);
-        }
+        let pid = st.store.chat(&chat_id).ok().and_then(|c| c.project_id);
+        crate::parking::trigger(&st, pid.as_deref(), "chat", &chat_id, std::time::Duration::from_secs(5));
     });
     Ok(())
 }

@@ -8,6 +8,7 @@ export type View =
   | { kind: "settings" }
   | { kind: "setup" }
   | { kind: "artifacts" }
+  | { kind: "index"; q?: string }
   | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board" | "group" | "visuals" | "knowledge" | "parking"; issue?: number; chat?: string }
   | { kind: "project_new" }
   | { kind: "thread"; id: string; projectId: string };
@@ -19,6 +20,8 @@ class AppState {
   rightTab = $state<RightTab>("workers");
   rightOpen = $state(true);
   switcherOpen = $state(false);
+  /** A message to scroll to once its conversation is open (from the Index). */
+  focusItem = $state<string | null>(null);
 
   settings = $state<Settings | null>(null);
   accounts = $state<Account[]>([]);

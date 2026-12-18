@@ -166,9 +166,9 @@
   }
 
   async function addEntry() {
-    if (!fresh.title.trim() || !fresh.body.trim()) return;
+    if (!fresh.body.trim()) return;
     try {
-      const e = await api.knowledgeSave({ project_id: project.id, kind: fresh.kind, title: fresh.title.trim(), body: fresh.body, tags: splitTags(fresh.tags) });
+      const e = await api.knowledgeSave({ project_id: project.id, kind: fresh.kind, title: fresh.title.trim(), body: fresh.body, tags: splitTags(fresh.tags), auto_title: !fresh.title.trim() });
       adding = false;
       fresh = { kind: "note", title: "", body: "", tags: "" };
       void open(e);
@@ -285,10 +285,10 @@
       <form class="card add" onsubmit={(e) => { e.preventDefault(); void addEntry(); }}>
         <div class="row">
           <select bind:value={fresh.kind} aria-label="Kind"><option value="note">Note</option><option value="decision">Decision</option><option value="design">Design choice</option></select>
-          <input class="grow" type="text" placeholder="Title" bind:value={fresh.title} aria-label="Title" />
+          <input class="grow" type="text" placeholder="Title (optional: Council writes one)" bind:value={fresh.title} aria-label="Title" />
         </div>
         <textarea rows="6" placeholder="Markdown. Keep it short: one idea per entry is easiest to find later." bind:value={fresh.body} aria-label="Body"></textarea>
-        <div class="row"><input class="grow" type="text" placeholder="Tags, comma separated (combat, ui, netcode…)" bind:value={fresh.tags} aria-label="Tags" /><MicButton onText={(t) => (fresh.body = joinText(fresh.body, t))} /><button class="primary" disabled={!fresh.title.trim() || !fresh.body.trim()}>Save</button></div>
+        <div class="row"><input class="grow" type="text" placeholder="Tags, comma separated (combat, ui, netcode…)" bind:value={fresh.tags} aria-label="Tags" /><MicButton onText={(t) => (fresh.body = joinText(fresh.body, t))} /><button class="primary" disabled={!fresh.body.trim()}>Save</button></div>
       </form>
     {/if}
 
