@@ -30,14 +30,23 @@ use std::sync::Arc;
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
     paths.ensure().expect("creating Council's data folders");
-    let settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
+    let mut settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
         eprintln!("council: settings unreadable ({e}); using defaults");
         settings::Settings::default()
     });
     match backup::apply_pending(&paths) {
         Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
-        Ok(None) => {}
+        Ok(None) => {
+            // Bring in newer data from the other computer, if syncing.
+            if let Err(e) = backup::sync_on_start(&paths, &settings) {
+                eprintln!("council: sync at start-up skipped ({e:#})");
+            }
+        }
         Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
+    }
+    // A restore or sync may have brought in settings.
+    if let Ok(s) = settings::Settings::load(&paths.settings_file()) {
+        settings = s;
     }
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
@@ -51,6 +60,7 @@ pub fn run() {
     state.mcp_helper = std::env::current_exe().ok();
     *state.interrupted.lock().unwrap_or_else(|p| p.into_inner()) = interrupted;
     let state: Shared = Arc::new(state);
+    let exit_state = state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -84,6 +94,7 @@ pub fn run() {
                 projects::start_supervisor(st.clone());
                 projects::heartbeat::start(st.clone());
                 backup::start(st.clone());
+                backup::watch_changes(st.clone());
                 projects::resume_interrupted(&st).await;
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
@@ -208,6 +219,7 @@ pub fn run() {
             commands::voice_arm,
             commands::voice_transcribe,
             commands::backup_status,
+            commands::sync_resolve,
             commands::backup_configure,
             commands::backup_create_repo,
             commands::backup_now,
@@ -218,8 +230,14 @@ pub fn run() {
             commands::remote_pair,
             commands::remote_revoke,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Council");
+        .build(tauri::generate_context!())
+        .expect("error while starting Council")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Syncing: send what changed since the last sync before quitting.
+                backup::sync_on_exit(&exit_state);
+            }
+        });
 }
 
 /// Serve one artifact version for its token, or 404. Never anything else.

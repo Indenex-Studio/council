@@ -48,6 +48,11 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Rows changed through this connection since it opened (to notice changes worth syncing).
+    pub fn change_count(&self) -> u64 {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).total_changes()
+    }
+
     /// A consistent copy of the whole database (for backups), written to a new file.
     pub fn snapshot_to(&self, path: &std::path::Path) -> Result<()> {
         let p = path.to_str().context("backup path is not UTF-8")?;

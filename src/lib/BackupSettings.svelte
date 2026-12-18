@@ -10,6 +10,8 @@
   let repo = $state("");
   let hours = $state(24);
   let media = $state(true);
+  let sync = $state(false);
+  let deviceName = $state("");
   let newName = $state("council-backup");
   let busy = $state(false);
   let list = $state<BackupEntry[] | null>(null);
@@ -21,6 +23,8 @@
       repo = st.repo;
       hours = st.hours;
       media = st.media;
+      sync = st.sync;
+      deviceName = st.device_name;
     } catch (e) {
       err = String(e);
     }
@@ -43,7 +47,7 @@
       busy = false;
     }
   }
-  const save = () => act(async () => { await api.backupConfigure(repo.trim(), hours, media); await load(); });
+  const save = () => act(async () => { await api.backupConfigure(repo.trim(), hours, media, sync, deviceName); await load(); });
   const create = () => act(async () => { repo = await api.backupCreateRepo(newName.trim()); await api.backupConfigure(repo, hours, media); await load(); });
   const now = () => act(async () => { await api.backupNow(); await load(); });
   const browse = () => act(async () => { list = await api.backupList(); });
@@ -52,7 +56,7 @@
     await act(() => api.backupRestore(b.commit));
   }
 
-  const dirty = $derived(!!st && (repo.trim() !== st.repo || hours !== st.hours || media !== st.media));
+  const dirty = $derived(!!st && (repo.trim() !== st.repo || hours !== st.hours || media !== st.media || sync !== st.sync || deviceName.trim() !== st.device_name));
   const size = (b: number) => (b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.ceil(b / 1e3)} KB`);
 </script>
 
@@ -73,8 +77,10 @@
           <option value={0}>only when I ask</option><option value={6}>every 6 hours</option><option value={12}>every 12 hours</option><option value={24}>daily</option><option value={168}>weekly</option>
         </select></label>
         <label class="check"><input type="checkbox" bind:checked={media} /> Include visuals (images, videos, 3D models)</label>
-        {#if dirty}<button class="primary" onclick={save} disabled={busy}>Save</button>{/if}
       </div>
+      <label class="check top small"><input type="checkbox" bind:checked={sync} disabled={!repo.trim()} /> <span><b>Sync between my computers</b> <span class="muted">Saves about a minute after anything changes and when Council closes; when Council opens, it brings in newer data from your other computer. If both changed, it asks which to keep. Turn this on on each computer with the same repository.</span></span></label>
+      <label class="row small">This computer's name <input type="text" bind:value={deviceName} placeholder={st.device} aria-label="This computer's name" class="name" /></label>
+      {#if dirty}<div class="row"><button class="primary" onclick={save} disabled={busy}>Save</button></div>{/if}
     </div>
   {/if}
   {#if st.repo}
@@ -110,6 +116,8 @@
   .status { margin-top: 6px; }
   .link { color: var(--accent); padding: 0; }
   .bad-text { color: var(--bad); }
+  .top { align-items: flex-start; }
+  .check { display: flex; gap: 8px; }
   .ok-text { color: var(--ok); }
   .backups { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow: auto; padding: 10px 12px; }
   .brow { border-top: 1px solid var(--border); padding-top: 4px; }

@@ -30,6 +30,7 @@
   import { layout, startRemote } from "./lib/remote.svelte";
   import { installShortcut } from "./lib/voice.svelte";
   import LiveCaption from "./lib/LiveCaption.svelte";
+  import SyncBanner from "./lib/SyncBanner.svelte";
 
   const currentProject = $derived(
     app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
@@ -92,6 +93,7 @@
   <Sidebar />
   <main class="centre">
     <UpdateBanner />
+    <SyncBanner />
     {#if app.error}
       <div class="error-box small banner">{app.error} <button class="ghost" onclick={() => (app.error = null)}>Dismiss</button></div>
     {/if}

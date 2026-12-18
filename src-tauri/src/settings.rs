@@ -122,6 +122,11 @@ pub struct Settings {
     pub backup_hours: u32,
     /// Include visuals (images, videos, models) in backups.
     pub backup_media: bool,
+    /// Sync between computers: back up shortly after every change and on quit, and bring in newer
+    /// data from the other computer at start-up.
+    pub sync: bool,
+    /// This computer's name for sync and devices; empty = its hostname.
+    pub device_name: String,
     /// Catch side ideas from conversations into each project's parking lot (a short model call on the
     /// coordinator's account after a conversation turn).
     pub parking_auto: bool,
@@ -179,6 +184,8 @@ impl Default for Settings {
             backup_repo: String::new(),
             backup_hours: 24,
             backup_media: true,
+            sync: false,
+            device_name: String::new(),
             parking_auto: true,
             index_auto: true,
             font: "inter".into(),

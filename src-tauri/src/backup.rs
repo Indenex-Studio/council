@@ -41,6 +41,29 @@ pub struct BackupState {
     pub restored_from: Option<String>,
     #[serde(skip)]
     pub running: bool,
+    // ---- sync between computers ----
+    /// The backup this computer's data is based on (last pushed or pulled).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Changed here since `base`.
+    #[serde(default)]
+    pub dirty: bool,
+    /// Another computer saved newer data while this one has changes of its own (or, the first time,
+    /// the repo already has data): the user picks which to keep.
+    #[serde(default)]
+    pub conflict: Option<SyncConflict>,
+    /// Set at start-up when newer data from another computer was pulled in.
+    #[serde(default)]
+    pub pulled: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncConflict {
+    pub commit: String,
+    /// "Sync from laptop 2026-12-18 21:04 UTC"
+    pub message: String,
+    /// True when this computer has never synced and the repo already has data.
+    pub first: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -258,13 +281,21 @@ pub async fn backup_now(st: &AppState) -> BackupState {
         return s;
     };
     emit(st);
+    // (State is re-read afterwards: the backup itself may record a sync conflict.)
+    let result = run_backup(st).await;
     let mut s = load_state(&st.paths);
-    match run_backup(st).await {
+    match result {
         Ok((commit, files, bytes, skipped)) => {
             s.last_at = Some(crate::store::now_ms());
             if commit.is_some() {
-                s.last_commit = commit;
+                s.last_commit = commit.clone();
             }
+            // What's on GitHub now matches this computer.
+            if let Some(c) = commit.or_else(|| s.base.clone().or(s.last_commit.clone())) {
+                s.base = Some(c);
+            }
+            s.dirty = false;
+            s.conflict = None;
             s.last_error = None;
             (s.files, s.bytes, s.skipped) = (files, bytes, skipped);
         }
@@ -283,8 +314,22 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, usize, u64, Vec<St
     }
     check_private(st, &repo).await?;
     let d = ensure_clone(st, &repo).await?;
-    // Build on whatever is on GitHub (another computer may have backed up too).
-    if has_ref(st, &d, "refs/remotes/origin/main").await {
+    let remote = if has_ref(st, &d, "refs/remotes/origin/main").await { Some(git(st, &d, &["rev-parse", "origin/main"], false).await?.trim().to_string()) } else { None };
+    // Syncing: never bury another computer's newer data under this one's.
+    if st.settings().sync {
+        let s = load_state(&st.paths);
+        if let Some(r) = &remote {
+            if s.base.as_deref() != Some(r.as_str()) {
+                let message = git(st, &d, &["log", "-1", "--format=%s", r], false).await.unwrap_or_default().trim().to_string();
+                let mut s = s;
+                s.conflict = Some(SyncConflict { commit: r.clone(), message, first: s.base.is_none() });
+                save_state(&st.paths, &s);
+                bail!("Your other computer saved newer data. Choose which to keep (Settings → Backup).");
+            }
+        }
+    }
+    // Build on whatever is on GitHub.
+    if remote.is_some() {
         git(st, &d, &["reset", "-q", "--soft", "origin/main"], false).await?;
     }
     let dd = d.clone();
@@ -299,7 +344,8 @@ async fn run_backup(st: &AppState) -> Result<(Option<String>, usize, u64, Vec<St
         return Ok((None, files, bytes, skipped));
     }
     let when = chrono_like(crate::store::now_ms());
-    git(st, &d, &["-c", "user.name=Council backup", "-c", "user.email=council-backup@localhost", "commit", "-q", "-m", &format!("Backup {when}")], false).await?;
+    let device = device_name(&st.settings());
+    git(st, &d, &["-c", &format!("user.name=Council on {device}"), "-c", "user.email=council-backup@localhost", "commit", "-q", "-m", &format!("Backup from {device}, {when}")], false).await?;
     git(st, &d, &["push", "-q", "origin", "HEAD:refs/heads/main"], true).await?;
     let sha = git(st, &d, &["rev-parse", "HEAD"], false).await?.trim().to_string();
     Ok((Some(sha), files, bytes, skipped))
@@ -389,8 +435,14 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     if !pending.join("council.db").exists() {
         return Ok(None);
     }
+    // A sync pull replaces data that is already on GitHub (unchanged since its last sync), so only the
+    // latest copy is kept; a restore the user chose keeps each previous state.
+    let is_sync = pending.join(".sync").exists();
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let keep = paths.data.join(format!("before-restore-{}", chrono_like(stamp as i64 * 1000).replace([' ', ':'], "-")));
+    let keep = if is_sync { paths.data.join("before-sync") } else { paths.data.join(format!("before-restore-{}", chrono_like(stamp as i64 * 1000).replace([' ', ':'], "-"))) };
+    if is_sync {
+        let _ = fs::remove_dir_all(&keep);
+    }
     fs::create_dir_all(&keep)?;
     // Current data aside.
     for f in ["council.db", "council.db-wal", "council.db-shm"] {
@@ -421,6 +473,7 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
                 }
             }
         }
+        keep_local(&mut s, &old_settings);
         s.save(&paths.settings_file())?;
     }
     move_if_exists(&pending.join("data/artifacts"), &paths.data.join("artifacts"))?;
@@ -430,11 +483,188 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
         }
     }
     let from = fs::read_to_string(pending.join(".from")).unwrap_or_default();
+    let from = from.trim().to_string();
+    let pending_msg = fs::read_to_string(pending.join(".msg")).ok();
     fs::remove_dir_all(&pending)?;
     let mut s = load_state(paths);
-    s.restored_from = Some(format!("{} (your previous data is in {})", from.trim().chars().take(10).collect::<String>(), keep.display()));
+    if is_sync {
+        let msg = pending_msg;
+        s.pulled = Some(msg.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| from.chars().take(10).collect()));
+    } else {
+        s.restored_from = Some(format!("{} (your previous data is in {})", from.chars().take(10).collect::<String>(), keep.display()));
+    }
+    // Whatever was restored is now what this computer's data is based on.
+    if from.len() >= 7 && from.chars().all(|c| c.is_ascii_hexdigit()) {
+        s.base = Some(from);
+    }
+    s.dirty = false;
+    s.conflict = None;
     save_state(paths, &s);
     Ok(Some(keep))
+}
+
+/// Settings that belong to this computer, not to the data: they stay as they are when another
+/// computer's backup comes in.
+fn keep_local(s: &mut Settings, here: &Settings) {
+    s.device_name = here.device_name.clone();
+    s.sync = here.sync;
+    s.backup_repo = here.backup_repo.clone();
+    s.claude_path = here.claude_path.clone();
+    s.codex_path = here.codex_path.clone();
+    s.gh_path = here.gh_path.clone();
+    s.remote_enabled = here.remote_enabled;
+    s.remote_port = here.remote_port;
+    s.remote_public_host = here.remote_public_host.clone();
+    s.ui_zoom = here.ui_zoom;
+}
+
+/// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.
+pub fn device_name(s: &Settings) -> String {
+    let n = s.device_name.trim();
+    if !n.is_empty() {
+        return n.chars().take(40).collect();
+    }
+    fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "this computer".into())
+}
+
+/// Run git with a time limit, before the app (and its async runtime) has started.
+fn git_blocking(d: &Path, helper: Option<&str>, args: &[&str], secs: u64) -> Result<String> {
+    let mut c = std::process::Command::new("git");
+    c.arg("-C").arg(d);
+    if let Some(h) = helper {
+        c.args(["-c", "credential.helper=", "-c", h]);
+    }
+    let mut child = c.args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let out = child.wait_with_output()?;
+            if !status.success() {
+                bail!("git {}: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+            }
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        if std::time::Instant::now() > until {
+            let _ = child.kill();
+            bail!("git {} took too long", args.first().copied().unwrap_or(""));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// At start-up, before the database opens: if another computer synced newer data and this one has no
+/// changes of its own since, bring that data in. With changes on both sides, note a conflict for the
+/// user to settle. Offline or slow: start with the data here (a few seconds at most).
+pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
+    if !settings.sync || settings.backup_repo.trim().is_empty() {
+        return Ok(());
+    }
+    let d = repo_dir(paths);
+    if !d.join(".git").exists() {
+        return Ok(());
+    }
+    let gh = if settings.gh_path.trim().is_empty() { crate::paths::which("gh") } else { Some(PathBuf::from(settings.gh_path.trim())) };
+    let helper = gh.map(|g| format!("credential.helper=!{} auth git-credential", g.display()));
+    git_blocking(&d, helper.as_deref(), &["fetch", "-q", "--filter=blob:none", "origin", "main"], 8)?;
+    let remote = git_blocking(&d, None, &["rev-parse", "origin/main"], 5)?.trim().to_string();
+    let mut s = load_state(paths);
+    if s.base.as_deref() == Some(remote.as_str()) {
+        return Ok(());
+    }
+    let message = git_blocking(&d, None, &["log", "-1", "--format=%s", &remote], 5).unwrap_or_default().trim().to_string();
+    if s.base.is_none() || s.dirty {
+        s.conflict = Some(SyncConflict { commit: remote, message, first: s.base.is_none() });
+        save_state(paths, &s);
+        return Ok(());
+    }
+    let tmp = paths.data.join("restore-pending.tmp");
+    let _ = fs::remove_dir_all(&tmp);
+    crate::paths::private_dir(&tmp)?;
+    let wt = format!("--work-tree={}", tmp.display());
+    git_blocking(&d, helper.as_deref(), &[&wt, "restore", "--source", &remote, "--worktree", "--", ":/"], 120)?;
+    if !tmp.join("council.db").exists() {
+        let _ = fs::remove_dir_all(&tmp);
+        bail!("the newest sync has no database in it");
+    }
+    fs::write(tmp.join(".from"), &remote)?;
+    fs::write(tmp.join(".msg"), &message)?;
+    fs::write(tmp.join(".sync"), "")?;
+    let pending = pending_dir(paths);
+    let _ = fs::remove_dir_all(&pending);
+    fs::rename(&tmp, &pending)?;
+    apply_pending(paths)?;
+    Ok(())
+}
+
+/// Settle a conflict: keep this computer's data (it becomes the newest sync; the other computer's
+/// stays in the history), or take the other computer's (Council restarts; this data is kept aside).
+pub async fn resolve(st: &AppState, keep_mine: bool) -> Result<bool> {
+    let mut s = load_state(&st.paths);
+    let Some(c) = s.conflict.clone() else { return Ok(false) };
+    if keep_mine {
+        s.base = Some(c.commit);
+        s.conflict = None;
+        save_state(&st.paths, &s);
+        let after = backup_now(st).await;
+        if let Some(e) = after.last_error {
+            bail!(e);
+        }
+        Ok(false)
+    } else {
+        prepare_restore(st, &c.commit).await?;
+        fs::write(pending_dir(&st.paths).join(".msg"), &c.message)?;
+        Ok(true)
+    }
+}
+
+/// Watch for changes and sync shortly after they settle (Settings → Backup → Sync between my computers).
+pub fn watch_changes(st: std::sync::Arc<AppState>) {
+    tokio::spawn(async move {
+        // Start-up writes (marking interrupted work, seeding accounts) aren't the user's changes.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut seen = st.store.change_count();
+        let mut changed_at: Option<i64> = None;
+        let mut first_change: Option<i64> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let s = st.settings();
+            let n = st.store.change_count();
+            let now = crate::store::now_ms();
+            if n != seen {
+                seen = n;
+                changed_at = Some(now);
+                first_change.get_or_insert(now);
+                let mut bs = load_state(&st.paths);
+                if !bs.dirty {
+                    bs.dirty = true;
+                    save_state(&st.paths, &bs);
+                }
+            }
+            if !s.sync || s.backup_repo.trim().is_empty() || load_state(&st.paths).conflict.is_some() {
+                continue;
+            }
+            // Sync once things have been quiet for 40 s, or every 5 minutes while busy.
+            let quiet = changed_at.is_some_and(|t| now - t >= 40_000);
+            let overdue = first_change.is_some_and(|t| now - t >= 300_000);
+            if (quiet || overdue) && load_state(&st.paths).dirty {
+                let r = backup_now(&st).await;
+                if r.last_error.is_none() {
+                    changed_at = None;
+                    first_change = None;
+                }
+            }
+        }
+    });
+}
+
+/// On quit: sync what changed since the last sync (up to 25 s).
+pub fn sync_on_exit(st: &std::sync::Arc<AppState>) {
+    let s = st.settings();
+    if !s.sync || s.backup_repo.trim().is_empty() || !load_state(&st.paths).dirty {
+        return;
+    }
+    let st = st.clone();
+    let _ = tauri::async_runtime::block_on(async move { tokio::time::timeout(Duration::from_secs(25), backup_now(&st)).await });
 }
 
 /// Back up on the schedule in Settings → Backup.
@@ -506,5 +736,79 @@ mod tests {
         assert_eq!(s.mcp_servers[0].env["K"], "secret");
         assert!(!pend.exists());
         assert!(apply_pending(&p).unwrap().is_none());
+    }
+
+    fn sh(dir: &std::path::Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// The other computer synced newer data; this one hasn't changed since its last sync: start-up
+    /// brings the newer data in, keeps this computer's own settings, and remembers the new base.
+    /// With changes on both sides it records a conflict instead.
+    #[test]
+    fn start_up_pull_and_conflict() {
+        let t = tempfile::tempdir().unwrap();
+        let bare = t.path().join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        sh(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        // "Laptop" pushes a first and a second sync.
+        let other = t.path().join("laptop");
+        std::fs::create_dir_all(&other).unwrap();
+        sh(&other, &["init", "-q", "-b", "main"]);
+        sh(&other, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let commit = |text: &str, msg: &str| {
+            std::fs::write(other.join("council.db"), text).unwrap();
+            let mut ls = Settings::default();
+            ls.user_name = "From laptop".into();
+            ls.device_name = "laptop".into();
+            std::fs::write(other.join("settings.toml"), toml::to_string(&ls).unwrap()).unwrap();
+            sh(&other, &["add", "-A"]);
+            sh(&other, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", msg]);
+            sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            sh(&other, &["rev-parse", "HEAD"])
+        };
+        let first = commit("db v1", "Backup from laptop, 1");
+
+        // "Desktop": synced at `first`, unchanged since.
+        let p = Paths::under(&t.path().join("desktop"));
+        p.ensure().unwrap();
+        std::fs::write(p.db(), b"db v1").unwrap();
+        let mut here = Settings::default();
+        here.sync = true;
+        here.backup_repo = "me/council-backup".into();
+        here.device_name = "desktop".into();
+        here.save(&p.settings_file()).unwrap();
+        let d = repo_dir(&p);
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q", "-b", "main"]);
+        sh(&d, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        save_state(&p, &BackupState { base: Some(first.clone()), ..Default::default() });
+
+        // Nothing new: nothing happens.
+        sync_on_start(&p, &here).unwrap();
+        assert_eq!(std::fs::read(p.db()).unwrap(), b"db v1");
+
+        let second = commit("db v2", "Backup from laptop, 2");
+        sync_on_start(&p, &here).unwrap();
+        assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2", "newer data pulled in");
+        let s = load_state(&p);
+        assert_eq!(s.base.as_deref(), Some(second.as_str()));
+        assert_eq!(s.pulled.as_deref(), Some("Backup from laptop, 2"));
+        let now = Settings::load(&p.settings_file()).unwrap();
+        assert_eq!(now.user_name, "From laptop", "the data's settings came along");
+        assert_eq!(now.device_name, "desktop", "this computer keeps its own name");
+        assert!(now.sync);
+
+        // Changes on both sides: a conflict for the user, and the data here is left alone.
+        let mut s = load_state(&p);
+        s.dirty = true;
+        save_state(&p, &s);
+        let third = commit("db v3", "Backup from laptop, 3");
+        sync_on_start(&p, &here).unwrap();
+        assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2");
+        let c = load_state(&p).conflict.unwrap();
+        assert_eq!((c.commit.as_str(), c.message.as_str(), c.first), (third.as_str(), "Backup from laptop, 3", false));
     }
 }

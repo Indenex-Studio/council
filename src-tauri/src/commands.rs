@@ -39,7 +39,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     let cur = st.settings();
     (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
     // Backups are set only through backup_configure (desktop only).
-    (s.backup_repo, s.backup_hours, s.backup_media) = (cur.backup_repo, cur.backup_hours, cur.backup_media);
+    (s.backup_repo, s.backup_hours, s.backup_media, s.sync, s.device_name) = (cur.backup_repo, cur.backup_hours, cur.backup_media, cur.sync, cur.device_name);
     s.validate().map_err(err)?;
     s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
     for p in [&s.claude_path, &s.codex_path] {
@@ -1251,18 +1251,27 @@ pub struct BackupStatus {
     repo: String,
     hours: u32,
     media: bool,
+    sync: bool,
+    device: String,
+    device_name: String,
 }
 
 #[tauri::command]
 pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
     let s = st.settings();
-    Ok(BackupStatus { state: crate::backup::load_state(&st.paths), running: crate::backup::is_running(), repo: s.backup_repo, hours: s.backup_hours, media: s.backup_media })
+    Ok(BackupStatus { state: crate::backup::load_state(&st.paths), running: crate::backup::is_running(), device: crate::backup::device_name(&s), device_name: s.device_name.clone(), repo: s.backup_repo, hours: s.backup_hours, media: s.backup_media, sync: s.sync })
 }
 
 #[tauri::command]
-pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool) -> R<()> {
+pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool, sync: Option<bool>, device_name: Option<String>) -> R<()> {
     let mut s = st.settings();
     (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
+    if let Some(v) = sync {
+        s.sync = v;
+    }
+    if let Some(n) = device_name {
+        s.device_name = n.trim().chars().take(40).collect();
+    }
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
@@ -1446,4 +1455,14 @@ pub fn index_delete(st: State<'_, Shared>, id: String) -> R<()> {
 #[tauri::command]
 pub async fn index_backfill(st: State<'_, Shared>, limit: usize) -> R<usize> {
     crate::parking::backfill(st.inner(), limit.clamp(1, 100)).await.map_err(err)
+}
+
+/// Settle a sync conflict: keep this computer's data, or take the other computer's (restarts Council).
+#[tauri::command]
+pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool) -> R<()> {
+    if crate::backup::resolve(st.inner(), keep_mine).await.map_err(err)? {
+        app.restart();
+    }
+    crate::chats::emit_raw(&st, "backup-changed", serde_json::json!({}));
+    Ok(())
 }

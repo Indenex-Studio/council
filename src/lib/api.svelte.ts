@@ -587,8 +587,12 @@ export interface BackupState {
   files: number;
   bytes: number;
   restored_from: string | null;
+  base?: string | null;
+  dirty?: boolean;
+  conflict?: { commit: string; message: string; first: boolean } | null;
+  pulled?: string | null;
 }
-export interface BackupStatus { state: BackupState; running: boolean; repo: string; hours: number; media: boolean }
+export interface BackupStatus { state: BackupState; running: boolean; repo: string; hours: number; media: boolean; sync: boolean; device: string; device_name: string }
 export interface BackupEntry { commit: string; at: number; message: string }
 
 export interface VoiceStatus { ready: boolean; downloading: boolean; progress: number; error: string | null; model_bytes: number; loaded: boolean }
@@ -760,7 +764,8 @@ export const api = {
   knowledgeDelete: (id: string) => invoke<void>("knowledge_delete", { id }),
   knowledgeAsk: (projectId: string, question: string) => invoke<KnowledgeAnswer>("knowledge_ask", { projectId, question }),
   backupStatus: () => invoke<BackupStatus>("backup_status"),
-  backupConfigure: (repo: string, hours: number, media: boolean) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("backup_configure", { repo, hours, media }),
+  backupConfigure: (repo: string, hours: number, media: boolean, sync: boolean | null = null, deviceName: string | null = null) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("backup_configure", { repo, hours, media, sync, deviceName }),
+  syncResolve: (keepMine: boolean) => invoke<void>("sync_resolve", { keepMine }),
   backupCreateRepo: (name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<string>("backup_create_repo", { name }),
   backupNow: () => invoke<BackupState>("backup_now"),
   backupList: () => invoke<BackupEntry[]>("backup_list"),
