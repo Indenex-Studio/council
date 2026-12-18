@@ -1,6 +1,6 @@
 [package]
 name = "council"
-version = "0.1.22"
+version = "0.1.23"
 description = "Claude and ChatGPT side by side, through their own signed-in CLIs"
 edition = "2021"
 rust-version = "1.80"
