@@ -89,6 +89,19 @@ pub struct Settings {
     pub remote_public_host: String,
     /// Rules every project's coordinator follows (added to its prompt; workers don't see them).
     pub coordinator_rules: String,
+    /// House rules every worker gets (any provider, account, project or role).
+    pub worker_rules: String,
+    /// Extra rules for read-only (review) workers.
+    pub reviewer_rules: String,
+    /// Extra rules for graphical workers.
+    pub visual_rules: String,
+    /// How often Council checks on workers (stalls, unpublished work, follow-ups), in minutes; 0 = never.
+    /// Council checks by itself; the coordinator is only woken when something needs it.
+    pub heartbeat_minutes: u32,
+    /// A running worker with nothing new for this long counts as stalled.
+    pub stall_minutes: u32,
+    /// After Council restarts, resume the workers it cut off.
+    pub resume_after_restart: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +135,12 @@ impl Default for Settings {
             remote_port: 47613,
             remote_public_host: String::new(),
             coordinator_rules: String::new(),
+            worker_rules: String::new(),
+            reviewer_rules: String::new(),
+            visual_rules: String::new(),
+            heartbeat_minutes: 5,
+            stall_minutes: 20,
+            resume_after_restart: false,
         }
     }
 }
@@ -181,14 +200,20 @@ impl Settings {
         if !h.is_empty() && (h.len() > 253 || !h.contains('.') || h.starts_with(['.', '-']) || !h.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')) {
             bail!("The public hostname should look like council.example.com (lowercase, no https://)");
         }
+        if [&self.worker_rules, &self.reviewer_rules, &self.visual_rules].iter().any(|r| r.len() > 20_000) {
+            bail!("House rules are limited to 20,000 characters each");
+        }
+        if self.heartbeat_minutes > 1440 || !(5..=1440).contains(&self.stall_minutes) {
+            bail!("Heartbeat must be 0–1440 minutes, and the stall time 5–1440 minutes");
+        }
         if self.coordinator_rules.len() > 20_000 {
             bail!("Coordinator rules are limited to 20,000 characters");
         }
         if self.remote_port < 1024 {
             bail!("Council Remote's port must be 1024 or higher");
         }
-        if !(1..=16).contains(&self.max_workers) {
-            bail!("Workers at once must be between 1 and 16");
+        if !(1..=64).contains(&self.max_workers) {
+            bail!("Workers at once must be between 1 and 64");
         }
         if !["system", "light", "dark"].contains(&self.theme.as_str()) {
             bail!("Unknown theme");

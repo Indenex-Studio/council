@@ -4,6 +4,7 @@ pub mod cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
+pub mod heartbeat;
 pub mod routine;
 pub mod status;
 pub mod worker;
@@ -33,6 +34,28 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     }
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
+    }
+}
+
+/// After a restart: when the user asked for it (Settings → Workers), resume the workers Council cut
+/// off, and tell their coordinators.
+pub async fn resume_interrupted(st: &Arc<AppState>) {
+    let ids = std::mem::take(&mut *st.interrupted.lock().unwrap_or_else(|p| p.into_inner()));
+    if !st.settings().resume_after_restart {
+        return;
+    }
+    let sink = st.sink();
+    for id in ids {
+        let Ok(t) = st.store.thread(&id) else { continue };
+        if t.kind != "worker" {
+            continue;
+        }
+        let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
+        let what = match resume(st.clone(), sink.clone(), &id, msg).await {
+            Ok(()) => "was resumed after Council restarted.".to_string(),
+            Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
+        };
+        coordinator::note(st, &sink, &t.project_id, format!("[Council] Thread {} \"{}\" {what}", t.number, t.title)).await;
     }
 }
 
@@ -140,8 +163,40 @@ fn worktree_dir(st: &AppState, project_id: &str, branch: &str) -> PathBuf {
     st.paths.data.join("projects").join(project_id).join("worktrees").join(branch)
 }
 
-fn brief(project: &Project, thread: &Thread, profile: PermissionProfile) -> String {
+/// The user's house rules for this worker: for every worker, then for its role (reviewer, graphical).
+/// Empty when there are none.
+pub fn house_rules(s: &crate::settings::Settings, thread: &Thread) -> String {
+    let mut parts = vec![];
+    if !s.worker_rules.trim().is_empty() {
+        parts.push(s.worker_rules.trim().to_string());
+    }
+    if thread.profile == "read_only" && !s.reviewer_rules.trim().is_empty() {
+        parts.push(format!("As a reviewer:\n{}", s.reviewer_rules.trim()));
+    }
+    if thread.visual && !s.visual_rules.trim().is_empty() {
+        parts.push(format!("For graphical work:\n{}", s.visual_rules.trim()));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("\nHouse rules (from the user, for every worker; follow them):\n{}\n", parts.join("\n\n"))
+}
+
+/// Everything a worker is told before its task, as Council would send it now.
+pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> {
+    let project = st.store.project(&thread.project_id)?;
+    Ok(if thread.kind != "worker" {
+        coordinator::prompt(st, &project, &thread.kind)
+    } else if thread.cloud {
+        cloud::brief(&project, thread, &house_rules(&st.settings(), thread))
+    } else {
+        brief(&project, thread, profile_of(&thread.profile), &house_rules(&st.settings(), thread))
+    })
+}
+
+fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: &str) -> String {
     let mut s = format!("You are a worker in Council, on the project \"{}\".\n", project.name);
+    s.push_str(rules);
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
@@ -197,7 +252,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
-    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile) });
+    spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     let owner = match thread.kind.as_str() {
         "coordinator" => crate::mcp::Owner::Coordinator,
         "reviewer" => crate::mcp::Owner::Reviewer,
@@ -435,7 +490,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
-    let brief = cloud::brief(project, &thread);
+    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
     start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
     st.store.thread(&thread.id)
 }
@@ -624,7 +679,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         let first = match (msg, &thread.session_id) {
             (Some(m), _) => Some(m),
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread)),
+            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
@@ -742,12 +797,28 @@ pub struct ThreadView {
     pub items: Vec<Item>,
     pub running: bool,
     pub dirty: Option<bool>,
+    /// Where its commits stand (local workers with a branch).
+    pub delivery: Option<git::Delivery>,
 }
 
 pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty })
+    let delivery = delivery_of(&thread);
+    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+}
+
+/// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
+pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
+    if t.cloud || t.kind != "worker" {
+        return None;
+    }
+    let (wt, branch) = (t.worktree_path.as_deref()?, t.branch.as_deref()?);
+    let wt = Path::new(wt);
+    if !wt.is_dir() {
+        return None;
+    }
+    git::delivery(wt, branch, t.base.as_deref().unwrap_or("main")).ok()
 }
 
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
@@ -858,6 +929,53 @@ mod tests {
 
     fn open_approval(st: &AppState, id: &str) -> Item {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
+    }
+
+    #[test]
+    fn house_rules_by_role() {
+        let (_t, st, _sink, _ev, proj) = setup(false);
+        let mut t = st.store.create_thread(&proj.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let mut s = st.settings();
+        assert_eq!(house_rules(&s, &t), "");
+        s.worker_rules = "Write tests.".into();
+        s.reviewer_rules = "Be strict.".into();
+        s.visual_rules = "Show renders.".into();
+        let r = house_rules(&s, &t);
+        assert!(r.contains("Write tests.") && !r.contains("Be strict.") && !r.contains("Show renders."));
+        t.profile = "read_only".into();
+        t.visual = true;
+        let r = house_rules(&s, &t);
+        assert!(r.contains("Write tests.") && r.contains("Be strict.") && r.contains("Show renders."));
+        *st.settings.write().unwrap() = s;
+        let b = effective_instructions(&st, &t).unwrap();
+        let (rules, instr) = (b.find("Write tests.").unwrap(), b.find("Project instructions").unwrap());
+        assert!(rules < instr, "house rules come before the project's instructions");
+    }
+
+    #[tokio::test]
+    async fn due_followup_wakes_a_stopped_coordinator() {
+        let (_t, st, sink, _ev, proj) = setup(false);
+        let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        // Never used: nothing wakes it.
+        st.store.add_followup(&proj.id, 0, "check the CI run").unwrap();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert!(!is_running(&st, &c.id).await, "a coordinator the user never used isn't started");
+        // Used before (has a session) and stopped: the due follow-up wakes it with the note.
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        st.store.set_thread_status(&c.id, "stopped", None).unwrap();
+        st.store.add_followup(&proj.id, 0, "check the build").unwrap();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        let notes: Vec<String> = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
+        assert!(notes.iter().any(|n| n.contains("check the build")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("check the CI run")), "the earlier one is delivered too: {notes:?}");
+        assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty());
+        // It was started with the notes (the fake CLI then asks for an approval).
+        wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
+        let _ = stop(&st, &c.id).await;
     }
 
     #[tokio::test]
@@ -1088,7 +1206,7 @@ mod tests {
         assert!(create_project(&st, bad).is_err());
         assert!(answer(&st, "nope", "nope", true, false).await.is_err());
         assert!(stop(&st, "nope").await.is_err());
-        let b = brief(&proj, &st.store.create_thread(&proj.id, "t", "task", "claude", "a", None, "edit_and_push", "user").unwrap(), PermissionProfile::EditAndPush);
+        let b = brief(&proj, &st.store.create_thread(&proj.id, "t", "task", "claude", "a", None, "edit_and_push", "user").unwrap(), PermissionProfile::EditAndPush, "");
         assert!(b.contains("Never merge") && b.contains("Be brief."));
     }
 }

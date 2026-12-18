@@ -50,6 +50,13 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("message_worker", "Send a message to a worker (it is labelled as coming from the coordinator).", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
         t.push(tool("stop_worker", "Stop a worker's process. It can be resumed later.", json!({"id": id}), &["id"]));
         t.push(tool(
+            "schedule_followup",
+            "Have Council remind you about something later (e.g. check a CI run, look at a long task again). Council sends you the note when it's due, even after a restart. Returns its id and your other pending follow-ups.",
+            json!({"minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "description": "How long from now"}, "note": {"type": "string", "description": "What to do then, in a sentence"}}),
+            &["minutes", "note"],
+        ));
+        t.push(tool("cancel_followup", "Cancel a pending follow-up by its id.", json!({"id": {"type": "string"}}), &["id"]));
+        t.push(tool(
             "approve_worker_request",
             "Answer a worker's request to run a routine command (only when the project lets you; Council tells you which requests qualify). Push, delete, network and sudo requests always go to the user.",
             json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "One short sentence, shown to the user"}}),
@@ -209,7 +216,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .threads(Some(&g.project_id))?
                 .into_iter()
                 .filter(|t| t.kind == "worker")
-                .map(|t| json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "last_activity": t.last_activity, "branch": t.branch, "issue": t.issue}))
+                .map(|t| {
+                    let d = projects::delivery_of(&t);
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "last_activity": t.last_activity, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
+                })
                 .collect();
             Ok(serde_json::to_string_pretty(&rows)?)
         }
@@ -233,6 +244,19 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
             Ok(format!("Sent to thread {} ({}).", t.number, t.title))
+        }
+        "schedule_followup" => {
+            let minutes = args["minutes"].as_i64().filter(|m| (1..=10080).contains(m)).context("minutes must be 1 to 10080")?;
+            let f = st.store.add_followup(&g.project_id, crate::store::now_ms() + minutes * 60_000, s(args, "note")?)?;
+            let pending: Vec<Value> = st.store.pending_followups(Some(&g.project_id))?.into_iter().map(|f| json!({"id": f.id, "in_minutes": (f.due_at - crate::store::now_ms()) / 60_000, "note": f.note})).collect();
+            Ok(serde_json::to_string_pretty(&json!({"scheduled": f.id, "pending": pending}))?)
+        }
+        "cancel_followup" => {
+            if st.store.cancel_followup(&g.project_id, s(args, "id")?)? {
+                Ok("Cancelled.".into())
+            } else {
+                bail!("No pending follow-up with that id")
+            }
         }
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;

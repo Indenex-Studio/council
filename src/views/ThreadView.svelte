@@ -17,6 +17,14 @@
   let openFiles = $state<Record<string, boolean>>({});
   let expanded = $state<Record<string, boolean>>({});
   let switching = $state(false);
+  let shown = $state<{ instructions: string; task: string; cloud: boolean } | null>(null);
+  async function toggleInstructions() {
+    if (shown) {
+      shown = null;
+      return;
+    }
+    shown = (await projects.run(() => api.threadInstructions(id))) ?? null;
+  }
   let switchTo = $state("");
   let switchModel = $state("");
   let scroller: HTMLElement | undefined = $state();
@@ -154,7 +162,7 @@
       <div class="row small muted meta">
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
         <span>· {profileLabel[t.profile]}</span>
-        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{!t.cloud && v.dirty ? " · uncommitted changes" : ""}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
+        {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{#if v.delivery}{#if v.delivery.uncommitted || v.delivery.unpushed > 0}<span class="warn-text"> · {[v.delivery.uncommitted ? "uncommitted changes" : "", v.delivery.unpushed > 0 ? `${v.delivery.unpushed} commit${v.delivery.unpushed === 1 ? "" : "s"} ${v.delivery.pushed ? "not pushed" : "not on GitHub yet"}` : ""].filter(Boolean).join(", ")}</span>{:else if v.delivery.commits > 0} · all on GitHub{/if}{/if}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
@@ -166,6 +174,7 @@
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
         {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
         {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
         {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
@@ -178,6 +187,14 @@
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
           <button class="primary" onclick={openPr}>Push and open PR</button>
           <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+        </div>
+      {/if}
+      {#if shown}
+        <div class="card instr">
+          <div class="small muted">{shown.cloud ? "Sent as the cloud task's first message, before the task." : "Given to the worker as its instructions (system prompt), as Council would send them now."} House rules: Settings → Workers.</div>
+          <pre class="small">{shown.instructions}</pre>
+          <div class="small muted">Task</div>
+          <pre class="small">{shown.task}</pre>
         </div>
       {/if}
       {#if switching}
@@ -307,6 +324,9 @@
 {/if}
 
 <style>
+  .warn-text { color: var(--warn, #c98a1b); }
+  .instr { margin-top: 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; }
+  .instr pre { white-space: pre-wrap; margin: 6px 0 10px; }
   .thread { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
   header { display: flex; flex-direction: column; gap: 4px; padding-right: 36px; }
   .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

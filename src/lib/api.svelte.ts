@@ -142,6 +142,12 @@ export interface Settings {
   remote_port: number;
   remote_public_host: string;
   coordinator_rules: string;
+  worker_rules: string;
+  reviewer_rules: string;
+  visual_rules: string;
+  heartbeat_minutes: number;
+  stall_minutes: number;
+  resume_after_restart: boolean;
 }
 
 export interface RemoteDevice {
@@ -477,6 +483,8 @@ export interface ThreadView {
   items: Item[];
   running: boolean;
   dirty: boolean | null;
+  /** Where a local worker's commits stand. */
+  delivery: { uncommitted: boolean; unpushed: number; pushed: boolean; commits: number } | null;
 }
 
 export interface FileChange {
@@ -543,6 +551,7 @@ export const api = {
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
+  threadInstructions: (id: string) => invoke<{ instructions: string; task: string; cloud: boolean }>("thread_instructions", { id }),
   chatSetProject: (chatId: string, projectId: string | null) => invoke<void>("chat_set_project", { chatId, projectId }),
   projectGroupChats: (projectId: string) => invoke<Chat[]>("project_group_chats", { projectId }),
   projectGroupToCoordinator: (chatId: string) => invoke<void>("project_group_to_coordinator", { chatId }),

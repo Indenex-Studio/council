@@ -80,7 +80,9 @@
   }
   const SETUP = "Please walk me through setting up Council for this project: check what's configured, explain what's missing or worth changing, and propose the changes one topic at a time.";
   async function setupWalkthrough() {
-    await projects.run(() => api.projectChatSend(project.id, SETUP));
+    const ok = await projects.run(() => api.projectChatSend(project.id, SETUP));
+    // A new project has no coordinator thread yet: load the one this just started, so its reply shows.
+    if (ok !== undefined) await projects.openChat(project.id);
   }
   async function openGroup() {
     const id = await projects.run(() => api.projectGroupStart(project.id));

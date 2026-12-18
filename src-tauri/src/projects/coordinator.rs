@@ -62,6 +62,9 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; it records its verdict with record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_media with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.\n\nCloud workers: Codex workers can run as Codex cloud tasks (spawn_worker cloud=true; the project may make it the default). They build and test on OpenAI's machines instead of this computer, so prefer them for coding and testing. They can't use Council's tools or the user's local apps (Blender, Gaea, Cascadeur, Tripo in the browser), so graphical and local-tool work runs on this computer. A cloud worker pushes its branch; Council notes the branch and commit when it finishes. Review it with a read_only worker on this computer (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.");
     }
     if kind == "coordinator" {
+        out.push_str("\n\nStaying on top of work: Council checks on workers by itself every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.");
+    }
+    if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
     }
     // The user's own rules for the coordinator: last, so they take precedence over Council's defaults.
@@ -213,6 +216,43 @@ pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: Strin
     st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().push(text);
     if c.status == "idle" && super::is_running(st, &c.id).await {
         flush_notes(st, sink, &c).await;
+    }
+}
+
+/// Bring the coordinator to its waiting notes: flush them now if it's running and idle; start it
+/// with them if it isn't running, provided the user has used it before (it has a session), the
+/// heartbeat is on, and it isn't at a usage limit.
+pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
+    if super::is_running(st, &c.id).await {
+        if let Ok(t) = st.store.thread(&c.id) {
+            if t.status == "idle" {
+                flush_notes(st, sink, &t).await;
+            }
+        }
+        return;
+    }
+    let Ok(t) = st.store.thread(&c.id) else { return };
+    if t.session_id.is_none() || st.settings().heartbeat_minutes == 0 || !matches!(t.status.as_str(), "idle" | "stopped") {
+        return;
+    }
+    let notes = take_notes(st, &t.project_id);
+    if notes.is_empty() {
+        return;
+    }
+    let text = notes.join("\n");
+    let started = async {
+        let spec = super::worker_spec(st, &t).await?;
+        for n in &notes {
+            let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
+            emit_item(sink, &it);
+        }
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+    }
+    .await;
+    if let Err(e) = started {
+        eprintln!("council: couldn't wake the coordinator: {e:#}");
+        // Keep the notes for next time.
+        st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(t.project_id.clone()).or_default().extend(notes);
     }
 }
 

@@ -202,7 +202,17 @@
     <h2>Workers</h2>
     <div class="grid">
       <label for="mw">Workers at once</label>
-      <input id="mw" type="number" min="1" max="16" bind:value={draft.max_workers} class="narrow" />
+      <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
+      <label for="hb">Check on workers every<span class="small muted block">Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on. 0 = off.</span></label>
+      <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
+      <span>After a restart</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
+      <label for="hr">House rules<span class="small muted block">Every worker gets these, whatever the provider, account, project or role (before the project's instructions and its task).</span></label>
+      <textarea id="hr" rows="5" bind:value={draft.worker_rules} placeholder="e.g. Write tests for every change. Never commit generated files."></textarea>
+      <label for="hrr">Reviewer rules<span class="small muted block">Added for read-only (review) workers.</span></label>
+      <textarea id="hrr" rows="3" bind:value={draft.reviewer_rules}></textarea>
+      <label for="hrv">Graphical work rules<span class="small muted block">Added for graphical workers.</span></label>
+      <textarea id="hrv" rows="3" bind:value={draft.visual_rules}></textarea>
       <label for="crg">Coordinator rules<span class="small muted block">Rules every project's coordinator follows, added to its prompt. Each project can add its own in its settings. Workers don't see these.</span></label>
       <textarea id="crg" rows="5" bind:value={draft.coordinator_rules} placeholder="e.g. Prefer cloud workers for coding. Summarize what every worker did when it finishes."></textarea>
       <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>

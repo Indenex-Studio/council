@@ -32,7 +32,7 @@ pub fn run() {
     });
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
-    let _ = store.mark_threads_interrupted();
+    let interrupted = store.mark_threads_interrupted().unwrap_or_default();
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }
@@ -40,6 +40,7 @@ pub fn run() {
     let mut state = AppState::new(paths, store, settings);
     // The CLIs start this same binary as `council mcp` for Council's tools.
     state.mcp_helper = std::env::current_exe().ok();
+    *state.interrupted.lock().unwrap_or_else(|p| p.into_inner()) = interrupted;
     let state: Shared = Arc::new(state);
 
     tauri::Builder::default()
@@ -71,6 +72,8 @@ pub fn run() {
                     eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
                 }
                 projects::start_supervisor(st.clone());
+                projects::heartbeat::start(st.clone());
+                projects::resume_interrupted(&st).await;
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;
@@ -170,6 +173,7 @@ pub fn run() {
             commands::visual_get,
             commands::visual_upload,
             commands::chat_set_project,
+            commands::thread_instructions,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,

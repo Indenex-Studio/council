@@ -992,6 +992,14 @@ mod upload_tests {
     }
 }
 
+/// What a worker (or seat) is told before its task, with the task itself.
+#[tauri::command]
+pub fn thread_instructions(st: State<'_, Shared>, id: String) -> R<serde_json::Value> {
+    let t = st.store.thread(&id).map_err(err)?;
+    let text = projects::effective_instructions(&st, &t).map_err(err)?;
+    Ok(serde_json::json!({"instructions": text, "task": t.task, "cloud": t.cloud}))
+}
+
 // ---- Council Remote (desktop only: a paired device can't call these) ---------------------------
 
 #[derive(Serialize)]

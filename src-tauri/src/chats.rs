@@ -446,6 +446,8 @@ pub fn project_context(st: &AppState, project_id: &str) -> String {
     let mut out = format!("This discussion is about the project \"{}\".\n", p.name);
     if let Some(r) = p.repo_path.as_deref().filter(|r| std::path::Path::new(r).is_dir()) {
         out.push_str(&format!("You're running in the project's repository ({r}, branch as checked out). You can read and search its files, but not change them or run anything that does. Look things up there rather than guessing.\n"));
+    } else {
+        out.push_str("This project has no repository folder set in Council, so you can't see its code. If the user asks you to look at the code, say exactly that: they can set the repository folder in the project's settings.\n");
     }
     if !p.instructions.trim().is_empty() {
         out.push_str(&format!("\nProject instructions:\n{}\n", p.instructions.trim()));

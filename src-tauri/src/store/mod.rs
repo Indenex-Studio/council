@@ -5,11 +5,13 @@ mod projects;
 mod schema;
 mod visuals;
 mod devices;
+mod followups;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
 pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
+pub use followups::Followup;
 
 use crate::backends::{Account, BackendKind};
 use anyhow::{bail, Context, Result};

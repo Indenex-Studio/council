@@ -89,6 +89,45 @@ pub fn is_dirty(wt: &Path) -> Result<bool> {
     Ok(!git(wt, &["status", "--porcelain"])?.trim().is_empty())
 }
 
+/// Where a worker's commits stand, from local refs only (no fetch, no network).
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct Delivery {
+    /// Uncommitted or untracked changes in the worktree.
+    pub uncommitted: bool,
+    /// Commits on the branch that aren't on GitHub: ahead of `origin/<branch>` when it has been pushed,
+    /// else ahead of the base.
+    pub unpushed: i64,
+    /// The branch exists on the remote (as far as this checkout knows).
+    pub pushed: bool,
+    /// Commits on the branch beyond the base.
+    pub commits: i64,
+}
+
+pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
+    let count = |range: &str| -> i64 { git(wt, &["rev-list", "--count", range]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) };
+    let remote = format!("refs/remotes/origin/{branch}");
+    let pushed = git(wt, &["rev-parse", "--verify", "-q", &remote]).is_ok();
+    let base_ref = [base.to_string(), format!("origin/{base}")].into_iter().find(|b| git(wt, &["rev-parse", "--verify", "-q", b]).is_ok()).unwrap_or_else(|| base.to_string());
+    let commits = count(&format!("{base_ref}..HEAD"));
+    let unpushed = if pushed { count(&format!("{remote}..HEAD")) } else { commits };
+    Ok(Delivery { uncommitted: is_dirty(wt)?, unpushed, pushed, commits })
+}
+
+impl Delivery {
+    /// A short phrase for notes and lists, or None when everything is on GitHub (or there's nothing).
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = vec![];
+        if self.uncommitted {
+            parts.push("uncommitted changes".to_string());
+        }
+        if self.unpushed > 0 {
+            let s = if self.unpushed == 1 { "" } else { "s" };
+            parts.push(if self.pushed { format!("{} commit{s} not pushed", self.unpushed) } else { format!("{} commit{s}, branch never pushed", self.unpushed) });
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// Remove a worktree folder (never the branch). Refuses a dirty worktree unless `force`.
 pub fn remove_worktree(repo: &Path, wt: &Path, force: bool) -> Result<()> {
     if !force && wt.exists() && is_dirty(wt)? {
@@ -164,6 +203,36 @@ pub(crate) mod tests {
         git(r, &["add", "."]).unwrap();
         git(r, &["commit", "-qm", "init"]).unwrap();
         t
+    }
+
+    #[test]
+    fn delivery_states() {
+        let t = temp_repo();
+        let repo = t.path();
+        // A bare "GitHub" to push to.
+        let remote = t.path().join("remote.git");
+        git(repo, &["init", "-q", "--bare", remote.to_str().unwrap()]).unwrap();
+        git(repo, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        let wt = t.path().join("wts/w");
+        add_worktree(repo, &wt, "claude/hw-t1-w", "main").unwrap();
+        assert_eq!(delivery(&wt, "claude/hw-t1-w", "main").unwrap(), Delivery::default());
+        assert_eq!(Delivery::default().summary(), None);
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        let d = delivery(&wt, "claude/hw-t1-w", "main").unwrap();
+        assert!(d.uncommitted);
+        git(&wt, &["add", "."]).unwrap();
+        git(&wt, &["commit", "-qm", "b"]).unwrap();
+        let d = delivery(&wt, "claude/hw-t1-w", "main").unwrap();
+        assert_eq!((d.uncommitted, d.unpushed, d.pushed, d.commits), (false, 1, false, 1));
+        assert_eq!(d.summary().unwrap(), "1 commit, branch never pushed");
+        git(&wt, &["push", "-q", "origin", "claude/hw-t1-w"]).unwrap();
+        let d = delivery(&wt, "claude/hw-t1-w", "main").unwrap();
+        assert_eq!((d.unpushed, d.pushed), (0, true));
+        assert_eq!(d.summary(), None);
+        std::fs::write(wt.join("c.txt"), "c\n").unwrap();
+        git(&wt, &["add", "."]).unwrap();
+        git(&wt, &["commit", "-qm", "c"]).unwrap();
+        assert_eq!(delivery(&wt, "claude/hw-t1-w", "main").unwrap().summary().unwrap(), "1 commit not pushed");
     }
 
     #[test]

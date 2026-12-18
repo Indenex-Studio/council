@@ -440,6 +440,21 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   apps, and graphical work can't run in the cloud. Claude Code cloud sessions can be started (only
   interactively, through a pseudo-terminal) and messaged, but their replies can't be read from the CLI,
   so they aren't wired in yet. Verified for real (`real_cloud`): ~6 minutes, branch pushed.
+- **P0 coordination** (from the user's gap analysis):
+  - House rules (Settings → Workers): for every worker, plus reviewer and graphical-work rules, placed
+    before the project's instructions in local and cloud briefs. "Instructions" on a worker shows
+    exactly what it's told (`thread_instructions`).
+  - Delivery state from local refs only (`git::delivery`): uncommitted changes, commits not on
+    `origin/<branch>` (or never pushed). Shown on each worker, in `list_workers`.
+  - Heartbeat (`projects/heartbeat.rs`, every `heartbeat_minutes`, default 5; 0 = off): Council checks
+    without a model and notes the coordinator once per state about stalled workers (no progress for
+    `stall_minutes`, cloud workers excluded) and stopped workers with work not on GitHub. Follow-ups
+    (`schedule_followup`/`cancel_followup`, table `followups`, migration 12) are checked every 30 s
+    and survive restarts. A coordinator that isn't running is woken with waiting notes only if the
+    user has used it before (it has a session), the heartbeat is on, and it isn't at a usage limit.
+  - `resume_after_restart` (off by default): workers that were running when Council closed are
+    resumed at start-up and their coordinator is told.
+  - Worker cap raised to 64.
 - **Coordinator rules:** Settings → Coordinator rules (every project) and Project → Coordinator rules
   (that project), appended to the coordinator's prompt after Council's defaults; workers never get them.
   The coordinator can propose changing a project's rules through change_project (user approves).

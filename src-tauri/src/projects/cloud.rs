@@ -55,10 +55,11 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
 }
 
 /// What a cloud worker is told (its first message, before the task).
-pub fn brief(project: &Project, thread: &Thread) -> String {
+pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     let base = thread.base.clone().unwrap_or_else(|| "main".into());
     let branch = thread.branch.clone().unwrap_or_default();
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
+    s.push_str(rules);
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }

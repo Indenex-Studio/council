@@ -160,6 +160,18 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE projects ADD COLUMN coordinator_rules TEXT NOT NULL DEFAULT '';
     "#,
+    // 12: follow-ups the coordinator schedules for itself
+    r#"
+    CREATE TABLE followups(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        due_at INTEGER NOT NULL,
+        note TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        fired_at INTEGER
+    );
+    CREATE INDEX followups_due ON followups(fired_at, due_at);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

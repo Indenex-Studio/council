@@ -62,7 +62,7 @@ pub struct Project {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ProjectInput {
     pub name: String,
     pub short: String,
@@ -448,11 +448,15 @@ impl Store {
     }
 
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
-    pub fn mark_threads_interrupted(&self) -> Result<usize> {
-        Ok(self.conn().execute(
+    /// Mark threads that were running when Council closed as stopped. Returns their ids.
+    pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
+        let c = self.conn();
+        let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
-        )?)
+        )?;
+        Ok(ids)
     }
 
     // ---- timeline ----
@@ -701,7 +705,7 @@ mod tests {
         assert_eq!(items[0].status.as_deref(), Some("ok"));
         assert_eq!(items[1].status.as_deref(), Some("expired"));
 
-        assert_eq!(s.mark_threads_interrupted().unwrap(), 2, "working + starting");
+        assert_eq!(s.mark_threads_interrupted().unwrap().len(), 2, "working + starting");
         assert_eq!(s.threads(Some(&p.id)).unwrap().len(), 2);
         s.delete_thread(&t2.id).unwrap();
         s.delete_project(&p.id).unwrap();

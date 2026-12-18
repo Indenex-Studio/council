@@ -39,6 +39,8 @@ pub struct AppState {
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Notes for each project's coordinator, held until it can take them.
     pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Threads that were running when Council last closed (resumed at start-up when the user asks).
+    pub interrupted: Mutex<Vec<String>>,
     /// Serializes starting queued workers.
     pub queue_lock: tokio::sync::Mutex<()>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
@@ -66,6 +68,7 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             pending_notes: Default::default(),
+            interrupted: Default::default(),
             queue_lock: Default::default(),
             selftest: crate::selftest::mode(),
         }
