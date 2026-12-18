@@ -108,6 +108,11 @@
       saveErr = String(e);
     }
   }
+  let themeFilter = $state("");
+  const themesIn = (g: string) => {
+    const q = themeFilter.trim().toLowerCase();
+    return THEMES.filter((t) => t.group === g && (!q || t.name.toLowerCase().includes(q) || t.id.includes(q)));
+  };
   function pickTheme(t: Theme) {
     if (!followSystem) void setTheme({ theme: t.id });
     else void setTheme(t.dark ? { theme_dark: t.id } : { theme_light: t.id });
@@ -276,10 +281,16 @@
       </div>
     </div>
     <div class="themes">
+      <div class="row theme-tools">
+        <input type="text" class="narrow" placeholder="Find a theme…" aria-label="Find a theme" bind:value={themeFilter} />
+        <span class="small muted">{THEMES.length} themes{#if shown} · showing {shown.name}{/if}</span>
+      </div>
       {#each GROUPS as g (g.id)}
-        <h4 class="small muted">{g.label}</h4>
+        {@const list = themesIn(g.id)}
+        {#if list.length}
+        <h4 class="small muted">{g.label} <span class="count">{list.length}</span></h4>
         <div class="swatches">
-          {#each THEMES.filter((t) => t.group === g.id) as t (t.id)}
+          {#each list as t (t.id)}
             {@const role = themeRole(t)}
             {@const k = t.tokens}
             <button class="swatch" class:on={!!role} aria-pressed={!!role} title={t.name} onclick={() => pickTheme(t)}
@@ -295,6 +306,7 @@
             </button>
           {/each}
         </div>
+        {/if}
       {/each}
     </div>
 
@@ -462,8 +474,10 @@
   .seg button.on { background: var(--selected); color: var(--text); font-weight: 600; }
   .hint { margin: 6px 0 0; }
   .themes { margin: 8px 0 4px; }
+  .theme-tools { gap: 12px; margin-bottom: 4px; }
+  .themes h4 .count { font-weight: 400; margin-left: 4px; }
   .themes h4 { margin: 14px 0 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
-  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 10px; }
   .swatch { display: flex; flex-direction: column; gap: 6px; padding: 6px; text-align: left; border-radius: 10px; }
   .swatch.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .mini { display: flex; height: 64px; border-radius: 6px; overflow: hidden; background: var(--s-bg); border: 1px solid var(--s-border); }
