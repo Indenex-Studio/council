@@ -1,7 +1,8 @@
 //! Council Remote: Council in the browser of the user's own phone or laptop.
 //!
-//! * Off until the user turns it on. Listens on 127.0.0.1 only; `tailscale serve` (which the user sets
-//!   up once) carries it to their tailnet over HTTPS. Council itself never calls out.
+//! * Off until the user turns it on. Listens on 127.0.0.1 only. The user carries it to their devices
+//!   themselves: `tailscale serve` (their tailnet), and/or a `cloudflared` tunnel on this computer to a
+//!   hostname behind Cloudflare Access (for devices that can't run a VPN). Council never calls out.
 //! * Every request but the pairing one needs a paired device's key (an HttpOnly, SameSite=Strict
 //!   cookie); only a hash of each key is stored. A device pairs with a one-time code shown in Council
 //!   on this computer (QR code), valid for 10 minutes.
@@ -13,6 +14,7 @@
 mod dispatch;
 mod dispatch_util;
 pub mod tailscale;
+pub mod cloudflare;
 
 use crate::state::Shared;
 use axum::body::{Body, Bytes};
@@ -102,17 +104,31 @@ fn take_pairing_code(code: &str) -> bool {
     false
 }
 
-/// Hosts a request may be addressed to: this computer's tailnet name, or localhost on our port.
-pub fn host_allowed(host: &str, port: u16, tailnet_name: Option<&str>) -> bool {
+/// Hosts a request may be addressed to: this computer's tailnet name, the public name the user gave
+/// for their Cloudflare tunnel, or localhost on our port.
+pub fn host_allowed(host: &str, port: u16, tailnet_name: Option<&str>, public_host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
         return true;
     }
     let bare = host.strip_suffix(":443").unwrap_or(&host);
+    if !public_host.is_empty() && bare == public_host.to_ascii_lowercase() {
+        return true;
+    }
     match tailnet_name {
         Some(n) => bare == n.trim_end_matches('.').to_ascii_lowercase(),
         None => bare.ends_with(".ts.net") && !bare.contains(':'),
     }
+}
+
+/// A request that came through Cloudflare (by its Host or Cloudflare's own headers) must have passed
+/// Cloudflare Access, which adds its signed token. That catches a tunnel left open without Access;
+/// the device key is still needed after it.
+pub fn through_access(headers: &HeaderMap, host: &str, public_host: &str) -> bool {
+    let bare = host.to_ascii_lowercase();
+    let bare = bare.strip_suffix(":443").unwrap_or(&bare);
+    let via_cloudflare = (!public_host.is_empty() && bare == public_host.to_ascii_lowercase()) || headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip");
+    !via_cloudflare || headers.get("cf-access-jwt-assertion").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split('.').count() == 3)
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -225,8 +241,12 @@ fn router(ctx: Ctx) -> Router {
 /// the response headers.
 async fn guard(State(ctx): State<Ctx>, req: Request<Body>, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if !host_allowed(host, ctx.port, tailscale::dns_name().as_deref()) {
+    let public_host = ctx.st.settings().remote_public_host;
+    if !host_allowed(host, ctx.port, tailscale::dns_name().as_deref(), &public_host) {
         return (StatusCode::MISDIRECTED_REQUEST, "Unknown host").into_response();
+    }
+    if !through_access(req.headers(), host, &public_host) {
+        return (StatusCode::FORBIDDEN, "This came through Cloudflare without Cloudflare Access. Put an Access application in front of this hostname first.").into_response();
     }
     if req.method() != Method::GET && req.method() != Method::HEAD && req.headers().get("x-council").is_none() {
         return (StatusCode::FORBIDDEN, "Missing x-council header").into_response();
@@ -428,14 +448,30 @@ mod tests {
 
     #[test]
     fn hosts() {
-        assert!(host_allowed("127.0.0.1:47613", 47613, None));
-        assert!(host_allowed("localhost:47613", 47613, Some("pc.tail1.ts.net.")));
-        assert!(host_allowed("PC.tail1.ts.net", 47613, Some("pc.tail1.ts.net.")));
-        assert!(!host_allowed("other.tail1.ts.net", 47613, Some("pc.tail1.ts.net.")));
-        assert!(!host_allowed("evil.com", 47613, None));
-        assert!(!host_allowed("127.0.0.1:1", 47613, None));
-        assert!(host_allowed("pc.tail1.ts.net", 47613, None));
-        assert!(!host_allowed("pc.tail1.ts.net.evil.com", 47613, None));
+        assert!(host_allowed("127.0.0.1:47613", 47613, None, ""));
+        assert!(host_allowed("localhost:47613", 47613, Some("pc.tail1.ts.net."), ""));
+        assert!(host_allowed("PC.tail1.ts.net", 47613, Some("pc.tail1.ts.net."), ""));
+        assert!(!host_allowed("other.tail1.ts.net", 47613, Some("pc.tail1.ts.net."), ""));
+        assert!(!host_allowed("evil.com", 47613, None, ""));
+        assert!(!host_allowed("127.0.0.1:1", 47613, None, ""));
+        assert!(host_allowed("pc.tail1.ts.net", 47613, None, ""));
+        assert!(!host_allowed("pc.tail1.ts.net.evil.com", 47613, None, ""));
+        assert!(host_allowed("Council.Example.com", 47613, None, "council.example.com"));
+        assert!(!host_allowed("other.example.com", 47613, None, "council.example.com"));
+        assert!(!host_allowed("", 47613, None, ""));
+    }
+
+    #[test]
+    fn cloudflare_requests_need_access() {
+        let mut h = HeaderMap::new();
+        assert!(through_access(&h, "127.0.0.1:47613", "council.example.com"), "local, not via Cloudflare");
+        assert!(!through_access(&h, "council.example.com", "council.example.com"), "public name without Access");
+        h.insert("cf-ray", HeaderValue::from_static("abc"));
+        assert!(!through_access(&h, "localhost:47613", ""), "Cloudflare headers without Access");
+        h.insert("cf-access-jwt-assertion", HeaderValue::from_static("not-a-jwt"));
+        assert!(!through_access(&h, "council.example.com", "council.example.com"));
+        h.insert("cf-access-jwt-assertion", HeaderValue::from_static("aaa.bbb.ccc"));
+        assert!(through_access(&h, "council.example.com", "council.example.com"));
     }
 
     #[test]

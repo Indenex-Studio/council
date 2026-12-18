@@ -6,6 +6,8 @@
   let err = $state<string | null>(null);
   let busy = $state(false);
   let port = $state(47613);
+  let host = $state("");
+  let hostSaved = $state(false);
   let pairing = $state<{ url: string; qr_svg: string; until: number } | null>(null);
   let now = $state(Date.now());
   let copied = $state(false);
@@ -14,6 +16,7 @@
     try {
       st = await api.remoteStatus();
       port = st.port;
+      host = st.public_host;
     } catch (e) {
       err = String(e);
     }
@@ -37,7 +40,7 @@
     busy = true;
     err = null;
     try {
-      await api.remoteSet(on, port);
+      await api.remoteSet(on, port, host);
       if (!on) pairing = null;
       // The server starts in the background.
       await new Promise((r) => setTimeout(r, 400));
@@ -49,10 +52,22 @@
     }
   }
 
-  async function pair() {
+  async function saveHost() {
     err = null;
     try {
-      const p = await api.remotePair();
+      await api.remoteSet(st!.enabled, port, host);
+      hostSaved = true;
+      setTimeout(() => (hostSaved = false), 1500);
+      await load();
+    } catch (e) {
+      err = String(e);
+    }
+  }
+
+  async function pair(via: "tailscale" | "cloudflare") {
+    err = null;
+    try {
+      const p = await api.remotePair(via);
       pairing = { url: p.url, qr_svg: p.qr_svg, until: Date.now() + p.expires_in_secs * 1000 };
     } catch (e) {
       err = String(e);
@@ -85,7 +100,7 @@
 </script>
 
 <h2>Council Remote</h2>
-<p class="small muted">Use Council from your phone or laptop, through your own Tailscale network. Council listens only on this computer; Tailscale carries it, encrypted, to devices signed in to your tailnet, and each device must also be paired here. Workers keep running on this computer (or in the cloud) either way.</p>
+<p class="small muted">Use Council from your phone or laptop. Council listens only on this computer; you carry it to your devices with Tailscale (devices that can run its VPN) and/or a Cloudflare tunnel behind Cloudflare Access (a browser is enough). Each device must also be paired here. Workers keep running on this computer (or in the cloud) either way.</p>
 {#if st}
   <div class="grid">
     <span>Council Remote</span>
@@ -122,6 +137,25 @@
       </div>
     {/if}
 
+    <span>Cloudflare tunnel</span>
+    <div class="small">
+      <div class="row cmd"><input class="grow" placeholder="council.example.com" bind:value={host} /><button class="ghost small" onclick={saveHost}>{hostSaved ? "Saved" : "Save"}</button></div>
+      {#if st.public_host}
+        {#if st.cloudflared.running}<span class="ok-text">cloudflared is running on this computer.</span>{:else}<span>cloudflared isn't running on this computer yet.</span>{/if}
+        Council only answers requests from <code>{st.public_host}</code> that passed Cloudflare Access, and the device must still be paired here.
+      {/if}
+      <details>
+        <summary>How to set it up (in your Cloudflare dashboard, about 10 minutes)</summary>
+        <ol>
+          <li><b>Access first</b>, so the address is never open: Zero Trust → Access → Applications → Add an application → Self-hosted. Application domain: the hostname above. Add a policy: Action <i>Allow</i>, Include <i>Emails</i> = your own email. Login method: One-time PIN (or Google).</li>
+          <li>Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared. Name it after this computer.</li>
+          <li>Install the connector on this computer. On Bazzite: <code>brew install cloudflared</code>, then run the <code>sudo cloudflared service install &lt;token&gt;</code> command the dashboard shows, with the full path: <code>sudo /home/linuxbrew/.linuxbrew/bin/cloudflared service install &lt;token&gt;</code>.</li>
+          <li>Public hostname: the same hostname; Service type <i>HTTP</i>, URL <code>localhost:{st.port}</code>.</li>
+          <li>Back here: Save the hostname, then <b>Pair a device</b> → via Cloudflare, and scan the code with your phone. Cloudflare asks for your email PIN once, then Council pairs.</li>
+        </ol>
+      </details>
+    </div>
+
     {#if st.enabled && st.listening}
       <span>Devices</span>
       <div>
@@ -135,13 +169,16 @@
             <div class="qr">{@html pairing.qr_svg}</div>
             <div class="small">
               <p>Scan this with the device's camera, or open the link on it. The link works once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} more.</p>
-              {#if !st.tailscale.served}<p class="muted">Tailscale isn't sharing Council yet, so this link only works on this computer.</p>{/if}
+              {#if pairing.url.startsWith("http://127.0.0.1")}<p class="muted">Tailscale isn't sharing Council yet, so this link only works on this computer.</p>{/if}
               <div class="row"><code class="grow ell">{pairing.url.replace(/#.*/, "#…")}</code><button class="ghost small" onclick={() => copy(pairing!.url)}>Copy link</button></div>
               <button class="ghost small" onclick={() => (pairing = null)}>Cancel</button>
             </div>
           </div>
         {:else}
-          <button onclick={pair}>Pair a device</button>
+          <div class="row wrap">
+            {#if st.public_host}<button onclick={() => pair("cloudflare")}>Pair a device via Cloudflare</button>{/if}
+            <button onclick={() => pair("tailscale")}>Pair a device{st.public_host ? " via Tailscale" : ""}</button>
+          </div>
         {/if}
       </div>
     {/if}
@@ -156,6 +193,8 @@
   .port { width: 90px; }
   .wrap { flex-wrap: wrap; gap: 12px; }
   .cmd { margin: 6px 0; gap: 8px; }
+  details { margin-top: 6px; }
+  ol { padding-left: 18px; line-height: 1.5; }
   .dev { padding: 4px 0; gap: 12px; }
   .pair { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; flex-wrap: wrap; }
   .qr { width: 240px; height: 240px; background: #fff; padding: 8px; border-radius: 8px; flex: none; }

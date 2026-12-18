@@ -37,7 +37,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     let mut s = settings;
     // Council Remote is switched only through remote_set.
     let cur = st.settings();
-    (s.remote_enabled, s.remote_port) = (cur.remote_enabled, cur.remote_port);
+    (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
     s.validate().map_err(err)?;
     s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
     for p in [&s.claude_path, &s.codex_path] {
@@ -1005,6 +1005,9 @@ pub struct RemoteStatus {
     serve_command: String,
     url: Option<String>,
     devices: Vec<crate::store::Device>,
+    /// Cloudflare tunnel: the public hostname, and whether `cloudflared` runs on this computer.
+    public_host: String,
+    cloudflared: crate::remote::cloudflare::Status,
 }
 
 #[tauri::command]
@@ -1021,13 +1024,16 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
         serve_command: format!("sudo tailscale serve --bg {}", s.remote_port),
         tailscale: ts,
         devices: st.store.devices().map_err(err)?,
+        cloudflared: crate::remote::cloudflare::status().await,
+        public_host: s.remote_public_host,
     })
 }
 
 #[tauri::command]
-pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16) -> R<()> {
+pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16, public_host: String) -> R<()> {
     let mut s = st.settings();
-    (s.remote_enabled, s.remote_port) = (enabled, port);
+    let host = public_host.trim().trim_start_matches("https://").trim_end_matches('/').to_ascii_lowercase();
+    (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
@@ -1044,15 +1050,23 @@ pub struct RemotePairing {
 }
 
 #[tauri::command]
-pub async fn remote_pair(st: State<'_, Shared>) -> R<RemotePairing> {
+pub async fn remote_pair(st: State<'_, Shared>, via: Option<String>) -> R<RemotePairing> {
     let st = st.inner().clone();
     if crate::remote::listening().is_none() {
         return Err("Turn on Council Remote first".into());
     }
-    let ts = crate::remote::tailscale::refresh(&st).await;
-    let base = match ts.dns_name {
-        Some(n) if ts.served => format!("https://{n}"),
-        _ => format!("http://127.0.0.1:{}", st.settings().remote_port),
+    let s = st.settings();
+    let base = if via.as_deref() == Some("cloudflare") {
+        if s.remote_public_host.is_empty() {
+            return Err("Enter the Cloudflare hostname first".into());
+        }
+        format!("https://{}", s.remote_public_host)
+    } else {
+        let ts = crate::remote::tailscale::refresh(&st).await;
+        match ts.dns_name {
+            Some(n) if ts.served => format!("https://{n}"),
+            _ => format!("http://127.0.0.1:{}", s.remote_port),
+        }
     };
     let (code, _) = crate::remote::new_pairing_code();
     let url = format!("{base}/pair#{code}");

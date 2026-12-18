@@ -140,6 +140,7 @@ export interface Settings {
   allowed_sites: string[];
   remote_enabled: boolean;
   remote_port: number;
+  remote_public_host: string;
 }
 
 export interface RemoteDevice {
@@ -158,6 +159,8 @@ export interface RemoteStatus {
   serve_command: string;
   url: string | null;
   devices: RemoteDevice[];
+  public_host: string;
+  cloudflared: { installed: boolean; running: boolean };
 }
 
 export interface CliStatus {
@@ -595,8 +598,8 @@ export const api = {
   threadPrState: (id: string) => invoke<{ state: string; url: string } | null>("thread_pr_state", { id }),
   fromIssue: (projectId: string, number: number, note: string) => invoke<void>("from_issue", { projectId, number, note }),
   remoteStatus: () => invoke<RemoteStatus>("remote_status"),
-  remoteSet: (enabled: boolean, port: number) => invoke<void>("remote_set", { enabled, port }),
-  remotePair: () => invoke<{ url: string; qr_svg: string; expires_in_secs: number }>("remote_pair"),
+  remoteSet: (enabled: boolean, port: number, publicHost: string) => invoke<void>("remote_set", { enabled, port, publicHost }),
+  remotePair: (via: "tailscale" | "cloudflare") => invoke<{ url: string; qr_svg: string; expires_in_secs: number }>("remote_pair", { via }),
   remoteRevoke: (id: string) => invoke<void>("remote_revoke", { id }),
   /** On a paired device: which one this is. */
   remoteWhoami: async (): Promise<RemoteDevice | null> => {

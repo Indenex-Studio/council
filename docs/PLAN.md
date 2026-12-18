@@ -453,6 +453,11 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   `/artifact/<token>` with their sandbox CSP, uploads at `/api/upload/visual`. Phone layout below 760px
   (drawer sidebar, full-screen side pane), PWA manifest and a service worker that caches nothing;
   Council's notifications are forwarded as `notify` events and shown while the page is open.
+  Cloudflare route (for devices that can't run a VPN): `remote_public_host` joins the Host allowlist;
+  any request for it, or carrying Cloudflare's `cf-ray`/`cf-connecting-ip`, must carry a
+  `Cf-Access-Jwt-Assertion` (so a tunnel without an Access application is refused). The token's
+  signature isn't checked, since that would mean fetching Cloudflare's keys; the device key is the
+  second lock. Pairing links can be made for either route.
   Verified in the real app: pairing, phone layout, media ranges, uploads, live events, refusal of
   desktop-only commands, device removal → 401 and the pairing screen.
 

@@ -84,6 +84,9 @@ pub struct Settings {
     pub remote_enabled: bool,
     /// The local port Council Remote listens on (127.0.0.1 only).
     pub remote_port: u16,
+    /// Council Remote through a Cloudflare tunnel: the public hostname (e.g. `council.example.com`), or
+    /// empty. Cloudflare Access must protect it.
+    pub remote_public_host: String,
 }
 
 impl Default for Settings {
@@ -115,6 +118,7 @@ impl Default for Settings {
             allowed_sites: vec![],
             remote_enabled: false,
             remote_port: 47613,
+            remote_public_host: String::new(),
         }
     }
 }
@@ -170,6 +174,10 @@ impl Settings {
 
     /// Reject values the UI should never be able to set.
     pub fn validate(&self) -> Result<()> {
+        let h = &self.remote_public_host;
+        if !h.is_empty() && (h.len() > 253 || !h.contains('.') || h.starts_with(['.', '-']) || !h.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')) {
+            bail!("The public hostname should look like council.example.com (lowercase, no https://)");
+        }
         if self.remote_port < 1024 {
             bail!("Council Remote's port must be 1024 or higher");
         }

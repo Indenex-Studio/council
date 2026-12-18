@@ -182,7 +182,9 @@ Use Council from your phone or another computer through your own [Tailscale](htt
 
 On a phone, add the page to the Home Screen to use it like an app, and turn notifications on in Settings on the device (they arrive while Council is open in the background; true push notifications would need Council to contact Apple's or Google's servers, which it doesn't). Everything else works as on the desktop, except things that belong to this computer: adding or removing accounts, Council Remote itself, updates, and opening files in local apps.
 
-Council never changes Tailscale's settings or signs in for you; it only reads `tailscale status`.
+**Without a VPN (e.g. a phone whose management profile blocks Tailscale):** use a Cloudflare tunnel behind Cloudflare Access instead. In your Cloudflare dashboard, first add an Access application (self-hosted) for a hostname such as `council.example.com` that allows only your email, then create a tunnel, install `cloudflared` on this computer with the command the dashboard shows, and point the hostname at `http://localhost:47613`. Enter the hostname in Settings → Council Remote and pair via Cloudflare. Council refuses requests that come through Cloudflare without passing Access, and the device must still be paired.
+
+Council never changes Tailscale's or Cloudflare's settings or signs in for you; it only reads `tailscale status` and whether the `cloudflared` service is active.
 
 ## Where data lives
 
