@@ -907,6 +907,10 @@ pub async fn update_check(st: State<'_, Shared>, app: AppHandle) -> R<crate::upd
 }
 
 #[tauri::command]
-pub async fn update_install(app: AppHandle) -> R<()> {
-    crate::updater::install(&app).await.map_err(|e| format!("{e:#}"))
+pub async fn update_install(st: State<'_, Shared>, app: AppHandle) -> R<()> {
+    let u = crate::updater::status(st.inner());
+    if u.ready.is_none() {
+        crate::updater::install(&app, st.inner()).await.map_err(|e| format!("{e:#}"))?;
+    }
+    crate::updater::restart(&app).map_err(|e| format!("{e:#}"))
 }

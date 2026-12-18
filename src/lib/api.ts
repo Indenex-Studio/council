@@ -369,6 +369,7 @@ export interface UpdateStatus {
   supported: boolean;
   auto: boolean;
   available: { version: string; notes: string | null; date: string | null } | null;
+  ready: string | null;
   checked_at: number | null;
   error: string | null;
   installing: boolean;

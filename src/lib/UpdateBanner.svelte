@@ -2,19 +2,27 @@
   import { updates } from "./updates.svelte";
   import { projects } from "./projects.svelte";
 
-  const a = $derived(updates.status?.available ?? null);
+  const s = $derived(updates.status);
+  // Installed and waiting for a restart (usual case), or found but not installed (automatic updates off).
+  const version = $derived(s?.ready ?? s?.available?.version ?? null);
   const running = $derived(projects.workers.filter((w) => w.running).length);
 </script>
 
-{#if a && updates.dismissed !== a.version}
+{#if s && version && updates.dismissed !== version}
   <div class="banner row small" role="status">
     <span class="grow">
-      <b>Council {a.version} is available</b> (you have {updates.status?.current}).
-      {#if running}Updating restarts Council and stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
+      {#if s.ready}
+        <b>Council {s.ready} is installed.</b> It starts next time you open Council, or restart now.
+      {:else if s.installing}
+        <b>Installing Council {version}…</b>
+      {:else}
+        <b>Council {version} is available</b> (you have {s.current}).
+      {/if}
+      {#if running}Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
       {#if updates.error}<span class="err">{updates.error}</span>{/if}
     </span>
-    <button class="primary" disabled={updates.busy} onclick={() => updates.install()}>{updates.busy ? "Updating…" : "Update and restart"}</button>
-    <button class="ghost" disabled={updates.busy} onclick={() => (updates.dismissed = a.version)}>Later</button>
+    <button class="primary" disabled={updates.busy || s.installing} onclick={() => updates.install()}>{updates.busy ? "Restarting…" : s.ready ? "Restart now" : "Update and restart"}</button>
+    <button class="ghost" disabled={updates.busy} onclick={() => (updates.dismissed = version)}>Later</button>
   </div>
 {/if}
 

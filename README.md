@@ -5,9 +5,10 @@ models **only** through the official `claude` (Claude Code) and `codex` (Codex C
 with your own subscriptions. No API keys, no API credits.
 
 **Council makes one network call of its own: the update check.** The installed app asks GitHub Releases
-for a newer Council at launch and every 6 hours, and installs only when you click **Update and restart**
-(updates are signed; a download whose signature doesn't match is refused). Turn it off in Settings →
-Updates. No telemetry, analytics or crash reports. All other traffic comes from `claude` and `codex`, plus
+for a newer Council when it opens and every 6 hours, and installs signed updates by itself (a download
+whose signature doesn't match is refused). At launch it restarts into the new version straight away
+unless a worker is running; otherwise the new version starts next time. Turn it off in Settings → Updates.
+No telemetry, analytics or crash reports. All other traffic comes from `claude` and `codex`, plus
 `git` and `gh` when you turn on GitHub features.
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
@@ -22,7 +23,7 @@ scripts/install.sh
 
 It puts the latest release at `~/.local/share/council/app/council` and adds Council to your app menu (it
 starts inside that distrobox, using its WebKit). From
-then on Council updates itself: a banner offers each new version, signed and checked before it installs.
+then on Council updates itself.
 
 To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actions builds, signs and
 releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the

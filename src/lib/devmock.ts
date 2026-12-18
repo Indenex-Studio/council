@@ -133,7 +133,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
   await wait(150);
   const r = ((): unknown => {
     switch (cmd) {
-      case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: { version: "0.2.0", notes: "Example release notes.", date: null }, checked_at: Date.now(), error: null, installing: false };
+      case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
       case "settings_get": return settings;

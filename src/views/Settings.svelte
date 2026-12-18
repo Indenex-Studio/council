@@ -233,16 +233,16 @@
       <span>Version</span>
       <div class="small">
         Council {updates.status?.current ?? ""}
-        {#if updates.status?.available} · <b>{updates.status.available.version} is available</b>{:else if updates.status?.checked_at} · up to date{/if}
+        {#if updates.status?.ready} · <b>{updates.status.ready} installed, starts next launch</b>{:else if updates.status?.available} · <b>{updates.status.available.version} is available</b>{:else if updates.status?.checked_at} · up to date{/if}
         {#if updates.status?.checked_at}<span class="muted"> (checked {new Date(updates.status.checked_at).toLocaleString()})</span>{/if}
       </div>
       <span>Automatic</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.auto_update} /> Check GitHub for a new Council at launch and every 6 hours. Nothing installs until you click Update.</label>
+      <label class="check"><input type="checkbox" bind:checked={draft.auto_update} /> Update automatically. Council checks GitHub when it opens and every 6 hours, and installs signed updates by itself. At launch it restarts into the new version straight away (unless a worker is running); otherwise the new version starts next time.</label>
       <span></span>
       <div class="row small">
         {#if updates.status?.supported}
           <button onclick={() => updates.checkNow()} disabled={updates.busy}>{updates.busy ? "Checking…" : "Check now"}</button>
-          {#if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
+          {#if updates.status?.ready}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Restart now</button>{:else if updates.status?.available}<button class="primary" onclick={() => updates.install()} disabled={updates.busy}>Update and restart</button>{/if}
         {:else}
           <span class="muted">This copy was built from source, so it can't update itself. The installed Council (scripts/install.sh) can.</span>
         {/if}
