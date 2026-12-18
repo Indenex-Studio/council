@@ -141,6 +141,7 @@ export interface Settings {
   remote_enabled: boolean;
   remote_port: number;
   remote_public_host: string;
+  coordinator_rules: string;
 }
 
 export interface RemoteDevice {
@@ -306,6 +307,7 @@ export interface Project {
   default_worker_accounts: string[];
   worker_tools: WorkerTools;
   coordinator_prompt: string;
+  coordinator_rules: string;
   reviewer_account_id: string | null;
   both_reply: boolean;
   board: string | null;
@@ -325,6 +327,7 @@ export interface ProjectInput {
   default_worker_accounts: string[];
   worker_tools: WorkerTools;
   coordinator_prompt: string;
+  coordinator_rules: string;
   reviewer_account_id: string | null;
   both_reply: boolean;
   board: string | null;

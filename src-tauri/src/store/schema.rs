@@ -156,6 +156,10 @@ const MIGRATIONS: &[&str] = &[
         last_seen INTEGER NOT NULL
     );
     "#,
+    // 11: the coordinator's own rules, added to Council's prompt (unlike coordinator_prompt, which replaces it)
+    r#"
+    ALTER TABLE projects ADD COLUMN coordinator_rules TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

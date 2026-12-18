@@ -19,6 +19,7 @@
     coordinator_account_id: start?.coordinator_account_id ?? null,
     default_worker_accounts: [...(start?.default_worker_accounts ?? [])],
     coordinator_prompt: start?.coordinator_prompt ?? "",
+    coordinator_rules: start?.coordinator_rules ?? "",
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
@@ -149,6 +150,9 @@
       </select>
       <label class="check"><input type="checkbox" bind:checked={f.both_reply} /> both reply</label>
     </div>
+    <label for="cr">Coordinator rules<span class="small muted block">Your own rules for this project's coordinator, added to Council's prompt. Workers don't see them (use Instructions for that).</span></label>
+    <textarea id="cr" rows="6" bind:value={f.coordinator_rules} placeholder="e.g. Never run more than two graphical workers at once. Ask me before starting anything that touches the save format."></textarea>
+
     <label for="cp">Coordinator prompt<span class="small muted block">Empty = Council's default. Placeholders: {"{project}"}, {"{instructions}"}, {"{cap}"}, {"{repo_rules}"}.</span></label>
     <div>
       <textarea id="cp" rows="8" class="mono small" bind:value={f.coordinator_prompt} placeholder="(Council's default coordinator prompt)"></textarea>

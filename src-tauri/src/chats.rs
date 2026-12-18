@@ -637,7 +637,7 @@ mod tests {
         let (sink, _) = collector();
         let accts = st.store.accounts().unwrap();
         let (claude, codex) = (accts[0].id.clone(), accts[1].id.clone());
-        let p = crate::projects::create_project(&st, crate::store::ProjectInput { name: "Hearthwood".into(), short: "hw".into(), instructions: "Godot 4 game.".into(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: Some(claude.clone()), default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: Some(codex.clone()), both_reply: false, board: None }).unwrap();
+        let p = crate::projects::create_project(&st, crate::store::ProjectInput { name: "Hearthwood".into(), short: "hw".into(), instructions: "Godot 4 game.".into(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: Some(claude.clone()), default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: Some(codex.clone()), both_reply: false, board: None }).unwrap();
         let dir = crate::projects::files::dir(&st.paths.data, &p.id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("style.md"), "# Style\nCel shading.").unwrap();

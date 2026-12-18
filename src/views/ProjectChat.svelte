@@ -47,7 +47,7 @@
     return {
       name: p.name, short: p.short, instructions: p.instructions, repo_path: p.repo_path, base_branch: p.base_branch, github_repo: p.github_repo,
       coordinator_backend: p.coordinator_backend, coordinator_account_id: p.coordinator_account_id, default_worker_accounts: p.default_worker_accounts,
-      worker_tools: p.worker_tools, coordinator_prompt: p.coordinator_prompt, reviewer_account_id: p.reviewer_account_id, both_reply: p.both_reply, board: p.board, ...over,
+      worker_tools: p.worker_tools, coordinator_prompt: p.coordinator_prompt, coordinator_rules: p.coordinator_rules, reviewer_account_id: p.reviewer_account_id, both_reply: p.both_reply, board: p.board, ...over,
     };
   }
   async function saveSeat(over: Partial<ProjectInput>) {

@@ -57,6 +57,7 @@ pub fn overview(st: &AppState, p: &Project) -> Value {
             "both_reply": p.both_reply,
             "default_worker_accounts": names(st, &p.default_worker_accounts),
             "instructions": p.instructions,
+            "coordinator_rules": p.coordinator_rules,
             "switches": {
                 "repo_settings (Claude loads the repo's CLAUDE.md/skills/.claude settings)": p.worker_tools.repo_settings,
                 "coordinator_approves (you may approve routine worker commands)": p.worker_tools.coordinator_approves,
@@ -214,6 +215,14 @@ pub fn project_change(st: &AppState, p: &Project, a: &Value) -> Result<(ProjectI
         }
         diff.push(format!("Project instructions ({} → {} characters):\n{}", p.instructions.chars().count(), text.chars().count(), text.chars().take(1500).collect::<String>()));
         i.instructions = text.to_string();
+    }
+    if let Some(text) = a["coordinator_rules"].as_str() {
+        let text = text.trim();
+        if text.len() > 20_000 {
+            bail!("Coordinator rules are limited to 20,000 characters");
+        }
+        diff.push(format!("Coordinator rules ({} → {} characters):\n{}", p.coordinator_rules.chars().count(), text.chars().count(), text.chars().take(1500).collect::<String>()));
+        i.coordinator_rules = text.to_string();
     }
     Ok((i, diff))
 }

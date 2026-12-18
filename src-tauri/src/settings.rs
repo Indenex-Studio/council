@@ -87,6 +87,8 @@ pub struct Settings {
     /// Council Remote through a Cloudflare tunnel: the public hostname (e.g. `council.example.com`), or
     /// empty. Cloudflare Access must protect it.
     pub remote_public_host: String,
+    /// Rules every project's coordinator follows (added to its prompt; workers don't see them).
+    pub coordinator_rules: String,
 }
 
 impl Default for Settings {
@@ -119,6 +121,7 @@ impl Default for Settings {
             remote_enabled: false,
             remote_port: 47613,
             remote_public_host: String::new(),
+            coordinator_rules: String::new(),
         }
     }
 }
@@ -177,6 +180,9 @@ impl Settings {
         let h = &self.remote_public_host;
         if !h.is_empty() && (h.len() > 253 || !h.contains('.') || h.starts_with(['.', '-']) || !h.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')) {
             bail!("The public hostname should look like council.example.com (lowercase, no https://)");
+        }
+        if self.coordinator_rules.len() > 20_000 {
+            bail!("Coordinator rules are limited to 20,000 characters");
         }
         if self.remote_port < 1024 {
             bail!("Council Remote's port must be 1024 or higher");

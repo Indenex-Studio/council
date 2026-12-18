@@ -440,6 +440,9 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   apps, and graphical work can't run in the cloud. Claude Code cloud sessions can be started (only
   interactively, through a pseudo-terminal) and messaged, but their replies can't be read from the CLI,
   so they aren't wired in yet. Verified for real (`real_cloud`): ~6 minutes, branch pushed.
+- **Coordinator rules:** Settings → Coordinator rules (every project) and Project → Coordinator rules
+  (that project), appended to the coordinator's prompt after Council's defaults; workers never get them.
+  The coordinator can propose changing a project's rules through change_project (user approves).
 - **Council Remote** (opt-in, off by default; the user approved it as the one exception to "no network of
   its own" besides the update check, and it only listens, never calls out). `remote/`: axum on
   127.0.0.1:`remote_port`; `tailscale serve --bg <port>` (run once by the user) gives tailnet-only HTTPS.

@@ -214,7 +214,7 @@ mod tests {
         std::fs::create_dir_all(&p.home).unwrap();
         p.ensure().unwrap();
         let st = AppState::new(p.clone(), crate::store::Store::in_memory().unwrap(), crate::settings::Settings::default());
-        let proj = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "pp".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
+        let proj = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "pp".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
         let png = p.home.join("shot.png");
         std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
         let v = share(&st, &proj.id, None, &png, "concept", "Bridge", "Coordinator", "claude").unwrap();

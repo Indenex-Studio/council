@@ -84,7 +84,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "default_worker_accounts": {"type": "array", "items": {"type": "string"}},
                 "repo_settings": {"type": "boolean"}, "coordinator_approves": {"type": "boolean"}, "codex_browser": {"type": "boolean"},
                 "tools_off": {"type": "array", "items": {"type": "string"}}, "tools_on": {"type": "array", "items": {"type": "string"}},
-                "instructions": {"type": "string", "description": "The full new project instructions"}
+                "instructions": {"type": "string", "description": "The full new project instructions"},
+                "coordinator_rules": {"type": "string", "description": "The full new rules for you as this project's coordinator (only when the user asks to change them)"}
             }),
             &[],
         ));
@@ -599,7 +600,7 @@ mod github_tool_tests {
         let t = tempfile::tempdir().unwrap();
         let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(t.path());
         let st = Arc::new(st);
-        let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: Some("X/H".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: Some("X/1".into()) }).unwrap();
+        let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: Some("X/H".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: Some("X/1".into()) }).unwrap();
         let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
         let g = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
 

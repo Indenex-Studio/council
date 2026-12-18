@@ -64,6 +64,20 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
     }
+    // The user's own rules for the coordinator: last, so they take precedence over Council's defaults.
+    if kind == "coordinator" {
+        let global = st.settings().coordinator_rules;
+        let mut rules = vec![];
+        if !global.trim().is_empty() {
+            rules.push(format!("For every project:\n{}", global.trim()));
+        }
+        if !project.coordinator_rules.trim().is_empty() {
+            rules.push(format!("For {}:\n{}", project.name, project.coordinator_rules.trim()));
+        }
+        if !rules.is_empty() {
+            out.push_str(&format!("\n\nThe user's rules for you as coordinator (workers don't see these; follow them over Council's defaults above, but never past what Council or the user allows):\n{}", rules.join("\n\n")));
+        }
+    }
     // Added after any custom template so the coordinator always knows what it may approve.
     if kind == "coordinator" && project.worker_tools.coordinator_approves {
         out.push_str("\n\nWorker requests: this project lets you answer workers' routine command requests. When Council's note says a request is routine, decide it with approve_worker_request: allow what the worker's task plainly needs (builds, tests, git add/commit, running the project's tools), deny anything off-task or surprising and tell the worker why. Requests that push, delete, use the network or need sudo stay with the user; don't ask the user to approve those through you.");

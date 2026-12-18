@@ -203,6 +203,8 @@
     <div class="grid">
       <label for="mw">Workers at once</label>
       <input id="mw" type="number" min="1" max="16" bind:value={draft.max_workers} class="narrow" />
+      <label for="crg">Coordinator rules<span class="small muted block">Rules every project's coordinator follows, added to its prompt. Each project can add its own in its settings. Workers don't see these.</span></label>
+      <textarea id="crg" rows="5" bind:value={draft.coordinator_rules} placeholder="e.g. Prefer cloud workers for coding. Summarize what every worker did when it finishes."></textarea>
       <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
       <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
       <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>

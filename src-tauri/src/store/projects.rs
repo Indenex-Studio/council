@@ -51,6 +51,8 @@ pub struct Project {
     pub worker_tools: WorkerTools,
     /// Editable coordinator system prompt; empty = Council's default template.
     pub coordinator_prompt: String,
+    /// The coordinator's own rules, added to its prompt (workers don't see them).
+    pub coordinator_rules: String,
     /// Optional second seat in the project chat (usually the other backend).
     pub reviewer_account_id: Option<String>,
     pub both_reply: bool,
@@ -75,6 +77,8 @@ pub struct ProjectInput {
     pub worker_tools: WorkerTools,
     #[serde(default)]
     pub coordinator_prompt: String,
+    #[serde(default)]
+    pub coordinator_rules: String,
     #[serde(default)]
     pub reviewer_account_id: Option<String>,
     #[serde(default)]
@@ -151,11 +155,12 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         reviewer_account_id: r.get(14)?,
         both_reply: r.get(15)?,
         board: r.get(16)?,
+        coordinator_rules: r.get(17)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
     })
 }
-const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools, coordinator_prompt, reviewer_account_id, both_reply, board";
+const PROJECT_COLS: &str = "id, name, short, instructions, repo_path, base_branch, github_repo, coordinator_backend, coordinator_account_id, default_worker_accounts, created_at, updated_at, worker_tools, coordinator_prompt, reviewer_account_id, both_reply, board, coordinator_rules";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     let plan: Option<String> = r.get(21)?;
@@ -221,7 +226,7 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
         bail!("Project name must be 1 to 80 characters");
     }
     validate_short(&p.short)?;
-    if p.instructions.len() > 100_000 || p.coordinator_prompt.len() > 100_000 {
+    if p.instructions.len() > 100_000 || p.coordinator_prompt.len() > 100_000 || p.coordinator_rules.len() > 20_000 {
         bail!("Instructions are too long");
     }
     if let Some(g) = p.github_repo.as_deref().filter(|g| !g.is_empty()) {
@@ -252,7 +257,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
         self.conn().execute(
-            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16)"),
+            &format!("INSERT INTO projects({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
                 id,
                 p.name.trim(),
@@ -269,7 +274,8 @@ impl Store {
                 p.coordinator_prompt,
                 p.reviewer_account_id,
                 p.both_reply,
-                p.board.as_deref().filter(|b| !b.is_empty())
+                p.board.as_deref().filter(|b| !b.is_empty()),
+                p.coordinator_rules.trim()
             ],
         )?;
         self.project(&id)
@@ -278,7 +284,7 @@ impl Store {
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
         let n = self.conn().execute(
-            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15, board=?16 WHERE id=?11",
+            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15, board=?16, coordinator_rules=?17 WHERE id=?11",
             params![
                 p.name.trim(),
                 p.short,
@@ -295,7 +301,8 @@ impl Store {
                 p.coordinator_prompt,
                 p.reviewer_account_id,
                 p.both_reply,
-                p.board.as_deref().filter(|b| !b.is_empty())
+                p.board.as_deref().filter(|b| !b.is_empty()),
+                p.coordinator_rules.trim()
             ],
         )?;
         if n == 0 {
@@ -634,7 +641,7 @@ mod tests {
             coordinator_account_id: None,
             default_worker_accounts: vec!["a1".into()],
             worker_tools: WorkerTools { mcp_off: vec!["rea".into()], ..Default::default() },
-            coordinator_prompt: String::new(),
+            coordinator_prompt: String::new(), coordinator_rules: String::new(),
             reviewer_account_id: None,
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
