@@ -159,7 +159,9 @@ export interface Settings {
   text_size: number;
   ui_zoom: number;
   chunked_replies: boolean;
+  coordinator_delegates: boolean;
   devices: DeviceConfig[];
+  runner_units: string[];
   default_device: string;
 }
 
@@ -634,6 +636,9 @@ export interface IndexData { items: IndexTopic[]; categories: [string, number][]
 export interface DeviceConfig { name: string; host: string; council: string; repos: Record<string, string> }
 export interface DeviceHello { ok: boolean; version: string; host: string; home: string; programs: Record<string, string | null> }
 
+export interface RunnerUnit { unit: string; state: string; user: boolean }
+export interface ComputerRunners { device: string; label: string; runners: RunnerUnit[]; error: string | null }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -805,6 +810,11 @@ export const api = {
   devicesDefault: (device: string) => invoke<void>("devices_default", { device }),
   deviceCheck: (device: DeviceConfig) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<DeviceHello>("device_check", { device }),
   deviceClone: (device: string, projectId: string, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("device_clone", { device, projectId, path }),
+  runnersOverview: () => invoke<ComputerRunners[]>("runners_overview"),
+  runnersSet: (device: string, start: boolean, units: string[] = []) => invoke<RunnerUnit[]>("runners_set", { device, start, units }),
+  runnersMove: (to: string) => invoke<string>("runners_move", { to }),
+  runnersRule: () => invoke<{ rule: string; path: string }>("runners_rule"),
+  runnersPatterns: (patterns: string[]) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("runners_patterns", { patterns }),
   selftestMode: () => invoke<string | null>("selftest_mode"),
   selftestArtifact: (kind: "html" | "mermaid") => invoke<string>("selftest_artifact", { kind }),
   selftestReport: (report: { results: Record<string, string>; top_still_app: boolean; mermaid: string }) => invoke<void>("selftest_report", { report }),

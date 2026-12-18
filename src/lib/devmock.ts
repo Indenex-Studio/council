@@ -120,7 +120,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "",
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -210,6 +210,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "index_backfill": return 3;
       case "devices_set": case "devices_default": case "device_clone": { if (cmd === "devices_default") settings = { ...settings, default_device: String(args.device) }; if (cmd === "devices_set") settings = { ...settings, devices: args.devices as Settings["devices"], default_device: String(args.defaultDevice) }; return null; }
       case "device_check": return { ok: true, version: "0.1.26", host: "laptop", home: "/home/ky", programs: { claude: "/home/ky/.local/bin/claude", codex: "/home/ky/.local/bin/codex", git: "/usr/bin/git", gh: null } };
+      case "runners_overview": return [
+        { device: "", label: "This computer (desktop)", error: null, runners: [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ unit: `hearthwood-d${n}.service`, state: "active", user: true })).concat([{ unit: "actions.runner.Indenex-Studio.gpu-2.service", state: "inactive", user: false }]) },
+        { device: "laptop", label: "laptop", error: null, runners: [1, 2].map((n) => ({ unit: `hearthwood-l${n}.service`, state: "inactive", user: true })) },
+      ];
+      case "runners_set": return [];
+      case "runners_move": return "started 2 on laptop; stopped 8 on this computer";
+      case "runners_rule": return { rule: "// rule", path: "/etc/polkit-1/rules.d/50-council-runners.rules" };
+      case "runners_patterns": return null;
       case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "Indenex/council-backup", hours: 24, media: true, sync: true, device: "desktop", device_name: "" };
       case "backup_configure": case "backup_restore": return null;
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };

@@ -4,6 +4,7 @@
   import { projects } from "./projects.svelte";
   import { api, isRemote, type DeviceConfig, type DeviceHello } from "./api.svelte";
   import { autoClear } from "./flash.svelte";
+  import RunnerSettings from "./RunnerSettings.svelte";
 
   let list = $state<DeviceConfig[]>([]);
   let dflt = $state("");
@@ -91,6 +92,9 @@
     {#each list as d (d.name)}<label class="opt" class:on={dflt === d.name}><input type="radio" bind:group={dflt} value={d.name} /> {d.name}</label>{/each}
   </div>
   <p class="small muted">The coordinator follows this too (you can also just tell it "move my local work to the laptop"). Graphical work and cloud workers aren't affected.</p>
+
+  <h3>Runners</h3>
+  <RunnerSettings />
 
   <h3>Devices</h3>
   {#if err}<div class="error-box small">{err}</div>{/if}

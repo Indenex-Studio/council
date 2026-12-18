@@ -180,7 +180,18 @@ impl Ctx {
                 };
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input));
-                    self.activity(&format!("Waiting for you: {summary}"));
+                    // The coordinator plans and delegates; with "coordinator delegates" on (the default),
+                    // its requests to change things are declined for it instead of waiting for the user.
+                    let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
+                    if coordinator && self.st.settings().coordinator_delegates {
+                        let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
+                        tokio::spawn(async move {
+                            let _ = super::answer(&st, &tid, &iid, false, false).await;
+                        });
+                        self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
+                    } else {
+                        self.activity(&format!("Waiting for you: {summary}"));
+                    }
                 }
             }
             BackendEvent::Denied { tool, input } => {

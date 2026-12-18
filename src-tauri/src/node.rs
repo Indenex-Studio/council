@@ -6,6 +6,7 @@
 //! * `{"op": "run", "program": "claude", "args": [...], "cwd": "~/…", "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);
+//!   (`systemctl` too, but only to list, start or stop services: the CI runners);
 //! * `{"op": "read_file", "path": "~/…"}` → the file's bytes on stdout (a worker's images and videos
 //!   for Visuals), only under the home folder and at most 500 MB.
 //!
@@ -16,7 +17,7 @@ use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const PROGRAMS: &[&str] = &["claude", "codex", "git", "gh"];
+const PROGRAMS: &[&str] = &["claude", "codex", "git", "gh", "systemctl"];
 const MAX_READ: u64 = 500 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -115,6 +116,18 @@ fn serve() -> Result<()> {
         }
         Request::Run { program, args, cwd, env_set, env_remove } => {
             let exe = find(&program).with_context(|| format!("`{program}` isn't installed on this computer (or isn't one Council may start)"))?;
+            // systemctl only lists, starts and stops services (the CI runners).
+            if program == "systemctl" {
+                let rest: &[String] = if args.first().map(String::as_str) == Some("--user") { &args[1..] } else { &args[..] };
+                let ok = match rest.first().map(String::as_str) {
+                    Some("list-units") => rest[1..].iter().all(|a| ["--type=service", "--all", "--no-legend", "--plain", "--no-pager", "--full"].contains(&a.as_str()) || crate::runners::valid_pattern(a)),
+                    Some("start") | Some("stop") => rest.len() > 1 && rest[1..].iter().all(|a| a == "--no-block" || crate::runners::valid_unit(a)),
+                    _ => false,
+                };
+                if !ok {
+                    bail!("systemctl may only list, start or stop services here");
+                }
+            }
             let mut c = std::process::Command::new(exe);
             // Council's git paths may start with ~/ (this computer's home, which the other one doesn't know).
             if program == "git" {

@@ -40,6 +40,13 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     if owner == Owner::Coordinator {
+        t.push(tool("list_runners", "The CI runner services (GitHub self-hosted runners) on each computer and whether they're running.", json!({}), &[]));
+        t.push(tool(
+            "move_runners",
+            "Only when the user asks (e.g. \"I'm gaming, move the runners to the laptop\"): start the CI runners on one computer and stop them on the others.",
+            json!({"to": {"type": "string", "description": "A device name from list_devices, or \"this\" for the computer Council runs on"}}),
+            &["to"],
+        ));
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
@@ -311,6 +318,16 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let e = st.store.upsert_entry(crate::store::NewEntry { project_id: &g.project_id, kind, title: s(args, "title")?, body: s(args, "body")?, tags, source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
             crate::chats::emit_raw(st, "knowledge-changed", json!({"project_id": g.project_id}));
             Ok(format!("Recorded ({}).", e.id))
+        }
+        "list_runners" => {
+            let v = crate::runners::overview(st).await;
+            Ok(serde_json::to_string_pretty(&v)?)
+        }
+        "move_runners" => {
+            let to = s(args, "to")?;
+            let to = if to == "this" || to == "here" { "" } else { to };
+            let r = crate::runners::move_to(st, to).await?;
+            Ok(format!("Done: {r}."))
         }
         "list_devices" => {
             let s = st.settings();

@@ -1527,3 +1527,42 @@ pub async fn device_clone(st: State<'_, Shared>, device: String, project_id: Str
     .map_err(err)?
     .map_err(err)
 }
+
+// ---- CI runners ------------------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn runners_overview(st: State<'_, Shared>) -> R<Vec<crate::runners::ComputerRunners>> {
+    Ok(crate::runners::overview(st.inner()).await)
+}
+
+/// Start or stop runner services on one computer ("" = this one); all of them when `units` is empty.
+#[tauri::command]
+pub async fn runners_set(st: State<'_, Shared>, device: String, start: bool, units: Vec<String>) -> R<Vec<crate::runners::Runner>> {
+    let p = st.settings().runner_units;
+    tauri::async_runtime::spawn_blocking(move || crate::runners::set(&device, &p, start, &units)).await.map_err(err)?.map_err(err)
+}
+
+/// Start the runners on `to` ("" = this computer) and stop them everywhere else.
+#[tauri::command]
+pub async fn runners_move(st: State<'_, Shared>, to: String) -> R<String> {
+    crate::runners::move_to(st.inner(), &to).await.map_err(err)
+}
+
+/// The one-time polkit rule that lets Council start and stop the runner services.
+#[tauri::command]
+pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
+    let user = std::env::var("USER").unwrap_or_else(|_| st.paths.home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let rule = crate::runners::polkit_rule(&user, &st.settings().runner_units);
+    Ok(serde_json::json!({"rule": rule, "path": "/etc/polkit-1/rules.d/50-council-runners.rules"}))
+}
+
+/// The runner service patterns (Settings → Devices → Runners).
+#[tauri::command]
+pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
+    let mut s = st.settings();
+    s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    s.validate().map_err(err)?;
+    s.save(&st.paths.settings_file()).map_err(err)?;
+    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    Ok(())
+}

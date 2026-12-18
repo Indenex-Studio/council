@@ -18,6 +18,7 @@ pub mod setup;
 pub mod state;
 pub mod store;
 pub mod backup;
+pub mod runners;
 pub mod devices;
 pub mod node;
 pub mod parking;
@@ -221,6 +222,11 @@ pub fn run() {
             commands::voice_download,
             commands::voice_arm,
             commands::voice_transcribe,
+            commands::runners_overview,
+            commands::runners_set,
+            commands::runners_move,
+            commands::runners_rule,
+            commands::runners_patterns,
             commands::devices_set,
             commands::devices_default,
             commands::device_check,

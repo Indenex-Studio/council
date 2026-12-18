@@ -518,6 +518,7 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     s.ui_zoom = here.ui_zoom;
     s.devices = here.devices.clone();
     s.default_device = here.default_device.clone();
+    s.runner_units = here.runner_units.clone();
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.

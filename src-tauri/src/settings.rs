@@ -128,6 +128,8 @@ pub struct Settings {
     pub devices: Vec<crate::devices::DeviceConfig>,
     /// Where new local workers run: "" = this computer, else a device name ("Move local work to …").
     pub default_device: String,
+    /// CI runner services to manage (systemd unit patterns), on every computer.
+    pub runner_units: Vec<String>,
     /// Catch side ideas from conversations into each project's parking lot (a short model call on the
     /// coordinator's account after a conversation turn).
     pub parking_auto: bool,
@@ -139,6 +141,9 @@ pub struct Settings {
     pub text_size: u32,
     /// Whole-interface zoom, percent.
     pub ui_zoom: u32,
+    /// Decline the coordinator's own requests to change files or run commands (it starts workers for
+    /// that), instead of asking the user each time.
+    pub coordinator_delegates: bool,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,
 }
@@ -189,12 +194,14 @@ impl Default for Settings {
             device_name: String::new(),
             devices: vec![],
             default_device: String::new(),
+            runner_units: vec!["actions.runner.*".into(), "hearthwood-d*".into()],
             parking_auto: true,
             index_auto: true,
             font: "inter".into(),
             text_size: 15,
             ui_zoom: 100,
             chunked_replies: true,
+            coordinator_delegates: true,
         }
     }
 }
@@ -271,6 +278,9 @@ impl Settings {
         }
         if !self.default_device.is_empty() && !self.devices.iter().any(|d| d.name == self.default_device) {
             bail!("Unknown device {:?}", self.default_device);
+        }
+        if self.runner_units.iter().any(|p| !crate::runners::valid_pattern(p)) || self.runner_units.len() > 20 {
+            bail!("Runner service patterns use letters, digits, . _ - @ and *");
         }
         if !(12..=22).contains(&self.text_size) || !(70..=175).contains(&self.ui_zoom) || self.font.len() > 40 {
             bail!("Text size must be 12–22 px and zoom 70–175%");
