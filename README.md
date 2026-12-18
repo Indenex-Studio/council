@@ -12,6 +12,21 @@ Updates. No telemetry, analytics or crash reports. All other traffic comes from 
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
 
+## Installing
+
+Run this on the host (it needs `gh`, signed in):
+
+```bash
+scripts/install.sh
+```
+
+It puts the latest release at `~/Applications/Council.AppImage` and adds Council to your app menu. From
+then on Council updates itself: a banner offers each new version, signed and checked before it installs.
+
+To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actions builds, signs and
+releases the AppImage. The signing key lives outside the repo in `~/.config/council-release/` and as the
+`TAURI_SIGNING_PRIVATE_KEY` repo secret.
+
 ## Building on Bazzite
 
 Bazzite's host is immutable, so build inside a distrobox. The app itself runs on the host (it is not a
