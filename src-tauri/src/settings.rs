@@ -46,14 +46,11 @@ impl McpServer {
     }
 }
 
-/// Colour theme ids; the themes themselves are in src/lib/themes.ts (a test
-/// below checks the lists agree).
-pub const THEMES: &[&str] = &[
-    "navy", "slate-teal", "midnight", "forest", "ember", "graphite", "fjord", "dusk", "oled",
-    "paper", "cool-gray", "mint", "sand", "lavender", "sky", "blush",
-    "hc-dark", "hc-light", "hc-cyan",
-    "neon", "deep-sea", "citrus",
-];
+/// A theme id: the themes themselves are in src/lib/themes.ts, which falls
+/// back to the default pair for an id it doesn't know.
+fn theme_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -69,7 +66,7 @@ pub struct Settings {
     /// Shell command prefixes a worker may run under "Edit in worktree" (Claude `Bash(<x>:*)` rules).
     pub command_allowlist: Vec<String>,
     /// "system" (follow the OS between `theme_light` and `theme_dark`) or a
-    /// theme id from `THEMES`. "light"/"dark" (older values) mean those two.
+    /// theme id from src/lib/themes.ts. "light"/"dark" (older values) mean those two.
     pub theme: String,
     /// Light theme used while following the system.
     pub theme_light: String,
@@ -275,10 +272,7 @@ impl Settings {
         if !(1..=64).contains(&self.max_workers) {
             bail!("Workers at once must be between 1 and 64");
         }
-        if !["system", "light", "dark"].contains(&self.theme.as_str()) && !THEMES.contains(&self.theme.as_str()) {
-            bail!("Unknown theme");
-        }
-        if !THEMES.contains(&self.theme_light.as_str()) || !THEMES.contains(&self.theme_dark.as_str()) {
+        if !theme_id_ok(&self.theme) || !theme_id_ok(&self.theme_light) || !theme_id_ok(&self.theme_dark) {
             bail!("Unknown theme");
         }
         for c in &self.command_allowlist {
@@ -402,17 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn themes_match_the_frontend() {
-        let ts = include_str!("../../src/lib/themes.ts");
-        let ids: Vec<&str> = ts
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("make(\""))
-            .filter_map(|l| l.split('"').next())
-            .collect();
-        assert_eq!(ids, THEMES);
-    }
-
-    #[test]
     fn theme_values() {
         for t in ["system", "light", "dark", "navy", "hc-light"] {
             let mut s = Settings::default();
@@ -420,10 +403,10 @@ mod tests {
             assert!(s.validate().is_ok(), "{t}");
         }
         let mut s = Settings::default();
-        s.theme = "brown".into();
+        s.theme = "Brown theme!".into();
         assert!(s.validate().is_err());
         let mut s = Settings::default();
-        s.theme_dark = "nope".into();
+        s.theme_dark = "".into();
         assert!(s.validate().is_err());
         // Settings files from before themes still load and validate.
         let s: Settings = toml::from_str("theme = \"dark\"").unwrap();

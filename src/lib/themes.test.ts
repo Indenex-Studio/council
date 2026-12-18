@@ -20,9 +20,9 @@ const STATUS: (keyof Tokens)[] = ["ok", "warn", "bad", "accent", "claude", "code
 const SYNTAX: (keyof Tokens)[] = ["syn-keyword", "syn-string", "syn-number", "syn-title", "syn-type", "muted", "text"];
 
 describe("themes", () => {
-  it("has unique ids and about twenty themes", () => {
+  it("has a hundred themes with unique ids", () => {
     expect(new Set(THEMES.map((t) => t.id)).size).toBe(THEMES.length);
-    expect(THEMES.length).toBeGreaterThanOrEqual(20);
+    expect(THEMES.length).toBe(100);
   });
 
   for (const t of THEMES) {
