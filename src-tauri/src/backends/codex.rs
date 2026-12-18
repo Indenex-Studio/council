@@ -129,7 +129,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                 a.extend(["-c".into(), "web_search=\"disabled\"".into()]);
                 // A project group chat seat keeps the shell to read the repo; the read-only sandbox and
                 // approval "never" stop it changing anything or reaching the network.
-                let keep: &[&str] = if spec.read_repo { &["shell_tool", "unified_exec"] } else { &[] };
+                let keep: &[&str] = if spec.read_repo { &["shell_tool", "unified_exec", "code_mode_host"] } else { &[] };
                 for f in spec.disable_features.iter().filter(|f| !keep.contains(&f.as_str())) {
                     a.extend(["--disable".into(), f.clone()]);
                 }
@@ -519,9 +519,9 @@ mod tests {
     fn project_group_seat_keeps_read_only_shell() {
         let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
         s.input = InputMode::OneShot;
-        s.disable_features = vec!["apps".into(), "shell_tool".into(), "unified_exec".into()];
+        s.disable_features = vec!["apps".into(), "shell_tool".into(), "unified_exec".into(), "code_mode_host".into()];
         let off = |s: &LaunchSpec| plan(s).args_str().windows(2).filter(|w| w[0] == "--disable").map(|w| w[1].clone()).collect::<Vec<_>>();
-        assert_eq!(off(&s), ["apps", "shell_tool", "unified_exec"]);
+        assert_eq!(off(&s), ["apps", "shell_tool", "unified_exec", "code_mode_host"]);
         s.read_repo = true;
         assert_eq!(off(&s), ["apps"]);
         let a = plan(&s).args_str();

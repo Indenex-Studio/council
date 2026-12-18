@@ -404,7 +404,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 - **Project group chats:** "Group chat" in the project chat opens a group chat between the coordinator's
   and the second seat's models, seeded with the last 20 project-chat messages. Each turn gets the
   project's instructions and shared text files in its prompt, and seats run in the project's repo with
-  read-only access (Claude: Read/Grep/Glob only; Codex: read-only sandbox, approvals never, no network). "Send summary
+  read-only access (Claude: Read/Grep/Glob only; Codex: read-only sandbox, approvals never, no network; its shell runs
+  through the `shell_tool`, `unified_exec` and `code_mode_host` features, which stay on for these seats). "Send summary
   to coordinator" posts the latest summary into the project chat. Listed under the project, not in Ask.
 - **Visuals:** `share_media` (any session) copies a PNG/JPEG/WebP/GIF from under the home folder into
   `<data>/projects/<id>/visuals/` (checked by its first bytes, max 25 MB); the window loads it from
