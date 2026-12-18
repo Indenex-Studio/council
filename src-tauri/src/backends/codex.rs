@@ -127,7 +127,10 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                 // CODEX_HOME), web search, and the built-in tool features (see cli-notes).
                 a.push("--ignore-user-config".into());
                 a.extend(["-c".into(), "web_search=\"disabled\"".into()]);
-                for f in &spec.disable_features {
+                // A project group chat seat keeps the shell to read the repo; the read-only sandbox and
+                // approval "never" stop it changing anything or reaching the network.
+                let keep: &[&str] = if spec.read_repo { &["shell_tool", "unified_exec"] } else { &[] };
+                for f in spec.disable_features.iter().filter(|f| !keep.contains(&f.as_str())) {
                     a.extend(["--disable".into(), f.clone()]);
                 }
             }
@@ -510,6 +513,21 @@ mod tests {
         assert!(matches!(&parse_appserver(&v)[0], BackendEvent::Error { error: BackendError::NotSignedIn, .. }));
         let ev = parse_exec_line(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}"#);
         assert!(matches!(&ev[0], BackendEvent::TurnDone { ok: false, error: Some(BackendError::UsageLimit), .. }));
+    }
+
+    #[test]
+    fn project_group_seat_keeps_read_only_shell() {
+        let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.input = InputMode::OneShot;
+        s.disable_features = vec!["apps".into(), "shell_tool".into(), "unified_exec".into()];
+        let off = |s: &LaunchSpec| plan(s).args_str().windows(2).filter(|w| w[0] == "--disable").map(|w| w[1].clone()).collect::<Vec<_>>();
+        assert_eq!(off(&s), ["apps", "shell_tool", "unified_exec"]);
+        s.read_repo = true;
+        assert_eq!(off(&s), ["apps"]);
+        let a = plan(&s).args_str();
+        assert!(a.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(a.contains(&"approval_policy=\"never\"".to_string()));
+        assert!(a.contains(&"--ignore-user-config".to_string()));
     }
 
     #[test]

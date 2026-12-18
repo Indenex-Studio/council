@@ -140,6 +140,11 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
         let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        // In a project group chat, seats read the project's repo (read-only).
+        if let Some(repo) = project_repo(&st, &chat_id) {
+            spec.cwd = repo;
+            spec.read_repo = true;
+        }
         let mut new_claude_session = None;
         match mode {
             Mode::Ask => match (&seat.session_id, account.kind) {
@@ -417,11 +422,25 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
     Ok(())
 }
 
+/// The repo folder of the project a group chat belongs to, when it has one on disk.
+fn project_repo(st: &AppState, chat_id: &str) -> Option<std::path::PathBuf> {
+    let chat = st.store.chat(chat_id).ok()?;
+    if chat.kind != "group" {
+        return None;
+    }
+    let p = st.store.project(chat.project_id.as_deref()?).ok()?;
+    let d = std::path::PathBuf::from(p.repo_path?);
+    d.is_dir().then_some(d)
+}
+
 /// What a group chat inside a project knows: the project's instructions and its shared text files.
 /// (Chat seats have no tools, so the files go into the prompt, up to ~40,000 characters.)
 pub fn project_context(st: &AppState, project_id: &str) -> String {
     let Ok(p) = st.store.project(project_id) else { return String::new() };
     let mut out = format!("This discussion is about the project \"{}\".\n", p.name);
+    if let Some(r) = p.repo_path.as_deref().filter(|r| std::path::Path::new(r).is_dir()) {
+        out.push_str(&format!("You're running in the project's repository ({r}, branch as checked out). You can read and search its files, but not change them or run anything that does. Look things up there rather than guessing.\n"));
+    }
     if !p.instructions.trim().is_empty() {
         out.push_str(&format!("\nProject instructions:\n{}\n", p.instructions.trim()));
     }
@@ -484,7 +503,7 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
         let text: String = text.chars().take(4000).collect();
         st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker, label: &label, text: &text, status: "done", exchange: 0 })?;
     }
-    let note = if seeded > 0 { format!("Group chat opened from the project chat, with its last {seeded} messages. Everyone sees the project's instructions and files.") } else { "Group chat for the project. Everyone sees the project's instructions and files.".into() };
+    let note = if seeded > 0 { format!("Group chat opened from the project chat, with its last {seeded} messages. Everyone sees the project's instructions and files, and can read its repo.") } else { "Group chat for the project. Everyone sees the project's instructions and files, and can read its repo.".into() };
     st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "system", label: "", text: &note, status: "done", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(chat.id)

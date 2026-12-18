@@ -276,7 +276,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         let mut stderr = child.stderr.take().expect("piped");
         let err_buf = Arc::new(StdMutex::new(String::new()));
         let eb = err_buf.clone();
-        tokio::spawn(async move {
+        let err_reader = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = stderr.read(&mut buf).await {
                 if n == 0 {
@@ -340,7 +340,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
 
@@ -745,7 +745,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut stderr = child.stderr.take().expect("piped");
     let err_buf = Arc::new(StdMutex::new(String::new()));
     let eb = err_buf.clone();
-    tokio::spawn(async move {
+    let err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stderr.read(&mut buf).await {
             if n == 0 {
@@ -803,6 +803,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     }
     let _ = child.wait().await;
+    // All of stderr, not just what arrived before the exit.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();
     let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done {

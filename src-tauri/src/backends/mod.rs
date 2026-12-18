@@ -127,6 +127,8 @@ pub struct LaunchSpec {
     pub allowed_sites: Vec<String>,
     /// Claude: load the repo's CLAUDE.md, skills and .claude/settings.json (`--setting-sources project`).
     pub repo_settings: bool,
+    /// Chat seat in a project group chat: may read (never change) the repo it runs in.
+    pub read_repo: bool,
 }
 
 impl LaunchSpec {
@@ -155,6 +157,7 @@ impl LaunchSpec {
             account_connectors: false,
             allowed_sites: vec![],
             repo_settings: false,
+            read_repo: false,
         }
     }
 }

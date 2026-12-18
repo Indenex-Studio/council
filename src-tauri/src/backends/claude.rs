@@ -48,7 +48,10 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     let sources = if spec.repo_settings && spec.role != Role::ChatSeat { "project" } else { "" };
     a.extend(["--setting-sources".into(), sources.into()]);
 
-    if spec.role == Role::ChatSeat {
+    if spec.role == Role::ChatSeat && spec.read_repo {
+        // Project group chat: read the repo, nothing else, never asks.
+        a.extend(["--tools".into(), "Read,Grep,Glob".into(), "--allowedTools".into(), "Read,Grep,Glob".into(), "--permission-prompts".into(), "none".into()]);
+    } else if spec.role == Role::ChatSeat {
         a.extend(["--tools".into(), String::new(), "--permission-prompts".into(), "none".into()]);
     } else {
         let (mut tools, mut allowed, mut denied) = rules(spec);
@@ -324,6 +327,18 @@ mod tests {
     }
     fn after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
         a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str())
+    }
+
+    #[test]
+    fn project_group_seat_reads_only() {
+        let mut s = spec(BackendKind::Claude, None, Role::ChatSeat, PermissionProfile::ReadOnly);
+        s.read_repo = true;
+        let a = args(&plan(&s));
+        assert_eq!(after(&a, "--tools"), Some("Read,Grep,Glob"));
+        assert_eq!(after(&a, "--allowedTools"), Some("Read,Grep,Glob"));
+        assert_eq!(after(&a, "--permission-prompts"), Some("none"));
+        assert_eq!(after(&a, "--setting-sources"), Some(""));
+        assert!(!a.iter().any(|x| x.contains("Bash") || x.contains("Edit") || x == "--mcp-config"));
     }
 
     #[test]
