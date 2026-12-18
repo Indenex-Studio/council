@@ -1000,6 +1000,99 @@ pub fn thread_instructions(st: State<'_, Shared>, id: String) -> R<serde_json::V
     Ok(serde_json::json!({"instructions": text, "task": t.task, "cloud": t.cloud}))
 }
 
+// ---- Knowledge -----------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct KnowledgeOverview {
+    counts: Vec<(String, i64)>,
+    recent: Vec<crate::store::Entry>,
+    /// Indexed repo files with their section counts, for the docs outline.
+    docs: Vec<(String, i64)>,
+}
+
+/// Counts, recent entries and the docs outline. Starts a background re-index of the repo's docs.
+#[tauri::command]
+pub fn knowledge_overview(st: State<'_, Shared>, project_id: String) -> R<KnowledgeOverview> {
+    crate::knowledge::refresh_in_background(st.inner().clone(), project_id.clone());
+    let mut docs: std::collections::BTreeMap<String, i64> = Default::default();
+    for e in st.store.entries(&project_id, Some("doc"), 100_000).map_err(err)? {
+        *docs.entry(e.source_id.unwrap_or_default()).or_default() += 1;
+    }
+    let recent = st.store.entries(&project_id, None, 400).map_err(err)?.into_iter().filter(|e| e.kind != "doc").take(200).collect();
+    Ok(KnowledgeOverview { counts: st.store.entry_counts(&project_id).map_err(err)?, recent, docs: docs.into_iter().collect() })
+}
+
+#[tauri::command]
+pub fn knowledge_list(st: State<'_, Shared>, project_id: String, kind: Option<String>, file: Option<String>) -> R<Vec<crate::store::Entry>> {
+    match file {
+        Some(f) => st.store.file_entries(&project_id, &f).map_err(err),
+        None => st.store.entries(&project_id, kind.as_deref(), 500).map_err(err),
+    }
+}
+
+#[tauri::command]
+pub fn knowledge_search(st: State<'_, Shared>, project_id: String, query: String) -> R<Vec<crate::store::Hit>> {
+    st.store.search(&project_id, &query, 60).map_err(err)
+}
+
+#[tauri::command]
+pub fn knowledge_get(st: State<'_, Shared>, id: String) -> R<crate::store::Entry> {
+    st.store.entry(&id).map_err(err)
+}
+
+#[derive(Deserialize)]
+pub struct NewKnowledge {
+    project_id: String,
+    kind: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    source_kind: Option<String>,
+    source_id: Option<String>,
+}
+
+/// A note, decision or design choice the user writes, or a chat message / summary they save.
+#[tauri::command]
+pub fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::store::Entry> {
+    if !["decision", "design", "note", "summary"].contains(&entry.kind.as_str()) {
+        return Err("kind must be decision, design, note or summary".into());
+    }
+    let by = st.settings().user_name;
+    let e = st
+        .store
+        .upsert_entry(crate::store::NewEntry { project_id: &entry.project_id, kind: &entry.kind, title: &entry.title, body: &entry.body, tags: entry.tags, source_kind: entry.source_kind.as_deref(), source_id: entry.source_id.as_deref(), by_label: &by, ..Default::default() })
+        .map_err(err)?;
+    crate::chats::emit_raw(&st, "knowledge-changed", serde_json::json!({"project_id": entry.project_id}));
+    Ok(e)
+}
+
+#[tauri::command]
+pub fn knowledge_update(st: State<'_, Shared>, id: String, title: String, body: String, tags: Vec<String>, pinned: bool) -> R<crate::store::Entry> {
+    let cur = st.store.entry(&id).map_err(err)?;
+    // Repo docs change in the repo; only their pin can change here.
+    let (title, body, tags) = if cur.kind == "doc" { (cur.title.clone(), cur.body.clone(), cur.tags.clone()) } else { (title, body, tags) };
+    let e = st.store.update_entry(&id, &title, &body, &tags, pinned).map_err(err)?;
+    crate::chats::emit_raw(&st, "knowledge-changed", serde_json::json!({"project_id": e.project_id}));
+    Ok(e)
+}
+
+#[tauri::command]
+pub fn knowledge_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    let e = st.store.entry(&id).map_err(err)?;
+    if e.kind == "doc" {
+        return Err("This comes from the repo's docs; change it there".into());
+    }
+    st.store.delete_entry(&id).map_err(err)?;
+    crate::chats::emit_raw(&st, "knowledge-changed", serde_json::json!({"project_id": e.project_id}));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn knowledge_ask(st: State<'_, Shared>, project_id: String, question: String) -> R<crate::knowledge::Answer> {
+    crate::knowledge::ask(st.inner(), &project_id, &question).await.map_err(err)
+}
+
 // ---- Council Remote (desktop only: a paired device can't call these) ---------------------------
 
 #[derive(Serialize)]

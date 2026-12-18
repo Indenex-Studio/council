@@ -6,7 +6,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 /// Commands a paired device may call.
-pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_answer", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "chat_set_project"];
+pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_answer", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project"];
 
 pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String> {
     match cmd {
@@ -88,6 +88,14 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "visual_delete" => res(commands::visual_delete(app.state(), arg(&a, "id")?)),
         "visual_get" => res(commands::visual_get(app.state(), arg(&a, "id")?)),
         "thread_instructions" => res(commands::thread_instructions(app.state(), arg(&a, "id")?)),
+        "knowledge_overview" => res(commands::knowledge_overview(app.state(), arg(&a, "projectId")?)),
+        "knowledge_list" => res(commands::knowledge_list(app.state(), arg(&a, "projectId")?, arg(&a, "kind")?, arg(&a, "file")?)),
+        "knowledge_search" => res(commands::knowledge_search(app.state(), arg(&a, "projectId")?, arg(&a, "query")?)),
+        "knowledge_get" => res(commands::knowledge_get(app.state(), arg(&a, "id")?)),
+        "knowledge_save" => res(commands::knowledge_save(app.state(), arg(&a, "entry")?)),
+        "knowledge_update" => res(commands::knowledge_update(app.state(), arg(&a, "id")?, arg(&a, "title")?, arg(&a, "body")?, arg(&a, "tags")?, arg(&a, "pinned")?)),
+        "knowledge_delete" => res(commands::knowledge_delete(app.state(), arg(&a, "id")?)),
+        "knowledge_ask" => res(commands::knowledge_ask(app.state(), arg(&a, "projectId")?, arg(&a, "question")?).await),
         "chat_set_project" => res(commands::chat_set_project(app.state(), arg(&a, "chatId")?, arg(&a, "projectId")?)),
         _ => Err(format!("{cmd} isn't available from a paired device")),
     }

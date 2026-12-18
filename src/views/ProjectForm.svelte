@@ -1,4 +1,5 @@
 <script lang="ts">
+  // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
   import { app } from "../lib/state.svelte";
   import { projects } from "../lib/projects.svelte";
   import { api, type Project, type ProjectInput } from "../lib/api.svelte";
@@ -24,6 +25,17 @@
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
     worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, codex_cloud_env: "" }),
+  });
+  // The project as saved now (the list in memory may be older), before the user edits anything.
+  let edited = false;
+  $effect(() => {
+    if (!start) return;
+    void api.projectGet(start.id).then((p) => {
+      if (edited) return;
+      const fresh = p as unknown as Record<string, unknown>;
+      const target = f as unknown as Record<string, unknown>;
+      for (const k of Object.keys(target)) if (k in fresh) target[k] = structuredClone(fresh[k] as object);
+    });
   });
   function toggleTool(name: string) {
     const off = f.worker_tools.mcp_off;
@@ -89,7 +101,7 @@
   }
 </script>
 
-<div class="page">
+<div class="page" oninput={() => (edited = true)} onchange={() => (edited = true)}>
   <h1>{start ? "Project settings" : "New project"}</h1>
   <p class="muted small">A project has standing instructions, a shared files folder, and optionally a git repository. Each worker gets its own worktree and branch in that repository.</p>
 

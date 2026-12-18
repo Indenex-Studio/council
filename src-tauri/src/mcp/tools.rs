@@ -125,6 +125,26 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     t.push(tool(
+        "search_knowledge",
+        "Search the project's Knowledge: its repo docs (README, DECISIONS, docs/, wiki/ …, split into sections), recorded decisions and design choices, finished work, reviews, notes and chat summaries, plus its chats. Use it before deciding something that may already be settled. Returns matches with ids; read one with read_knowledge.",
+        json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}),
+        &["query"],
+    ));
+    t.push(tool("read_knowledge", "Read one Knowledge entry in full by its id.", json!({"id": {"type": "string"}}), &["id"]));
+    if owner != Owner::Worker {
+        t.push(tool(
+            "record_knowledge",
+            "Record a decision, design choice or note in the project's Knowledge, as soon as it's made (keep it short: what, why, and what it rules out). The repo stays the source of truth: if it belongs in the repo's DECISIONS or docs, also have a worker add it there.",
+            json!({
+                "kind": {"type": "string", "enum": ["decision", "design", "note"]},
+                "title": {"type": "string", "description": "One line, e.g. 'Server is authoritative for movement'"},
+                "body": {"type": "string", "description": "Markdown: the decision, why, alternatives rejected, consequences"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "A few topic words, e.g. networking, combat"}
+            }),
+            &["kind", "title", "body"],
+        ));
+    }
+    t.push(tool(
         "share_media",
         "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). It appears in the worker's timeline and the project's Visuals.",
         json!({"path": {"type": "string"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
@@ -245,6 +265,33 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
             Ok(format!("Sent to thread {} ({}).", t.number, t.title))
         }
+        "search_knowledge" => {
+            let q = s(args, "query")?;
+            let limit = args["limit"].as_i64().unwrap_or(15).clamp(1, 50);
+            if let Ok(p) = st.store.project(&g.project_id) {
+                let _ = crate::knowledge::index_repo(st, &p);
+            }
+            let hits: Vec<Value> = st.store.search(&g.project_id, q, limit)?.into_iter().take(limit as usize).map(|h| json!({"id": h.id, "source": h.source, "kind": h.kind, "title": h.title, "snippet": h.snippet, "in": h.parent_id})).collect();
+            Ok(if hits.is_empty() { "No matches.".into() } else { serde_json::to_string_pretty(&hits)? })
+        }
+        "read_knowledge" => {
+            let e = st.store.entry(s(args, "id")?)?;
+            if e.project_id != g.project_id {
+                bail!("No such entry in this project");
+            }
+            Ok(serde_json::to_string_pretty(&json!({"kind": e.kind, "title": e.title, "body": e.body, "tags": e.tags, "source": e.source_kind, "file": if e.source_kind.as_deref() == Some("file") { e.source_id.clone() } else { None }, "url": e.source_url, "by": e.by_label, "updated_at": e.updated_at}))?)
+        }
+        "record_knowledge" => {
+            let kind = s(args, "kind")?;
+            if !["decision", "design", "note"].contains(&kind) {
+                bail!("kind must be decision, design or note");
+            }
+            let tags: Vec<String> = args["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
+            let (_, by) = author(st, g);
+            let e = st.store.upsert_entry(crate::store::NewEntry { project_id: &g.project_id, kind, title: s(args, "title")?, body: s(args, "body")?, tags, source_kind: Some("thread"), source_id: Some(&g.thread_id), by_label: &by, ..Default::default() })?;
+            crate::chats::emit_raw(st, "knowledge-changed", json!({"project_id": g.project_id}));
+            Ok(format!("Recorded ({}).", e.id))
+        }
         "schedule_followup" => {
             let minutes = args["minutes"].as_i64().filter(|m| (1..=10080).contains(m)).context("minutes must be 1 to 10080")?;
             let f = st.store.add_followup(&g.project_id, crate::store::now_ms() + minutes * 60_000, s(args, "note")?)?;
@@ -352,6 +399,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let (backend, by) = author(st, g);
             let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
+            crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &commit[..commit.len().min(8)]))
         }

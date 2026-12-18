@@ -7,6 +7,7 @@ pub mod chats;
 mod commands;
 pub mod github;
 pub mod groupchat;
+pub mod knowledge;
 pub mod mcp;
 pub mod projects;
 pub mod remote;
@@ -174,6 +175,14 @@ pub fn run() {
             commands::visual_upload,
             commands::chat_set_project,
             commands::thread_instructions,
+            commands::knowledge_overview,
+            commands::knowledge_list,
+            commands::knowledge_search,
+            commands::knowledge_get,
+            commands::knowledge_save,
+            commands::knowledge_update,
+            commands::knowledge_delete,
+            commands::knowledge_ask,
             commands::remote_status,
             commands::remote_set,
             commands::remote_pair,

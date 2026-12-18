@@ -42,8 +42,8 @@
     });
   });
 
-  function input(over: Partial<ProjectInput>): ProjectInput {
-    const p = $state.snapshot(project) as Project;
+  // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
+  function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
     return {
       name: p.name, short: p.short, instructions: p.instructions, repo_path: p.repo_path, base_branch: p.base_branch, github_repo: p.github_repo,
       coordinator_backend: p.coordinator_backend, coordinator_account_id: p.coordinator_account_id, default_worker_accounts: p.default_worker_accounts,
@@ -52,7 +52,8 @@
   }
   async function saveSeat(over: Partial<ProjectInput>) {
     await projects.run(async () => {
-      await api.projectUpdate(project.id, input(over));
+      const fresh = await api.projectGet(project.id);
+      await api.projectUpdate(project.id, input(fresh, over));
       await projects.load();
       await projects.openChat(project.id);
     });

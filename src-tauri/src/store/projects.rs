@@ -27,11 +27,13 @@ pub struct WorkerTools {
     pub cloud_default: bool,
     /// Codex cloud environment id for this project (empty = the CLI's default for the repo).
     pub codex_cloud_env: String,
+    /// Repo folders (besides the root's .md files, docs/ and wiki/) whose Markdown goes into Knowledge.
+    pub knowledge_paths: Vec<String>,
 }
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: String::new() }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
     }
 }
 

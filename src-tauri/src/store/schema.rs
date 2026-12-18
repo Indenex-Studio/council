@@ -172,6 +172,44 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX followups_due ON followups(fired_at, due_at);
     "#,
+    // 13: Knowledge: decisions, design choices, work done, notes, summaries and the repo's docs, with
+    // full-text search
+    r#"
+    CREATE TABLE knowledge(
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '[]',
+        source_kind TEXT,
+        source_id TEXT,
+        source_url TEXT,
+        by_label TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        dedupe TEXT UNIQUE,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX knowledge_project ON knowledge(project_id, kind, updated_at);
+    CREATE TABLE knowledge_files(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        mtime INTEGER NOT NULL,
+        PRIMARY KEY(project_id, path)
+    );
+    CREATE VIRTUAL TABLE knowledge_fts USING fts5(title, body, tags, content='knowledge', content_rowid='rowid', tokenize='porter unicode61');
+    CREATE TRIGGER knowledge_ai AFTER INSERT ON knowledge BEGIN
+        INSERT INTO knowledge_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+    END;
+    CREATE TRIGGER knowledge_ad AFTER DELETE ON knowledge BEGIN
+        INSERT INTO knowledge_fts(knowledge_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+    END;
+    CREATE TRIGGER knowledge_au AFTER UPDATE ON knowledge BEGIN
+        INSERT INTO knowledge_fts(knowledge_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+        INSERT INTO knowledge_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
