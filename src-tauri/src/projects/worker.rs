@@ -15,7 +15,6 @@ use crate::store::{Item, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -270,7 +269,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
-        let mut child = plan.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("could not start {}", plan.program.display()))?;
+        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");

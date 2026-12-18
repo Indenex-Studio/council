@@ -29,6 +29,14 @@ To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actio
 releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the
 `TAURI_SIGNING_PRIVATE_KEY` repo secret.
 
+### Videos
+
+WebM plays as is. For MP4/MOV (H.264), install the decoder once in the distrobox:
+
+```bash
+sudo apt install gstreamer1.0-libav
+```
+
 ## Building on Bazzite
 
 Bazzite's host is immutable, so build inside a distrobox. The app itself runs on the host (it is not a

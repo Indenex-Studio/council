@@ -24,15 +24,16 @@
     "security": {
       "csp": {
         "default-src": "'self'",
-        "script-src": "'self'",
+        "script-src": "'self' 'wasm-unsafe-eval'",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' data: council-artifact: council-visual:",
+        "img-src": "'self' data: blob: council-artifact: council-visual:",
         "font-src": "'self'",
-        "connect-src": "ipc: http://ipc.localhost",
+        "connect-src": "ipc: http://ipc.localhost council-visual:",
         "frame-src": "council-artifact:",
         "object-src": "'none'",
         "base-uri": "'none'",
-        "form-action": "'none'"
+        "form-action": "'none'",
+        "media-src": "council-visual: blob:"
       },
       "freezePrototype": true
     }

@@ -57,6 +57,37 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     if owner == Owner::Coordinator {
+        t.push(tool("council_setup", "Read how Council is set up for this project (accounts, settings, project switches, repo files found) and what looks missing. Use it to walk the user through setup.", json!({}), &[]));
+        t.push(tool(
+            "change_settings",
+            "Propose changes to Council's Settings. The user sees the exact changes and approves or declines. Lists are edited by add/remove.",
+            json!({
+                "add_allowed_sites": {"type": "array", "items": {"type": "string"}, "description": "e.g. tripo3d.ai (covers subdomains)"},
+                "remove_allowed_sites": {"type": "array", "items": {"type": "string"}},
+                "add_allowed_commands": {"type": "array", "items": {"type": "string"}, "description": "Command prefixes workers may run without asking, e.g. godot --headless"},
+                "remove_allowed_commands": {"type": "array", "items": {"type": "string"}},
+                "claude_model": {"type": "string"}, "codex_model": {"type": "string"},
+                "max_workers": {"type": "integer"},
+                "github_enabled": {"type": "boolean"}, "github_confirm_writes": {"type": "boolean"},
+                "auto_update": {"type": "boolean"}, "notifications": {"type": "boolean"}
+            }),
+            &[],
+        ));
+        t.push(tool(
+            "change_project",
+            "Propose changes to this project's setup. The user sees the exact changes and approves or declines. Accounts are given by name.",
+            json!({
+                "github_repo": {"type": "string", "description": "owner/name, or empty for none"},
+                "board": {"type": "string", "description": "GitHub Projects board as owner/number, or empty"},
+                "second_seat": {"type": "string", "description": "Account name, or none"},
+                "both_reply": {"type": "boolean"},
+                "default_worker_accounts": {"type": "array", "items": {"type": "string"}},
+                "repo_settings": {"type": "boolean"}, "coordinator_approves": {"type": "boolean"}, "codex_browser": {"type": "boolean"},
+                "tools_off": {"type": "array", "items": {"type": "string"}}, "tools_on": {"type": "array", "items": {"type": "string"}},
+                "instructions": {"type": "string", "description": "The full new project instructions"}
+            }),
+            &[],
+        ));
         t.push(tool("github_issue_list", "List open issues in the project's GitHub repo (optionally a GitHub search, e.g. 'label:bug no:assignee').", json!({"search": {"type": "string"}}), &[]));
         t.push(tool("github_issue_view", "Read one issue with its body and comments.", json!({"number": {"type": "integer"}}), &["number"]));
         t.push(tool(
@@ -86,8 +117,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     t.push(tool(
-        "share_image",
-        "Show the user an image in Council: concept art, a progress screenshot or render, or a final result. Give the image file's absolute path (PNG, JPEG, WebP or GIF under the home folder, e.g. in your worktree or ~/TripoAssets). It appears in the worker's timeline and the project's Visuals.",
+        "share_media",
+        "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). It appears in the worker's timeline and the project's Visuals.",
         json!({"path": {"type": "string"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
         &["path", "kind", "caption"],
     ));
@@ -95,7 +126,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool(
             "request_visual_signoff",
             "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Waits for the answer. Workers may only ask about their own work (leave id out).",
-            json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_image; default: the worker's images not yet approved"}}),
+            json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_media; default: the worker's images not yet approved"}}),
             &["question"],
         ));
     }
@@ -208,7 +239,34 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
-        "share_image" => {
+        "council_setup" => Ok(super::setup::overview(st, &st.store.project(&g.project_id)?).to_string()),
+        "change_settings" => {
+            let (new, diff) = super::setup::settings_change(&st.settings(), args)?;
+            if diff.is_empty() {
+                bail!("Nothing would change");
+            }
+            if !ask_allow(st, g, &format!("Change Council's Settings?\n- {}", diff.join("\n- "))).await? {
+                bail!("The user declined these changes");
+            }
+            new.save(&st.paths.settings_file())?;
+            *st.settings.write().unwrap_or_else(|p| p.into_inner()) = new;
+            sink("settings-changed", json!({}));
+            Ok(format!("Saved: {}", diff.join("; ")))
+        }
+        "change_project" => {
+            let p = st.store.project(&g.project_id)?;
+            let (input, diff) = super::setup::project_change(st, &p, args)?;
+            if diff.is_empty() {
+                bail!("Nothing would change");
+            }
+            if !ask_allow(st, g, &format!("Change the project \"{}\"?\n- {}", p.name, diff.join("\n- "))).await? {
+                bail!("The user declined these changes");
+            }
+            projects::update_project(st, &g.project_id, input)?;
+            sink("projects-changed", json!({}));
+            Ok(format!("Saved: {}", diff.join("; ").chars().take(2000).collect::<String>()))
+        }
+        "share_media" => {
             let worker = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
                 (Owner::Coordinator, Some(id)) => Some(worker_of(st, g, id)?),
                 (Owner::Worker, _) => Some(st.store.thread(&g.thread_id)?),
@@ -218,7 +276,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let kind = s(args, "kind")?;
             let thread = worker.as_ref().map(|w| w.id.clone()).unwrap_or_else(|| g.thread_id.clone());
             let v = crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(s(args, "path")?), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?;
-            let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind})), None, None)?;
+            let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime})), None, None)?;
             emit(&sink, &thread, "item", json!({"item": it}));
             sink("visual", json!({"visual": v}));
             let what = match kind { "concept" => "New concept art", "final" => "Final visuals", _ => "Progress update" };
@@ -242,7 +300,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 images.reverse();
             }
             if images.is_empty() {
-                bail!("No images to sign off: share them with share_image first");
+                bail!("No images to sign off: share them with share_media first");
             }
             if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id).unwrap_or(true)) {
                 bail!("No image {bad} in this project");
@@ -447,6 +505,12 @@ async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::gith
 }
 
 /// Ask the user to allow a GitHub change the coordinator wants to make.
+/// Always ask (setup changes), whatever the GitHub confirmation setting says.
+async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
+    let a = ask_user(st, g, &json!({"question": question, "options": ["Allow", "Deny"], "recommended": 0})).await?;
+    Ok(a.starts_with("The user answered: Allow"))
+}
+
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     if !st.settings().github_confirm_writes {
         return Ok(true);

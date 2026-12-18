@@ -24,6 +24,24 @@
   const label = { concept: "Concept", progress: "Progress", final: "Final" } as const;
   const statusText = { new: "", approved: "Approved", changes: "Changes asked" } as const;
 
+  let picker: HTMLInputElement | undefined = $state();
+  let addKind = $state<Visual["kind"]>("concept");
+  let uploading = $state(false);
+  async function upload(files: FileList | null) {
+    if (!files?.length) return;
+    uploading = true;
+    err = null;
+    try {
+      for (const f of Array.from(files)) await api.visualUpload(project.id, f, addKind, f.name.replace(/\.[^.]+$/, ""));
+      list = await api.visualsList(project.id);
+    } catch (e) {
+      err = String(e);
+    } finally {
+      uploading = false;
+      if (picker) picker.value = "";
+    }
+  }
+
   async function remove(v: Visual) {
     if (!confirm("Remove this image from Council? (The original file isn't touched.)")) return;
     await api.visualDelete(v.id);
@@ -37,12 +55,17 @@
     <select bind:value={kind} aria-label="Kind">
       <option value="">All kinds</option><option value="concept">Concept art</option><option value="progress">Progress</option><option value="final">Final</option>
     </select>
+    <select bind:value={addKind} aria-label="Kind for added media" title="Added as">
+      <option value="concept">as concept</option><option value="progress">as progress</option><option value="final">as final</option>
+    </select>
+    <button onclick={() => picker?.click()} disabled={uploading}>{uploading ? "Adding…" : "Add media"}</button>
+    <input type="file" hidden multiple accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.glb,.fbx" bind:this={picker} onchange={(e) => upload(e.currentTarget.files)} />
     <select bind:value={thread} aria-label="Thread">
       <option value="">All threads</option>
       {#each threads as t (t.id)}<option value={t.id}>{t.number}: {t.title}</option>{/each}
     </select>
   </div>
-  <p class="small muted">Images the workers and the coordinator share as graphical work goes: concept art first, progress along the way, and the final look. Click one to see it full size.</p>
+  <p class="small muted">Images, videos and 3D models the workers and the coordinator share as graphical work goes: concept art first, progress along the way, and the final result. Click one to open it; models open in a viewer with their animations. Add your own references with Add media.</p>
   {#if err}<div class="error-box small">{err}</div>{/if}
   {#if !shown.length}
     <p class="muted">No images yet. Start graphical work with “Graphical work” ticked (or let the coordinator do it) and they'll appear here.</p>
@@ -50,7 +73,7 @@
   <div class="grid">
     {#each shown as v (v.id)}
       <div class="card tile" class:approved={v.status === "approved"} class:changes={v.status === "changes"}>
-        <VisualThumb id={v.id} caption={v.caption} size={260} />
+        <VisualThumb id={v.id} mime={v.mime} caption={v.caption} size={260} />
         <div class="row small"><span class="chip">{label[v.kind]}</span>{#if statusText[v.status]}<span class="chip st">{statusText[v.status]}</span>{/if}<span class="grow"></span><span class="muted">{new Date(v.created_at).toLocaleString()}</span></div>
         {#if v.caption}<div class="small cap">{v.caption}</div>{/if}
         {#if v.feedback}<div class="small muted">You said: {v.feedback}</div>{/if}

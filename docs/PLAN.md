@@ -405,7 +405,7 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   and the second seat's models, seeded with the last 20 project-chat messages. Each turn gets the
   project's instructions and shared text files in its prompt (seats still have no tools). "Send summary
   to coordinator" posts the latest summary into the project chat. Listed under the project, not in Ask.
-- **Visuals:** `share_image` (any session) copies a PNG/JPEG/WebP/GIF from under the home folder into
+- **Visuals:** `share_media` (any session) copies a PNG/JPEG/WebP/GIF from under the home folder into
   `<data>/projects/<id>/visuals/` (checked by its first bytes, max 25 MB); the window loads it from
   `council-visual://localhost/<id>` (CSP `img-src` allows that scheme only for images). Images show in the
   worker's timeline, the project's Visuals gallery, and a desktop notification.
@@ -414,6 +414,18 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   A sign-off is a decision card with images (Approve / Request changes + what to change); the answer
   marks the images and records a `signoff` item with the commit. `open_pr` for graphical workers also
   needs an approved sign-off of the current commit. Only the user signs off.
+- **Media** (`share_media`, Visuals → Add media): videos (WebM; MP4/MOV with `gstreamer1.0-libav`) and
+  3D models (GLB, binary FBX) besides images, sniffed by their first bytes. Models open in a bundled
+  three.js viewer (orbit, frame, clay/wireframe, animation clips, meshopt-compressed GLB). WebKitGTK
+  won't play `<video>` from a custom scheme, so videos are fetched into a blob (≤500 MB); the scheme
+  sends `Access-Control-Allow-Origin: tauri://localhost` for those fetches and supports byte ranges.
+  CSP: `media-src council-visual: blob:`, `connect-src … council-visual:`, `script-src 'self'
+  'wasm-unsafe-eval'` (meshopt's WebAssembly decoder; no JS eval). Verified in the real window.
+- **Guided setup:** the coordinator has `council_setup` (read), `change_settings` and `change_project`.
+  Every change is an Allow/Deny card with the exact before → after (always, regardless of the GitHub
+  confirmation setting) and is validated like the Settings page. Sign-ins, shared tools, installs,
+  computer use and account connectors stay with the user. "Set up with the coordinator" in the project
+  chat starts the walkthrough.
 
 ## 14. Notes
 

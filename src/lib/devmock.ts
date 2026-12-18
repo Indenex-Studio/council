@@ -173,6 +173,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
       ];
       case "visual_delete": return null;
+      case "visual_get": return { id: args.id, mime: "image/png" };
+      case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {
         const id = crypto.randomUUID();

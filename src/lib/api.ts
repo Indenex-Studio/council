@@ -447,6 +447,13 @@ export const api = {
   projectGroupToCoordinator: (chatId: string) => invoke<void>("project_group_to_coordinator", { chatId }),
   visualsList: (projectId: string, threadId: string | null = null) => invoke<Visual[]>("visuals_list", { projectId, threadId }),
   visualDelete: (id: string) => invoke<void>("visual_delete", { id }),
+  visualGet: (id: string) => invoke<Visual>("visual_get", { id }),
+  /** Add an image, video or model from the user's disk (raw bytes, no base64). */
+  visualUpload: async (projectId: string, file: File, kind: Visual["kind"], caption: string): Promise<Visual> => {
+    if (import.meta.env.DEV && !inTauri) return invoke<Visual>("visual_upload", { projectId, name: file.name, kind, caption });
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return tauriInvoke<Visual>("visual_upload", bytes, { headers: { "x-project": encodeURIComponent(projectId), "x-kind": kind, "x-caption": encodeURIComponent(caption) } });
+  },
   accountLimits: () => invoke<AccountLimit[]>("account_limits"),
   artifactsList: (projectId: string | null = null) => invoke<Artifact[]>("artifacts_list", { projectId }),
   artifactGet: (id: string) => invoke<{ artifact: Artifact; versions: ArtifactVersion[] }>("artifact_get", { id }),

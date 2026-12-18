@@ -171,6 +171,22 @@ pub struct CommandPlan {
 }
 
 impl CommandPlan {
+    /// Start it with piped stdio. Retries briefly on "Text file busy" (ETXTBSY): a just-written
+    /// executable can still be open for writing in another thread's freshly forked child.
+    pub async fn spawn_piped(&self) -> std::io::Result<tokio::process::Child> {
+        use std::process::Stdio;
+        let mut tries = 0;
+        loop {
+            match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     pub fn to_command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.program);
         c.args(&self.args).current_dir(&self.cwd).kill_on_drop(true);

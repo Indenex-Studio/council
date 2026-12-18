@@ -247,11 +247,11 @@ async fn coordinator_runs_workers_through_mcp() {
     let home = st.paths.home.clone();
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("bridge.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
-    let (err, out) = h.tool("share_image", json!({"id": "1", "path": home.join("bridge.png"), "kind": "final", "caption": "Bridge, final"}));
+    let (err, out) = h.tool("share_media", json!({"id": "1", "path": home.join("bridge.png"), "kind": "final", "caption": "Bridge, final"}));
     assert!(!err, "{out}");
     let vid = serde_json::from_str::<Value>(&out).unwrap()["visual"].as_str().unwrap().to_string();
     assert!(st.store.items(&w1id, None).unwrap().iter().any(|i| i.kind == "image" && i.data.as_ref().unwrap()["visual"] == vid.as_str()));
-    let (err, out) = h.tool("share_image", json!({"path": "/etc/hostname", "kind": "final", "caption": "x"}));
+    let (err, out) = h.tool("share_media", json!({"path": "/etc/hostname", "kind": "final", "caption": "x"}));
     assert!(err && out.contains("home folder"), "{out}");
     // The user asks for changes, then approves.
     let coord_thread = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
@@ -281,6 +281,42 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = wk.tool("request_visual_signoff", json!({"id": "1", "question": "ok?"}));
     assert!(err && out.contains("only ask about their own"), "{out}");
     st.settings.write().unwrap().github_confirm_writes = true;
+
+    // Setup tools: read, then propose changes that only apply after the user allows them.
+    let (err, out) = h.tool("council_setup", json!({}));
+    assert!(!err && out.contains("looks_missing") && out.contains("No second seat"), "{out}");
+    let answer_when_asked = |st: Arc<AppState>, sink: Sink, needle: &'static str, reply: &'static str| async move {
+        for _ in 0..200 {
+            if let Some(d) = st.store.open_decisions().unwrap().into_iter().find(|d| d.question.contains(needle)) {
+                projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, reply).await.unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no card for {needle}");
+    };
+    let env = launch.env.clone();
+    let th = std::thread::spawn(move || {
+        let mut h2 = Helper::start(&env);
+        h2.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
+        h2.tool("change_settings", json!({"add_allowed_sites": ["tripo3d.ai"], "add_allowed_commands": ["tools/art/tripo/fetch.sh"]}))
+    });
+    answer_when_asked(st.clone(), sink.clone(), "Allowed websites: add tripo3d.ai", "Allow").await;
+    let (err, out) = th.join().unwrap();
+    assert!(!err, "{out}");
+    assert!(st.settings().allowed_sites.contains(&"tripo3d.ai".to_string()) && st.settings().command_allowlist.contains(&"tools/art/tripo/fetch.sh".to_string()));
+    let env = launch.env.clone();
+    let th = std::thread::spawn(move || {
+        let mut h2 = Helper::start(&env);
+        h2.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
+        h2.tool("change_project", json!({"second_seat": "ChatGPT", "repo_settings": true}))
+    });
+    answer_when_asked(st.clone(), sink.clone(), "Second seat: none → ChatGPT", "Deny").await;
+    let (err, out) = th.join().unwrap();
+    assert!(err && out.contains("declined"), "{out}");
+    assert!(st.store.project(&project.id).unwrap().reviewer_account_id.is_none(), "declined: unchanged");
+    let (err, out) = h.tool("change_settings", json!({"add_allowed_commands": ["git push"]}));
+    assert!(err && out.contains("always need approval"), "{out}");
 
     // Artifacts.
     let (err, out) = h.tool("create_artifact", json!({"title": "Plan", "kind": "md", "content": "# Plan"}));

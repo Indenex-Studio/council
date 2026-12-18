@@ -54,16 +54,9 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(visuals::SCHEME, |ctx, request, responder| {
             let st: Shared = ctx.app_handle().state::<Shared>().inner().clone();
             let path = request.uri().path().to_string();
+            let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
             tauri::async_runtime::spawn(async move {
-                let resp = match visuals::bytes(&st, &path) {
-                    Some((body, mime)) => tauri::http::Response::builder()
-                        .header("Content-Type", mime)
-                        .header("X-Content-Type-Options", "nosniff")
-                        .header("Cache-Control", "private, max-age=31536000, immutable")
-                        .body(body),
-                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
-                };
-                responder.respond(resp.expect("valid response"));
+                responder.respond(visuals::respond(&st, &path, range.as_deref()));
             });
         })
         .manage(state.clone())
@@ -172,6 +165,8 @@ pub fn run() {
             commands::project_group_to_coordinator,
             commands::visuals_list,
             commands::visual_delete,
+            commands::visual_get,
+            commands::visual_upload,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Council");

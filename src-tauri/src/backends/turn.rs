@@ -3,7 +3,6 @@
 //! Long-running worker sessions (milestone 5) are separate.
 
 use super::*;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
@@ -58,13 +57,7 @@ pub async fn run(
     let plan = plan(spec);
     let parse = parser(spec.account.kind);
     let started = Instant::now();
-    let mut child = plan
-        .to_command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("could not start {}: {e}", plan.program.display()))?;
+    let mut child = plan.spawn_piped().await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", plan.program.display()))?;
     let pid = child.id();
 
     let mut stdin = child.stdin.take().expect("piped");

@@ -78,6 +78,10 @@
     const th = isRev ? c?.reviewer : c?.coordinator;
     return { name: isRev ? `Reviewer · ${acct?.name ?? ""}` : `Coordinator · ${acct?.name ?? ""}`, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
   }
+  const SETUP = "Please walk me through setting up Council for this project: check what's configured, explain what's missing or worth changing, and propose the changes one topic at a time.";
+  async function setupWalkthrough() {
+    await projects.run(() => api.projectChatSend(project.id, SETUP));
+  }
   async function openGroup() {
     const id = await projects.run(() => api.projectGroupStart(project.id));
     if (!id) return;
@@ -93,6 +97,7 @@
       <div class="small muted">Project chat. The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.</div>
     </div>
     {#if app.settings?.github_enabled && project.github_repo}<button onclick={() => { picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>From issue</button>{/if}
+    <button onclick={setupWalkthrough} disabled={!project.coordinator_account_id} title="The coordinator checks Council's setup for this project and walks you through it; you approve every change">Set up with the coordinator</button>
     <button onclick={openGroup} disabled={!project.coordinator_account_id || !project.reviewer_account_id} title={project.reviewer_account_id ? "Let the coordinator's and the second seat's models discuss, starting from this chat" : "Pick a second seat first"}>Group chat</button>
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
@@ -137,7 +142,9 @@
   <div class="scroll" bind:this={scroller}>
     {#if !c || c.items.length === 0}
       <div class="empty muted">
-        {#if !project.coordinator_account_id}Pick the coordinator's account above, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.{/if}
+        {#if !project.coordinator_account_id}Pick the coordinator's account above, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
+          <div><button class="primary setup" onclick={setupWalkthrough}>Set up with the coordinator</button></div>
+          <div class="small">New here? The coordinator checks your accounts, GitHub, tools and project switches, and walks you through them. You approve every change.</div>{/if}
         {#if project.reviewer_account_id}<br /><span class="small">Mention <code>@reviewer</code> to ask the second seat{project.both_reply ? " (both reply to every message now)" : ""}.</span>{/if}
       </div>
     {/if}
@@ -203,6 +210,7 @@
   .seat button { padding: 2px 8px; }
   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
   .empty { padding: 30px 10px; text-align: center; }
+  .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; padding: 2px 4px; }

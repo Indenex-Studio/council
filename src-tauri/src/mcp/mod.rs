@@ -8,6 +8,7 @@
 
 pub mod helper;
 pub mod tools;
+pub mod setup;
 
 use crate::backends::McpLaunch;
 use crate::state::AppState;

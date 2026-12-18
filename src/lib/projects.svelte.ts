@@ -36,6 +36,11 @@ class ProjectStore {
     if (this.started) return;
     this.started = true;
     await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
+    await onEvent<unknown>("projects-changed", () => void this.load());
+    await onEvent<unknown>("settings-changed", async () => {
+      const { app } = await import("./state.svelte");
+      void app.load();
+    });
     await onEvent<unknown>("visual", () => {
       this.visualsTick++;
     });
