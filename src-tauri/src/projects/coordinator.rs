@@ -52,11 +52,16 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         _ => DEFAULT_PROMPT,
     };
     let instructions = if project.instructions.trim().is_empty() { String::new() } else { format!("Project instructions:\n{}", project.instructions.trim()) };
-    template
+    let mut out = template
         .replace("{project}", &project.name)
         .replace("{instructions}", &instructions)
         .replace("{cap}", &st.settings().max_workers.to_string())
-        .replace("{repo_rules}", &repo_rules(project))
+        .replace("{repo_rules}", &repo_rules(project));
+    // Added after any custom template so the coordinator always knows what it may approve.
+    if kind == "coordinator" && project.worker_tools.coordinator_approves {
+        out.push_str("\n\nWorker requests: this project lets you answer workers' routine command requests. When Council's note says a request is routine, decide it with approve_worker_request: allow what the worker's task plainly needs (builds, tests, git add/commit, running the project's tools), deny anything off-task or surprising and tell the worker why. Requests that push, delete, use the network or need sudo stay with the user; don't ask the user to approve those through you.");
+    }
+    out
 }
 
 /// The account for a new worker: the one named, else the project's default for that backend, else
@@ -230,8 +235,19 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
                 "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
                 "waiting_for_you" if ch.old != "waiting_for_you" => {
-                    let q = st.store.items(&t.id, None).unwrap_or_default().iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).map(|i| i.text.clone());
-                    Some(format!("is waiting for the user{}", q.map(|q| format!(": {q}")).unwrap_or_default()))
+                    let open = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open"));
+                    let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
+                    match open {
+                        Some(i) if delegated => match approval_routine(&i) {
+                            Some(cmd) => Some(format!(
+                                "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
+                                t.number, i.id
+                            )),
+                            None => Some(format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text)),
+                        },
+                        Some(i) => Some(format!("is waiting for the user: {}", i.text)),
+                        None => Some("is waiting for the user".into()),
+                    }
                 }
                 "stopped" if was_running => Some("was stopped.".into()),
                 _ => None,
@@ -252,6 +268,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
         "coordinator" if ch.new == "idle" => flush_notes(st, sink, &t).await,
         _ => {}
     }
+}
+
+/// The command, when this open approval is one the coordinator may decide.
+pub fn approval_routine(i: &crate::store::Item) -> Option<String> {
+    let d = i.data.as_ref()?;
+    super::routine::routine(d["tool"].as_str()?, &d["input"])
 }
 
 /// Workers using a slot under the cap (not counting `except`, the one being started).

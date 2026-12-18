@@ -381,6 +381,19 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
 7. ✅ GitHub and the board.
 8. AppImage, `.desktop`, README, full test run against real CLIs.
 
+## 13b. After milestone 7
+
+- **Updates:** a signed executable per GitHub release, installed in the distrobox at
+  `~/.local/share/council/app/council`; the app checks at launch and every 6 hours and installs by
+  itself (restarting at launch unless a worker is running). Not an AppImage: its bundled Ubuntu text
+  libraries hang in Bazzite's fontconfig 2.18 (blank window).
+- **Allowed websites** (Settings): workers fetch these without asking; see cli-notes "Allowed websites".
+- **Coordinator approvals** (project switch): the coordinator may answer a worker's request only when
+  `projects::routine` says the command is routine — shell commands with no push, delete, discard,
+  network, privileges, process control, substitution or writes outside the worktree. It answers through
+  `approve_worker_request`; the worker's timeline notes who decided. Everything else stays with the user,
+  who can always answer first.
+
 ## 14. Notes
 
 * Builds happen in the `claude` distrobox (Ubuntu 24.04) on the Bazzite host; the app runs on either.

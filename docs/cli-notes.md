@@ -317,6 +317,23 @@ shown as an error by itself; only JSON error events count.
 
 ---
 
+### Allowed websites (verified 2026-12-17, claude 2.x, codex-cli 0.178.0)
+
+- **Claude:** `--tools` must include `WebFetch`, and a bare `WebFetch` in `--disallowedTools` overrides
+  every allow rule. `WebFetch(domain:iana.org)` matches only that host; `WebFetch(domain:*.iana.org)`
+  matches `www.iana.org`. Council allows both for a plain entry. Other hosts reach the host prompt.
+- **Codex:** only *permission profiles* limit the network by domain; the older `sandbox` /
+  `sandbox_workspace_write` settings are all-or-nothing, and the two don't mix (send no `sandbox` in
+  `thread/start`). A profile passed in `thread/start`'s `config` works in `app-server`:
+  `default_permissions = "council"`, `features.network_proxy = true`,
+  `permissions.council = {extends = ":workspace", filesystem = {":tmpdir" = "deny", ":slash_tmp" = "deny",
+  "<repo>/.git" = "write", "<repo>/.git/worktrees/<wt>" = "write"}, network = {enabled = true, domains =
+  {"**.example.com" = "allow"}}}`. `**.x` is x and its subdomains, `*.x` subdomains only.
+  The worktree's own git folder must be named explicitly: `:workspace` keeps the workspace's `.git`
+  read-only, and naming only the common `.git` isn't enough. A blocked domain fails inside the sandbox
+  ("domain is not on the allowlist"), then Codex asks to re-run outside it (a normal approval request).
+  `codex sandbox -P <profile> -C <dir> -- <cmd>` tests a profile without a model turn.
+
 ## Open questions for later milestones
 
 1. **Codex without the user's MCP servers and connectors.** Solved for `exec` chat seats (finding 10).

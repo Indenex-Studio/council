@@ -77,6 +77,9 @@ pub struct Settings {
     pub mcp_servers: Vec<McpServer>,
     /// Check GitHub Releases for a new Council (the app's only network call of its own).
     pub auto_update: bool,
+    /// Websites workers may fetch without asking: `example.com` covers it and its subdomains;
+    /// `*.example.com` only the subdomains. Others still ask the user.
+    pub allowed_sites: Vec<String>,
 }
 
 impl Default for Settings {
@@ -105,8 +108,36 @@ impl Default for Settings {
             user_name: "User".into(),
             mcp_servers: vec![],
             auto_update: true,
+            allowed_sites: vec![],
         }
     }
+}
+
+/// `example.com` or `*.example.com`: lowercase letters, digits, hyphens, at least one dot, no scheme,
+/// path, port, IP-only wildcard or bare `*`.
+pub fn valid_site(s: &str) -> bool {
+    let host = s.strip_prefix("*.").unwrap_or(s);
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+        && labels.last().is_some_and(|tld| tld.chars().any(|c| c.is_ascii_lowercase()))
+}
+
+/// Claude Code rules for an allowed site (`domain:x` is that host only, `domain:*.x` its subdomains).
+pub fn claude_site_rules(site: &str) -> Vec<String> {
+    if !valid_site(site) {
+        return vec![];
+    }
+    if site.starts_with("*.") {
+        vec![format!("WebFetch(domain:{site})")]
+    } else {
+        vec![format!("WebFetch(domain:{site})"), format!("WebFetch(domain:*.{site})")]
+    }
+}
+
+/// Codex network-proxy pattern for an allowed site (`**.x` is x and its subdomains).
+pub fn codex_site_pattern(site: &str) -> Option<String> {
+    valid_site(site).then(|| if site.starts_with("*.") { site.to_string() } else { format!("**.{site}") })
 }
 
 /// Commands that must never be allow-listed, whatever the user types.
@@ -152,6 +183,11 @@ impl Settings {
                 bail!("{c:?} can't be allow-listed: network and push commands always need approval");
             }
         }
+        for site in &self.allowed_sites {
+            if !valid_site(site) {
+                bail!("{site:?} isn't a website name. Use a host like docs.godotengine.org, or *.example.com for its subdomains (no https://, paths or ports)");
+            }
+        }
         for p in [&self.claude_branch_pattern, &self.codex_branch_pattern] {
             if !p.contains("{slug}") || p.contains(char::is_whitespace) || p.contains("..") {
                 bail!("Branch pattern {p:?} must contain {{slug}} and no spaces or '..'");
@@ -190,6 +226,16 @@ mod tests {
         s.validate().unwrap();
         s.save(&f).unwrap();
         assert_eq!(Settings::load(&f).unwrap(), s);
+    }
+
+    #[test]
+    fn website_names() {
+        for ok in ["example.com", "docs.godotengine.org", "*.github.io", "a-b.co.uk"] {
+            assert!(super::valid_site(ok), "{ok}");
+        }
+        for bad in ["*", "*.com.", "https://example.com", "example.com/docs", "example.com:443", "localhost", "Example.com", "*.*.x.com", "10.0.0.1", "ex ample.com", "-x.com"] {
+            assert!(!super::valid_site(bad), "{bad}");
+        }
     }
 
     #[test]

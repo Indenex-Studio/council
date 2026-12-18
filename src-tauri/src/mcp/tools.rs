@@ -47,6 +47,12 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner == Owner::Coordinator {
         t.push(tool("message_worker", "Send a message to a worker (it is labelled as coming from the coordinator).", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
         t.push(tool("stop_worker", "Stop a worker's process. It can be resumed later.", json!({"id": id}), &["id"]));
+        t.push(tool(
+            "approve_worker_request",
+            "Answer a worker's request to run a routine command (only when the project lets you; Council tells you which requests qualify). Push, delete, network and sudo requests always go to the user.",
+            json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "One short sentence, shown to the user"}}),
+            &["id", "request", "allow"],
+        ));
     }
     if owner == Owner::Coordinator {
         t.push(tool("github_issue_list", "List open issues in the project's GitHub repo (optionally a GitHub search, e.g. 'label:bug no:assignee').", json!({"search": {"type": "string"}}), &[]));
@@ -170,6 +176,22 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
+        "approve_worker_request" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            if !st.store.project(&g.project_id)?.worker_tools.coordinator_approves {
+                bail!("This project doesn't let the coordinator answer workers' requests; the user answers them");
+            }
+            let allow = args["allow"].as_bool().context("`allow` is required")?;
+            let it = st.store.item(s(args, "request")?).ok().filter(|i| i.thread_id == t.id && i.kind == "approval").context("No such request for that worker")?;
+            if it.status.as_deref() != Some("open") {
+                bail!("That request was already answered");
+            }
+            let cmd = projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
+            projects::answer(st, &t.id, &it.id, allow, false).await?;
+            let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
+            projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
+            Ok(format!("{} thread {}'s request.", if allow { "Allowed" } else { "Denied" }, t.number))
+        }
         "github_issue_list" => {
             let repo = repo_of(st, g)?;
             let l = crate::github::issues(st, &repo, args["search"].as_str()).await?;

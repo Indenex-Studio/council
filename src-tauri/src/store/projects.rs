@@ -17,11 +17,14 @@ pub struct WorkerTools {
     pub codex_browser: bool,
     /// Codex computer use: controls the whole desktop.
     pub codex_computer_use: bool,
+    /// The coordinator may answer workers' routine command requests (never pushes, deletions, network
+    /// or privileges; see projects::routine). Everything else still asks the user.
+    pub coordinator_approves: bool,
 }
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false }
     }
 }
 

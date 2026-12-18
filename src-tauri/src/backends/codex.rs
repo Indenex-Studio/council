@@ -172,6 +172,9 @@ pub fn initialize_params() -> Value {
 }
 
 pub fn thread_start_params(spec: &LaunchSpec) -> Value {
+    if !spec.allowed_sites.is_empty() {
+        return with_sites(spec);
+    }
     // Writable: the worktree only (not /tmp or $TMPDIR), and no network without asking.
     let mut p = json!({
         "cwd": spec.cwd,
@@ -182,6 +185,43 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
     if !spec.writable_roots.is_empty() && sandbox(spec) == "workspace-write" {
         p["config"]["sandbox_workspace_write"]["writable_roots"] = json!(spec.writable_roots);
     }
+    if let Some(m) = &spec.model {
+        p["model"] = json!(m);
+    }
+    if let Some(s) = &spec.system_append {
+        p["developerInstructions"] = json!(s);
+    }
+    p
+}
+
+/// With allowed websites: Codex's permission profiles instead of the older sandbox settings (only
+/// profiles can limit the network by domain; the two don't mix). The same filesystem rules as above, plus
+/// network through Codex's proxy, which lets only the allowed domains through.
+fn with_sites(spec: &LaunchSpec) -> Value {
+    let base = if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" };
+    let mut fs = serde_json::Map::new();
+    fs.insert(":tmpdir".into(), json!("deny"));
+    fs.insert(":slash_tmp".into(), json!("deny"));
+    if base == ":workspace" {
+        for r in &spec.writable_roots {
+            fs.insert(r.to_string_lossy().into_owned(), json!("write"));
+        }
+    }
+    let domains: serde_json::Map<String, Value> = spec.allowed_sites.iter().filter_map(|d| crate::settings::codex_site_pattern(d)).map(|d| (d, json!("allow"))).collect();
+    let mut p = json!({
+        "cwd": spec.cwd,
+        "approvalPolicy": approval_policy(spec),
+        "config": {
+            "default_permissions": "council",
+            "features": {"network_proxy": true},
+            "permissions": {"council": {
+                "description": "Council worker",
+                "extends": base,
+                "filesystem": fs,
+                "network": {"enabled": true, "domains": domains},
+            }},
+        },
+    });
     if let Some(m) = &spec.model {
         p["model"] = json!(m);
     }
@@ -405,6 +445,33 @@ mod tests {
         assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
         let s2 = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::EditAndPush);
         assert_eq!(thread_start_params(&s2)["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn allowed_sites_use_a_permission_profile() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.allowed_sites = vec!["godotengine.org".into(), "*.github.io".into(), "bad site".into()];
+        s.writable_roots = vec!["/repo/.git".into(), "/repo/.git/worktrees/x".into()];
+        let t = thread_start_params(&s);
+        assert!(t.get("sandbox").is_none(), "profiles and the older sandbox settings don't mix");
+        let c = &t["config"];
+        assert_eq!(c["default_permissions"], "council");
+        assert_eq!(c["features"]["network_proxy"], true);
+        let p = &c["permissions"]["council"];
+        assert_eq!(p["extends"], ":workspace");
+        assert_eq!(p["filesystem"][":slash_tmp"], "deny");
+        assert_eq!(p["filesystem"][":tmpdir"], "deny");
+        assert_eq!(p["filesystem"]["/repo/.git/worktrees/x"], "write");
+        assert_eq!(p["network"]["enabled"], true);
+        let d = p["network"]["domains"].as_object().unwrap();
+        assert_eq!(d.keys().cloned().collect::<Vec<_>>(), ["**.godotengine.org", "*.github.io"]);
+        assert!(d.values().all(|v| v == "allow"));
+        assert_eq!(thread_resume_params(&s, "tid")["threadId"], "tid");
+        let mut r = s.clone();
+        r.profile = PermissionProfile::ReadOnly;
+        let p = &thread_start_params(&r)["config"]["permissions"]["council"];
+        assert_eq!(p["extends"], ":read-only");
+        assert!(p["filesystem"].get("/repo/.git").is_none(), "read-only workers get no writable folders");
     }
 
     #[test]

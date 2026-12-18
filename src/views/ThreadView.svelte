@@ -120,6 +120,22 @@
     if (typeof inp.command === "string") return inp.command;
     return JSON.stringify(inp, null, 2);
   }
+  // A web page request (Claude's WebFetch): offer to add the site to Allowed websites.
+  function webHost(i: Item): string | null {
+    if (i.label !== "WebFetch") return null;
+    try {
+      return new URL(String(i.data?.input?.url ?? "")).hostname.replace(/^www\./, "") || null;
+    } catch {
+      return null;
+    }
+  }
+  async function alwaysAllow(i: Item) {
+    const host = webHost(i);
+    if (!host) return;
+    const s = await api.settingsGet();
+    if (!s.allowed_sites.includes(host)) await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
+    await api.threadAnswer(id, i.id, true);
+  }
 </script>
 
 {#if !v || !t}
@@ -219,6 +235,7 @@
                 <div class="row">
                   <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>Approve</button>
                   <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
+                  {#if webHost(i)}<button onclick={() => projects.run(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
                   <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, false))}>Deny</button>
                 </div>
               {/if}

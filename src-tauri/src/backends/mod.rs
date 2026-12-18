@@ -123,6 +123,8 @@ pub struct LaunchSpec {
     pub mcp_servers: Vec<crate::settings::McpServer>,
     /// Let the CLI load the account's own connectors and MCP config (claude.ai connectors, ChatGPT apps).
     pub account_connectors: bool,
+    /// Websites the session may fetch without asking (Settings → Allowed websites).
+    pub allowed_sites: Vec<String>,
 }
 
 impl LaunchSpec {
@@ -149,6 +151,7 @@ impl LaunchSpec {
             writable_roots: vec![],
             mcp_servers: vec![],
             account_connectors: false,
+            allowed_sites: vec![],
         }
     }
 }

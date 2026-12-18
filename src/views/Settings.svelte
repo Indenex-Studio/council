@@ -7,6 +7,9 @@
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
   let allowText = $state("");
+  let sitesText = $state("");
+  // "https://www.Example.com/docs" → "example.com"; "*.x.com" kept.
+  const site = (l: string) => l.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "").replace(/^www\./, "").replace(/\.$/, "");
   let saveMsg = $state<string | null>(null);
   let saveErr = $state<string | null>(null);
 
@@ -14,13 +17,14 @@
     if (!draft && app.settings) {
       draft = structuredClone($state.snapshot(app.settings));
       allowText = draft.command_allowlist.join("\n");
+      sitesText = (draft.allowed_sites ?? []).join("\n");
     }
   });
 
   async function save() {
     if (!draft) return;
     saveErr = saveMsg = null;
-    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean) };
+    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] };
     try {
       await app.saveSettings(s);
       saveMsg = "Saved.";
@@ -198,6 +202,8 @@
       <input id="mw" type="number" min="1" max="16" bind:value={draft.max_workers} class="narrow" />
       <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
       <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
+      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>
+      <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
       <label for="un">Your name<span class="small muted block">Labels your messages in worker histories.</span></label>
       <input id="un" type="text" bind:value={draft.user_name} />
     </div>

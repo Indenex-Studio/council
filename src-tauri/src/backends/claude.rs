@@ -8,7 +8,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "pwd", "git status", "git diff", "git log", "git show",
     "git branch", "git rev-parse",
 ];
-const ALWAYS_DENIED: &[&str] = &["Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(sudo:*)", "WebFetch", "WebSearch"];
+const ALWAYS_DENIED: &[&str] = &["Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(sudo:*)", "WebSearch"];
 
 fn dedupe(v: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
@@ -48,7 +48,15 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     if spec.role == Role::ChatSeat {
         a.extend(["--tools".into(), String::new(), "--permission-prompts".into(), "none".into()]);
     } else {
-        let (tools, mut allowed, mut denied) = rules(spec);
+        let (mut tools, mut allowed, mut denied) = rules(spec);
+        // Web pages: only the allowed websites go through without asking; any other site asks the user.
+        // With none allowed, WebFetch isn't offered at all.
+        if spec.allowed_sites.is_empty() {
+            denied.push("WebFetch".into());
+        } else {
+            tools.push_str(",WebFetch");
+            allowed.extend(spec.allowed_sites.iter().flat_map(|d| crate::settings::claude_site_rules(d)));
+        }
         if spec.mcp.is_some() {
             allowed.push("mcp__council__*".into());
         }
@@ -419,9 +427,15 @@ mod tests {
     fn user_approved_rules_are_added() {
         let mut s = spec(BackendKind::Claude, None, Role::Worker, PermissionProfile::EditInWorktree);
         s.extra_allow = vec!["Bash(curl -s https://example.com)".into(), "bad,rule".into()];
+        s.allowed_sites = vec!["godotengine.org".into(), "*.github.io".into()];
         let a = args(&plan(&s));
         let allowed = after(&a, "--allowedTools").unwrap();
         assert!(allowed.contains("Bash(curl -s https://example.com)"));
+        for r in ["WebFetch(domain:godotengine.org)", "WebFetch(domain:*.godotengine.org)", "WebFetch(domain:*.github.io)"] {
+            assert!(allowed.contains(r), "{r}");
+        }
+        assert!(after(&a, "--tools").unwrap().contains("WebFetch"));
+        assert!(!after(&a, "--disallowedTools").unwrap().split(',').any(|r| r == "WebFetch"), "a bare deny would override the domain rules");
         assert!(!allowed.contains("bad"));
     }
 

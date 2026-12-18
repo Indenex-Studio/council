@@ -22,7 +22,7 @@
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
-    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false }),
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false }),
   });
   function toggleTool(name: string) {
     const off = f.worker_tools.mcp_off;
@@ -131,6 +131,7 @@
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_browser} /> Codex built-in browser</label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>
+      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator approve workers' routine commands <span class="small muted block">Builds, tests, git commits, your tools. Anything that pushes, deletes, uses the network or needs sudo still asks you, and you can always answer first.</span></span></label>
     </div>
     <label for="pc">Coordinator<span class="small muted block">Answers in the project chat and runs the workers.</span></label>
     <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">

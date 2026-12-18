@@ -187,6 +187,31 @@ async fn coordinator_runs_workers_through_mcp() {
     wait_for(&st, &w2id, &["idle"]).await;
     wait_for(&st, &w1id, &["idle"]).await;
 
+    // approve_worker_request: refused while the project setting is off, then allowed for routine requests.
+    let open_req = |st: &AppState, id: &str| st.store.items(id, None).unwrap().into_iter().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).map(|i| i.id);
+    let (err, _) = h.tool("message_worker", json!({"id": "1", "text": "Again"}));
+    assert!(!err);
+    wait_for(&st, &w1id, &["waiting_for_you"]).await;
+    let req = open_req(&st, &w1id).expect("an open request");
+    let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": req, "allow": true}));
+    assert!(err && out.contains("doesn't let the coordinator"), "{out}");
+    let mut input = projects::project_input(&st.store.project(&project.id).unwrap());
+    input.worker_tools.coordinator_approves = true;
+    st.store.update_project(&project.id, &input).unwrap();
+    let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": req, "allow": true, "reason": "Part of its task"}));
+    assert!(!err, "{out}");
+    wait_for(&st, &w1id, &["idle"]).await;
+    let items = st.store.items(&w1id, None).unwrap();
+    assert!(items.iter().any(|i| i.id == req && i.status.as_deref() == Some("approved")), "answered");
+    assert!(items.iter().any(|i| i.text == "The coordinator allowed `touch x`: Part of its task"));
+    let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": req, "allow": true}));
+    assert!(err && out.contains("already answered"), "{out}");
+    // A request that isn't routine stays with the user.
+    let push = st.store.add_item(&w1id, "approval", "Bash", "git push", Some(&json!({"tool": "Bash", "input": {"command": "git push origin main"}})), Some("open"), Some("req-x")).unwrap();
+    let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": push.id, "allow": true}));
+    assert!(err && out.contains("isn't routine"), "{out}");
+    st.store.update_item(&push.id, None, None, Some("denied")).unwrap();
+
     // Artifacts.
     let (err, out) = h.tool("create_artifact", json!({"title": "Plan", "kind": "md", "content": "# Plan"}));
     assert!(!err, "{out}");

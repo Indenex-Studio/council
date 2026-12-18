@@ -44,6 +44,7 @@ export interface WorkerTools {
   account_connectors: boolean;
   codex_browser: boolean;
   codex_computer_use: boolean;
+  coordinator_approves: boolean;
 }
 
 export interface Settings {
@@ -63,6 +64,7 @@ export interface Settings {
   gh_path: string;
   github_confirm_writes: boolean;
   auto_update: boolean;
+  allowed_sites: string[];
 }
 
 export interface CliStatus {

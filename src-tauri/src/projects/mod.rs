@@ -3,6 +3,7 @@
 pub mod coordinator;
 pub mod files;
 pub mod git;
+pub mod routine;
 pub mod status;
 pub mod worker;
 
@@ -85,6 +86,26 @@ pub fn create_project(st: &AppState, p: ProjectInput) -> Result<Project> {
     let proj = st.store.create_project(&p)?;
     crate::paths::private_dir(&files::dir(&st.paths.data, &proj.id))?;
     Ok(proj)
+}
+
+/// The editable fields of a project, as an input for update_project.
+pub fn project_input(p: &Project) -> ProjectInput {
+    ProjectInput {
+        name: p.name.clone(),
+        short: p.short.clone(),
+        instructions: p.instructions.clone(),
+        repo_path: p.repo_path.clone(),
+        base_branch: p.base_branch.clone(),
+        github_repo: p.github_repo.clone(),
+        coordinator_backend: Some(p.coordinator_backend.clone()),
+        coordinator_account_id: p.coordinator_account_id.clone(),
+        default_worker_accounts: p.default_worker_accounts.clone(),
+        worker_tools: p.worker_tools.clone(),
+        coordinator_prompt: p.coordinator_prompt.clone(),
+        reviewer_account_id: p.reviewer_account_id.clone(),
+        both_reply: p.both_reply,
+        board: p.board.clone(),
+    }
 }
 
 pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Project> {
@@ -188,6 +209,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     if !seat {
         spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
         spec.account_connectors = project.worker_tools.account_connectors;
+        spec.allowed_sites = s.allowed_sites.clone();
     }
     match account.kind {
         BackendKind::Claude => {
@@ -227,6 +249,14 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
                     spec.writable_roots = vec![PathBuf::from(common.trim())];
+                }
+                // Codex's permission profiles (used with allowed websites) keep the worktree's own git
+                // folder read-only unless it's named.
+                if let Ok(own) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
+                    let own = PathBuf::from(own.trim());
+                    if !spec.writable_roots.contains(&own) {
+                        spec.writable_roots.push(own);
+                    }
                 }
             }
         }
@@ -351,7 +381,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     st.store.thread(&thread.id)
 }
 
-fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
+pub(crate) fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
     if let Ok(it) = st.store.add_item(thread_id, "system", "Council", text, None, None, None) {
         emit_item(sink, &it);
     }
@@ -883,6 +913,73 @@ mod real {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore]
+    /// Real: Allowed websites. Claude WebFetch and Codex curl reach example.com without asking; github.com
+    /// asks (denied here). Codex still commits in its worktree under the permission profile.
+    /// `cargo test real_web -- --ignored --nocapture`
+    async fn real_web() {
+        let cache = dirs::cache_dir().unwrap();
+        let t = tempfile::tempdir_in(&cache).unwrap();
+        let mut p = Paths::under(t.path());
+        p.home = dirs::home_dir().unwrap();
+        p.ensure().unwrap();
+        let mut set = Settings::default();
+        set.allowed_sites = vec!["example.com".into()];
+        let st = Arc::new(AppState::new(p.clone(), Store::in_memory().unwrap(), set));
+        st.store.seed_accounts(&p.home).unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "t"]] {
+            git::git(&repo, a).unwrap();
+        }
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        git::git(&repo, &["add", "."]).unwrap();
+        git::git(&repo, &["commit", "-qm", "init"]).unwrap();
+        let proj = create_project(&st, ProjectInput { name: "Web".into(), short: "wb".into(), instructions: "Keep replies short.".into(), repo_path: Some(repo.to_string_lossy().into()), base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
+        let sink: Sink = Arc::new(|_, _| {});
+        let accounts = st.store.accounts().unwrap();
+        let claude = accounts.iter().find(|a| a.kind == BackendKind::Claude && a.folder.is_some()).expect("~/.claude-new account");
+        let codex = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let tasks = [
+            (claude, "Use the WebFetch tool to fetch https://example.com and tell me the page's heading. Then use WebFetch on https://github.com and tell me its title, or say it was refused. Don't use any other way to reach the web. Reply in two short lines."),
+            (codex, "Run exactly `curl -sS -m 15 -o /dev/null -w '%{http_code}' https://example.com` and then exactly `curl -sS -m 15 -o /dev/null -w '%{http_code}' https://github.com` as two separate commands. Then create hello.txt containing hi and commit it with message 'add hello'. Reply with both HTTP codes (or errors) and whether the commit worked."),
+        ];
+        let mut ids = vec![];
+        for (a, task) in tasks {
+            let th = start_thread(st.clone(), sink.clone(), NewThread { project_id: proj.id.clone(), title: format!("Web {}", a.kind.as_str()), task: task.into(), account_id: a.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None }).await.unwrap();
+            ids.push(th.id);
+        }
+        for _ in 0..1200 {
+            for id in &ids {
+                for i in st.store.items(id, None).unwrap() {
+                    if i.kind == "approval" && i.status.as_deref() == Some("open") {
+                        let d = i.data.as_ref().map(|d| d.to_string()).unwrap_or_default();
+                        let allow = !d.contains("github.com");
+                        println!("APPROVAL [{}] {} | {} -> {}", st.store.thread(id).unwrap().backend, i.text, d.chars().take(300).collect::<String>(), if allow { "allow" } else { "deny" });
+                        let _ = answer(&st, id, &i.id, allow, false).await;
+                    }
+                }
+            }
+            if ids.iter().all(|id| ["idle", "failed", "usage_limit", "stopped"].contains(&st.store.thread(id).unwrap().status.as_str())) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for id in &ids {
+            let th = st.store.thread(id).unwrap();
+            println!("\n== {} -> {} ({:?})", th.backend, th.status, th.error);
+            for i in st.store.items(id, None).unwrap() {
+                let out = i.data.as_ref().and_then(|d| d["output"].as_str().map(|o| o.chars().take(160).collect::<String>())).unwrap_or_default();
+                println!("  [{}{}] {} {}", i.kind, i.status.map(|s| format!(":{s}")).unwrap_or_default(), i.text.replace('\n', " ").chars().take(160).collect::<String>(), out.replace('\n', " "));
+            }
+            if let Some(wt) = th.worktree_path {
+                println!("  log: {}", git::git(&PathBuf::from(wt), &["log", "--oneline", "-3"]).unwrap().replace('\n', " | "));
+            }
+            stop(&st, id).await.ok();
+        }
+    }
 
     #[tokio::test]
     #[ignore]
