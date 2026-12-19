@@ -531,6 +531,7 @@ pub struct Decision {
     pub images: Vec<String>,
     /// A visual sign-off for this worker thread: "Approve" approves its visuals.
     pub signoff_for: Option<String>,
+    pub signoff_sha: Option<String>,
 }
 
 impl Store {
@@ -558,23 +559,16 @@ impl Store {
         self.decision(&id)
     }
 
-    /// A sign-off question with images, for a worker's visuals.
-    pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
-        let d = self.add_decision(project_id, thread_id, asked_by, question, &["Approve".to_string(), "Request changes".to_string()], Some(0))?;
-        self.conn().execute("UPDATE decisions SET images = ?1, signoff_for = ?2 WHERE id = ?3", params![serde_json::to_string(images)?, worker_id, d.id])?;
-        self.decision(&d.id)
-    }
-
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -582,7 +576,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -594,7 +588,7 @@ impl Store {
     }
 
     pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
-        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL", params![answer, id])?;
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND signoff_for IS NULL", params![answer, id])?;
         if n == 0 {
             bail!("That question was already answered");
         }
@@ -616,6 +610,7 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         ts: r.get(8)?,
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         signoff_for: r.get(10)?,
+        signoff_sha: r.get(11)?,
     })
 }
 

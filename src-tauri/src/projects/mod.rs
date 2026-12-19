@@ -757,7 +757,9 @@ fn latest_approval(st: &AppState, t: &Thread, head: &str) -> Result<Approval> {
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind).map(|i| Decision {
         id: &i.id, text: &i.text, status: i.status.as_deref(), data: i.data.as_ref(),
     });
-    Approval::capture(t.branch.as_deref().context("No worker branch")?, head, latest("review"), t.visual, latest("signoff"))
+    let approval = Approval::capture(t.branch.as_deref().context("No worker branch")?, head, latest("review"), t.visual, latest("signoff"))?;
+    if t.visual { st.store.require_visual_approval(t, head)?; }
+    Ok(approval)
 }
 
 /// Release a claimed issue: remove the labels and comment where the work stands.
@@ -1188,6 +1190,42 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn visual_answer_never_approves_a_commit_made_while_the_card_is_open() {
+        let (_dir, st, sink, _, p) = setup(true);
+        st.settings.write().unwrap().notifications = false;
+        let repo = p.repo_path.as_deref().unwrap();
+        let t = st.store.create_thread(&p.id, "Art", "-", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_worktree(&t.id, repo, Some("main"), None).unwrap();
+        st.store.set_thread_visual(&t.id, true).unwrap();
+        st.store.set_thread_status(&t.id, "working", None).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        let head = local_head(&t).unwrap();
+        st.store.add_visual(crate::store::NewVisual {
+            id: "preview", project_id: &p.id, thread_id: Some(&t.id), kind: "final",
+            caption: "Preview", file: "preview", mime: "image/png", by_label: "Worker", by_backend: "claude",
+        }).unwrap();
+        let g = crate::mcp::Grant {
+            owner: crate::mcp::Owner::Worker, session: "visual".into(), thread_id: t.id.clone(),
+            project_id: p.id, policy: routine::stamp(&st, &t).unwrap(),
+        };
+        st.grants.issue(g.clone());
+        let args = serde_json::json!({"question":"Approve?", "images":["preview"]});
+        let request = crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+        let answer = async {
+            let card = st.store.open_decisions().unwrap().pop().unwrap();
+            assert_eq!(card.signoff_sha.as_ref(), Some(&head));
+            git::git(Path::new(repo), &["commit", "--allow-empty", "-qm", "Moved during sign-off"]).unwrap();
+            coordinator::answer_decision(st.clone(), sink, &card.id, "Approve").await.unwrap();
+        };
+        // The local request runs synchronously until it waits on the answer.
+        let (reply, _) = tokio::join!(biased; request, answer);
+        assert!(reply.unwrap().contains("Expired visual request"));
+        assert_eq!(st.store.visual("preview").unwrap().status, "new");
+        assert!(st.store.require_visual_approval(&t, &local_head(&t).unwrap()).is_err());
+        assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "signoff"));
     }
 
     #[tokio::test]

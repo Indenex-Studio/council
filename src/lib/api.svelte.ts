@@ -428,6 +428,7 @@ export interface Decision {
   ts: number;
   images: string[];
   signoff_for: string | null;
+  signoff_sha: string | null;
 }
 
 export interface Visual {

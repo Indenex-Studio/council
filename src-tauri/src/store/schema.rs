@@ -249,6 +249,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

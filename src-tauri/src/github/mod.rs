@@ -602,7 +602,12 @@ pub(crate) mod fake_gh_tests {
                 })), Some(status), None).unwrap();
             };
             decision("review", true);
-            decision("signoff", true);
+            st.store.add_visual(crate::store::NewVisual {
+                id: kind, project_id: &p.id, thread_id: Some(&t.id), kind: "final",
+                caption: "Preview", file: kind, mime: "image/png", by_label: "Worker", by_backend: "codex",
+            }).unwrap();
+            let d = st.store.request_signoff(&p.id, &t.id, "Worker", "Approve?", &[kind.into()], &t.id, sha).unwrap();
+            st.store.resolve_signoff(&d.id, "Approve", Some(sha)).unwrap();
             let initial = projects::review_gate(&st, &t).await.unwrap();
             // Deterministic interleaving at the last authorization callback after gh returned.
             let check = || {
