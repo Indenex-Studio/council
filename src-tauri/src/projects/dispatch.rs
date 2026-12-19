@@ -30,6 +30,14 @@ impl Dispatch {
         matches!(self, Self::Idle)
     }
 
+    pub fn bind(&mut self, request: u64, turn: &str) {
+        if let Self::Starting(expected, ids) = self {
+            if *expected == request {
+                *self = Self::Running(turn.to_owned(), std::mem::take(ids));
+            }
+        }
+    }
+
     /// Returns true on rejection, including a response with no usable turn ID.
     pub fn rejected(&mut self, response: &Value) -> bool {
         let Self::Starting(request, ids) = self else {

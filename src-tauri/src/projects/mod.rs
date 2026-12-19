@@ -1063,6 +1063,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_interrupt_before_id_targets_only_pending_start() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Task","Task","codex","a",None,"read_only","user").unwrap();
+        worker::pre_id_interrupt(&st,&sink,&t.id).await;
+    }
+
+    #[tokio::test]
     async fn coordinator_message_cannot_restart_held_local_or_cloud_worker() {
         let (_dir, st, sink, _, p) = setup(false);
         for cloud in [false, true] {

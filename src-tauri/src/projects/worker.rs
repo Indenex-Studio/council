@@ -102,6 +102,9 @@ struct Ctx {
     resuming: bool,
     codex_thread: Option<String>,
     codex_turn: Option<String>,
+    codex_start: Option<u64>,
+    early_completion: Option<Value>,
+    retired_turns: std::collections::HashSet<String>,
     queued: Vec<String>,
     heartbeat: super::dispatch::Dispatch,
     spec: LaunchSpec,
@@ -169,6 +172,9 @@ impl Ctx {
             resuming: false,
             codex_thread: None,
             codex_turn: None,
+            codex_start: None,
+            early_completion: None,
+            retired_turns: Default::default(),
             queued: vec![],
             heartbeat: Default::default(),
             spec: spec.clone(),
@@ -361,7 +367,7 @@ impl Ctx {
                     self.add("system", "Council", "Interrupted.", None, None, None);
                 }
                 self.interrupting = false;
-                self.codex_turn = None;
+                if let Some(id) = self.codex_turn.take() { self.retired_turns.insert(id); }
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -465,7 +471,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Send(text)) => {
+                        if !ctx.interrupting && !st.store.delivery_paused(&thread_id)? {
+                            send(&mut ctx, &mut stdin, text).await?;
+                        }
+                    }
                     Some(Cmd::Answer { item_id, allow, remember, reply }) => {
                         let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember).await;
                         let broken = result.as_ref().is_err_and(|e| e.is::<std::io::Error>());
@@ -601,12 +611,18 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), t
                 ctx.queued.push(text);
                 return Ok(());
             }
+            (Some(_), None) if ctx.codex_start.is_some() => {
+                ctx.queued.push(text);
+                return Ok(());
+            }
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.early_completion = None;
+                ctx.codex_start = Some(ctx.rpc_next);
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
             }
         },
@@ -647,22 +663,106 @@ async fn answer(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
 }
 
 async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
+    if ctx.interrupting { return Ok(()); }
     ctx.interrupting = true;
+    ctx.queued.clear();
     ctx.retire(None, None)?;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
         BackendKind::Codex => {
+            if ctx.codex_start.is_some() { return Ok(()); }
             if let (Some(t), Some(turn)) = (&ctx.codex_thread, &ctx.codex_turn) {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/interrupt", codex::turn_interrupt_params(t, turn))).await?;
+            } else {
+                // No start was written. The thread handshake may still finish.
+                ctx.interrupting = false;
+                ctx.set_status("idle", None);
             }
         }
     }
     Ok(())
 }
 
+// Both the response and notification may arrive first. Consume one start
+// only once, and never let a late response rebind a completed turn.
+async fn bind_turn(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), turn: &str) -> Result<()> {
+    if turn.trim().is_empty() || ctx.retired_turns.contains(turn) { return Ok(()); }
+    let Some(request) = ctx.codex_start.take() else { return Ok(()) };
+    ctx.codex_turn = Some(turn.to_owned());
+    ctx.heartbeat.bind(request, turn);
+    if let Some(done) = ctx.early_completion.take().filter(|v| super::dispatch::active_completion(Some(turn), v)) {
+        ctx.queued.clear();
+        finish_codex(ctx, &done)?;
+        for event in codex::parse_appserver(&done) { ctx.apply(event); }
+        return Ok(());
+    }
+    if ctx.interrupting {
+        ctx.interrupting = false;
+        interrupt(ctx, stdin).await?;
+    } else {
+        for text in std::mem::take(&mut ctx.queued) {
+            send(ctx, stdin, text).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn pre_id_interrupt(st: &Arc<AppState>, sink: &Sink, id: &str) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.kind = BackendKind::Codex;
+    let mut wire = Vec::new();
+    send(&mut ctx, &mut wire, "cancel before handshake".into()).await.unwrap();
+    interrupt(&mut ctx, &mut wire).await.unwrap();
+    assert!(ctx.queued.is_empty() && wire.is_empty());
+    ctx.codex_thread = Some("thread".into());
+    send(&mut ctx, &mut wire, "start".into()).await.unwrap();
+    send(&mut ctx, &mut wire, "queued".into()).await.unwrap();
+    wire.clear();
+    interrupt(&mut ctx, &mut wire).await.unwrap();
+    ctx.retired_turns.insert("old".into());
+    let request = ctx.codex_start.unwrap();
+    let started = |thread: &str, turn: &str| json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}});
+    let response = |id, turn: &str| json!({"id":id,"result":{"turn":{"id":turn}}});
+    for v in [started("thread","old"), started("foreign","other"), response(request+10,"other")] {
+        codex_line(&mut ctx, &mut wire, v).await.unwrap();
+    }
+    assert!(ctx.interrupting && wire.is_empty());
+    for v in [started("thread","target"), response(request,"target"), started("thread","other")] {
+        codex_line(&mut ctx, &mut wire, v).await.unwrap();
+    }
+    let rpc: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(rpc["method"], "turn/interrupt");
+    assert_eq!(rpc["params"]["turnId"], "target");
+    assert_eq!(ctx.codex_turn.as_deref(), Some("target"));
+    ctx.retired_turns.insert(ctx.codex_turn.take().unwrap());
+    ctx.interrupting = false;
+    send(&mut ctx, &mut wire, "next".into()).await.unwrap();
+    wire.clear();
+    interrupt(&mut ctx, &mut wire).await.unwrap();
+    let next = ctx.codex_start.unwrap();
+    for v in [response(request,"target"), response(next,"next"), started("thread","next")] {
+        codex_line(&mut ctx, &mut wire, v).await.unwrap();
+    }
+    let rpc: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(rpc["params"]["turnId"], "next");
+    assert!(ctx.queued.is_empty());
+}
+
+fn finish_codex(ctx: &mut Ctx, v: &Value) -> Result<()> {
+    if v["params"]["turn"]["status"] == "interrupted" {
+        ctx.st.store.set_delivery_paused(&ctx.thread_id, true)?;
+        ctx.interrupting = true;
+    }
+    if let Some(ids) = ctx.heartbeat.codex_done(v, ctx.interrupting) {
+        ctx.receipt(ids);
+    }
+    Ok(())
+}
+
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -698,6 +798,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
+                if ctx.st.store.delivery_paused(&ctx.thread_id)? { ctx.queued.clear(); }
                 if ctx.queued.is_empty() {
                     ctx.set_status("idle", None);
                 }
@@ -705,10 +806,19 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 for q in queued {
                     send(ctx, stdin, q).await?;
                 }
-            } else if ctx.heartbeat.rejected(&v) {
-                if ctx.codex_turn.is_none() { ctx.interrupting = false; }
-                ctx.add("error", "Codex", v["error"]["message"].as_str().unwrap_or("Missing heartbeat turn ID"), None, None, None);
-                if ctx.codex_turn.is_none() && ctx.status == "working" && id == ctx.rpc_next {
+            } else if ctx.codex_start == Some(id) {
+                if let Some(turn) = v["result"]["turn"]["id"].as_str().filter(|s| !s.trim().is_empty() && v.get("error").is_none()) {
+                    return bind_turn(ctx, stdin, turn).await;
+                }
+                ctx.codex_start = None;
+                ctx.queued.clear();
+                ctx.heartbeat.rejected(&v);
+                if ctx.interrupting {
+                    ctx.interrupting = false;
+                    ctx.set_status("idle", None);
+                }
+                ctx.add("error", "Codex", v["error"]["message"].as_str().unwrap_or("Missing Codex turn ID"), None, None, None);
+                if ctx.codex_turn.is_none() && ctx.status == "working" {
                     // Let the next scheduled heartbeat retry. A supervisor idle
                     // notification here would immediately redispatch in a loop.
                     ctx.status = "idle".into();
@@ -717,11 +827,20 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
-            } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
-                ctx.codex_turn = Some(turn.to_string());
             }
         }
         (Some(m), _) => {
+            // If completion beats both ID sources, retain it only until
+            // the matching start response. Never interrupt a finished turn.
+            if m == "turn/completed" && !has_id && ctx.codex_start.is_some()
+                && v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref() {
+                if let Some(id) = v["params"]["turn"]["id"].as_str() {
+                    if !ctx.retired_turns.contains(id) {
+                        ctx.early_completion = Some(v);
+                    }
+                }
+                return Ok(());
+            }
             // Ignore stale completions before parsing TurnDone, which would
             // otherwise reset the active turn, status and interruption flag.
             if !super::dispatch::active_completion(ctx.codex_turn.as_deref(), &v) {
@@ -733,8 +852,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if matches!(m, "turn/started" | "turn/completed") && (foreign || has_id) { return Ok(()); }
             if m == "turn/started" {
                 let Some(turn) = p["turn"]["id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
-                if ctx.codex_turn.as_deref().is_some_and(|active| active != turn) { return Ok(()); }
-                ctx.codex_turn = Some(turn.to_owned());
+                if ctx.codex_start.is_none() || p["threadId"].as_str() != ctx.codex_thread.as_deref() { return Ok(()); }
+                bind_turn(ctx, stdin, turn).await?;
+                if ctx.codex_turn.as_deref() != Some(turn) { return Ok(()); }
             }
             if m == "serverRequest/resolved" && !has_id && !foreign && !wrong_turn {
                 ctx.retire(Some(&p["requestId"]), p.get("itemId"))?;
@@ -748,13 +868,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 write_line(stdin, &json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32602,"message":"Inactive approval turn"}}).to_string()).await?;
                 return Ok(());
             }
-            if m == "turn/completed" && v["params"]["turn"]["status"] == "interrupted" {
-                ctx.st.store.set_delivery_paused(&ctx.thread_id, true)?;
-                ctx.interrupting = true;
-            }
-            if let Some(ids) = ctx.heartbeat.codex_done(&v, ctx.interrupting) {
-                ctx.receipt(ids);
-            }
+            if m == "turn/completed" { finish_codex(ctx, &v)?; }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
             if has_id && !handled_request {
@@ -875,6 +989,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
+        codex_start: None,
+        early_completion: None,
+        retired_turns: Default::default(),
         queued: first.into_iter().collect(),
         heartbeat: Default::default(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
