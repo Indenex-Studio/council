@@ -379,6 +379,7 @@ export interface Thread {
   model: string | null;
   profile: Profile;
   status: ThreadStatus;
+  generation?: number;
   session_id: string | null;
   worktree_path: string | null;
   branch: string | null;

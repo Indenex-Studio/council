@@ -22,11 +22,19 @@ seat's recorded queue outcome. An interrupted send stays unconfirmed until
 its outcome is known. The primary project row stores the delivery map as
 well, since T22 can omit mirrored rows during the bounded read.
 
-Drafts and retry tokens are window-local. Sent messages survive restart.
+A named mention of a removed, renamed or replaced reviewer is rejected.
+Former reviewer names stay local to the project and are deleted with it.
+When an older database has a dangling reviewer ID without a recorded name,
+standalone mentions require checking the reviewer setting. Ordinary messages
+and email addresses still use the normal route.
+
+Ask prompt insertion allocates its exchange in SQLite. Answer receipts use
+the prompt ID and seat ID. Legacy answers require an unambiguous exchange
+before retry. Drafts and retry tokens are window-local. Sent messages survive restart.
 
 ## T22 integration
 
-Checked Studio T22 at `e1d70e056c2992021e34a70de4f59975bf892709`. This branch starts from the full-history
+Checked Studio T22 at `da724d7f8a844025e5d818b91bda21c06ee2a159`. This branch starts from the full-history
 backend. All four views supply a reveal callback for a missing target when
 `has_older` is true. Run `npx vitest run --config scripts/t22-replies.config.mjs` with the pinned
 Studio commit available locally. The isolated Vite overlay reads the T22
@@ -47,4 +55,9 @@ expansion, then Svelte's render, and stop on a conversation switch. Retain
 T22's unpin listener. Move the project and worker composer and quote controls
 into the corresponding timeline components. Use one draft per conversation
 with T22's forget hooks. Invalidate cached previews without source revisions.
+T38 shares T22's numbered migrations through threads.generation. Keep one
+copy of each migration. Reserve the runner generation once under the worker
+lock using the original thread snapshot. Pass that generation to T22 events
+and status writes and keep T38's account and generation checks for session
+writes. Ask seats use a separate generation column detected at startup.
 No T22 commits are included here.

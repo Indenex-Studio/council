@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
-const revision = "e1d70e056c2992021e34a70de4f59975bf892709";
+const revision = "da724d7f8a844025e5d818b91bda21c06ee2a159";
 const sources = new Map();
 for (const path of ["lib/timeline.svelte.ts", "lib/historyCache.ts", "lib/api.svelte.ts", "lib/devmock.ts", "views/ProjectTimeline.svelte",
   "views/WorkerTimeline.svelte", "lib/chat.svelte.ts", "views/Ask.svelte", "views/GroupChat.svelte"]) {
