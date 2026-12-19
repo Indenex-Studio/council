@@ -88,7 +88,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private progress?: Partial<Pick<ThreadView["thread"], "plan" | "last_activity">>;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
-  private restore = false;
+  private expansion?: { previous: number | undefined; restore: boolean };
   private git?: Pick<ThreadView, "dirty" | "delivery">;
 
   verified = $state(false);
@@ -219,8 +219,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   older(all = false) {
     this.scroller()?.dispatchEvent(new Event("unpin"));
     this.cached = undefined;
-    this.limit = all ? undefined : (this.limit ?? 0) + PAGE;
-    this.restore = !all;
+    const previous = this.expansion ? this.expansion.previous : this.limit;
+    this.expansion = { previous, restore: !all };
+    this.limit = all ? undefined : (previous ?? 0) + PAGE;
     return this.refresh();
   }
 
@@ -250,8 +251,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         ? { ...response, items: cached.items, has_older: cached.has_older, unchanged: false }
         : response;
       if ("thread" in v && this.progress) v = { ...v, thread: { ...v.thread, ...this.progress } };
-      const restore = this.restore ? anchor(this.scroller()) : undefined;
-      this.restore = false;
+      const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
+      this.expansion = undefined;
       this.syncLive(v);
       this.verified = true;
       this.cached = undefined;
@@ -270,7 +271,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       }
     } catch (e) {
       if (this.active && request === this.request) {
-        if (this.verified && !/no (thread|project) with id|mismatched|invalid timeline/i.test(String(e))) {
+        const expansion = this.expansion;
+        if (expansion) {
+          this.limit = expansion.previous;
+          this.expansion = undefined;
+        }
+        if ((this.verified || (expansion && this.view)) && !/no (thread|project) with id|mismatched|invalid timeline/i.test(String(e))) {
           this.error = String(e);
           return;
         }

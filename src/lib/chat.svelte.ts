@@ -31,7 +31,7 @@ class ChatStore {
   private request = 0;
   private limit: number | undefined = PAGE;
   private finished = new Set<string>();
-  private prepend?: HTMLElement;
+  private expansion?: { limit: number | undefined; scroller?: HTMLElement };
   loading = $state(false);
 
   constructor() {
@@ -74,7 +74,7 @@ class ChatStore {
     this.request++;
     this.target = id;
     this.limit = PAGE;
-    this.prepend = undefined;
+    this.expansion = undefined;
     this.finished.clear();
     this.error = null;
     this.group = null;
@@ -88,28 +88,32 @@ class ChatStore {
   async older(scroller?: HTMLElement, all = false) {
     if (!this.target || this.limit === undefined) return;
     scroller?.dispatchEvent(new Event("unpin"));
-    this.prepend = scroller;
-    this.limit = all ? undefined : this.limit + PAGE;
+    // Keep the displayed window committed until the expanded read succeeds.
+    this.expansion = { limit: all ? undefined : this.limit + PAGE, scroller };
+    this.error = null;
     await this.read(this.target);
   }
 
   private async read(id: string, cached?: ChatView) {
     const request = ++this.request;
+    const expansion = this.expansion;
+    const limit = expansion ? expansion.limit : this.limit;
     this.loading = true;
     try {
-      const response = cached?.revision ? await api.chatGet(id, this.limit, cached.revision) : await api.chatGet(id, this.limit);
+      const response = cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
       if (response.chat.id !== id || response.messages.some(m => m.chat_id !== id) ||
           (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
       const v = response.unchanged && cached
         ? { ...response, messages: cached.messages, has_older: cached.has_older, unchanged: false }
         : response;
-      if (this.limit && this.limit <= MAX_WINDOW) historyCache.put(id, v, "", this.limit);
+      if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, "", limit);
       else if (!historyCache.get("chat", id)) {
         historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE });
       }
-      const restore = anchor(this.prepend);
-      this.prepend = undefined;
+      const restore = anchor(expansion?.scroller);
+      this.limit = limit;
+      this.expansion = undefined;
       this.view = v;
       for (const m of v.messages) if (m.status !== "running") {
         delete this.live[m.id];
@@ -123,9 +127,12 @@ class ChatStore {
       }
     } catch (e) {
       if (request === this.request) {
-        historyCache.drop("chat", id);
-        this.view = null;
+        this.expansion = undefined;
         this.error = String(e);
+        if (!expansion || /no chat with id|mismatched chat/i.test(String(e))) {
+          historyCache.drop("chat", id);
+          this.view = null;
+        }
       }
     } finally {
       if (request === this.request) this.loading = false;

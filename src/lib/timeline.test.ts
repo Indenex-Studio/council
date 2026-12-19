@@ -378,3 +378,55 @@ it.each(["cold", "warm"])("merges newer plan and activity over a delayed %s work
   await t.refresh();
   expect(t.view?.thread).toMatchObject({ last_activity: "later snapshot", plan: [] });
 });
+
+it("retains the visible window after failed full history and retries a page and full history", async () => {
+  const view = groupView("A");
+  const get = vi.mocked(api.chatGet).mockResolvedValueOnce(view)
+    .mockRejectedValueOnce("temporary failure")
+    .mockResolvedValueOnce(view)
+    .mockRejectedValueOnce("retry full")
+    .mockResolvedValueOnce({ ...view, has_older: false });
+  await chat.open("A");
+  await chat.older(undefined, true);
+  expect(chat.view).toBe(view);
+  expect(chat.loading).toBe(false);
+  expect(chat.error).toBe("temporary failure");
+  await chat.older();
+  expect(chat.error).toBeNull();
+  expect(get).toHaveBeenLastCalledWith("A", PAGE * 2);
+  await chat.older(undefined, true);
+  await chat.older(undefined, true);
+  expect(get.mock.calls.map(call => call[1])).toEqual([PAGE, undefined, PAGE * 2, undefined, undefined]);
+  expect(chat.view?.has_older).toBe(false);
+  expect(chat.error).toBeNull();
+});
+
+it("ignores late history failures after switching and drops deleted chats on expansion", async () => {
+  const pending = deferred<ReturnType<typeof groupView>>();
+  const get = vi.mocked(api.chatGet).mockResolvedValueOnce(groupView("A"))
+    .mockReturnValueOnce(pending.promise.then(() => { throw new Error("late failure"); }))
+    .mockResolvedValueOnce(groupView("B")).mockRejectedValueOnce("no chat with id B");
+  await chat.open("A");
+  const full = chat.older(undefined, true);
+  await chat.open("B");
+  pending.resolve(groupView("A"));
+  await full;
+  expect(chat.view?.chat.id).toBe("B");
+  expect(chat.error).toBeNull();
+  await chat.older();
+  expect(get).toHaveBeenLastCalledWith("B", PAGE * 2);
+  expect(chat.view).toBeNull();
+  expect(historyCache.get("chat", "B")).toBeUndefined();
+});
+
+it("rolls back the project page size after a failed full-history jump", async () => {
+  const get = vi.mocked(api.projectChat).mockResolvedValueOnce(project("P"))
+    .mockRejectedValueOnce("temporary failure").mockResolvedValueOnce(project("P"));
+  const t = new Timeline<ProjectChat>("P", false, () => undefined);
+  await t.refresh();
+  await t.older(true);
+  expect(t.view?.has_older).toBe(true);
+  await t.older();
+  expect(get).toHaveBeenLastCalledWith("P", PAGE * 2);
+  expect(t.error).toBe("");
+});
