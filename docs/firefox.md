@@ -70,15 +70,20 @@ Council reads ready completion frames before sending queued work. It tracks
 one steer request at a time. An explicit JSON-RPC rejection (invalid request,
 unknown method or invalid parameters) puts that message first in line for
 a new turn once the previous turn completes. Stop and Interrupt clear pending
-retries. An internal error, conflicting reply or missing confirmation after
-10 seconds produces a delivery warning without replaying the message.
+retries. Council remembers each steer request ID and its outcome for the
+session. Identical replies have no further effect. Conflicting replies in
+either order mark delivery uncertain and cancel any pending retry for that
+ID. A contradiction received after a retry has already been sent cannot
+undo that write. An internal error or missing confirmation after 10 seconds
+produces a delivery warning without replaying the message.
 Council checks the deadline before processing buffered replies too. A late
 rejection cannot put an expired steer back on the queue.
 
 Council delays idle status, scratch cleanup and supervisor completion until
 the queue drains and outstanding turns and steer requests settle. If the
 output stream closes with work pending, the worker fails with a timeline
-warning. It counts unsent messages separately from uncertain deliveries.
+warning. Both Claude and Codex check for pipe hangup before dispatch and
+count unsent messages separately from uncertain deliveries.
 This includes accepted follow-ups during discovery, account validation,
 process spawn, initialization and inventory verification. Cancellation
 also reports the count of discarded prompts.
@@ -229,6 +234,19 @@ T121 adds three T74 cases.
 - `continuously_ready_stdout_cannot_replay_overdue_steer` advances virtual
   time while processing a single burst of frames. The late rejection causes
   no replay and the next prompt starts normally.
+
+T135 adds three T74 cases.
+
+- `conflicting_steer_replies_in_either_order_cancel_only_the_retry` checks
+  both reply orders before completion. A duplicate reply cannot restore a
+  cancelled retry. Each case emits one warning and sends the next prompt once.
+- `launcher_exit_during_partial_write_kills_stdin_holder_without_replay`
+  fills the pipe during a start and a steer. The launcher exits with its
+  descendant holding stdin. Each case checks teardown within two seconds,
+  one uncertain delivery and one unsent follow-up.
+- `claude_eof_reports_accepted_unsent_followups_without_replay` closes
+  stdout while leaving stdin open. Two accepted follow-ups produce a single
+  warning and no further writes.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
