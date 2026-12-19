@@ -2,6 +2,9 @@
 //! of that computer's checkout, and it runs like a local one. The "other computer" is this one with
 //! a separate home folder, reached through a stand-in for ssh (tests/fakes/fake_ssh.sh).
 
+#[path = "fakes/scratch_probe.rs"]
+mod scratch_probe;
+
 use council_lib::backends::BackendKind;
 use council_lib::chats::Sink;
 use council_lib::devices::{self, DeviceConfig};
@@ -47,6 +50,7 @@ async fn worker_runs_on_another_computer() {
     let bin = t.path().join("laptop-bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fake("fake_claude_worker.sh"), bin.join("claude")).unwrap();
+    std::os::unix::fs::symlink(fake("fake_scratch_worker.py"), bin.join("codex")).unwrap();
     std::env::set_var("COUNCIL_SSH", fake("fake_ssh.sh"));
     std::env::set_var("FAKE_DEVICE_HOME", &lap_home);
     std::env::set_var("FAKE_DEVICE_BIN", &bin);
@@ -172,16 +176,16 @@ async fn worker_runs_on_another_computer() {
     }), timeout).unwrap();
     let workspace: serde_json::Value = serde_json::from_slice(&prepared).unwrap();
     git(&on_disk, &["switch", "-qc", "other"]);
-    let stale = serde_json::json!({"op": "run", "program": "claude", "cwd": on_disk, "workspace": workspace});
+    let stale = serde_json::json!({"op": "run_worker", "program": "claude", "cwd": on_disk, "workspace": workspace});
     let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
     assert!(error.to_string().contains("wrong branch"), "{error:#}");
     git(&on_disk, &["switch", "-q", th.branch.as_deref().unwrap()]);
     let tmp = on_disk.join(projects::WORKER_TMP);
     // Even with the same branch, owner and private mode, the prepared request is stale
     // once the original scratch directory has been replaced.
-    std::fs::rename(&tmp, lap_home.join("previous-scratch")).unwrap();
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let probe = serde_json::json!({"op":"run_worker", "program":"codex", "cwd":on_disk, "workspace":workspace});
+    let child = devices::node_plan(&laptop, &probe, &[]).spawn_piped().await.unwrap();
+    scratch_probe::replace_after_launch(child, &tmp, &lap_home.join("previous-scratch")).await;
     for _ in 0..2 {
         let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
         assert!(error.to_string().contains("scratch was replaced"), "{error:#}");

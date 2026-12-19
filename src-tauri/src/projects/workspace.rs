@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -74,8 +75,56 @@ impl LocalWorkspace {
     }
 }
 
-// Retain both descriptors through spawn/exec. The process changes directory via the cwd fd.
-pub(crate) type PinnedWorker = ((File, File), PathBuf);
+pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
+pub(crate) const PRIVATE_TMP: &str = "/var/tmp";
+
+pub(crate) struct PinnedWorker {
+    dir: File,
+    tmp: File,
+    cwd: PathBuf,
+}
+
+impl PinnedWorker {
+    /// Use a mount namespace rather than a /proc/self/fd temp path. Children can close
+    /// every inherited descriptor, change cwd, or create their own PID namespace.
+    /// The alias is outside the writable checkout, so even an external rename of the
+    /// original scratch mount point cannot redirect TMPDIR. Never fall back to host temp.
+    pub(crate) fn command(&self, bwrap: &Path, program: &Path) -> std::io::Result<std::process::Command> {
+        if !bwrap.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "worker scratch isolation requires Bubblewrap with --bind-fd on this computer"));
+        }
+        let alias = Path::new(PRIVATE_TMP);
+        if !alias.is_dir() || alias.canonicalize()? != alias || self.cwd.starts_with(alias) || program.starts_with(alias) {
+            return Err(std::io::Error::other("worker requires a separate /var/tmp mount point"));
+        }
+        let dir = self.dir.as_raw_fd();
+        let tmp = self.tmp.as_raw_fd();
+        let mut cmd = std::process::Command::new(bwrap);
+        // Preserve existing filesystem access. The CLI's own sandbox and permission
+        // profile still apply inside this namespace. Both source fds are consumed by bwrap.
+        cmd.args(["--die-with-parent", "--dev-bind", "/", "/"])
+            .arg("--bind-fd").arg(dir.to_string()).arg(&self.cwd)
+            .arg("--bind-fd").arg(tmp.to_string()).arg(alias)
+            .arg("--chdir").arg(&self.cwd);
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            cmd.args(["--setenv", key, PRIVATE_TMP]);
+        }
+        cmd.arg("--").arg(program);
+        // SAFETY: only async-signal-safe fcntl calls run between fork and exec. Do not
+        // clear CLOEXEC in Council itself, where concurrent spawns would inherit the fds.
+        unsafe {
+            cmd.pre_exec(move || {
+                for fd in [dir, tmp] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(cmd)
+    }
+}
 
 fn pin_worker(cwd: &Path, id: (u64, u64), scratch_id: (u64, u64)) -> Result<PinnedWorker> {
     let (dir, path) = pinned(cwd)?;
@@ -85,7 +134,7 @@ fn pin_worker(cwd: &Path, id: (u64, u64), scratch_id: (u64, u64)) -> Result<Pinn
     let m = tmp.metadata()?;
     ensure!((m.dev(), m.ino()) == scratch_id, "worker scratch was replaced");
     ensure!(m.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
-    Ok(((dir, tmp), path))
+    Ok(PinnedWorker { dir, tmp, cwd: cwd.to_owned() })
 }
 
 impl Workspace {
@@ -451,10 +500,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn substitution_between_validation_and_exec_cannot_redirect_temp_writes() -> Result<()> {
+        let (home, repo, cwd) = fixture()?;
+        let ws = prepare(&cwd, &repo, "test/topic")?;
+        let pinned = ws.pin_for_exec(&cwd)?;
+        let probe = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_scratch_worker.py"));
+        let mut command = pinned.command(Path::new(BWRAP), probe)?;
+        let tmp = cwd.join(WORKER_TMP);
+        let moved = home.path().join("original");
+        fs::rename(&tmp, &moved)?;
+        fs::create_dir(&tmp)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+        let result = command.args([ws.scratch_id.0.to_string(), ws.scratch_id.1.to_string()]).output()?;
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(fs::read_dir(&tmp)?.next().is_none());
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(fs::read_to_string(moved.join(format!("child-{key}")))?, "ok");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exec_rechecks_branch_and_rejects_replaced_worktrees() -> Result<()> {
         let (home, repo, cwd) = fixture()?;
         let ws = prepare(&cwd, &repo, "test/topic")?;
-        let (_guard, pinned) = ws.pin_for_exec(&cwd)?;
+        let guard = ws.pin_for_exec(&cwd)?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", guard.dir.as_raw_fd()));
         assert_eq!(pinned.canonicalize()?, cwd);
         assert!(ws.pin_for_exec(&repo).is_err());
         git(&cwd, &["switch", "-qc", "other"])?;

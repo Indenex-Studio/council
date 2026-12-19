@@ -220,9 +220,9 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
 fn with_sites(spec: &LaunchSpec) -> Value {
     let base = if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" };
     let mut fs = serde_json::Map::new();
-    // The system temp folder stays off limits, unless TMPDIR is the worker's own folder in its worktree
-    // (":tmpdir" follows TMPDIR, so denying it would block that folder too).
-    if !spec.env_extra.iter().any(|(k, _)| k == "TMPDIR") {
+    // Only prepared workers have a private mount behind TMPDIR. An arbitrary
+    // environment override is not evidence of isolation.
+    if spec.local_workspace.is_none() && spec.remote.is_none() {
         fs.insert(":tmpdir".into(), json!("deny"));
     }
     fs.insert(":slash_tmp".into(), json!("deny"));
@@ -517,13 +517,13 @@ mod tests {
     }
 
     #[test]
-    fn own_tmpdir_is_not_denied() {
+    fn unverified_tmpdir_stays_denied() {
         let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
         s.allowed_sites = vec!["example.com".into()];
         assert_eq!(thread_start_params(&s)["config"]["permissions"]["council"]["filesystem"][":tmpdir"], "deny");
         s.env_extra = vec![("TMPDIR".into(), "/w/.council-tmp".into())];
         let t = thread_start_params(&s);
-        assert!(t["config"]["permissions"]["council"]["filesystem"].get(":tmpdir").is_none());
+        assert_eq!(t["config"]["permissions"]["council"]["filesystem"][":tmpdir"], "deny");
         assert_eq!(t["config"]["permissions"]["council"]["filesystem"][":slash_tmp"], "deny");
         assert!(plan(&s).env_set.iter().any(|(k, v)| k == "TMPDIR" && v == "/w/.council-tmp"));
     }

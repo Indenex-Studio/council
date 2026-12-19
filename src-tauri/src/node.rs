@@ -5,7 +5,7 @@
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
 //! * `add_worktree` and `remove_worktree` → verify the exact checkout root before modifying it;
 //! * `prepare_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
-//! * `{"op": "run", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
+//! * `{"op": "run_worker", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);
 //!   (`systemctl` too, but only to list, start or stop services: the CI runners);
@@ -29,6 +29,7 @@ enum Request {
     AddWorktree { repo: String, dir: String, branch: String, base: String },
     RemoveWorktree { repo: String, dir: String, force: bool },
     PrepareWorker { cwd: String, repo: String, branch: String },
+    #[serde(alias = "run_worker")]
     Run {
         program: String,
         #[serde(default)]
@@ -149,7 +150,21 @@ fn serve() -> Result<()> {
                     bail!("systemctl may only list, start or stop services here");
                 }
             }
-            let mut c = std::process::Command::new(exe);
+            let _worker;
+            let mut c = if matches!(program.as_str(), "claude" | "codex") {
+                let expected = workspace.context("worker launch requires a prepared workspace")?;
+                let cwd = cwd.context("worker launch requires a working directory")?;
+                _worker = expected.pin_for_exec(Path::new(&cwd))?;
+                _worker.command(Path::new(workspace::BWRAP), &exe)?
+            } else {
+                let mut command = std::process::Command::new(exe);
+                if let Some(d) = cwd {
+                    let d = expand(&d);
+                    anyhow::ensure!(d.is_absolute() && d.is_dir(), "missing or invalid working directory");
+                    command.current_dir(d);
+                }
+                command
+            };
             // Council's git paths may start with ~/ (this computer's home, which the other one doesn't know).
             if program == "git" {
                 c.args(args.iter().map(|a| if a.starts_with("~/") { expand(a).into_os_string() } else { a.into() }));
@@ -164,18 +179,6 @@ fn serve() -> Result<()> {
                 c.env(k, expand(v));
             }
             use std::os::unix::process::CommandExt;
-            let _worker_dir;
-            if matches!(program.as_str(), "claude" | "codex") {
-                let expected = workspace.context("worker launch requires a prepared workspace")?;
-                let cwd = cwd.context("worker launch requires a working directory")?;
-                let (dir, pinned) = expected.pin_for_exec(Path::new(&cwd))?;
-                _worker_dir = dir;
-                c.current_dir(pinned);
-            } else if let Some(d) = cwd {
-                let d = expand(&d);
-                anyhow::ensure!(d.is_absolute() && d.is_dir(), "missing or invalid working directory");
-                c.current_dir(d);
-            }
             // Become the program: its stdio is the SSH session's.
             let e = c.exec();
             Err(e).context("starting the program")

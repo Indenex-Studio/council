@@ -9,7 +9,7 @@ pub mod codex;
 pub mod oneshot;
 pub mod turn;
 
-use crate::projects::workspace::LocalWorkspace;
+use crate::projects::workspace::{LocalWorkspace, PinnedWorker, BWRAP};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -193,18 +193,19 @@ impl CommandPlan {
     /// Start it with piped stdio. Retries briefly on "Text file busy" (ETXTBSY): a just-written
     /// executable can still be open for writing in another thread's freshly forked child.
     pub async fn spawn_piped(&self) -> std::io::Result<tokio::process::Child> {
+        self.spawn_with_bwrap(std::path::Path::new(BWRAP)).await
+    }
+
+    pub(crate) async fn spawn_with_bwrap(&self, bwrap: &std::path::Path) -> std::io::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
-            let mut command = self.to_command();
-            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             // Revalidate on every attempt, including ETXTBSY and rebuilt MCP plans. Hold
             // the descriptor through spawn so a concurrent rename cannot redirect chdir.
             let pinned = self.local_workspace.as_ref().map(|ws| ws.pin_for_exec(&self.cwd))
                 .transpose().map_err(std::io::Error::other)?;
-            if let Some((_, path)) = &pinned {
-                command.current_dir(path);
-            }
+            let mut command = self.to_command(pinned.as_ref(), bwrap)?;
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             match command.spawn() {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
@@ -222,9 +223,15 @@ impl CommandPlan {
         }
     }
 
-    fn to_command(&self) -> tokio::process::Command {
-        let mut c = tokio::process::Command::new(&self.program);
-        c.args(&self.args).current_dir(&self.cwd).kill_on_drop(true);
+    fn to_command(&self, pinned: Option<&PinnedWorker>, bwrap: &std::path::Path) -> std::io::Result<tokio::process::Command> {
+        let mut c = if let Some(worker) = pinned {
+            tokio::process::Command::from(worker.command(bwrap, &self.program)?)
+        } else {
+            let mut command = tokio::process::Command::new(&self.program);
+            command.current_dir(&self.cwd);
+            command
+        };
+        c.args(&self.args).kill_on_drop(true);
         for k in &self.env_remove {
             c.env_remove(k);
         }
@@ -233,7 +240,7 @@ impl CommandPlan {
         }
         // Own process group, so Stop can end the CLI and anything it started.
         c.process_group(0);
-        c
+        Ok(c)
     }
 
     pub fn args_str(&self) -> Vec<String> {
@@ -268,7 +275,8 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         BackendKind::Codex => "codex",
     };
     let req = serde_json::json!({
-        "op": "run",
+        // Older nodes must reject this request instead of launching with host temp paths.
+        "op": "run_worker",
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "cwd": spec.cwd,
