@@ -249,6 +249,13 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // Recent seat timelines, mirrored user prompts and outstanding actions.
+    r#"
+    CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
+    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(data, '$.chat')) WHERE kind = 'user';
+    CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
+    CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

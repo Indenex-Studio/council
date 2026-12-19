@@ -509,6 +509,40 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Latest items plus any earlier unanswered approvals. Worker timelines use insertion
+    /// order. Seats use time, then insertion order, with coordinator copies taking precedence.
+    pub fn timeline(&self, id: &str, limit: u32, seat: bool, coordinator: Option<&str>) -> Result<(Vec<Item>, bool)> {
+        let c = self.conn();
+        let order = if seat { "created_at DESC, rowid DESC" } else { "rowid DESC" };
+        let index = if seat { "timeline_time" } else { "thread_items_thread" };
+        let sql = format!("SELECT {ITEM_COLS} FROM thread_items AS t INDEXED BY {index}
+            WHERE thread_id = ?1 AND created_at >= 0
+            AND (?3 IS NULL OR kind != 'user' OR NOT EXISTS (
+                SELECT 1 FROM thread_items AS other WHERE other.thread_id = ?3 AND other.kind = 'user'
+                AND json_extract(other.data, '$.chat') = json_extract(t.data, '$.chat')
+            )) ORDER BY {order} LIMIT ?2");
+        let mut st = c.prepare(&sql)?;
+        let mut items = st.query_map(params![id, i64::from(limit) + 1, coordinator], item_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        items.reverse();
+        if more {
+            let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
+                WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open' ORDER BY rowid"))?;
+            let mut earlier = Vec::new();
+            for row in pending.query_map(params![id], item_row)? {
+                let approval = row?;
+                if !items.iter().any(|i| i.id == approval.id) {
+                    earlier.push(approval);
+                }
+            }
+            earlier.append(&mut items);
+            items = earlier;
+        }
+        Ok((items, more))
+    }
+
     /// Open approvals left over when a process died can't be answered any more.
     pub fn close_open_approvals(&self, thread_id: &str) -> Result<()> {
         self.conn().execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
@@ -585,8 +619,13 @@ impl Store {
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
+        self.project_decisions(project_id, false)
+    }
+
+    pub fn project_decisions(&self, project_id: &str, pending: bool) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let filter = if pending { "AND answer IS NULL" } else { "" };
+        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -652,6 +691,30 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn timeline_preserves_pending_and_excludes_mirrored_prompts() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let a = s.create_thread(&p.id, "A", "-", "codex", "a1", None, "read_only", "user").unwrap();
+        let b = s.create_thread(&p.id, "B", "-", "codex", "a2", None, "read_only", "user").unwrap();
+        let shared = serde_json::json!({"chat": "shared"});
+        s.add_item(&b.id, "approval", "", "allow?", None, Some("open"), None).unwrap();
+        for text in ["one", "two", "three"] {
+            s.add_item(&b.id, "assistant", "", text, None, None, None).unwrap();
+        }
+        for t in [&a, &b] {
+            s.add_item(&t.id, "user", "", "both", Some(&shared), None, None).unwrap();
+        }
+        s.conn().execute("UPDATE thread_items SET created_at = 1", []).unwrap();
+        let (tail, more) = s.timeline(&b.id, 2, true, Some(&a.id)).unwrap();
+        assert!(more);
+        assert_eq!(tail.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["allow?", "two", "three"]);
+        let (worker, more) = s.timeline(&b.id, 5, false, None).unwrap();
+        assert!(!more);
+        assert_eq!(worker.len(), 5);
+        assert_eq!(worker.last().unwrap().text, "both");
     }
 
     #[test]
