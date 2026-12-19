@@ -283,3 +283,110 @@ it("skips liveness checks for cached failures and superseded transitions", async
     vi.useRealTimers();
   }
 });
+
+it("keeps activity and plan events newer than a delayed status header", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "header";
+    const header = deferred<ThreadView>();
+    vi.mocked(api.threadGet).mockResolvedValueOnce(workerSnapshot(id, true)).mockReturnValueOnce(header.promise);
+    await projects.openThread(id);
+    emit({ kind: "status", thread_id: id, status: "working" });
+    const plan = [{ text: "new step", status: "in_progress" }];
+    emit({ kind: "activity", thread_id: id, text: "new activity" });
+    emit({ kind: "plan", thread_id: id, plan });
+    const old = workerSnapshot(id, true);
+    Object.assign(old.thread, { last_activity: "old", plan: [], title: "updated title" });
+    header.resolve(old);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.thread).toMatchObject({ last_activity: "new activity", plan, title: "updated title" });
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["failed", "usage_limit"] as const)("accepts registry exit after a live %s probe, even without another status", async status => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "exit-" + status;
+    vi.mocked(api.threadGet).mockResolvedValueOnce(workerSnapshot(id, true));
+    vi.mocked(api.threadRunning).mockResolvedValueOnce(true);
+    const opening = projects.openThread(id);
+    emit({ kind: "status", thread_id: id, status });
+    await opening;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.running).toBe(true);
+    emit({ kind: "process", thread_id: id, generation: 1, running: false });
+    expect(projects.view?.running).toBe(false);
+    expect(projects.view?.thread.status).toBe(status);
+    emit({ kind: "process", thread_id: id, generation: 2, running: true });
+    emit({ kind: "delta", thread_id: id, text: "new run" });
+    emit({ kind: "process", thread_id: id, generation: 1, running: false });
+    expect(projects.view?.running).toBe(true);
+    expect(projects.live).toBe("new run");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["opening", "probe", "header"])("registry exit wins over a stale %s reply", async phase => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "pending-" + phase;
+    const header = deferred<ThreadView>();
+    const probe = deferred<boolean>();
+    vi.mocked(api.threadGet).mockResolvedValueOnce(workerSnapshot(id, true));
+    if (phase === "header") vi.mocked(api.threadGet).mockReturnValueOnce(header.promise);
+    const check = vi.mocked(api.threadRunning).mockReset().mockReturnValueOnce(probe.promise);
+    const opening = projects.openThread(id);
+    if (phase === "header") await opening;
+    emit({ kind: "status", thread_id: id, status: "usage_limit" });
+    if (phase === "probe") await opening;
+    emit({ kind: "process", thread_id: id, generation: 10, running: false });
+    emit({ kind: "process", thread_id: id, generation: 10, running: true });
+    await opening;
+    probe.resolve(true);
+    header.resolve(workerSnapshot(id, true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.running).toBe(false);
+    expect(projects.view?.thread.status).toBe("usage_limit");
+    expect(check).toHaveBeenCalledTimes(phase === "probe" ? 1 : 0);
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it("applies seat exits during and after a chat read without another history request", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "project-seat";
+    app.view = { kind: "project", section: "chat", id };
+    const get = vi.mocked(api.projectChat).mockClear().mockResolvedValueOnce({
+      coordinator: { id: "coord" } as Thread, reviewer: { id: "review" } as Thread,
+      coordinator_running: true, reviewer_running: true, items: [], decisions: [],
+      has_older: false, revision: "", unchanged: false,
+    });
+    const opening = projects.openChat(id);
+    emit({ kind: "process", thread_id: "coord", generation: 11, running: false });
+    await opening;
+    expect(projects.chat?.coordinator_running).toBe(false);
+    expect(projects.chat?.reviewer_running).toBe(true);
+    emit({ kind: "process", thread_id: "review", generation: 12, running: false });
+    expect(projects.chat?.reviewer_running).toBe(false);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(get).toHaveBeenCalledTimes(1);
+  } finally {
+    await projects.openChat(null);
+    vi.useRealTimers();
+  }
+});

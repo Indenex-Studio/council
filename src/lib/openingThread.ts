@@ -3,6 +3,7 @@ import type { Item, Thread, ThreadEvent, ThreadView } from "./api.svelte";
 // Keep only the latest value per changed field/item during one navigation.
 // Deltas are already accumulated separately in the store's live streams.
 export class OpeningThread {
+  private running?: boolean;
   private patch: Partial<Thread> = {};
   private added = new Map<string, Item>();
   private updates = new Map<string, Item>();
@@ -22,6 +23,9 @@ export class OpeningThread {
       case "item_updated":
         this.updates.set(e.item.id, e.item);
         break;
+      case "process":
+        this.running = e.running;
+        break;
       case "status":
         this.patch.status = e.status;
         this.patch.error = e.error ?? null;
@@ -38,7 +42,7 @@ export class OpeningThread {
   // Only a status event received during this read can invalidate its
   // process snapshot. A stored failure alone requires no extra request.
   get needsLivenessCheck() {
-    return this.patch.status === "failed" || this.patch.status === "usage_limit";
+    return this.running === undefined && (this.patch.status === "failed" || this.patch.status === "usage_limit");
   }
 
   merge(view: ThreadView) {
@@ -48,6 +52,10 @@ export class OpeningThread {
     // cases display the snapshot until the registry check completes.
     if (status === "done" || status === "stopped") view.running = false;
     if (status === "working" || status === "waiting_for_you") view.running = true;
+
+    // A registry notification during this visit supersedes the snapshot
+    // and any inference from the turn status.
+    if (this.running !== undefined) view.running = this.running;
 
     // Index the raw snapshot once, before Svelte proxies it. A creation
     // cannot supersede a persisted row or an explicit update.

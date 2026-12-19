@@ -155,18 +155,24 @@ class ProjectStore {
       return;
     }
     const visit = this.chatVisit;
+    const processRevision = this.processRevision;
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
       if (visit !== this.chatVisit) return;
-      this.chat = chat;
       const live: Record<string, string> = {};
       for (const seat of [chat.coordinator, chat.reviewer]) {
         if (!seat) continue;
+        const process = this.processes.get(seat.id);
+        if (process && process.revision > processRevision) {
+          if (seat === chat.coordinator) chat.coordinator_running = process.running;
+          else chat.reviewer_running = process.running;
+        }
         const text = streamText(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
       }
+      this.chat = chat;
       this.chatLive = live;
       this.changedWhileOpening.clear();
     } catch (e) {
@@ -201,6 +207,10 @@ class ProjectStore {
   private opening: OpeningThread | null = null;
   private itemPositions = new Map<string, number>();
   private headerRequest = 0;
+  private activityRevision = 0;
+  private planRevision = 0;
+  private processRevision = 0;
+  private processes = new Map<string, { generation: number; running: boolean; revision: number }>();
   async openThread(id: string | null) {
     this.opening = null;
     this.itemPositions.clear();
@@ -236,12 +246,26 @@ class ProjectStore {
   }
 
   private onEvent(e: ThreadEvent) {
-    // Workers pane and sidebar: refresh soon, at most a few times a second.
-    if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
     const id = e.thread_id;
+    if (e.kind === "process") {
+      // A registration starts once and ends once. Ignore delayed exits
+      // from earlier runs, and starts delivered after their own exit.
+      const last = this.processes.get(id);
+      if (last && (e.generation < last.generation ||
+          (e.generation === last.generation && (!last.running || e.running)))) return;
+      this.processes.set(id, { ...e, revision: ++this.processRevision });
+    }
+    if (e.kind === "status" || e.kind === "activity" || e.kind === "process") this.scheduleRefresh();
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
-    if (e.kind === "delta") {
+    if (e.kind === "process") {
+      if (!e.running) {
+        if (seat) delete this.chatLive[id];
+      }
+      // Registry changes carry all the liveness data. No history read needed.
+      if (c?.coordinator?.id === id) this.chat = { ...c, coordinator_running: e.running };
+      else if (c?.reviewer?.id === id) this.chat = { ...c, reviewer_running: e.running };
+    } else if (e.kind === "delta") {
       if (seat) this.chatLive[id] = streamText(id) ?? "";
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if ((e.kind === "item" && e.item.kind === "assistant") ||
@@ -255,6 +279,11 @@ class ProjectStore {
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {
+      case "process":
+        ++this.headerRequest;
+        v.running = e.running;
+        if (!e.running) this.live = "";
+        break;
       case "item":
         // The snapshot can already contain this reply before its event
         // arrives. Finish streaming even when there is no row to insert.
@@ -271,6 +300,8 @@ class ProjectStore {
       }
       case "status": {
         const request = ++this.headerRequest;
+        const activity = this.activityRevision;
+        const plan = this.planRevision;
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
@@ -279,6 +310,9 @@ class ProjectStore {
           if (this.view === v && request === this.headerRequest) {
             this.view.running = nv.running;
             this.view.dirty = nv.dirty;
+            // Only merge fields whose events did not overtake this read.
+            if (activity !== this.activityRevision) nv.thread.last_activity = v.thread.last_activity;
+            if (plan !== this.planRevision) nv.thread.plan = v.thread.plan;
             this.view.thread = nv.thread;
           }
         });
@@ -288,9 +322,11 @@ class ProjectStore {
         this.live += e.text;
         break;
       case "activity":
+        this.activityRevision++;
         v.thread.last_activity = e.text;
         break;
       case "plan":
+        this.planRevision++;
         v.thread.plan = e.plan;
         break;
     }
