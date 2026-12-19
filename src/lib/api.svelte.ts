@@ -451,6 +451,8 @@ export interface ProjectChat {
   reviewer: Thread | null;
   coordinator_running: boolean;
   reviewer_running: boolean;
+  coordinator_paused: boolean;
+  reviewer_paused: boolean;
   items: Item[];
   decisions: Decision[];
 }

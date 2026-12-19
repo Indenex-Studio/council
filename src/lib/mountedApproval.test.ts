@@ -21,7 +21,7 @@ test("mounted chat and cached timeline expire before refresh and stay expired af
   const card: Item = { id: "request", thread_id: thread.id, kind: "approval", label: "Bash",
     text: "Run?", status: "open", ref: null, data: null, created_at: 1 };
   const snapshot = (): Chat => ({ coordinator: { ...thread }, reviewer: null, coordinator_running: true,
-    reviewer_running: false, decisions: [], items: [{ ...card }] });
+    reviewer_running: false, coordinator_paused: false, reviewer_paused: false, decisions: [], items: [{ ...card }] });
   vi.spyOn(api, "projectsList").mockResolvedValue([]);
   vi.spyOn(api, "workersList").mockResolvedValue([]);
   vi.spyOn(api, "decisionsOpen").mockResolvedValue([]);
@@ -94,6 +94,45 @@ test("queued thread hides Resume and preserves the original task until scheduled
     projects.view!.thread.status = "stopped";
     await tick();
     expect(buttons()).toContain("Resume");
+  } finally {
+    await unmount(component);
+    vi.restoreAllMocks();
+  }
+});
+
+test("paused coordinator preserves a rejected draft and requires explicit Resume", async () => {
+  const project = { id: "paused", name: "Demo", coordinator_account_id: "account" } as Project;
+  const thread = { id: "seat", project_id: project.id, status: "idle", kind: "coordinator" } as Thread;
+  let paused = true;
+  vi.spyOn(api, "projectChat").mockImplementation(async () => ({
+    coordinator: thread, reviewer: null, coordinator_running: true, reviewer_running: false,
+    coordinator_paused: paused, reviewer_paused: false, items: [], decisions: [],
+  }));
+  const resume = vi.spyOn(api, "threadResume").mockImplementation(async () => { paused = false; });
+  const send = vi.spyOn(api, "projectChatSend").mockRejectedValue(new Error("Resume this thread"));
+  const component = mount(ProjectChat, { target: document.body, props: { project } });
+  try {
+    await tick();
+    await tick();
+    const button = (label: string) => Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === label);
+    const draft = document.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    draft.value = "Follow up";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    button("Send")!.click();
+    await tick();
+    await tick();
+    expect(send).toHaveBeenCalledOnce();
+    expect(draft.value).toBe("Follow up");
+    expect(resume).not.toHaveBeenCalled();
+    const refresh = vi.spyOn(projects, "openChat");
+    button("Resume")!.click();
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledWith(project.id));
+    await refresh.mock.results[0].value;
+    await tick();
+    expect(resume).toHaveBeenCalledWith(thread.id, null);
+    expect(draft.value).toBe("Follow up");
+    expect(button("Resume")).toBeUndefined();
   } finally {
     await unmount(component);
     vi.restoreAllMocks();

@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 pub enum Cmd {
     Send(String),
     RetryMessages,
+    SeatMessage { text: String, reply: tokio::sync::oneshot::Sender<Result<()>> },
     /// Poll durable coordinator notes from the single consumer when idle.
     Heartbeat,
     PendingAnswers,
@@ -499,6 +500,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
+                    Some(Cmd::SeatMessage { text, reply }) => {
+                        let accepted = accept_seat_message(&mut ctx, text);
+                        let ready = accepted.is_ok();
+                        let _ = reply.send(accepted);
+                        if ready { dispatch_message(&mut ctx, &mut stdin, None).await?; }
+                    }
                     Some(Cmd::RetryMessages) => dispatch_message(&mut ctx, &mut stdin, None).await?,
                     Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
                     Some(Cmd::Answer { item_id, allow, remember, reply }) => {
@@ -642,6 +649,30 @@ pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &st
     ctx.status = "idle".into();
     send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
     wire
+}
+
+// A successful channel send is insufficient: an interrupt may already
+// be ahead of this command in the worker's mailbox.
+fn accept_seat_message(ctx: &mut Ctx, text: String) -> Result<()> {
+    if ctx.interrupting || ctx.stopping {
+        bail!("Interruption is still in progress. Your message was not sent.");
+    }
+    ctx.st.store.require_dispatch_clear(&ctx.thread_id)?;
+    ctx.queued.push(text);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn seat_reply(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, interrupting: bool) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.interrupting = interrupting;
+    let Some(Cmd::SeatMessage { text, reply }) = rx.recv().await else { panic!("missing seat message") };
+    reply.send(accept_seat_message(&mut ctx, text)).unwrap();
+    if interrupting {
+        assert!(ctx.queued.is_empty());
+    } else {
+        assert_eq!(ctx.queued, ["Follow up"]);
+    }
 }
 
 async fn settle_claude(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
@@ -1253,7 +1284,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     if answers.is_empty() { continue; }
                     super::dispatch::note_text(&answers)
                 }
-                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::Answer { .. }) => continue,
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::SeatMessage { .. } | Cmd::Answer { .. }) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -1433,7 +1464,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::SeatMessage { .. } | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
             }
         }
     }

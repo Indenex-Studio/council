@@ -297,6 +297,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
+        coordinator_paused: pausedThreads.has("c1"), reviewer_paused: pausedThreads.has("r1"),
         items: [
           { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
@@ -307,7 +308,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         decisions: mockDecisions,
       };
       case "chat_image_add": return crypto.randomUUID();
-      case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
+      case "project_chat_send":
+        if (pausedThreads.has("c1")) throw new Error("Resume this thread explicitly before continuing");
+        return null;
+      case "seat_stop": return null;
+      case "seat_interrupt": {
+        const id = args.kind === "reviewer" ? "r1" : "c1";
+        pausedThreads.add(id);
+        fire("thread-event", { thread_id: id, kind: "status", status: "idle" });
+        return null;
+      }
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };
@@ -324,6 +334,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
       case "thread_interrupt": case "thread_resume": {
+        if (cmd === "thread_resume" && (args.id === "c1" || args.id === "r1")) {
+          pausedThreads.delete(args.id);
+          fire("thread-event", { thread_id: args.id, kind: "status", status: "idle" });
+          return null;
+        }
         const t = mockThreads.find((x) => x.id === args.id);
         if (!t) return null;
         if (t.status === "queued") throw new Error("This worker must start through the queue");

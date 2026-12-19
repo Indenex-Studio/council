@@ -166,19 +166,21 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     if st.store.thread(thread_id)?.kind == "worker" { bail!("Use worker messaging for a worker"); }
-    if item_kind == "user" {
-        st.store.require_owner_clear(thread_id)?;
-        st.store.set_delivery_paused(thread_id, false)?;
-    }
-    let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
-    emit_item(sink, &it);
+    st.store.require_dispatch_clear(thread_id)?;
     if super::is_running(st, thread_id).await {
-        super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+        let (reply, accepted) = tokio::sync::oneshot::channel();
+        super::command(st, thread_id, super::worker::Cmd::SeatMessage {
+            text: sent.to_string(), reply,
+        }).await?;
+        accepted.await.context("Session stopped before accepting your message")??;
     } else {
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await?;
     }
+    let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
+    emit_item(sink, &it);
+    Ok(())
 }
 
 fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
@@ -207,15 +209,27 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
     let chat = if images.is_empty() { json!({"chat": uuid::Uuid::new_v4().to_string()}) } else { json!({"chat": uuid::Uuid::new_v4().to_string(), "images": images}) };
     let me = st.settings().user_name;
+    // Check both recipients before taking notes or submitting to either.
+    for (selected, kind) in [(to_coordinator, "coordinator"), (to_reviewer, "reviewer")] {
+        if selected {
+            if let Some(t) = st.store.seat_thread(project_id, kind)? {
+                st.store.require_dispatch_clear(&t.id)?;
+            }
+        }
+    }
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
         let notes = take_notes(&st, project_id);
         let sent = if notes.is_empty() { format!("{text}{marks}") } else { format!("{}\n\n{text}{marks}", notes.join("\n")) };
+        if let Err(err) = deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await {
+            let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+            pending.entry(project_id.to_owned()).or_default().splice(..0, notes);
+            return Err(err);
+        }
         for n in &notes {
             let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
             emit_item(&sink, &it);
         }
-        deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await?;
     }
     if to_reviewer {
         let r = seat(&st, &project, "reviewer")?;
@@ -513,6 +527,8 @@ pub struct ChatView {
     pub reviewer: Option<Thread>,
     pub coordinator_running: bool,
     pub reviewer_running: bool,
+    pub coordinator_paused: bool,
+    pub reviewer_paused: bool,
     /// Both seats' timelines merged in time order; a user message sent to both appears once.
     pub items: Vec<Item>,
     pub decisions: Vec<crate::store::Decision>,
@@ -535,6 +551,8 @@ pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
     }
     items.sort_by_key(|i| i.created_at);
     Ok(ChatView {
+        coordinator_paused: match &coordinator { Some(t) => st.store.delivery_paused(&t.id)?, None => false },
+        reviewer_paused: match &reviewer { Some(t) => st.store.delivery_paused(&t.id)?, None => false },
         coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
         reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
         coordinator,

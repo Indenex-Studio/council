@@ -1156,6 +1156,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coordinator_interrupt_rejects_unaccepted_chat_without_recording_or_clearing_holds() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread_kind(&p.id,"Seat","Chat","claude","a",None,"read_only","user","coordinator").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(),tx);
+        let submit = || coordinator::deliver(&st,&sink,&t.id,"user","Owner","Follow up","Follow up",None);
+        let (result, ()) = tokio::join!(submit(),worker::seat_reply(&st,&sink,&t.id,&mut rx,true));
+        assert!(result.unwrap_err().to_string().contains("Interruption"));
+        interrupt(&st,&t.id).await.unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Cmd::Interrupt)));
+        assert!(submit().await.is_err());
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        assert!(submit().await.is_err());
+        let d = st.store.add_decision(&p.id,&t.id,"Coordinator","Proceed?",&[],None).unwrap();
+        assert!(resume(st.clone(),sink.clone(),&t.id,None).await.is_err());
+        assert!(st.store.delivery_paused(&t.id).unwrap());
+        assert!(st.store.items(&t.id,None).unwrap().is_empty() && rx.try_recv().is_err());
+        st.store.answer_decision(&d.id,"Yes").unwrap();
+        resume(st.clone(),sink.clone(),&t.id,None).await.unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Cmd::PendingAnswers)));
+        let (result, ()) = tokio::join!(submit(),worker::seat_reply(&st,&sink,&t.id,&mut rx,false));
+        result.unwrap();
+        let items = st.store.items(&t.id,None).unwrap();
+        assert_eq!(items.iter().filter(|i| i.kind=="user" && i.text=="Follow up").count(),1);
+    }
+
+    #[tokio::test]
     async fn stalled_heartbeat_and_answer_pipes_allow_unrelated_launches_without_overbooking() {
         for answers in [false, true] {
             let (_dir, st, sink, _, p) = setup(false);

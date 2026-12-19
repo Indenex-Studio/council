@@ -129,6 +129,13 @@
       await projects.openChat(project.id);
     });
   }
+  async function resumeSeat(id: string) {
+    await projects.run(async () => {
+      await api.threadResume(id, null);
+      await projects.openChat(project.id);
+    });
+  }
+
   async function send() {
     if ((!text.trim() && !pending.length) || adding) return;
     const t = text;
@@ -230,6 +237,9 @@
       </select>
       {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
       {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
+      {#if c?.coordinator_paused && c.coordinator && !busy(c.coordinator.status)}
+        <button class="ghost" onclick={() => resumeSeat(c!.coordinator!.id)}>Resume</button>
+      {/if}
       {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
     </span>
     <span class="seat row">
@@ -240,6 +250,9 @@
       </select>
       {#if project.reviewer_account_id}
         <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
+        {#if c?.reviewer_paused && c.reviewer && !busy(c.reviewer.status)}
+          <button class="ghost" onclick={() => resumeSeat(c!.reviewer!.id)}>Resume</button>
+        {/if}
         {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
       {/if}
     </span>
