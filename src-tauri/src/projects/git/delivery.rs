@@ -83,19 +83,14 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
     // candidates (including side parents of a merge) need independent evidence.
     let unexplained: HashSet<_> = work.iter().copied().filter(|sha| !movements.own.contains(*sha)).collect();
     if !unexplained.is_empty() {
-        let shared = unique.len() != work.len();
-        let tips = if shared {
-            ensure!(movements.topic_tips.is_empty(), "Local base includes ambiguous topic history");
-            &movements.base_tips
+        if unique.len() == work.len() {
+            ensure!(unexplained.iter().all(|sha| movements.topic_commits.contains(*sha)), "Unattributed topic history");
         } else {
-            &movements.topic_tips
-        };
-        ensure!(!tips.is_empty(), "Unattributed history");
-        let mut remaining = args.clone();
-        remaining.extend(tips.iter().map(String::as_str));
-        let remaining = git(wt, &remaining)?;
-        ensure!(!remaining.lines().any(|sha| unexplained.contains(sha)), "Unattributed history");
-        if shared {
+            ensure!(movements.topic_commits.is_empty() && !movements.base_tips.is_empty(), "Ambiguous local history");
+            let mut remaining = args.clone();
+            remaining.extend(movements.base_tips.iter().map(String::as_str));
+            let remaining = git(wt, &remaining)?;
+            ensure!(!remaining.lines().any(|sha| unexplained.contains(sha)), "Unattributed local history");
             work.retain(|sha| !unexplained.contains(*sha));
         }
     }
@@ -114,7 +109,30 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
 struct Movements {
     own: HashSet<String>,
     base_tips: Vec<String>,
-    topic_tips: Vec<String>,
+    topic_commits: HashSet<String>,
+}
+
+fn created_commit(action: &str) -> bool {
+    action.starts_with("commit:") || action.starts_with("commit (") || action.starts_with("cherry-pick:") ||
+        (action.starts_with("merge ") && action.contains("Merge made by"))
+}
+
+/// Confirm individual commits made on the topic. A checkout, reset or fast-forward
+/// can put any amount of inherited history behind a matching tip.
+fn topic_commits(wt: &Path, topic: &str, tip: &str) -> Result<HashSet<String>> {
+    let reference = format!("refs/heads/{topic}");
+    git(wt, &["check-ref-format", &reference])?;
+    let log = git(wt, &["reflog", "show", "--format=%H %gs", &reference])?;
+    ensure!(log.split_whitespace().next() == Some(tip), "Unconfirmed fast-forward source");
+    let mut commits = HashSet::new();
+    for line in log.lines() {
+        let (sha, action) = line.split_once(' ').context("Missing topic reflog action")?;
+        if !created_commit(action) {
+            break;
+        }
+        commits.insert(sha.to_owned());
+    }
+    Ok(commits)
 }
 
 fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str) -> Result<Movements> {
@@ -129,8 +147,7 @@ fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str
             reached_start = true;
             break;
         }
-        if action.starts_with("commit:") || action.starts_with("commit (") || action.starts_with("cherry-pick:") ||
-            (action.starts_with("merge ") && action.contains("Merge made by")) {
+        if created_commit(action) {
             movements.own.insert(sha.to_owned());
         } else {
             let source = action.strip_prefix("merge ").and_then(|s| s.strip_suffix(": Fast-forward")).context("Ambiguous branch movement")?;
@@ -141,9 +158,7 @@ fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str
                 // An object ID, FETCH_HEAD or a rewritten topic is not proof
                 // that the imported history came from a separate local branch.
                 let topic = source.strip_prefix("refs/heads/").unwrap_or(source);
-                let tip = git(wt, &["show-ref", "--verify", "--hash", &format!("refs/heads/{topic}")])?;
-                ensure!(tip.trim() == sha, "Unconfirmed fast-forward source");
-                movements.topic_tips.push(sha.to_owned());
+                movements.topic_commits.extend(topic_commits(wt, topic, sha)?);
             }
         }
     }
@@ -315,6 +330,43 @@ mod tests {
         git(r, &["update-ref", "refs/heads/main", &start, &inherited]).unwrap();
         let d = delivery(&w, "worker", "main", Some(&start)).unwrap();
         assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
+    }
+
+    #[test]
+    fn topic_tip_does_not_prove_inherited_main_commits_after_rewrite() {
+        for created_on_new_main in [false, true] {
+            let repo = temp_repo();
+            let r = repo.path();
+            let start = head_sha(r).unwrap();
+            git(r, &["update-ref", "refs/remotes/origin/main", &start]).unwrap();
+            let worker = r.join("worker");
+            let topic = r.join("topic");
+            add_worktree(r, &worker, "worker", "main").unwrap();
+            if !created_on_new_main {
+                add_worktree(r, &topic, "topic", "main").unwrap();
+            }
+            commit(r);
+            commit(r);
+            let inherited = head_sha(r).unwrap();
+            if created_on_new_main {
+                add_worktree(r, &topic, "topic", "main").unwrap();
+            } else {
+                git(&topic, &["merge", "--ff-only", "main"]).unwrap();
+            }
+            commit(&topic);
+            git(&worker, &["merge", "--ff-only", "topic"]).unwrap();
+            git(r, &["update-ref", "refs/heads/main", &start, &inherited]).unwrap();
+            let check = || delivery(&worker, "worker", "main", Some(&start)).unwrap();
+            let d = check();
+            assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
+            // Once the inherited commits are independently excluded, only
+            // the one commit made directly on topic is attributable.
+            git(r, &["update-ref", "refs/remotes/origin/main", &inherited]).unwrap();
+            let d = check();
+            assert_eq!((d.commits, d.unpushed), (Some(1), Some(1)));
+            git(r, &["reflog", "expire", "--expire=all", "refs/heads/topic"]).unwrap();
+            assert_eq!(check().commits, None);
+        }
     }
 
     #[test]
