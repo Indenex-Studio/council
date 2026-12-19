@@ -51,7 +51,7 @@ while True:
                     break
                 if s.get("method") == "turn/interrupt":
                     send({"jsonrpc": "2.0", "id": s["id"], "result": {}})
-                    note("turn/completed", {"turn": {"id": tid, "status": "interrupted", "items": [], "error": None}}); break
+                    note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "interrupted", "items": [], "error": None}}); break
             else:
                 pass
             if s.get("method") == "turn/interrupt": continue
@@ -85,6 +85,25 @@ while True:
                 time.sleep(8)  # keep stdout open until Council observes EPIPE
                 sys.exit(1)
             send(request)
+            if "scope-fixture" in text:
+                assert read().get("method") == "turn/steer"
+                for thread, turn_id in [("foreign", tid), (TID, "older"), (TID, None), (None, tid)]:
+                    note("turn/completed", {"threadId": thread, "turn": {"id": turn_id, "status": "completed", "items": []}})
+                note("turn/started", {"threadId": "foreign", "turn": {"id": "foreign"}})
+                note("item/completed", {**scope, "turnId": "older", "item": {"id": "c2", "type": "fileChange"}})
+                note("item/fileChange/patchUpdated", {**scope, "itemId": "unrelated", "changes": []})
+                note("item/completed", {"item": {"type": "agentMessage", "id": "marker", "text": "Scope checks sent"}})
+                assert read().get("method") == "turn/steer"
+                if "patch-replaced" in text:
+                    note("item/fileChange/patchUpdated", {**scope, "itemId": "c2", "changes": [
+                        {"kind": {"type": "add"}, "path": "../private", "diff": "replacement-secret"}]})
+                elif "item-complete" in text:
+                    note("item/completed", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "completed", "changes": changes}})
+                elif "new-turn" in text:
+                    note("turn/started", {"threadId": TID, "turn": {"id": "next"}})
+                else:
+                    note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+                continue
             if "duplicate-id" in text or "unexpected-eof" in text:
                 assert read().get("method") == "turn/steer"
                 if "duplicate-id" in text:
@@ -102,4 +121,4 @@ while True:
         note("turn/plan/updated", {"plan": [{"step": "Say hi", "status": "completed"}, {"step": "Touch /x", "status": "completed" if decision == "accept" else "pending"}]})
         reply = f"Done (turn {turn}, approval {decision})."
         note("item/completed", {"item": {"type": "agentMessage", "id": f"m{turn}", "text": reply, "phase": "final_answer"}})
-        note("turn/completed", {"turn": {"id": tid, "status": "completed", "items": [{"type": "agentMessage", "text": reply}], "error": None}})
+        note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": [{"type": "agentMessage", "text": reply}], "error": None}})

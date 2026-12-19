@@ -302,15 +302,17 @@ impl Pending {
             .then_some(op)
     }
 
-    pub fn observe(&mut self, v: &Value) {
+    /// Return the affected item in the active scope so its persisted card
+    /// can be retired in the same event-loop iteration as the live proof.
+    pub fn observe<'a>(&mut self, v: &'a Value) -> Option<&'a str> {
         let p = &v["params"];
         if v.get("id").is_some() || !self.matches(p) {
-            return;
+            return None;
         }
         let item = &p["item"];
         match v["method"].as_str() {
             Some("item/started" | "item/completed") => {
-                let Some(key) = id(&item["id"]) else { return };
+                let key = id(&item["id"])?;
                 let evidence = (v["method"] == "item/started"
                     && item["type"] == "fileChange"
                     && item["status"] == "inProgress"
@@ -321,9 +323,10 @@ impl Pending {
                     claimed: None,
                 });
                 self.items.insert(key.into(), evidence);
+                Some(key)
             }
             Some("item/fileChange/patchUpdated") => {
-                let Some(key) = id(&p["itemId"]) else { return };
+                let key = id(&p["itemId"])?;
                 if let Some(Some(old)) = self.items.get(key) {
                     let next = old.claimed.is_none().then(|| Evidence {
                         operation: self.check(&p["changes"]),
@@ -332,8 +335,9 @@ impl Pending {
                     });
                     self.items.insert(key.into(), next);
                 }
+                Some(key)
             }
-            _ => {}
+            _ => None
         }
     }
 

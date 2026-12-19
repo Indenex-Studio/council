@@ -178,14 +178,34 @@ impl Ctx {
         }) else { return Ok(()) };
 
         self.expire(&key)?;
-        if self.approvals.is_empty() && self.status == "waiting_for_you" {
-            self.activity("Codex resolved the request");
-            self.set_status("working", None);
+        self.resume_after_expiry("Codex resolved the request");
+        Ok(())
+    }
+
+    fn expire_file_item(&mut self, params: &Value, item: &str) -> Result<()> {
+        let keys: Vec<_> = self.approvals.iter().filter_map(|(key, (_, input, file))| {
+            (*file && input["threadId"] == params["threadId"] && input["turnId"] == params["turnId"]
+                && input["itemId"].as_str() == Some(item)).then(|| key.clone())
+        }).collect();
+        if !keys.is_empty() {
+            for key in keys { self.expire(&key)?; }
+            self.resume_after_expiry("Codex changed or completed the proposed file operation");
         }
         Ok(())
     }
 
+    fn resume_after_expiry(&mut self, activity: &str) {
+        if self.approvals.is_empty() && self.status == "waiting_for_you" {
+            self.activity(activity);
+            self.set_status("working", None);
+        }
+    }
+
     fn apply(&mut self, e: BackendEvent) {
+        // A matching turn completion must retire the cards before publishing idle.
+        if self.kind == BackendKind::Codex && matches!(&e, BackendEvent::TurnDone { .. }) {
+            self.expire_all();
+        }
         // Publish approval status only after the card exists for the supervisor.
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting).filter(|_| !matches!(&e, BackendEvent::ApprovalNeeded { .. })) {
             // An approval answer, not a later event, moves us out of "waiting for you".
@@ -314,7 +334,6 @@ impl Ctx {
                 }
                 self.interrupting = false;
                 self.codex_turn = None;
-                if self.kind == BackendKind::Codex { self.expire_all(); }
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -630,25 +649,41 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
-                ctx.codex_turn = Some(turn.to_string());
+                ctx.codex_turn.get_or_insert_with(|| turn.to_string());
             }
         }
         (Some(m), _) => {
             if has_id && ctx.approvals.values().any(|(rpc, _, _)| rpc == &v["id"]) {
                 bail!("Codex reused a pending approval request ID");
             }
-            if !has_id && m == "turn/started" {
-                if v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref() {
-                    ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
-                    ctx.files.turn(ctx.codex_thread.as_deref(), ctx.codex_turn.as_deref());
+            let p = &v["params"];
+            // Check identity before parsing loses the notification's scope.
+            if matches!(m, "turn/started" | "turn/completed") {
+                let Some(thread) = p["threadId"].as_str().filter(|id| !id.trim().is_empty()) else { return Ok(()) };
+                let Some(turn) = p["turn"]["id"].as_str().filter(|id| !id.trim().is_empty()) else { return Ok(()) };
+                if has_id || Some(thread) != ctx.codex_thread.as_deref() { return Ok(()); }
+                if m == "turn/completed" {
+                    if Some(turn) != ctx.codex_turn.as_deref() { return Ok(()); }
                 } else {
-                    ctx.files.turn(None, None);
+                    if ctx.codex_turn.as_deref().is_some_and(|current| current != turn) {
+                        ctx.expire_all();
+                        ctx.resume_after_expiry("Codex started a new turn");
+                    }
+                    ctx.codex_turn = Some(turn.to_owned());
+                    ctx.files.turn(Some(thread), Some(turn));
                 }
             }
             if !has_id && m == "serverRequest/resolved" {
-                ctx.server_resolved(&v["params"])?;
+                ctx.server_resolved(p)?;
             }
-            ctx.files.observe(&v);
+            if let Some(item) = ctx.files.observe(&v) {
+                ctx.expire_file_item(p, item)?;
+            }
+            if has_id && m == "item/fileChange/requestApproval" {
+                if let Some(item) = p["itemId"].as_str() {
+                    ctx.expire_file_item(p, item)?;
+                }
+            }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
             if has_id && !handled_request {

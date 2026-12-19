@@ -1353,6 +1353,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_expiry_is_scoped_and_suppresses_delayed_notes() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        for scenario in ["patch-replaced", "item-complete", "turn-complete", "new-turn"] {
+            let (th, card) = queued_file_request(&st, &sink, &proj, &format!("scope-fixture {scenario}")).await;
+            command(&st, &th.id, Cmd::Send("Send unrelated notifications".into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Scope checks sent") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(st.store.thread(&th.id).unwrap().status, "waiting_for_you");
+            assert_eq!(open_approval(&st, &th.id), card);
+            let notes = coordinator::take_notes(&st, &proj.id);
+            assert!(notes.iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
+            coordinator::file_request(&st, &sink, &card).await;
+            command(&st, &th.id, Cmd::Send("Invalidate it".into())).await.unwrap();
+            wait_status(&st, &th.id, &[if scenario == "turn-complete" { "idle" } else { "working" }]).await;
+            assert_expired(&st, &events, &th, &card);
+            for allow in [true, false] {
+                assert!(answer(&st, &th.id, &card.id, allow, false).await.is_err());
+            }
+            stop(&st, &th.id).await.unwrap();
+            wait_status(&st, &th.id, &["stopped"]).await;
+            assert!(!persisted_events(&st, &th.id).contains("replacement-secret"));
+            assert!(!json!(*events.lock().unwrap()).to_string().contains("replacement-secret"));
+        }
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_cleanup_on_worker_errors() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);
