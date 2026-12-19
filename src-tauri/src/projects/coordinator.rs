@@ -321,28 +321,30 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
 /// The supervisor: reacts to every thread status change.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    // The slot belongs to the scheduler even if the recipient stays paused.
+    let was_running = status::RUNNING.contains(&ch.old.as_str());
+    let is_running = status::RUNNING.contains(&ch.new.as_str());
+    if (t.kind == "worker" && was_running && !is_running)
+        || (ch.old == "waiting_for_you" && ch.new == "working") {
+        start_queued(st, sink).await;
+    }
+    if ch.old == "waiting_for_you" && ch.new != ch.old {
+        wake_project_answers(st, sink, &t.project_id, Some(&t.id)).await;
+    }
     // Interrupted turns must not trigger delivery, parking or completion
     // reminders just because the CLI returned to idle.
     if ch.new == "idle" && st.store.delivery_paused(&t.id).unwrap_or(true) {
         return;
     }
-    if ch.old == "waiting_for_you" && ch.new == "working" {
-        start_queued(st, sink).await;
-    }
     if ch.new == "idle" && st.store.answer_batch(&t.id).is_ok_and(|batch| !batch.is_empty()) {
         let _ = super::command(st, &t.id, super::worker::Cmd::PendingAnswers).await;
         return;
     }
-    let was_running = status::RUNNING.contains(&ch.old.as_str());
-    let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
         crate::parking::trigger(st, Some(&t.project_id), "thread", &t.id, std::time::Duration::from_secs(5));
     }
     match t.kind.as_str() {
         "worker" => {
-            if was_running && !is_running {
-                start_queued(st, sink).await;
-            }
             // The monitor sees all open cards after the CLI event has been stored.
             // A parked decision must not trigger another coordinator prompt.
             if (super::unattended::active(st) && ch.new == "waiting_for_you")
@@ -405,6 +407,27 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_LAUNCH: tokio::sync::mpsc::UnboundedSender<(
+        String, Option<String>, tokio::sync::mpsc::UnboundedReceiver<super::worker::Cmd>
+    )>;
+}
+
+async fn launch_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, first: Option<String>) -> Result<()> {
+    #[cfg(test)]
+    if let Ok(log) = TEST_LAUNCH.try_with(Clone::clone) {
+        st.store.require_dispatch_clear(&t.id)?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(st.workers.lock().await.insert(t.id.clone(), tx).is_none());
+        st.store.set_thread_status(&t.id, "starting", None)?;
+        log.send((t.id.clone(), first, rx)).unwrap();
+        return Ok(());
+    }
+    let spec = super::worker_spec(st, t).await?;
+    super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, first).await
+}
+
 /// Start queued workers while there is room under the cap.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
     let _guard = st.queue_lock.lock().await;
@@ -413,11 +436,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
             return;
         }
         let Ok(Some(t)) = super::unattended::next(&st.store) else { return };
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
-        }
-        .await;
+        let started = launch_local(st, sink, &t, Some(t.task.clone())).await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
             let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
@@ -502,13 +521,23 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
         crate::knowledge::decision_answered(&st, &d);
     }
     start_queued(&st, &sink).await;
-    if d.owner_review { return Ok(()); }
-    // Recheck both parties: a sign-off can release answers for its target
-    // as well as the original asker. Each batch belongs only to its recipient.
-    for recipient in std::iter::once(&d.thread_id).chain(d.signoff_for.iter().filter(|id| *id != &d.thread_id)) {
-        wake_answers(&st, &sink, recipient, true).await?;
-    }
+    // An acknowledgment releases siblings, never the interrupted recipient.
+    wake_project_answers(&st, &sink, &d.project_id, d.owner_review.then_some(d.thread_id.as_str())).await;
     Ok(())
+}
+
+pub(super) async fn wake_project_answers(st: &Arc<AppState>, sink: &Sink, project: &str, excluded: Option<&str>) {
+    let Ok(ids) = st.store.answer_recipients() else { return };
+    for id in ids {
+        if excluded == Some(id.as_str()) || !st.store.thread(&id).is_ok_and(|t| t.project_id == project) {
+            continue;
+        }
+        // Recheck all remaining holds and the manual pause inside answer_batch.
+        // A failed launch must not strand the next independent recipient.
+        if let Err(e) = wake_answers(st, sink, &id, true).await {
+            eprintln!("Council could not deliver pending answers: {e:#}");
+        }
+    }
 }
 
 pub async fn wake_answers(st: &Arc<AppState>, sink: &Sink, id: &str, allow_start: bool) -> Result<()> {
@@ -520,8 +549,7 @@ pub async fn wake_answers(st: &Arc<AppState>, sink: &Sink, id: &str, allow_start
         if t.cloud {
             super::start_cloud(st.clone(), sink.clone(), &t, None).await?;
         } else {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id, spec, None).await?;
+            launch_local(st, sink, &t, None).await?;
         }
     }
     // The single worker loop reads SQLite only when ready. Duplicate wake

@@ -149,6 +149,32 @@ impl Drop for Ctx {
 }
 
 impl Ctx {
+    fn local(st: &Arc<AppState>, sink: &Sink, thread_id: &str, spec: &LaunchSpec) -> Self {
+        let account = &spec.account;
+        Self {
+            st: st.clone(),
+            sink: sink.clone(),
+            thread_id: thread_id.to_string(),
+            kind: account.kind,
+            account_id: account.id.clone(),
+            label: account.name.clone(),
+            status: "starting".into(),
+            interrupting: false,
+            stopping: false,
+            raw: vec![],
+            approvals: HashMap::new(),
+            rpc_next: 0,
+            init_id: 0,
+            thread_req_id: 0,
+            resuming: false,
+            codex_thread: None,
+            codex_turn: None,
+            queued: vec![],
+            heartbeat: Default::default(),
+            spec: spec.clone(),
+        }
+    }
+
     fn expire_all(&mut self) {
         if self.approvals.is_empty() { return; }
         match expire_cards(&self.st.store, &self.thread_id, &self.sink) {
@@ -209,11 +235,15 @@ impl Ctx {
         }
     }
 
+    fn complete_claude(&mut self, ok: bool) {
+        if let Some(ids) = self.heartbeat.claude_done(ok && !self.interrupting) {
+            self.receipt(ids);
+        }
+    }
+
     fn apply(&mut self, e: BackendEvent) {
         if let BackendEvent::TurnDone { ok, .. } = &e {
-            if let Some(ids) = self.heartbeat.claude_done(*ok && !self.interrupting) {
-                self.receipt(ids);
-            }
+            self.complete_claude(*ok);
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
@@ -339,7 +369,7 @@ impl Ctx {
     }
 }
 
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
+async fn write_line(stdin: &mut (impl tokio::io::AsyncWrite + Unpin), line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
@@ -360,28 +390,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
     for _attempt in 0..8 {
-        let mut ctx = Ctx {
-            st: st.clone(),
-            sink: sink.clone(),
-            thread_id: thread_id.clone(),
-            kind: account.kind,
-            account_id: account.id.clone(),
-            label: account.name.clone(),
-            status: "starting".into(),
-            interrupting: false,
-            stopping: false,
-            raw: vec![],
-            approvals: HashMap::new(),
-            rpc_next: 0,
-            init_id: 0,
-            thread_req_id: 0,
-            resuming: false,
-            codex_thread: None,
-            codex_turn: None,
-            queued: vec![],
-            heartbeat: Default::default(),
-            spec: spec.clone(),
-        };
+        let mut ctx = Ctx::local(&st, &sink, &thread_id, &spec);
         let plan = crate::backends::plan(&spec);
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
@@ -513,7 +522,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
-async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, answers: bool) -> Result<()> {
+async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), answers: bool) -> Result<()> {
     if ctx.interrupting || ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
         return Ok(());
     }
@@ -542,7 +551,49 @@ async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, a
     Ok(())
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+#[cfg(test)]
+fn fixture_context(st: &Arc<AppState>, sink: &Sink, id: &str) -> Ctx {
+    let account = crate::backends::Account { id:"a".into(), kind:BackendKind::Claude, name:"Fixture".into(), folder:None };
+    let spec = LaunchSpec::chat_seat("fixture".into(), account, ".".into());
+    Ctx::local(st, sink, id, &spec)
+}
+
+#[cfg(test)]
+pub(super) async fn interrupt_before_click(st: &Arc<AppState>, sink: &Sink, id: &str, card: &str, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.approvals.insert(card.into(), super::approvals::Request {
+        rpc: json!("request"), input: json!({"command":"stale"}), turn: None,
+    });
+    let Some(Cmd::Answer {item_id, allow, remember, reply}) = rx.recv().await else { panic!("missing click") };
+    st.store.set_delivery_paused(id, true).unwrap();
+    let mut wire = Vec::new();
+    interrupt(&mut ctx, &mut wire).await.unwrap();
+    let size = wire.len();
+    let response = answer(&mut ctx, &mut wire, &item_id, allow, remember).await;
+    assert!(response.is_err());
+    assert_eq!(wire.len(), size, "no permission reply may reach the CLI");
+    reply.send(response).unwrap();
+}
+
+/// Simulate a serial CLI with a byte buffer. Exercise the same command
+/// consumer, wire format and receipt as a running worker without launching it.
+#[cfg(test)]
+pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &str, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Vec<u8> {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.status = "idle".into();
+    let mut wire = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(matches!(cmd, Cmd::PendingAnswers));
+        send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
+    }
+    assert!(!ctx.heartbeat.idle());
+    ctx.complete_claude(true);
+    ctx.status = "idle".into();
+    send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
+    wire
+}
+
+async fn send(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: String) -> Result<()> {
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
@@ -566,7 +617,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
     Ok(())
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+async fn answer(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), item_id: &str, allow: bool, remember: bool) -> Result<()> {
     let request = ctx.approvals.get(item_id).context("That request isn't open any more")?;
     if ctx.interrupting || !request.matches(ctx.codex_turn.as_deref(), None, None) {
         bail!("That request isn't open any more");
@@ -595,7 +646,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     Ok(())
 }
 
-async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
     ctx.interrupting = true;
     ctx.retire(None, None)?;
     match ctx.kind {

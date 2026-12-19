@@ -11,8 +11,8 @@ pub(super) struct Request {
 impl Request {
     pub fn matches(&self, turn: Option<&str>, rpc: Option<&Value>, item: Option<&Value>) -> bool {
         self.turn.as_deref() == turn
-            && rpc.is_none_or(|id| !id.is_null() && self.rpc == *id)
-            && item.is_none_or(|id| !id.is_null() && self.input["itemId"] == *id)
+            && rpc.map_or(true, |id| !id.is_null() && self.rpc == *id)
+            && item.map_or(true, |id| !id.is_null() && self.input["itemId"] == *id)
     }
 }
 

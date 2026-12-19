@@ -1191,6 +1191,87 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn review_releases_stopped_sibling_once_without_waking_interrupted_recipient() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let make = |name| st.store.create_thread(&p.id, name, name, "claude", "a", None, "read_only", "user").unwrap();
+        let held = make("Interrupted");
+        let sibling = make("Sibling");
+        st.store.add_item(&held.id, "approval", "Bash", "Run?", None, Some("open"), None).unwrap();
+        for t in [&held, &sibling] {
+            let q = st.store.add_decision(&p.id, &t.id, "Worker", "Which?", &[], None).unwrap();
+            st.store.answer_decision(&q.id, &t.title).unwrap();
+            st.store.route_answer(&t.id, &q.id, false).unwrap();
+        }
+        assert!(st.store.mark_threads_interrupted().unwrap().is_empty());
+        let review = st.store.open_decisions().unwrap().pop().unwrap();
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(tx, async {
+            coordinator::wake_answers(&st, &sink, &sibling.id, true).await.unwrap();
+            assert!(starts.try_recv().is_err());
+            coordinator::answer_decision(st.clone(), sink.clone(), &review.id, "Reviewed").await.unwrap();
+            let (id, first, rx) = starts.try_recv().unwrap();
+            // A second poll races the launch before the worker reads the first wake.
+            coordinator::wake_project_answers(&st, &sink, &p.id, None).await;
+            assert_eq!(id,sibling.id);
+            assert!(first.is_none());
+            let wire = worker::capture_answer_turn(&st,&sink,&id,rx).await;
+            let line: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            let body = line["message"]["content"].as_str().unwrap();
+            assert_eq!(body.matches("Sibling").count(),1);
+            assert!(!body.contains("Interrupted"));
+            coordinator::wake_project_answers(&st,&sink,&p.id,None).await;
+            assert!(starts.try_recv().is_err());
+            assert!(st.store.answer_batch(&id).unwrap().is_empty());
+            assert_eq!(st.store.answer_recipients().unwrap(),[held.id.clone()]);
+            assert!(st.store.delivery_paused(&held.id).unwrap());
+            assert_eq!(st.store.thread(&held.id).unwrap().status,"stopped");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn paused_idle_advances_independent_queue_once_outside_window() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let active = st.store.create_thread(&p.id,"Active","Task","claude","a",None,"read_only","user").unwrap();
+        let other = st.store.create_project(&crate::store::ProjectInput{name:"Other".into(),short:"other".into(),..Default::default()}).unwrap();
+        let queued = st.store.create_thread(&other.id,"Queued","Next","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_kind_status_queued(&queued.id).unwrap();
+        st.store.set_thread_status(&active.id,"working",None).unwrap();
+        st.settings.write().unwrap().max_workers = 1;
+        assert!(!unattended::active(&st));
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(tx, async {
+            coordinator::start_queued(&st,&sink).await;
+            assert!(starts.try_recv().is_err());
+            st.store.set_delivery_paused(&active.id,true).unwrap();
+            st.store.set_thread_status(&active.id,"idle",None).unwrap();
+            let change=StatusChange{thread_id:active.id.clone(),old:"working".into(),new:"idle".into()};
+            for _ in 0..2 { coordinator::on_status(&st,&sink,&change).await; }
+            let (id, first, _rx) = starts.try_recv().unwrap();
+            assert_eq!(id,queued.id);
+            assert_eq!(first.as_deref(),Some("Next"));
+            assert!(starts.try_recv().is_err());
+            assert!(st.store.delivery_paused(&active.id).unwrap());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn interruption_rejects_an_already_enqueued_remember_click() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id, "Task", "Task", "claude", "a", None, "read_only", "user").unwrap();
+        let card = st.store.add_item(&t.id, "approval", "Bash", "Run?", None, Some("open"), None).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        let (result, ()) = tokio::join!(
+            answer(&st, &t.id, &card.id, true, true),
+            worker::interrupt_before_click(&st, &sink, &t.id, &card.id, rx),
+        );
+        assert!(result.is_err());
+        assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+        assert!(st.store.thread(&t.id).unwrap().extra_allow.is_empty());
+        assert!(st.store.delivery_paused(&t.id).unwrap());
+    }
+
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());
