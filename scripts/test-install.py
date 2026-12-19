@@ -36,6 +36,33 @@ def test_install():
         print("Seven installer cases passed")
 
 
+def test_device_probe():
+    setup = Path(__file__).with_name("setup-device.sh").resolve()
+    with tempfile.TemporaryDirectory() as root:
+        helper = Path(root) / ".local/bin/council"
+        helper.parent.mkdir(parents=True)
+        shutil.copyfile(__file__, helper)
+        helper.chmod(0o700)
+        good = '{"ok":true,"worker_isolation":true}'
+        bad = '{"ok":true,"worker_isolation":false}'
+        for output, status, expected in [
+            (good, 0, True),
+            (good, 1, False),
+            (bad, 0, False),
+            ('{"ok":true}', 0, False),
+            ('', 0, False),
+            ('malformed', 0, False),
+            (good + "\n" + good, 0, False),
+            (bad + "\n" + good, 0, False),
+            (good + "\n" + bad, 0, False),
+        ]:
+            env = dict(HOME=root, TMPDIR=root, PATH="/usr/bin:/bin", HELLO=output, STATUS=str(status))
+            result = subprocess.run(["bash", setup, "--check-isolation"], cwd=root, env=env,
+                                    capture_output=True, timeout=5)
+            assert (result.returncode == 0) == expected, (output, status, result)
+        print("Nine device isolation probe cases passed")
+
+
 if __name__ == "__main__":
     # Use this fixture itself for all tools that could contact a service or desktop.
     name = Path(sys.argv[0]).name
@@ -43,9 +70,11 @@ if __name__ == "__main__":
         assert sys.argv[1:3] == ["release", "download"]
         dest = Path(sys.argv[sys.argv.index("--dir") + 1])
         shutil.copyfile(__file__, dest / "council-linux-x86_64")
-    elif name == "council-linux-x86_64":
+    elif name in ("council-linux-x86_64", "council"):
         assert sys.argv[1:] == ["node"]
         assert sys.stdin.readline().strip() == '{"op":"hello"}'
         print(os.environ["HELLO"])
+        sys.exit(int(os.environ.get("STATUS", "0")))
     elif name != "update-desktop-database":
         test_install()
+        test_device_probe()

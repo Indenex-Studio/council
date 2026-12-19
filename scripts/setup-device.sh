@@ -5,11 +5,24 @@
 #   curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-device.sh -o setup-device.sh
 #   bash setup-device.sh                 # Tailscale SSH, Council, the runner rule
 #   bash setup-device.sh --runners       # …and install the Hearthwood CI runners (tools/laptop-runners.sh)
+#   bash setup-device.sh --check-isolation  # only check the installed Council helper
 #   bash setup-device.sh --clis          # …and install the claude and codex CLIs (to run workers there)
 #
 # It never signs in for you: Tailscale, GitHub and the CLIs each show you their own sign-in.
 # Safe to run again: each step skips what's already done.
 set -euo pipefail
+
+# With pipefail, a helper that prints a success response and then fails is
+# still a failure. Slurp the entire stream before accepting exactly one object.
+check_device_isolation() {
+  "$HOME/.local/bin/council" node <<<'{"op":"hello"}' 2>/dev/null |
+    jq -ces 'select(length == 1) | .[0] | select(.ok == true and .worker_isolation == true)' 2>/dev/null
+}
+
+if [[ $# == 1 && $1 == --check-isolation ]]; then
+  check_device_isolation >/dev/null
+  exit 0
+fi
 
 RUNNERS=0; CLIS=0
 for a in "$@"; do
@@ -100,9 +113,8 @@ Terminal=false
 Categories=Utility;Development;
 StartupWMClass=council
 DESK
-hello="$(echo '{"op":"hello"}' | "$HOME/.local/bin/council" node 2>&1 || true)"
-echo "$hello" | jq -e '.ok == true and .worker_isolation == true' >/dev/null 2>&1 ||
-  die "Worker isolation failed. Update Council and verify Bubblewrap supports --bind-fd, --perms, --tmpfs and namespaces here. $hello"
+hello="$(check_device_isolation)" ||
+  die "Worker isolation failed. Update Council and verify Bubblewrap supports --bind-fd, --perms, --tmpfs and namespaces here."
 ok "Council $(echo "$hello" | jq -r .version) at ~/.local/bin/council (it updates itself when you open it)"
 
 # ---- 4. Runner rule ----------------------------------------------------------------------------------------------------
