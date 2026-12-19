@@ -299,6 +299,8 @@ pub(crate) fn legacy_queue() -> super::Store {
         INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,started_at,session_id,worktree_path,branch,base)
         VALUES ('old','p','Fix','prior task','codex','edit_in_worktree','failed','user',456,'established',
           '@fake:~/.local/share/council/device-worktrees/p/old-worker','old/worker','main');
+        INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,cloud,base,branch)
+        VALUES ('legacy-cloud','p','Old','original task','codex','edit_in_worktree','failed','user',1,'main','old/cloud');
     ").unwrap();
     super::Store::init(c).unwrap()
 }

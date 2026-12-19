@@ -110,6 +110,8 @@ async fn checkout(dir: &Path, branch: &str, pin: Option<&str>, source: &str, hel
     Ok(sha)
 }
 
+const NO_SOURCE: &str = "Council lacks the original starting branch or commit. Check Codex for the original task and review the GitHub branch. If no task is running, create a new worker with a chosen starting branch.";
+
 pub const UNCONFIRMED: &str = "The cloud task may already be running. Check Codex before choosing Retry cloud launch. Retrying could create a duplicate task.";
 
 /// None means resume an established session. A fresh launch must atomically
@@ -120,6 +122,7 @@ pub fn launch_generation(thread: &Thread, confirmed: Option<i64>) -> Result<Opti
         anyhow::ensure!(confirmed.is_none(), "A session is now available. Use Resume.");
         return Ok(None);
     }
+    reconnect_source(thread)?;
     match (thread.cloud_attempt, confirmed) {
         (0, None) => Ok(Some(0)),
         (n, Some(seen)) if n > 0 && seen == n => Ok(Some(n)),
@@ -133,8 +136,8 @@ pub fn reconnect_source(thread: &Thread) -> Result<(&str, Option<&str>)> {
     if thread.session_id.is_some() {
         return Ok((thread.base.as_deref().unwrap_or("main"), None));
     }
-    let branch = thread.start_branch.as_deref().context("Cannot retry without the original cloud source branch")?;
-    let sha = thread.start_sha.as_deref().context("Cannot retry without the original cloud commit")?;
+    let branch = thread.start_branch.as_deref().filter(|s| !s.trim().is_empty()).context(NO_SOURCE)?;
+    let sha = thread.start_sha.as_deref().filter(|s| super::git::valid_sha(s) && !s.bytes().all(|b| b == b'0')).context(NO_SOURCE)?;
     Ok((branch, Some(sha)))
 }
 
@@ -153,14 +156,17 @@ pub fn turn_message(session: Option<&str>, brief: &str, message: &str) -> String
 pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     let base = thread.base.clone().unwrap_or_else(|| "main".into());
     let branch = thread.branch.clone().unwrap_or_default();
-    let start = thread.start_sha.as_deref().unwrap_or(&base);
+    let start = match thread.start_sha.as_deref() {
+        Some(sha) => format!("Start from `{sha}` (PR base `{base}`). If unavailable, stop and report it."),
+        None => format!("Original starting commit unknown (PR base `{base}`)."),
+    };
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
     s.push_str(rules);
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
     s.push_str(&format!(
-        "\nHow to work:\n- Start from `{start}` (PR base `{base}`). If unavailable, stop and report it. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
+        "\nHow to work:\n- {start} Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
@@ -222,6 +228,22 @@ mod tests {
         assert!(!matches_origin(b.path(), "fixture/project").await);
         drop((a, b));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn legacy_cloud_recovery_never_substitutes_the_pr_base() {
+        let store = crate::store::legacy_queue();
+        let mut t = store.thread("legacy-cloud").unwrap();
+        assert!(t.cloud && t.start_sha.is_none() && t.start_branch.is_none());
+        assert_eq!(t.cloud_attempt, 1);
+        let instructions = brief(&store.project(&t.project_id).unwrap(), &t, "");
+        assert!(instructions.contains("Original starting commit unknown"));
+        assert!(!instructions.contains("Start from `main`"));
+        assert_eq!(launch_generation(&t, None).unwrap_err().to_string(), NO_SOURCE);
+        assert_eq!(launch_generation(&t, Some(1)).unwrap_err().to_string(), NO_SOURCE);
+        t.session_id = Some("existing".into());
+        assert_eq!(launch_generation(&t, None).unwrap(), None);
+        assert_eq!(reconnect_source(&t).unwrap(), ("main", None));
     }
 
     #[test]
