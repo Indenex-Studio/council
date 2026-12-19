@@ -567,6 +567,7 @@ pub struct CloudLaunch {
     pub account: crate::backends::Account,
     /// Keep this checkout alive through every turn and automatic retry.
     pub cwd: std::sync::Arc<tempfile::TempDir>,
+    pub brief: String,
     pub env: Option<String>,
     pub model: Option<String>,
 }
@@ -607,13 +608,14 @@ impl CloudLaunch {
                 a.extend(["-m".into(), m.clone()]);
             }
         }
-        a.push(msg.into());
+        // The same loop can start another exec after a failure before thread.started.
+        // Keep raw messages in the queue and attach the brief once per fresh exec.
+        a.push(super::cloud::turn_message(remote, &self.brief, msg));
         a
     }
 }
 
-/// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
-/// follow-up when resuming.
+/// Start (or reconnect) a cloud worker. The first message is optional extra context.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     {

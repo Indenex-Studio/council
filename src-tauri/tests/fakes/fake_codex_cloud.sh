@@ -6,6 +6,15 @@
 # Otherwise: thread.started, an agent message echoing the message's first line, turn.completed.
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
+# Per-launch fixture. Fail before thread.started, then capture the retry argv.
+if [ -f fail-before-session ]; then
+  if [ ! -f first-message ]; then
+    printf '%s' "$msg" > first-message
+    echo "fixture failed before session creation" >&2
+    exit 1
+  fi
+  printf '%s' "$msg" > retry-message
+fi
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/null && [ ! -e "$FAKE_CLOUD_STATE.done" ] && case " $* " in *" resume "*) true;; *) false;; esac; then
   touch "$FAKE_CLOUD_STATE.done"

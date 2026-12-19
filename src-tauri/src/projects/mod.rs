@@ -570,8 +570,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
-    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
-    launch_cloud(st.clone(), sink, &thread, Some(brief), cwd).await?;
+    launch_cloud(st.clone(), sink, project, &thread, None, cwd).await?;
     st.store.thread(&thread.id)
 }
 
@@ -580,21 +579,18 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let project = st.store.project(&thread.project_id)?;
     let (source, pin) = cloud::reconnect_source(thread)?;
     let (cwd, _) = cloud::prepare_launcher(&st, &project, source, pin).await?;
-    let first = if thread.session_id.is_none() {
-        let rules = house_rules(&st.settings(), thread);
-        Some(cloud::retry_brief(&project, thread, &rules, first.as_deref()))
-    } else {
-        first
-    };
-    launch_cloud(st, sink, thread, first, cwd).await
+    launch_cloud(st, sink, &project, thread, first, cwd).await
 }
 
-async fn launch_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, cwd: Arc<tempfile::TempDir>) -> Result<()> {
+async fn launch_cloud(st: Arc<AppState>, sink: Sink, project: &Project, thread: &Thread, first: Option<String>, cwd: Arc<tempfile::TempDir>) -> Result<()> {
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    let brief = cloud::brief(project, thread, &house_rules(&s, thread));
+    // A fresh exec with no follow-up still needs one turn for the original task.
+    let first = first.or_else(|| thread.session_id.is_none().then(String::new));
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, brief, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -847,7 +843,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         let first = match (msg, &thread.session_id) {
             (Some(m), _) => Some(m),
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => None, // start_cloud rebuilds the original brief before session creation.
+            (None, None) => None, // The launcher adds the brief to every fresh exec.
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
@@ -1175,6 +1171,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_cloud_exec_keeps_brief_on_send_to_running_loop() {
+        let (t, st, sink, _ev, proj) = setup(false);
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let th = st.store.create_thread(&proj.id, "Fix", "Original task", "codex", &account.id, None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&th.id, None, "codex/fix", "main", "topic", &"a".repeat(40)).unwrap();
+        let th = st.store.thread(&th.id).unwrap();
+        let cwd = Arc::new(tempfile::tempdir_in(t.path()).unwrap());
+        std::fs::write(cwd.path().join("fail-before-session"), "").unwrap();
+        let brief = cloud::brief(&proj, &th, "House rules");
+        let launch = worker::CloudLaunch {
+            program: fake("fake_codex_cloud.sh").into(), account, cwd: cwd.clone(), brief: brief.clone(), env: None, model: None,
+        };
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch, Some(String::new())).await.unwrap();
+        wait_status(&st, &th.id, &["failed"]).await;
+        assert!(is_running(&st, &th.id).await);
+        assert!(st.store.thread(&th.id).unwrap().session_id.is_none());
+        assert_eq!(std::fs::read_to_string(cwd.path().join("first-message")).unwrap(), brief);
+        send(st.clone(), sink, &th.id, "Also test this", "Coordinator").await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert_eq!(std::fs::read_to_string(cwd.path().join("retry-message")).unwrap(),
+            format!("{brief}\n\nFollow-up:\n[Coordinator]: Also test this"));
+        assert_eq!(st.store.thread(&th.id).unwrap().session_id.as_deref(), Some("cloud-thread-1"));
+        stop(&st, &th.id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, _ev, proj) = setup(false);
@@ -1184,8 +1206,8 @@ mod tests {
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
-        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: Arc::new(tempfile::tempdir_in(t.path()).unwrap()), env: Some("env_1".into()), model: None };
-        assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
+        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: Arc::new(tempfile::tempdir_in(t.path()).unwrap()), brief: "task".into(), env: Some("env_1".into()), model: None };
+        assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "task\n\nFollow-up:\ngo"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
         worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();

@@ -121,13 +121,15 @@ pub fn reconnect_source(thread: &Thread) -> Result<(&str, Option<&str>)> {
     Ok((branch, Some(sha)))
 }
 
-pub fn retry_brief(project: &Project, thread: &Thread, rules: &str, message: Option<&str>) -> String {
-    let mut text = brief(project, thread, rules);
-    if let Some(extra) = message {
-        text.push_str("\n\nFollow-up:\n");
-        text.push_str(extra);
+/// A new cloud task has no earlier context, even when its worker loop is still alive.
+pub fn turn_message(session: Option<&str>, brief: &str, message: &str) -> String {
+    if session.is_some() {
+        message.to_owned()
+    } else if message.is_empty() {
+        brief.to_owned()
+    } else {
+        format!("{brief}\n\nFollow-up:\n{message}")
     }
-    text
 }
 
 /// What a cloud worker is told (its first message, before the task).
@@ -226,8 +228,17 @@ mod tests {
         let (retry, sha) = fixture_launch(root.path(), r, source, pin).await;
         assert_eq!(sha, selected);
         assert_eq!(current_branch(retry.path()).unwrap(), "topic");
-        let text = retry_brief(&p, &t, "", Some("more tests"));
+        let text = turn_message(t.session_id.as_deref(), &brief(&p, &t, ""), "more tests");
         assert!(text.contains(&selected) && text.contains("original task") && text.ends_with("more tests"));
+    }
+
+    #[test]
+    fn fresh_turns_keep_the_brief_until_a_session_exists() {
+        let brief = "House rules and pinned task";
+        assert_eq!(turn_message(None, brief, ""), brief);
+        let retry = turn_message(None, brief, "more");
+        assert_eq!(retry, "House rules and pinned task\n\nFollow-up:\nmore");
+        assert_eq!(turn_message(Some("session"), brief, "more"), "more");
     }
 
     #[test]
