@@ -1,6 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
-import { clearStream, idleSnapshot, observeThreads, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
+import { clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
 import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
@@ -138,6 +138,12 @@ class ProjectStore {
     if (this.view?.thread.id === id) this.live = "";
   }
 
+  private pauseStream(id: string) {
+    pauseStream(id);
+    const text = streamText(id) ?? "";
+    if (this.view?.thread.id === id) this.live = text;
+    if (this.chatLive[id] !== undefined) this.chatLive[id] = text;
+  }
   async openChat(projectId: string | null) {
     // A send can finish after its component was destroyed. Don't let its
     // refresh take ownership of a different route or subscribe the mount effect.
@@ -184,7 +190,7 @@ class ProjectStore {
         if (transition) {
           seat.status = transition.status;
           seat.error = transition.error ?? null;
-        }
+        } else if (seat.status === "waiting_for_you") this.pauseStream(seat.id);
         const text = streamText(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -246,6 +252,7 @@ class ProjectStore {
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
       else if (wasIdle) reconcile(id);
+      else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
@@ -272,9 +279,9 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header") {
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm") {
     const request = ++this.headerRequest;
-    const running = scope === "header" ? ++this.runningRequest : null;
+    const running = scope === "worktree" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     const before = streamVersion(view.thread.id);
@@ -294,11 +301,20 @@ class ProjectStore {
       const partial = streamVersion(current.id);
       const newerText = partial !== undefined && partial !== before;
       if (latest && fresh.thread.status === "idle") {
-        reconcile(current.id);
+        // A retry belongs to the same turn. Don't keep slicing off its
+        // earlier deltas if another one arrives during confirmation.
+        if (scope !== "confirm" || !newerText) reconcile(current.id);
         this.live = streamText(current.id) ?? "";
+        // The delta might precede or follow the backend's idle snapshot.
+        // Coalesce bursts and confirm with a header only, unless superseded.
+        if (newerText) window.setTimeout(() => {
+          if (this.view === view && request === this.headerRequest && running === this.runningRequest)
+            void this.refreshHeader(view, "confirm");
+        }, 150);
       }
       if (!newerText) this.applyRunning(view, running, fresh.running);
       const acceptStatus = latest && !newerText && ["starting", "working", "waiting_for_you"].includes(current.status);
+      if (acceptStatus && fresh.thread.status === "waiting_for_you") this.pauseStream(current.id);
       view.thread = {
         ...fresh.thread,
         status: acceptStatus ? fresh.thread.status : current.status,
@@ -327,6 +343,7 @@ class ProjectStore {
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
       if (endsReply(e)) this.clearStream(id);
+      else if (e.kind === "status" && e.status === "waiting_for_you") this.pauseStream(id);
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }

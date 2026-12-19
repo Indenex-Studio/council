@@ -58,6 +58,16 @@ type Stream = {
 };
 const streams = new Map<string, Stream>();
 export const streamVersion = (id: string) => streams.get(id);
+// A pause after a new working boundary protects only that turn's text.
+export function pauseStream(id: string) {
+  const current = streams.get(id);
+  if (!current || current.phase?.paused) return;
+  const start = current.phase?.start ?? 0;
+  const phase = { start: 0, paused: true };
+  if (start && start < current.text.length)
+    streams.set(id, { ...current, text: current.text.slice(start), turn: Symbol(), phase });
+  else streams.set(id, { ...current, phase });
+}
 // An idle read can retire only the prefix it started with. A pause or
 // restart protects the whole reply, even when the text is identical.
 export function idleSnapshot() {
@@ -137,10 +147,10 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
         streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id, text: prefix + e.text, turn,
           phase: prior?.turn === turn ? prior.phase : undefined });
       } else if (endsReply(e) || (prior && (e.generation ?? -1) > (prior.generation ?? -1))) streams.delete(e.thread_id);
+      else if (prior && e.kind === "status" && e.status === "waiting_for_you") pauseStream(e.thread_id);
       else if (prior && e.kind === "status") {
-        const paused = e.status === "waiting_for_you";
-        const start = paused || prior.phase?.paused ? prior.phase?.start ?? 0 : prior.text.length;
-        streams.set(e.thread_id, { ...prior, phase: { start, paused } });
+        const start = prior.phase?.paused ? 0 : prior.text.length;
+        streams.set(e.thread_id, { ...prior, phase: { start, paused: false } });
       }
       if (e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
       else historyCache.item(e);
@@ -315,6 +325,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.view = withProgress(v, id, restart ? { ...restart, ...patch } : patch);
       if (e.kind === "status") {
         if (endsReply(e)) delete this.live[id];
+        else if (e.status === "waiting_for_you" && this.live[id]) this.live[id] = streamText(id) ?? "";
         if (this.opening) return;
         if (this.worker) void this.metadata();
         if (!this.loading) this.schedule();
@@ -460,6 +471,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       // On reconnect, a missed process exit must not leave ghost replies.
       for (const seat of seats) {
         if (seat?.status === "idle") reconcile(seat.id);
+        else if (seat?.status === "waiting_for_you") pauseStream(seat.id);
       }
       // Check the merged snapshot, never the provisional cache preview.
       if ("thread" in v) {
