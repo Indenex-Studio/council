@@ -157,11 +157,13 @@ async def first_lines(browser, width):
         const settle = async () => { await new Promise(resolve => setTimeout(resolve, 300)); await frame(); };
         await document.fonts.ready;
         const result = {};
-        for (const kind of ["project","worker"]) {
-            const project = kind === "project";
+        for (const kind of ["short-project","project","worker"]) {
+            const project = kind !== "worker";
+            const long = kind === "project";
             const view = project ? snapshot : worker;
             const seat = project ? snapshot.coordinator : worker.thread;
             seat.status = "working";
+            if (long) emit({kind:"status", thread_id:seat.id, status:"working"});
             if (!project) app.view = {kind:"thread", id:"t1"};
             await settle();
             const s = document.querySelector(project ? ".chat .scroll" : ".thread .scroll");
@@ -170,10 +172,11 @@ async def first_lines(browser, width):
             s.dispatchEvent(new Event("latest"));
             await frame();
             const thread_id = seat.id;
-            const text = "First line" + (project ? "\n\nBody paragraph".repeat(60) : "");
-            emit({kind:"delta", thread_id, text:"First line"});
+            const marker = "First line " + kind;
+            const text = marker + (long ? "\n\nBody paragraph".repeat(60) : "");
+            emit({kind:"delta", thread_id, text:marker});
             await frame();
-            if (project) {
+            if (long) {
                 for (let i=0; i<60; i+=3) {
                     emit({kind:"delta", thread_id, text:"\n\nBody paragraph".repeat(3)});
                     await frame();
@@ -181,7 +184,7 @@ async def first_lines(browser, width):
             }
             await frame();
             const sample = () => {
-                const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.startsWith("First line"));
+                const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.startsWith(marker));
                 if (rows.length !== 1) throw Error(kind+" copies "+rows.length);
                 const row = rows[0].closest(".assistant");
                 const controls = row.querySelector(project ? ".who" : ".mact");
@@ -197,11 +200,11 @@ async def first_lines(browser, width):
                 const y = range.getBoundingClientRect().top;
                 const bounds = s.getBoundingClientRect();
                 if (y < bounds.top || y >= bounds.bottom) throw Error("First line offscreen");
-                return {y, composer:composer.getBoundingClientRect().top, working:!!s.querySelector(".working"),
+                return {y, box:row.getBoundingClientRect().top, composer:composer.getBoundingClientRect().top, working:!!s.querySelector(".working"),
                     live:!!rows[0].closest(".live"), focus:document.activeElement===composer};
             };
             const live = sample();
-            const item = {kind:"assistant", thread_id, id:kind+"-final", text, created_at:100, data:null};
+            const item = {kind:"assistant", thread_id, id:kind+"-final", text, created_at:100+view.items.length, data:null};
             view.items.push(item);
             emit({kind:"item", thread_id, item});
             await frame();
@@ -226,7 +229,8 @@ async def first_lines(browser, width):
         assert [s["live"] for s in samples] == [True,False,False,False,False]
         assert [s["working"] for s in samples] == [False,True,True,False,False]
         assert all(s["focus"] and s["composer"] == samples[0]["composer"] for s in samples)
-        assert max(s["y"] for s in samples) - min(s["y"] for s in samples) <= 1
+        for key in ("box", "y"):
+            assert max(s[key] for s in samples) - min(s[key] for s in samples) <= 1
 
 
 async def measure(browser, width):
