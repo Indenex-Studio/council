@@ -199,9 +199,11 @@ class ProjectStore {
   }
 
   private opening: OpeningThread | null = null;
+  private itemPositions = new Map<string, number>();
   private headerRequest = 0;
   async openThread(id: string | null) {
     this.opening = null;
+    this.itemPositions.clear();
     this.live = "";
     this.view = null;
     if (!id) return;
@@ -210,7 +212,7 @@ class ProjectStore {
     try {
       const view = await api.threadGet(id);
       if (this.opening !== opening) return;
-      opening.merge(view);
+      this.itemPositions = opening.merge(view);
       this.view = view;
       this.live = this.streams.get(id) ?? "";
     } catch (e) {
@@ -244,12 +246,17 @@ class ProjectStore {
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {
       case "item":
-        v.items.push(e.item);
+        // The snapshot can already contain this reply before its event
+        // arrives. Finish streaming even when there is no row to insert.
         if (e.item.kind === "assistant") this.live = "";
+        if (!this.itemPositions.has(e.item.id)) {
+          this.itemPositions.set(e.item.id, v.items.length);
+          v.items.push(e.item);
+        }
         break;
       case "item_updated": {
-        const i = v.items.findIndex((x) => x.id === e.item.id);
-        if (i >= 0) v.items[i] = e.item;
+        const i = this.itemPositions.get(e.item.id);
+        if (i !== undefined) v.items[i] = e.item;
         break;
       }
       case "status": {

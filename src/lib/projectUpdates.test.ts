@@ -159,3 +159,62 @@ it("publishes slow seat refreshes during sustained activity and drains one trail
     vi.useRealTimers();
   }
 });
+
+it.each(["event first", "snapshot first"])("deduplicates worker completions and preserves edits (%s)", async order => {
+  await projects.init();
+  const id = "delivery-" + order;
+  const snapshot = deferred<ThreadView>();
+  const get = vi.mocked(api.threadGet).mockClear().mockReturnValueOnce(snapshot.promise);
+  const opening = projects.openThread(id);
+  const item = { id: "answer", thread_id: id, kind: "assistant", text: "original" } as ThreadView["items"][number];
+  const create = () => emit({ kind: "item", thread_id: id, item });
+  const update = (text: string) => emit({ kind: "item_updated", thread_id: id, item: { ...item, text } });
+  emit({ kind: "delta", thread_id: id, text: "partial" });
+  if (order === "event first") {
+    create();
+    update("edited");
+    create();
+  }
+  snapshot.resolve({
+    thread: { id } as Thread, items: [{ ...item, text: "persisted" }],
+    running: true, dirty: null, delivery: null,
+  });
+  await opening;
+  create();
+  create();
+  expect(projects.live).toBe("");
+  expect(projects.view?.items.map(i => i.text)).toEqual([order === "event first" ? "edited" : "persisted"]);
+  update("latest");
+  create();
+  const next = { ...item, id: "next", text: "second" };
+  emit({ kind: "item", thread_id: id, item: next });
+  emit({ kind: "item", thread_id: id, item: next });
+  expect(projects.view?.items.map(i => [i.id, i.text])).toEqual([["answer", "latest"], ["next", "second"]]);
+  expect(get).toHaveBeenCalledTimes(1);
+  await projects.openThread(null);
+});
+
+it.each([
+  ["failed", true], ["failed", false], ["usage_limit", true], ["usage_limit", false],
+] as const)("preserves backend process liveness during %s (running=%s)", async (status, running) => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "liveness";
+    const snapshot = deferred<ThreadView>();
+    vi.mocked(api.threadGet).mockReturnValueOnce(snapshot.promise);
+    const opening = projects.openThread(id);
+    emit({ kind: "status", thread_id: id, status, error: "turn ended" });
+    snapshot.resolve({
+      thread: { id, status: "working" } as Thread, items: [], running, dirty: null, delivery: null,
+    });
+    await opening;
+    expect(projects.view?.thread.status).toBe(status);
+    expect(projects.view?.thread.error).toBe("turn ended");
+    expect(projects.view?.running).toBe(running);
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});

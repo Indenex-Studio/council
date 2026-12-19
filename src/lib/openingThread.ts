@@ -4,8 +4,8 @@ import type { Item, Thread, ThreadEvent, ThreadView } from "./api.svelte";
 // Deltas are already accumulated separately in the store's live streams.
 export class OpeningThread {
   private patch: Partial<Thread> = {};
-  private items = new Map<string, Item>();
-  private added = new Set<string>();
+  private added = new Map<string, Item>();
+  private updates = new Map<string, Item>();
 
   constructor(readonly id: string) {}
 
@@ -13,9 +13,10 @@ export class OpeningThread {
     if (e.thread_id !== this.id) return;
     switch (e.kind) {
       case "item":
+        if (!this.added.has(e.item.id)) this.added.set(e.item.id, e.item);
+        break;
       case "item_updated":
-        if (e.kind === "item") this.added.add(e.item.id);
-        this.items.set(e.item.id, e.item);
+        this.updates.set(e.item.id, e.item);
         break;
       case "status":
         this.patch.status = e.status;
@@ -33,18 +34,25 @@ export class OpeningThread {
   merge(view: ThreadView) {
     Object.assign(view.thread, this.patch);
     const status = this.patch.status;
-    if (status && ["done", "failed", "stopped", "usage_limit"].includes(status)) view.running = false;
+    // A failed or rate-limited turn can leave the CLI alive. In those
+    // cases only the backend snapshot tells us whether it is running.
+    if (status === "done" || status === "stopped") view.running = false;
     if (status === "working" || status === "waiting_for_you") view.running = true;
-    if (!this.items.size) return;
 
-    // Snapshot and event delivery may overlap. Replace matching rows in
-    // place, and never pull an updated older item into a bounded page.
-    for (let i = 0; i < view.items.length; i++) {
-      const id = view.items[i].id;
-      const item = this.items.get(id);
-      if (item) view.items[i] = item;
-      this.added.delete(id);
+    // Index the raw snapshot once, before Svelte proxies it. A creation
+    // cannot supersede a persisted row or an explicit update.
+    const positions = new Map<string, number>();
+    for (let i = 0; i < view.items.length; i++) positions.set(view.items[i].id, i);
+    for (const [id, item] of this.added) {
+      if (positions.has(id)) continue;
+      positions.set(id, view.items.length);
+      view.items.push(item);
     }
-    for (const id of this.added) view.items.push(this.items.get(id)!);
+    for (const [id, item] of this.updates) {
+      const i = positions.get(id);
+      // An update alone must not pull an older item into a bounded page.
+      if (i !== undefined) view.items[i] = item;
+    }
+    return positions;
   }
 }
