@@ -5,6 +5,7 @@ use crate::projects::git::valid_sha;
 use crate::store::{Store, Thread};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 pub(crate) struct Target {
     device: DeviceConfig,
@@ -78,23 +79,40 @@ impl Target {
         for record in list.split("\0\0") {
             let mut fields = record.split('\0');
             let Some(path) = fields.next().and_then(|line| line.strip_prefix("worktree ")) else { continue };
-            let matches_branch = fields.any(|line| line == expected);
+            let matches_branch = fields.clone().any(|line| line == expected);
             if !path.ends_with(suffix) {
                 ensure!(!matches_branch, "Worker branch is checked out elsewhere");
                 continue;
             }
+            // During checkout Git advertises HEAD and the branch before the
+            // index and files exist. Never probe, unlock or recreate that target.
+            for field in fields {
+                match field.split_ascii_whitespace().next() {
+                    Some("locked") => anyhow::bail!("Device worktree is locked or still initializing. Retry after checkout completes."),
+                    Some("prunable") => anyhow::bail!("Device worktree registration is incomplete"),
+                    _ => {}
+                }
+            }
             ensure!(matches_branch, "Device folder belongs to another branch");
+            let head = record.split('\0').find_map(|s| s.strip_prefix("HEAD ")).context("Missing device HEAD")?;
+            ensure!(valid_sha(head) && !head.bytes().all(|b| b == b'0'), "Incomplete device HEAD");
             // Run from the project repo with -C. The device runner creates its
             // cwd if missing, which would turn a missing target into a folder.
-            let info = git(&["-C", &self.dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"])?;
+            let info = git(&["-C", &self.dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir", "--symbolic-full-name", "HEAD"])?;
             let mut lines = info.lines();
             let branch = format!("refs/heads/{}", self.branch);
-            ensure!(lines.next() == Some(path) && lines.next() == Some(self.common.as_str()) &&
-                lines.next() == Some(branch.as_str()) && lines.next().is_none(), "Device checkout identity changed");
+            ensure!(lines.next() == Some(path) && lines.next() == Some(self.common.as_str()), "Device checkout identity changed");
+            let admin = lines.next().context("Missing device worktree metadata")?;
+            let worktrees = Path::new(&self.common).join("worktrees");
+            ensure!(Path::new(admin).parent() == Some(worktrees.as_path())
+                && lines.next() == Some(branch.as_str()) && lines.next().is_none(), "Device checkout identity changed");
+            // rev-parse validates a relative filename without creating or refreshing
+            // the index. A lost lock alone is not proof that checkout finished.
+            git(&["-C", admin, "rev-parse", "--end-of-options", "./index"]).context("Device checkout has no complete index")?;
             git(&["-C", &self.dir, "merge-base", "--is-ancestor", &self.pin, "HEAD"])?;
             // A branch created independently at a later descendant is not this
             // launch. Check the original creation entry if the worktree advanced.
-            if !record.split('\0').any(|line| line == format!("HEAD {}", self.pin)) {
+            if head != self.pin {
                 let log = git(&["reflog", "show", "--format=%H %gs", &branch])?;
                 let expected = format!("{} branch: Created from {}", self.pin, self.pin);
                 ensure!(log.lines().last() == Some(expected.as_str()), "Unconfirmed device branch creation");
@@ -128,6 +146,18 @@ pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
     target.retry(&|args| target.git(args))
 }
 
+/// Background inspection must never run status in an unfinished checkout.
+/// Unlike a user retry, reading a thread must not create a missing worktree.
+pub(crate) fn check_pending(thread: &Thread) -> Result<()> {
+    if thread.started_at.is_none() {
+        if let Some((name, dir)) = thread.worktree_path.as_deref().and_then(devices::split) {
+            let target = saved(thread, name, dir)?;
+            ensure!(target.registered(&|args| target.git(args))?, "Device worktree is not ready");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_removal(thread: &Thread, name: &str, dir: &str) -> Result<DeviceConfig> {
     if thread.started_at.is_some() && !dir.starts_with(&root(thread)) {
         return devices::get(name); // Existing workers from before per-thread device folders.
@@ -146,7 +176,10 @@ mod tests {
 
     #[test]
     fn disconnect_during_add_reconciles_only_the_saved_device_worktree() {
-        for lost_ack in [true, false] {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Disconnect { BeforeAdd, Initializing, AfterAdd }
+        for disconnect in [Disconnect::BeforeAdd, Disconnect::Initializing, Disconnect::AfterAdd] {
+            let created = disconnect != Disconnect::BeforeAdd;
             let store = Store::in_memory().unwrap();
             let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
             let thread = store.create_thread(&p.id, "Fix", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
@@ -170,13 +203,21 @@ mod tests {
                     assert_eq!(saved.start_sha.as_deref(), Some(pin.as_str()));
                     assert_eq!(saved.branch.as_deref(), Some("worker"));
                     adds.set(adds.get() + 1);
-                    if !lost_ack && adds.get() == 1 {
+                    if !created && adds.get() == 1 {
                         anyhow::bail!("disconnected before executing add");
                     }
                 }
                 let args: Vec<_> = args.iter().map(|a| if *a == target.dir.as_str() { wt.to_str().unwrap() } else { *a }).collect();
+                if add && disconnect == Disconnect::Initializing && adds.get() == 1 {
+                    // Hold the real Git registration in the state seen while an
+                    // SSH connection drops between branch creation and checkout.
+                    let mut partial = vec!["worktree", "add", "--no-checkout", "--lock", "--reason", "initializing"];
+                    partial.extend_from_slice(&args[2..]);
+                    git(&repo, &partial)?;
+                    anyhow::bail!("SSH disconnected during checkout");
+                }
                 let output = git(&repo, &args)?;
-                if add && lost_ack && adds.get() == 1 {
+                if add && created && adds.get() == 1 {
                     anyhow::bail!("device disconnected after creation before ACK");
                 }
                 Ok(output)
@@ -185,13 +226,44 @@ mod tests {
             let failed = store.thread(&thread.id).unwrap();
             assert_eq!(failed.status, "failed");
             assert!(failed.started_at.is_none());
-            assert_eq!(wt.is_dir(), lost_ack);
+            assert_eq!(wt.is_dir(), created);
             target.verify_saved(&failed).unwrap();
             let other = DeviceConfig { host: "different-host".into(), ..device.clone() };
             let wrong = Target::new(&other, &failed, target.repo.clone(), target.common.clone(),
                 target.branch.clone(), target.base.clone(), target.pin.clone()).unwrap();
             assert!(wrong.verify_saved(&failed).is_err());
-            if lost_ack {
+            if disconnect == Disconnect::Initializing {
+                let listing = ["worktree", "list", "--porcelain", "-z"];
+                let before = git(&repo, &listing).unwrap();
+                assert!(before.contains("locked initializing\0"));
+                let admin = git(&wt, &["rev-parse", "--git-dir"]).unwrap();
+                let index = Path::new(admin.trim()).join("index");
+                assert!(!index.exists() && !wt.join("a.txt").exists());
+                std::fs::write(wt.join("keep"), "untouched").unwrap();
+                // While locked, even a read in the target directory is unexpected.
+                let list_only = |args: &[&str]| {
+                    assert_eq!(args, listing.as_slice());
+                    fake(args)
+                };
+                assert!(target.retry(&list_only).is_err());
+                assert!(target.registered(&list_only).is_err());
+                assert_eq!(git(&repo, &listing).unwrap(), before);
+                // Simulate an interrupted checkout that lost the lock but never
+                // wrote an index. Neither case is permission to run another add.
+                let no_lock = |args: &[&str]| -> Result<String> {
+                    Ok(fake(args)?.replace("locked initializing\0", ""))
+                };
+                assert!(target.retry(&no_lock).is_err());
+                assert!(!index.exists() && !wt.join("a.txt").exists());
+                assert_eq!(adds.get(), 1);
+                // The fixture stands in for the original Git process finishing.
+                git(&wt, &["read-tree", "HEAD"]).unwrap();
+                git(&wt, &["checkout-index", "-a"]).unwrap();
+                assert!(target.retry(&list_only).is_err(), "a populated index does not override the lock");
+                git(&repo, &["worktree", "unlock", wt.to_str().unwrap()]).unwrap();
+                assert!(index.exists() && wt.join("a.txt").is_file());
+            }
+            if disconnect == Disconnect::AfterAdd {
                 std::fs::write(wt.join("keep"), "untouched").unwrap();
                 git(&wt, &["commit", "--allow-empty", "-qm", "work before retry"]).unwrap();
             }
@@ -199,9 +271,11 @@ mod tests {
             assert!(target.retry(&|_| anyhow::bail!("still offline")).is_err());
             target.retry(&fake).unwrap();
             target.retry(&fake).unwrap();
-            assert_eq!(adds.get(), if lost_ack { 1 } else { 2 });
-            if lost_ack {
+            assert_eq!(adds.get(), if created { 1 } else { 2 });
+            if created {
                 assert_eq!(std::fs::read_to_string(wt.join("keep")).unwrap(), "untouched");
+            }
+            if disconnect == Disconnect::AfterAdd {
                 assert_ne!(head_sha(&wt).unwrap(), pin);
             } else {
                 assert_eq!(head_sha(&wt).unwrap(), pin);
@@ -212,7 +286,7 @@ mod tests {
             assert!(target.retry(&fake).is_err());
             assert!(target.registered(&fake).is_err());
             assert_eq!(std::fs::read_to_string(wt.join("other-work")).unwrap(), "unrelated");
-            assert_eq!(adds.get(), if lost_ack { 1 } else { 2 });
+            assert_eq!(adds.get(), if created { 1 } else { 2 });
         }
     }
 }

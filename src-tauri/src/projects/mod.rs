@@ -593,6 +593,7 @@ pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
         let project = st.store.project(&t.project_id)?;
         return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
     }
+    worktree::device::check_pending(t)?;
     let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
     Ok(git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string())
 }
@@ -628,6 +629,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
         (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),
         _ => bail!("This worker has no branch"),
     };
+    worktree::device::check_pending(&t)?;
     if git::is_dirty(&wt)? {
         bail!("The worktree has uncommitted changes. Ask the worker to commit first.");
     }
@@ -651,6 +653,7 @@ pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -
     }
     let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
     if crate::devices::split(wt).is_some() {
+        worktree::device::check_pending(&t)?;
         git::git(Path::new(wt), &["push", "origin", branch])?;
     } else {
         crate::github::push_branch(st, Path::new(wt), branch).await?;
@@ -888,7 +891,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
         }
     }
     if let (Some(wt), Some(base)) = (&thread.worktree_path, &thread.base) {
-        if let Ok(ch) = git::changes(Path::new(wt), base) {
+        if let Ok(ch) = worktree::device::check_pending(thread).and_then(|_| git::changes(Path::new(wt), base)) {
             if !ch.is_empty() {
                 s.push_str("\nFiles changed on this branch so far:\n");
                 for c in ch.iter().take(40) {
@@ -977,8 +980,8 @@ pub struct ThreadView {
 
 pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
-    let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
+    let dirty = delivery.as_ref().map(|d| d.uncommitted);
     Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
@@ -993,6 +996,7 @@ pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
     if !remote && !wt.is_dir() {
         return None;
     }
+    worktree::device::check_pending(t).ok()?;
     git::delivery(wt, branch, t.base.as_deref().unwrap_or_default(), t.start_sha.as_deref()).ok()
 }
 
@@ -1001,6 +1005,7 @@ pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
     if t.cloud {
         bail!("This is a cloud worker: its changes are on its branch on GitHub");
     }
+    worktree::device::check_pending(&t)?;
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),
         _ => bail!("This worker has no git worktree (the project has no repo)"),
