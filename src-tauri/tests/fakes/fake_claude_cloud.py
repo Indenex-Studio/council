@@ -9,9 +9,10 @@ if a[:2]==['repo','clone']:
 elif a[:2]==['label','list']:
     if (root/'race').read_text()=='before':
         (root/'head').write_text('b'*40)
-    print('[{"name":"lane: claude"}]')
+    print('[{"name":"lane: claude"},{"name":"lane: codex"}]')
 elif a[:2]==['pr','create']:
     assert '--draft' in a
+    assert a[a.index('--label')+1]=='lane: '+a[a.index('--head')+1].split('/')[0]
     assert a[a.index('--repo')+1]=='org/demo'
     assert a[a.index('--base')+1]=='main'
     (root/'created').write_text(a[a.index('--head')+1])

@@ -1619,29 +1619,28 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_pr_races_invalidate_the_review_and_never_publish_ready() {
-        let (d, st, sink, proj) = web_fixture();
-        let mut req = new(&proj, &st, BackendKind::Claude, "review me");
-        req.cloud = true;
-        let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
         let head = "a".repeat(40);
-        std::fs::write(d.path().join("comparison"), "ahead").unwrap();
-        for mode in ["before", "during", "ready", "stable"] {
-            std::fs::write(d.path().join("race"), mode).unwrap();
-            std::fs::write(d.path().join("head"), &head).unwrap();
-            let review = st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head,"expected_sha":head,"branch":t.branch})), Some("passed"), None).unwrap();
-            let result = open_pr(&st, &sink, &t.id, "test", false).await;
-            assert_eq!(d.path().join("created").exists(), mode != "before");
-            let saved = st.store.thread(&t.id).unwrap();
-            if mode == "stable" {
-                assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
-                assert!(saved.pr_url.is_some());
-            } else {
-                assert!(result.is_err(), "accepted a {mode} race");
-                assert!(saved.pr_url.is_none());
-                assert_eq!(st.store.item(&review.id).unwrap().status.as_deref(), Some("stale"));
-                // Even restoring the old SHA must not revive a revoked verdict.
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            for mode in ["before", "during", "ready", "stable"] {
+                let (d, st, sink, t) = delivered_cloud_fixture(kind).await;
+                std::fs::write(d.path().join("comparison"), "ahead").unwrap();
+                std::fs::write(d.path().join("race"), mode).unwrap();
                 std::fs::write(d.path().join("head"), &head).unwrap();
-                assert!(review_gate(&st, &t).await.is_err());
+                let review = st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head,"expected_sha":head,"branch":t.branch})), Some("passed"), None).unwrap();
+                let result = open_pr(&st, &sink, &t.id, "test", false).await;
+                assert_eq!(d.path().join("created").exists(), mode != "before");
+                let saved = st.store.thread(&t.id).unwrap();
+                if mode == "stable" {
+                    assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
+                    assert!(saved.pr_url.is_some());
+                } else {
+                    assert!(result.is_err(), "accepted a {mode} race on {kind:?}");
+                    assert!(saved.pr_url.is_none());
+                    assert_eq!(st.store.item(&review.id).unwrap().status.as_deref(), Some("stale"));
+                    // Even restoring the old SHA must not revive a revoked verdict.
+                    std::fs::write(d.path().join("head"), &head).unwrap();
+                    assert!(review_gate(&st, &t).await.is_err());
+                }
             }
         }
     }
