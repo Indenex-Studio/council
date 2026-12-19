@@ -54,8 +54,18 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     Ok(dir)
 }
 
+/// A cloud prompt cannot enforce a read-only filesystem.
+pub(crate) fn check_profile(profile: &str) -> Result<()> {
+    match profile {
+        "edit_in_worktree" | "edit_and_push" => Ok(()),
+        "read_only" => bail!("Read-only cloud workers are unsupported. Choose local execution explicitly for review."),
+        _ => bail!("Unknown cloud permission profile"),
+    }
+}
+
 /// What a cloud worker is told (its first message, before the task).
-pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
+pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> {
+    check_profile(&thread.profile)?;
     let base = thread.base.clone().unwrap_or_else(|| "main".into());
     let branch = thread.branch.clone().unwrap_or_default();
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
@@ -71,7 +81,7 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     }
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
     s.push_str(&thread.task);
-    s
+    Ok(s)
 }
 
 /// The branch's latest commit on GitHub (None if it isn't there yet).

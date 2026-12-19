@@ -204,7 +204,7 @@ pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> 
     Ok(if thread.kind != "worker" {
         coordinator::prompt(st, &project, &thread.kind)
     } else if thread.cloud {
-        cloud::brief(&project, thread, &house_rules(&st.settings(), thread))
+        cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?
     } else {
         brief(&project, thread, profile_of(&thread.profile), &house_rules(&st.settings(), thread))
     })
@@ -253,6 +253,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
 
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
+    if thread.cloud { bail!("Cloud workers cannot use a local launch spec"); }
     let project = st.store.project(&thread.project_id)?;
     let rebound;
     let thread = if matches!(thread.kind.as_str(), "coordinator" | "reviewer") {
@@ -443,6 +444,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
 }
 
 pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, claim: Option<council_permissions::Claim>) -> Result<Thread> {
+    if n.cloud { cloud::check_profile(&n.profile)?; }
     let project = st.store.project(&n.project_id)?;
     if routine::scoped(&st, &project.id) {
         let settings = st.settings();
@@ -574,6 +576,7 @@ fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, a
 }
 
 async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, claim: Option<council_permissions::Claim>) -> Result<Thread> {
+    cloud::check_profile(&thread.profile)?;
     let fail = |e: anyhow::Error| -> Result<Thread> {
         let _ = st.store.delete_thread(&thread.id);
         Err(e)
@@ -598,14 +601,14 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
-    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
+    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread))?;
     start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
     st.store.thread(&thread.id)
 }
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
-    if routine::scoped(&st, &thread.project_id) { bail!("Cloud sessions cannot enforce local grants"); }
+    routine::check_cloud(&st, &thread.id)?;
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -783,6 +786,7 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud { routine::check_cloud(&st, thread_id)?; }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -852,6 +856,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud { routine::check_cloud(&st, thread_id)?; }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -864,7 +869,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         let first = match (msg, &thread.session_id) {
             (Some(m), _) => Some(m),
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
+            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))?),
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
@@ -1226,6 +1231,46 @@ mod tests {
         assert_eq!(st.store.visual("preview").unwrap().status, "new");
         assert!(st.store.require_visual_approval(&t, &local_head(&t).unwrap()).is_err());
         assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "signoff"));
+    }
+
+    #[tokio::test]
+    async fn read_only_cloud_rejected_before_claim_creation_or_legacy_resume() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let mut input = project_input(&p);
+        input.worker_tools.cloud_default = true;
+        input.github_repo = Some("X/H".into());
+        let p = update_project(&st, &p.id, input).unwrap();
+        let mut req = new(&p, &st, BackendKind::Codex, "Review");
+        let account = req.account_id.clone();
+        req.profile = "read_only".into();
+        req.cloud = true;
+        assert!(start_thread(st.clone(), sink.clone(), req).await.unwrap_err().to_string().contains("unsupported"));
+        assert!(st.store.threads(Some(&p.id)).unwrap().is_empty());
+
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, thread_id: c.id,
+            project_id: p.id.clone(), session: "fixture".into(), policy: String::new() };
+        let mut args = serde_json::json!({"backend":"codex","title":"Review","task":"Inspect","issue":1,"permission_profile":"read_only"});
+        for explicit in [false, true] {
+            if explicit { args["cloud"] = serde_json::json!(true); }
+            let e = crate::mcp::tools::call(&st, &g, "spawn_worker", &args).await.unwrap_err();
+            assert!(e.to_string().contains("unsupported"), "{e}");
+        }
+        assert!(st.store.open_decisions().unwrap().is_empty());
+        assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), 1);
+
+        let t = st.store.create_thread(&p.id, "Review", "-", "codex", &account, None, "read_only", "user").unwrap();
+        st.store.set_thread_cloud(&t.id, None, "topic", "main").unwrap();
+        st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        assert!(effective_instructions(&st, &t).is_err());
+        assert!(worker_spec(&st, &t).await.is_err());
+        for msg in [None, Some("retry".into())] {
+            assert!(resume(st.clone(), sink.clone(), &t.id, msg).await.unwrap_err().to_string().contains("unsupported"));
+        }
+        assert!(send(st.clone(), sink, &t.id, "more", "Coordinator").await.unwrap_err().to_string().contains("unsupported"));
+        assert!(st.store.items(&t.id, None).unwrap().is_empty());
+        assert!(!is_running(&st, &t.id).await);
     }
 
     #[tokio::test]

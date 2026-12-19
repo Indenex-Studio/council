@@ -27,6 +27,7 @@
   });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
   const canCloud = $derived(isCodex && !!project.github_repo && !visual);
+  const unsupportedCloud = $derived(canCloud && cloud && profile === "read_only");
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
@@ -43,6 +44,7 @@
   ];
 
   async function start() {
+    if (unsupportedCloud) return;
     err = null;
     starting = true;
     try {
@@ -110,9 +112,10 @@
     <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>
     <input id="tm" type="text" class="narrow" bind:value={model} placeholder="e.g. opus" />
   </div>
+  {#if unsupportedCloud}<div class="error-box small">Read-only cloud workers are unsupported. Choose On this computer for local review.</div>{/if}
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={unsupportedCloud || starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

@@ -35,7 +35,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree"], "description": "read_only for reviewers; edit_in_worktree (default) for work. Only the coordinator publishes after review."},
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree"], "description": "read_only requires cloud=false for reviewers; edit_in_worktree (default) for work. Only the coordinator publishes after review."},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
@@ -323,7 +323,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 bail!("Only the owner can assign that worker profile");
             }
             let issue = args["issue"].as_i64();
-            let cloud = backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default);
+            let cloud = args["cloud"].as_bool().unwrap_or(backend == "codex" && project.worker_tools.cloud_default);
+            if cloud {
+                projects::cloud::check_profile(&profile)?;
+                if backend != "codex" { bail!("This backend cannot launch cloud workers"); }
+            }
             let title = s(args, "title")?;
             if cloud && routine::scoped(st, &project.id) { bail!("Scoped projects require a local worker"); }
             let claim = match (issue, project.github_repo.as_deref()) {

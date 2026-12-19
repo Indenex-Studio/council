@@ -134,6 +134,7 @@ static SAVE: Mutex<()> = Mutex::new(());
 pub(super) fn check_cloud(st: &AppState, id: &str) -> Result<()> {
     let _lock = SAVE.lock().unwrap_or_else(|e| e.into_inner());
     let t = st.store.thread(id)?;
+    super::cloud::check_profile(&t.profile)?;
     ensure!(t.cloud && !scoped(st, &t.project_id), "Cloud sessions cannot enforce local grants");
     Ok(())
 }
