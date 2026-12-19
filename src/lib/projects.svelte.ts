@@ -11,8 +11,13 @@ type PartialReply = {
   text: string;
   buffer: symbol;
   turnId?: string;
+  messageId?: string;
   phase?: { paused: boolean };
 };
+
+function turnFinished(status: Thread["status"]) {
+  return status === "idle" || status === "failed" || status === "usage_limit";
+}
 
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
@@ -147,9 +152,9 @@ class ProjectStore {
     if (this.view?.thread.id === id) this.live = "";
   }
 
-  // A process may stay alive after a missed completion. An idle snapshot
+  // A process may stay alive after a missed completion. A terminal snapshot
   // retires the prefix present when the read began, never a newer turn.
-  private reconcileIdle(id: string, before: PartialReply | undefined) {
+  private reconcileFinished(id: string, before: PartialReply | undefined) {
     const current = this.streams.get(id);
     if (!before || current?.buffer !== before.buffer) return;
     if (current.phase !== before.phase) return;
@@ -225,8 +230,9 @@ class ProjectStore {
           else chat.reviewer_running = process.running;
         }
         const running = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
-        if (!running) this.clearStream(seat.id);
-        else if (seat.status === "idle") this.reconcileIdle(seat.id, before.get(seat.id));
+        const message = this.streams.get(seat.id)?.messageId;
+        if (!running || (message && chat.items.some(item => item.id === message))) this.clearStream(seat.id);
+        else if (turnFinished(seat.status)) this.reconcileFinished(seat.id, before.get(seat.id));
         // Reconcile against the original snapshot before overlaying events.
         const transition = this.seatTransitions.get(seat.id);
         if (transition) {
@@ -303,13 +309,14 @@ class ProjectStore {
     try {
       const view = await api.threadGet(id);
       if (this.opening !== opening) return;
-      const wasIdle = view.thread.status === "idle";
+      const finished = turnFinished(view.thread.status);
       this.itemPositions = opening.merge(view);
       this.view = view;
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
-      if (view.running === false) this.clearStream(id);
-      else if (wasIdle) this.reconcileIdle(id, before);
+      const message = this.streams.get(id)?.messageId;
+      if (view.running === false || (message && this.itemPositions.has(message))) this.clearStream(id);
+      else if (finished) this.reconcileFinished(id, before);
       else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = this.streams.get(id)?.text ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
@@ -359,11 +366,11 @@ class ProjectStore {
       const latest = running === this.runningRequest;
       const partial = this.streams.get(current.id);
       const newerText = partial !== undefined && partial !== before;
-      if (latest && fresh.thread.status === "idle") {
+      if (latest && turnFinished(fresh.thread.status)) {
         // A retry belongs to the same turn. Don't keep slicing off its
         // earlier deltas if another one arrives during confirmation.
-        if (scope !== "confirm" || !newerText) this.reconcileIdle(current.id, before);
-        // The delta might precede or follow the backend's idle snapshot.
+        if (scope !== "confirm" || !newerText) this.reconcileFinished(current.id, before);
+        // The delta might precede or follow the backend's terminal snapshot.
         // Bound Git metadata reads per status. If still ambiguous after
         // two confirmations, keep the live reply until the next event.
         if (newerText && retries > 0) window.setTimeout(() => {
@@ -411,12 +418,22 @@ class ProjectStore {
       let partial = this.streams.get(id);
       // A reconnect may have missed both the completion and the next start.
       if (e.turn_id && partial?.turnId !== e.turn_id) partial = undefined;
+      if (e.message_id && partial?.messageId && partial.messageId !== e.message_id) partial = undefined;
       const text = (partial?.text ?? "") + e.text;
-      this.streams.set(id, partial ? { ...partial, text } : { text, buffer: Symbol(), turnId: e.turn_id });
+      this.streams.set(id, {
+        ...partial, text, buffer: partial?.buffer ?? Symbol(),
+        turnId: e.turn_id ?? partial?.turnId, messageId: e.message_id ?? partial?.messageId,
+      });
       if (seat) this.chatLive[id] = text;
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
-      if (endsReply(e)) this.clearStream(id);
+      if (endsReply(e)) {
+        // A delayed completion may be for an earlier message in this turn.
+        const partial = this.streams.get(id);
+        const stale = e.kind === "item" ? partial?.messageId && partial.messageId !== e.item.id :
+          e.kind === "status" && e.turn_id && partial?.turnId && partial.turnId !== e.turn_id;
+        if (!stale) this.clearStream(id);
+      }
       else if (e.kind === "status") this.transitionStream(id, e.turn_id, e.status === "waiting_for_you");
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);

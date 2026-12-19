@@ -465,11 +465,16 @@ impl Store {
 
     pub fn add_item(&self, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         let id = uuid::Uuid::new_v4().to_string();
+        self.add_item_with_id(&id, thread_id, kind, label, text, data, status, ref_)
+    }
+
+    /// Streamed assistant messages reserve their timeline ID before the first delta.
+    pub(crate) fn add_item_with_id(&self, id: &str, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         self.conn().execute(
             &format!("INSERT INTO thread_items({ITEM_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
             params![id, thread_id, kind, label, text, data.map(|d| d.to_string()), status, ref_, now_ms()],
         )?;
-        self.item(&id)
+        self.item(id)
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
@@ -670,6 +675,18 @@ mod tests {
         assert!(s.answer_decision(&d.id, "Tabs").is_err(), "answered once");
         s.set_thread_kind_status_queued(&w.id).unwrap();
         assert_eq!(s.queued_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn streamed_messages_keep_their_reserved_ids_even_with_identical_text() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let t = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "read_only", "user").unwrap();
+        for id in ["first", "second"] {
+            let item = s.add_item_with_id(id, &t.id, "assistant", "Worker", "same", None, None, None).unwrap();
+            assert_eq!(item.id, id);
+        }
+        assert_eq!(s.items(&t.id, None).unwrap().len(), 2);
     }
 
     #[test]

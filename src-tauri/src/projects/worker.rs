@@ -130,6 +130,7 @@ struct Ctx {
     status: String,
     // Local to the event stream. CLI session IDs span multiple turns.
     stream_turn: String,
+    stream_message: Option<String>,
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
@@ -158,6 +159,7 @@ impl Ctx {
         let old = std::mem::replace(&mut self.status, s.to_string());
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
+            self.stream_message = None;
         }
         super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
@@ -198,11 +200,19 @@ impl Ctx {
                     let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
                 }
             }
-            BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text, "turn_id": self.stream_turn})),
+            BackendEvent::TextDelta { text } => {
+                let id = self.stream_message.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                emit(&self.sink, &self.thread_id, "delta", json!({"text": text, "turn_id": self.stream_turn, "message_id": id}));
+            }
             BackendEvent::AssistantText { text, final_answer } => {
+                let message = self.stream_message.take();
                 if !text.trim().is_empty() {
                     self.activity(&text);
-                    self.add("assistant", &self.label.clone(), &text, Some(json!({"final": final_answer})), None, None);
+                    let id = message.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let data = json!({"final": final_answer});
+                    if let Ok(item) = self.st.store.add_item_with_id(&id, &self.thread_id, "assistant", &self.label, &text, Some(&data), None, None) {
+                        emit_item(&self.sink, &item);
+                    }
                 }
             }
             BackendEvent::ToolCall { id, kind, title, input } => {
@@ -338,6 +348,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             label: account.name.clone(),
             status: "starting".into(),
             stream_turn: uuid::Uuid::new_v4().to_string(),
+            stream_message: None,
             interrupting: false,
             stopping: false,
             raw: vec![],
@@ -690,6 +701,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         stream_turn: uuid::Uuid::new_v4().to_string(),
+        stream_message: None,
         interrupting: false,
         stopping: false,
         raw: vec![],

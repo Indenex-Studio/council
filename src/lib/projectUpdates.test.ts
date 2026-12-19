@@ -801,6 +801,79 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
   },
 );
 
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  (["failed", "usage_limit", "working"] as const).flatMap(status =>
+    ["snapshot", "during read", "before read"].map(order => ({ role, status, order })))))(
+  "reconciles $role $status without another history read ($order)", async ({ role, status, order }) => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = [role, status, order].join("-");
+    const worker = role === "worker";
+    const live = () => worker ? projects.live : projects.chatLive[id] ?? "";
+    const delta = (message_id: string, text: string) => emit({
+      kind: "delta", thread_id: id, text, message_id,
+      turn_id: status === "working" ? "one-turn" : message_id,
+    });
+    const answer = { id: "first", thread_id: id, kind: "assistant", text: "same" } as ThreadView["items"][number];
+    const items = status === "working" ? [answer] : [];
+    const thread = { id, status } as Thread;
+    const get = vi.mocked(api.threadGet).mockReset();
+    const chat = vi.mocked(api.projectChat).mockReset();
+    try {
+      app.view = { kind: "project", section: "chat", id };
+      get.mockResolvedValueOnce({ ...workerSnapshot(id, true), thread, items });
+      chat.mockResolvedValueOnce({
+        coordinator: role === "coordinator" ? thread : null, reviewer: role === "reviewer" ? thread : null,
+        coordinator_running: true, reviewer_running: true, items, decisions: [],
+      });
+      delta("first", "same");
+      if (order === "before read") delta("second", "same");
+      const opening = worker ? projects.openThread(id) : projects.openChat(id);
+      if (order === "during read") delta("second", "same");
+      await opening;
+      expect(worker ? projects.view?.running : role === "coordinator" ?
+        projects.chat?.coordinator_running : projects.chat?.reviewer_running).toBe(true);
+      const keep = order === "during read" || (order === "before read" && status === "working");
+      expect(live()).toBe(keep ? "same" : "");
+      delta("second", "next");
+      if (status === "working") emit({ kind: "item", thread_id: id, item: answer });
+      expect(live()).toBe(keep ? "samenext" : "next");
+      expect(get.mock.calls).toEqual(worker ? [[id]] : []);
+      expect(chat.mock.calls).toEqual(worker ? [] : [[id]]);
+    } finally {
+      await projects.openThread(null);
+      await projects.openChat(null);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each((["failed", "usage_limit"] as const).flatMap(status =>
+  [false, true].map(overtaken => ({ status, overtaken }))))(
+  "reconciles a live $status header (newer delta: $overtaken)", async ({ status, overtaken }) => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "header-" + status;
+    const fresh = workerSnapshot(id, true);
+    fresh.thread.status = status;
+    const get = vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(workerSnapshot(id, true))
+      .mockResolvedValueOnce(fresh).mockResolvedValueOnce(workerSnapshot(id, true));
+    try {
+      await projects.openThread(id);
+      emit({ kind: "delta", thread_id: id, text: "old", turn_id: "turn", message_id: "old" });
+      emit({ kind: "status", thread_id: id, status: "working", turn_id: "turn" });
+      if (overtaken) emit({ kind: "delta", thread_id: id, text: "new", turn_id: "next", message_id: "new" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(projects.live).toBe(overtaken ? "new" : "");
+      expect(projects.view).toMatchObject({ running: true, thread: { status: overtaken ? "working" : status } });
+      expect(get.mock.calls).toEqual(overtaken ? [[id], [id, 0], [id, 0]] : [[id], [id, 0]]);
+    } finally {
+      await projects.openThread(null);
+      vi.useRealTimers();
+    }
+});
+
 it("limits each status to two automatic confirmations under sustained deltas", async () => {
   await projects.init();
   vi.useFakeTimers();
