@@ -114,7 +114,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
         // spawn. A started session has already drained it during teardown.
         let remaining = seal_queue(&mut rx).await;
         let r = match r {
-            Err(e) if remaining > 0 => Err(anyhow::anyhow!("{e:#}{}", delivery_warning(remaining, false))),
+            Err(e) if remaining > 0 => Err(anyhow::anyhow!("{e:#}{}", delivery_warning(remaining, 0))),
             Ok(()) if remaining > 0 => {
                 let msg = format!("Startup cancelled.{}", unsent_count(remaining));
                 if let Ok(it) = st.store.add_item(&thread_id, "system", "Council", &msg, None, None, None) {
@@ -214,6 +214,9 @@ struct Ctx {
     steer_replies: HashMap<u64, SteerReply>,
     completion: Option<&'static str>,
     writing_prompt: bool,
+    // Claude stream-json allows multiple writes before a result. Only a
+    // terminal result retires a fully written user message.
+    claude_in_flight: usize,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -269,14 +272,18 @@ impl Ctx {
             && (self.retry.is_none() || self.codex_turn.is_none()) && !self.interrupting)
     }
 
-    fn pending_turn(&self) -> bool {
-        self.codex_start.is_some() || self.codex_turn.is_some() || self.steer.is_some()
+    fn in_flight(&self, partial: bool) -> usize {
+        match self.kind {
+            BackendKind::Claude => self.claude_in_flight + usize::from(partial),
+            BackendKind::Codex => usize::from(partial || self.codex_start.is_some()
+                || self.codex_turn.is_some() || self.steer.is_some()),
+        }
     }
 
     // An idle transition cleans scratch and tells the supervisor to release
     // this slot. A single turn completing is insufficient evidence for that.
     fn publish_completion(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) {
-        if rx.is_empty() && self.unsent() == 0 && !self.pending_turn() {
+        if rx.is_empty() && self.unsent() == 0 && self.in_flight(false) == 0 {
             if let Some(status) = self.completion.take() {
                 self.set_status(status, None);
             }
@@ -422,6 +429,9 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
+                if self.kind == BackendKind::Claude {
+                    self.claude_in_flight = self.claude_in_flight.saturating_sub(1);
+                }
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
@@ -490,6 +500,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             steer_replies: HashMap::new(),
             completion: None,
             writing_prompt: false,
+            claude_in_flight: 0,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -664,18 +675,18 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         // Account for the sealed queue on every exit, including failures
         // inside initialize and verify_session. Preserve the original cause.
         let unsent = ctx.unsent() + seal_queue(rx).await + usize::from(no_bytes);
-        let uncertain = (ctx.writing_prompt && !no_bytes) || ctx.pending_turn();
-        let report = ctx.writing_prompt || (!ctx.stopping && (unsent > 0 || uncertain));
+        let uncertain = ctx.in_flight(ctx.writing_prompt && !no_bytes);
+        let report = ctx.writing_prompt || ctx.claude_in_flight > 0
+            || (!ctx.stopping && (unsent > 0 || uncertain > 0));
         let warning = if report { delivery_warning(unsent, uncertain) } else { String::new() };
         let outcome = cleanup.context("Reaping worker process group").and(session);
         if let Err(error) = outcome {
             bail!("{error:#}{warning}");
         }
-        if ctx.stopping && !ctx.writing_prompt && unsent > 0 {
+        if ctx.stopping && report {
+            ctx.add("error", "Council", &format!("Stopped before delivery was confirmed.{warning}"), None, None, None);
+        } else if ctx.stopping && unsent > 0 {
             ctx.add("system", "Council", &format!("Stopped.{}", unsent_count(unsent)), None, None, None);
-        }
-        if ctx.stopping && ctx.writing_prompt {
-            ctx.add("error", "Council", &format!("Stopped during a message write.{warning}"), None, None, None);
         }
         if codex_worker && !ctx.stopping {
             if codex::refused_mcp_override(&err_text).is_some() {
@@ -726,10 +737,12 @@ fn unsent_count(unsent: usize) -> String {
     }
 }
 
-fn delivery_warning(unsent: usize, uncertain: bool) -> String {
+fn delivery_warning(unsent: usize, uncertain: usize) -> String {
     let mut warning = unsent_count(unsent);
-    if uncertain {
-        warning.push_str(" One in-flight request may have been delivered. Delivery is uncertain.");
+    match uncertain {
+        0 => {}
+        1 => warning.push_str(" One in-flight request may have been delivered. Delivery is uncertain."),
+        n => warning.push_str(&format!(" {n} in-flight requests may have been delivered. Delivery is uncertain.")),
     }
     warning.push_str(" Council did not replay any messages. Check the thread before resending.");
     warning
@@ -743,6 +756,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, text: String) -> Result
         BackendKind::Claude => {
             ctx.completion = None;
             write_line(stdin, &claude::user_message_line(&text)).await?;
+            ctx.claude_in_flight += 1;
         }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => bail!("Codex session has not been verified"),
@@ -1061,6 +1075,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         steer_replies: HashMap::new(),
         completion: None,
         writing_prompt: false,
+        claude_in_flight: 0,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

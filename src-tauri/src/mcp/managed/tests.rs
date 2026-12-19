@@ -1648,3 +1648,107 @@ async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
         assert_ne!(change.new, "idle");
     }
 }
+
+async fn claude_results(prompts: usize, complete: bool) {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let variant = if complete { "all" } else { "first" };
+    let (folder, st, t) = claude_fixture(&format!("claude-results-{variant}-{prompts}"));
+    let dir = folder.path();
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    let barrier = Arc::new(tokio::sync::Notify::new());
+    let sink: crate::chats::Sink = {
+        let barrier = barrier.clone();
+        Arc::new(move |_, v| {
+            // The fake sends this frame immediately after the first result.
+            if v["kind"] == "delta" && v["text"] == "first result processed" {
+                barrier.notify_one();
+            }
+        })
+    };
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("initial".into()))
+        .await
+        .unwrap();
+    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
+    std::fs::write(&scratch, "fixture").unwrap();
+    let mut expected = String::from("initial\n");
+    for index in 1..prompts {
+        let text = format!("follow-up {index}");
+        expected.push_str(&format!("{text}\n"));
+        projects::command(&st, &t.id, Cmd::Send(text))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), barrier.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("dispatch")).unwrap(),
+        expected
+    );
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "working");
+    assert!(scratch.exists());
+    while let Ok(change) = changes.try_recv() {
+        assert!(
+            matches!(change.new.as_str(), "starting" | "working"),
+            "{change:?}"
+        );
+    }
+
+    std::fs::write(dir.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        if complete {
+            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            projects::stop(&st, &t.id).await.unwrap();
+        }
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Claude follow-ups did not settle");
+    let mut idle = 0;
+    while let Ok(change) = changes.try_recv() {
+        idle += usize::from(change.new == "idle");
+    }
+    assert_eq!(idle, usize::from(complete));
+    let items = st.store.items(&t.id, None).unwrap();
+    let warnings: Vec<_> = items
+        .iter()
+        .filter(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"))
+        .collect();
+    if complete {
+        assert!(warnings.is_empty());
+        assert!(!scratch.exists());
+    } else {
+        assert!(scratch.exists());
+        let thread = st.store.thread(&t.id).unwrap();
+        assert_eq!(thread.status, "failed");
+        assert_eq!(warnings.len(), 1);
+        let warning = thread.error.unwrap();
+        assert_eq!(warnings[0].text, warning);
+        let count = if prompts == 2 {
+            "One in-flight request"
+        } else {
+            "2 in-flight requests"
+        };
+        assert!(warning.contains(count), "{warning}");
+        assert!(!warning.contains("queued message"));
+        assert!(warning.contains("did not replay"));
+        assert_eq!(std::fs::read_to_string(dir.join("after-eof")).unwrap(), "");
+    }
+}
+
+#[tokio::test]
+async fn t74_claude_first_result_does_not_finish_outstanding_followups_on_eof() {
+    claude_results(3, false).await;
+    claude_results(2, false).await;
+}
+
+#[tokio::test]
+async fn t74_claude_final_result_publishes_one_idle_and_cleans_scratch() {
+    claude_results(3, true).await;
+}

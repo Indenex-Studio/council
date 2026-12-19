@@ -186,11 +186,36 @@ if mode == "claude-block-eof":
         print(os.getpid(), file=log)
     block_input()
 
+def claude_result():
+    send({"type": "result", "subtype": "success", "is_error": False,
+          "result": "fixture complete", "permission_denials": []})
+
+if mode.startswith("claude-results-"):
+    import time
+    count = int(mode.split("-")[-1])
+    for _ in range(count):
+        prompt = read()
+        assert prompt["type"] == "user"
+        with Path("dispatch").open("a") as log:
+            print(prompt["message"]["content"], file=log)
+    claude_result()
+    send({"type": "stream_event", "event": {"type": "content_block_delta",
+          "delta": {"type": "text_delta", "text": "first result processed"}}})
+    while not Path("release").exists():
+        time.sleep(.005)
+    if mode.startswith("claude-results-all"):
+        for _ in range(count - 1):
+            claude_result()
+        sys.stdin.read()
+        sys.exit(0)
+    close_output()
+
 if mode == "claude-eof":
     # Use the same isolated pipe fixture with Claude's stream-json protocol.
     assert read()["type"] == "user"
     send({"type": "stream_event", "event": {"type": "content_block_delta",
           "delta": {"type": "text_delta", "text": "last Claude frame"}}})
+    claude_result()
     close_output()
 
 if mode == "held-cloud-output":
