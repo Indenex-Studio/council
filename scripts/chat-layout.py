@@ -1,13 +1,24 @@
 """Run with Python Playwright and system Chromium against npx vite --port 1420."""
 from shutil import which
-from playwright.sync_api import sync_playwright
+import asyncio
+from playwright.async_api import async_playwright
 
 
-def measure(browser, width):
-    page = browser.new_page(viewport={"width": width, "height": 900})
-    page.goto("http://127.0.0.1:1420")
-    page.wait_for_selector(".ask")
-    page.evaluate("""async () => {
+async def measure(browser, width):
+    page = await browser.new_page(viewport={"width": width, "height": 900})
+
+    async def type_draft(text, caret):
+        await page.keyboard.press("Control+a")
+        await page.keyboard.press("Backspace")
+        await page.keyboard.type(text)
+        await page.keyboard.press("Home")
+        for _ in range(caret):
+            await page.keyboard.press("ArrowRight")
+
+    await page.expose_function("typeDraft", type_draft)
+    await page.goto("http://127.0.0.1:1420")
+    await page.wait_for_selector(".ask")
+    await page.evaluate("""async () => {
         if (window.__TAURI_INTERNALS__) throw Error("devmock only");
         const loaded = path => import(performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === path).name);
         const {app} = await loaded('/src/lib/state.svelte.ts');
@@ -26,11 +37,14 @@ def measure(browser, width):
         const worker = await api.threadGet("t1");
         worker.items = snapshot.items.slice(0,20).map(i => ({...i, thread_id:"t1"}));
         api.threadGet = async () => structuredClone(worker);
-        window.fixture = {projects, emit, api, snapshot, app, chat};
+        window.fixture = {projects, emit, api, snapshot, app, chat, typed:0};
+        document.addEventListener("input", e => {
+            if (e.isTrusted && e.bubbles && e.target instanceof HTMLTextAreaElement) fixture.typed++;
+        });
         app.view = {kind: "project", id: "p1", section: "chat"};
     }""")
-    page.wait_for_selector('[data-item="row23"]')
-    result = page.evaluate(r"""async () => {
+    await page.wait_for_selector('[data-item="row23"]')
+    result = await page.evaluate(r"""async () => {
         const {emit, api, snapshot, app} = fixture;
         const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const $ = selector => document.querySelector(selector);
@@ -62,9 +76,8 @@ def measure(browser, width):
         const start = anchor();
         const screenY = start + scroll.getBoundingClientRect().top;
         input.focus();
-        input.value = "draft";
-        input.dispatchEvent(new Event("input"));
-        input.setSelectionRange(2, 2);
+        await typeDraft("draft", 2);
+        if (fixture.typed < 5) throw Error("Missing trusted bubbling input");
         const rect = geometry();
         let movement = 0, lost = false, drift = 0;
         const sample = async () => {
@@ -156,7 +169,7 @@ def measure(browser, width):
             navigation, clipped, restored, cachedY, beforeVisit, jumped: jumped < before};
     }""")
     print(width, result, flush=True)
-    surfaces = page.evaluate(r"""async () => {
+    surfaces = await page.evaluate(r"""async () => {
         const {app, emit, chat} = fixture;
         const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const results = {};
@@ -190,9 +203,9 @@ def measure(browser, width):
             const start = pos();
             const screenY = s.getBoundingClientRect().top + start;
             composer.focus();
-            composer.value = "typing";
-            composer.dispatchEvent(new Event("input"));
-            composer.setSelectionRange(1, 1);
+            const count = fixture.typed;
+            await typeDraft("typing", 1);
+            if (fixture.typed-count < 6) throw Error("Missing keyboard input for "+kind);
             const y = composer.getBoundingClientRect().top;
             if (worker) emit({kind:"delta", thread_id:"t1", text:"extra"});
             else chat.live.a += "extra";
@@ -203,25 +216,100 @@ def measure(browser, width):
                 m.id==="a" ? {...m, status:"done", text:text+"extra"} : m)};
             await frame();
             results[kind] = {start, drift:pos()+s.getBoundingClientRect().top-screenY, movement:composer.getBoundingClientRect().top-y,
-                focus:document.activeElement===composer && composer.selectionStart===1};
+                focus:document.activeElement===composer && composer.selectionStart===1 && composer.value==="typing"};
+            if (kind==="ask") {
+                const answerTop = () => [...s.querySelectorAll(".panels")].at(-1);
+                const y = () => answerTop().getBoundingClientRect().top - s.getBoundingClientRect().top;
+                s.scrollTop += y() + 610;
+                await frame();
+                const before = y();
+                const v = chat.view;
+                chat.view = {...v, chat:{...v.chat, id:"other"}, messages:v.messages.slice(0,2)};
+                await frame();
+                // Change height above the anchor to rule out restoring a raw scrollTop.
+                chat.view = {...v, messages:v.messages.map(m =>
+                    m.id==="q0" ? {...m, text:"prefix\n\n".repeat(8)} : m)};
+                await frame();
+                results.ask.nested = y()-before;
+            }
         }
         return results;
     }""")
     print(width, surfaces, flush=True)
+    seats = await page.evaluate(r"""async () => {
+        const {app, snapshot, emit} = fixture;
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settle = async () => { await new Promise(resolve => setTimeout(resolve, 230)); await frame(); };
+        snapshot.reviewer_running = true;
+        app.view = {kind:"project", id:"p1", section:"chat"};
+        await settle();
+        const s = document.querySelector(".chat .scroll");
+        const input = document.querySelector(".chat textarea");
+        for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"idle"});
+        await settle();
+        const samples = [];
+        for (const first of ["c1","r1"]) for (const reading of ["c1","r1"]) {
+            const round = samples.length;
+            const replies = {};
+            s.dispatchEvent(new Event("latest"));
+            await frame();
+            input.focus();
+            await typeDraft("compose", 3);
+            const held = s.scrollTop;
+            for (const thread_id of ["c1","r1"]) {
+                const id = thread_id+"-reply-"+round;
+                const text = id+"\n\n"+"streaming text\n\n".repeat(55);
+                replies[thread_id] = {kind:"assistant", thread_id, id, text, label:"Seat", data:null};
+                emit({kind:"delta", thread_id, text});
+                await frame();
+            }
+            const typingDrift = s.scrollTop-held;
+            const marker = replies[reading].id;
+            const y = () => {
+                const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.includes(marker));
+                if (rows.length!==1) throw Error("Expected one copy of "+marker);
+                return rows[0].getBoundingClientRect().top;
+            };
+            s.scrollTop += y()-s.getBoundingClientRect().top+510;
+            await frame();
+            const before = y();
+            let drift = 0;
+            for (const id of [first, first==="c1"?"r1":"c1"]) {
+                const item = {...replies[id], created_at:100+snapshot.items.length};
+                snapshot.items.push(item);
+                emit({kind:"item", thread_id:id, item});
+                await frame();
+                drift = Math.max(drift, Math.abs(y()-before));
+                await settle();
+                drift = Math.max(drift, Math.abs(y()-before));
+            }
+            samples.push({first,reading,drift,typingDrift,focus:document.activeElement===input &&
+                input.selectionStart===3 && input.value==="compose"});
+        }
+        return samples;
+    }""")
+    print(width, seats, flush=True)
+    assert abs(surfaces["ask"]["nested"]) <= 1
+    for sample in seats:
+        assert sample["drift"] <= 1 and abs(sample["typingDrift"]) <= 1 and sample["focus"]
     for surface in surfaces.values():
         assert abs(surface["start"]-12) <= 1 and abs(surface["drift"]) <= 1
         assert abs(surface["movement"]) <= 1 and surface["focus"]
-    page.close()
+    await page.close()
     return result
 
 
-with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path=which("chromium"))
-    results = [measure(browser, width) for width in (1440, 720)]
-    browser.close()
+async def main():
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(executable_path=which("chromium"))
+        results = [await measure(browser, width) for width in (1440, 720)]
+        await browser.close()
     for r in results:
         assert 0 <= r["start"] <= 80 and r["drift"] <= 1
         assert r["movement"] <= 1 and not r["lost"]
         assert r["pending"] == r["final"] == 1 and abs(r["reading"]) <= 1
         assert abs(r["reflow"]) <= 1 and abs(r["latest"]) <= 1 and r["clipped"] == 0
         assert r["restored"] and r["jumped"] and abs(r["navigation"]) <= 1
+
+
+asyncio.run(main())
