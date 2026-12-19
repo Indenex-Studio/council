@@ -284,7 +284,16 @@ pub(super) fn unavailable(v: &Value) -> bool {
 
 // Unknown responses fail closed. Both representations, when supplied, must
 // independently establish success for the particular operation we called.
-fn consistent(v: &Value) -> bool {
+#[derive(Clone, Copy)]
+enum Scope {
+    BrowserReply,
+    TabList,
+    Tab,
+    Health,
+}
+
+fn consistent(v: &Value, scope: Scope) -> bool {
+    use Scope::*;
     let positive_status = |s: &str| {
         matches!(
             s.to_ascii_lowercase().as_str(),
@@ -299,6 +308,14 @@ fn consistent(v: &Value) -> bool {
     };
     match v {
         Value::Object(map) => map.iter().all(|(k, x)| match k.as_str() {
+            "structuredContent" if matches!(scope, BrowserReply) => consistent(x, TabList),
+            "tabs" if matches!(scope, TabList) && x.is_array() => consistent(x, TabList),
+            // Firefox Tab.status describes page loading, not connector health.
+            // Only a real list element gets this exception. Evidence still
+            // requires a tab identifier or URL.
+            "status" if matches!(scope, Tab) => {
+                matches!(x.as_str(), Some("complete" | "loading" | "unloaded"))
+            }
             "status" | "state" => x.as_str().is_some_and(positive_status),
             "enabled" | "connected" | "available" | "paired" | "success" | "ok" | "running" => {
                 x == true
@@ -310,9 +327,16 @@ fn consistent(v: &Value) -> bool {
             "message" | "reason" | "detail" | "details" => {
                 x.is_null() || x.as_str().is_some_and(positive_status)
             }
-            _ => consistent(x),
+            _ => consistent(x, Health),
         }),
-        Value::Array(items) => items.iter().all(consistent),
+        Value::Array(items) => {
+            let child = if matches!(scope, TabList) {
+                Tab
+            } else {
+                Health
+            };
+            items.iter().all(|item| consistent(item, child))
+        }
         _ => true,
     }
 }
@@ -353,7 +377,15 @@ fn evidence(tool: &str, v: &Value) -> bool {
 }
 
 fn successful(tool: &str, reply: &Value) -> bool {
-    if !consistent(reply) {
+    let browser = matches!(tool, "tabs_context_mcp" | "list_tabs" | "browser_tabs_list");
+    if !consistent(
+        reply,
+        if browser {
+            Scope::BrowserReply
+        } else {
+            Scope::Health
+        },
+    ) {
         return false;
     }
     let mut proved = false;
@@ -373,7 +405,15 @@ fn successful(tool: &str, reply: &Value) -> bool {
             };
             let data = serde_json::from_str::<Value>(text)
                 .unwrap_or_else(|_| Value::String(text.trim().to_owned()));
-            if !consistent(&data) || !evidence(tool, &data) {
+            if !consistent(
+                &data,
+                if browser {
+                    Scope::TabList
+                } else {
+                    Scope::Health
+                },
+            ) || !evidence(tool, &data)
+            {
                 return false;
             }
             proved = true;
@@ -801,6 +841,35 @@ mod tests {
             "get_scene_info",
             &json!({"content":[{"text":"scene loaded"}]})
         ));
+    }
+
+    #[test]
+    fn firefox_page_load_status_is_not_connector_health() {
+        let tabs = json!([
+            {"id":37,"windowId":1,"active":true,"status":"complete","title":"Docs","url":"https://example.invalid/"},
+            {"id":38,"windowId":1,"active":false,"status":"loading","url":"about:blank"}
+        ]);
+        for tool in ["tabs_context_mcp", "list_tabs", "browser_tabs_list"] {
+            for data in [tabs.clone(), json!({"status":"connected","tabs":tabs})] {
+                let reply = json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]});
+                assert!(successful(tool, &reply));
+                let mut disconnected = reply.clone();
+                disconnected["status"] = json!("disconnected");
+                assert!(!successful(tool, &disconnected));
+            }
+            for bad in [
+                json!({"tabs":tabs,"status":"loading"}),
+                json!({"tabs":tabs,"connected":false}),
+                json!({"tabs":tabs,"connector":{"status":"expired"}}),
+                json!({"tabs":[{"status":"complete"}]}),
+            ] {
+                assert!(!successful(tool, &json!({"structuredContent":bad})));
+                assert!(!successful(
+                    tool,
+                    &json!({"content":[{"text":bad.to_string()}]})
+                ));
+            }
+        }
     }
 
     #[test]
