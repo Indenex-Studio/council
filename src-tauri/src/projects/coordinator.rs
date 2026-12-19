@@ -197,15 +197,25 @@ struct ProjectRoute {
 
 impl ProjectRoute {
     fn current(store: &crate::store::Store, project: &Project, text: &str) -> Result<Self> {
-        let reviewer = project.reviewer_account_id.as_deref().map(|id| store.account(id)).transpose()?;
-        let mentioned = mentions_reviewer(text, reviewer.as_ref().map(|a| a.name.as_str()));
+        let reviewer = project.reviewer_account_id.as_deref();
+        // Account removal can leave a stale project reference. Only a named
+        // mention needs a display-name lookup, and only recipients must exist.
+        let mentioned = if mentions_reviewer(text, None) {
+            true
+        } else if !project.both_reply && text.contains('@') {
+            let name = reviewer.map(|id| store.account_name(id)).transpose()?.flatten();
+            mentions_reviewer(text, name.as_deref())
+        } else {
+            false
+        };
         let mut recipients = vec![];
         if project.both_reply || !mentioned {
             let id = project.coordinator_account_id.as_deref().context("Pick a coordinator account before sending")?;
             recipients.push(("coordinator", store.account(id)?.id));
         }
         if mentioned || (project.both_reply && reviewer.is_some()) {
-            recipients.push(("reviewer", reviewer.context("Pick a reviewer account before sending")?.id));
+            let id = reviewer.context("Pick a reviewer account before sending")?;
+            recipients.push(("reviewer", store.account(id)?.id));
         }
         Ok(Self { both: project.both_reply, recipients })
     }
@@ -717,6 +727,31 @@ mod tests {
         s.remove_account(&b.id).unwrap();
         assert!(send().await.is_err());
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_selected_project_recipients_must_still_exist() {
+        use crate::store::{ProjectInput, Store};
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let mut p = s.create_project(&ProjectInput {
+            name: "Routing".into(), short: "rt".into(), coordinator_account_id: Some(a.id.clone()),
+            reviewer_account_id: Some(b.id.clone()), both_reply: false, ..Default::default()
+        }).unwrap();
+        p.coordinator_account_id = None;
+        for text in ["@reviewer hello", "@second hello"] {
+            assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("reviewer", b.id.clone())]);
+        }
+        s.remove_account(&b.id).unwrap();
+        p = s.project(&p.id).unwrap();
+        assert_eq!(p.reviewer_account_id.as_ref(), Some(&b.id));
+        for text in ["ordinary message", "contact me@example.org"] {
+            assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("coordinator", a.id.clone())]);
+        }
+        assert!(ProjectRoute::current(&s, &p, "@reviewer check").is_err());
+        p.both_reply = true;
+        assert!(ProjectRoute::current(&s, &p, "both").is_err());
     }
 
     #[test]

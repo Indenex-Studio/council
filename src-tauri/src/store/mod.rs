@@ -108,6 +108,10 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn account_name(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT name FROM accounts WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
     pub fn account(&self, id: &str) -> Result<Account> {
         self.accounts()?.into_iter().find(|a| a.id == id).with_context(|| format!("no account with id {id}"))
     }
