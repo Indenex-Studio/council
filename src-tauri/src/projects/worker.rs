@@ -94,6 +94,7 @@ struct Ctx {
     status: String,
     interrupting: bool,
     claude_submitted: bool,
+    claude_completion: Option<&'static str>,
     stopping: bool,
     raw: Vec<String>,
     /// Timeline item ID to the originating CLI request.
@@ -167,6 +168,7 @@ impl Ctx {
             status: "starting".into(),
             interrupting: false,
             claude_submitted: false,
+            claude_completion: None,
             stopping: false,
             raw: vec![],
             approvals: HashMap::new(),
@@ -252,16 +254,34 @@ impl Ctx {
         }
     }
 
-    fn apply(&mut self, e: BackendEvent) {
-        if let BackendEvent::TurnDone { ok, .. } = &e {
-            self.complete_claude(*ok);
+    fn event_status(&mut self, e: &BackendEvent) {
+        let next = status::after_event(&self.status, e, self.interrupting);
+        if self.kind == BackendKind::Claude {
+            if let BackendEvent::TurnDone { ok, .. } = e {
+                self.complete_claude(*ok);
+                // A result ends one prompt. Keep the slot until the command
+                // channel and local backlog have both been examined.
+                if self.status != "usage_limit" && matches!(next, Some("idle" | "failed")) {
+                    self.claude_completion = next;
+                    return;
+                }
+            }
+            if self.status == "usage_limit" || next == Some("usage_limit") {
+                self.claude_completion = None;
+                self.set_status("usage_limit", None);
+                return;
+            }
         }
-        if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
+        if let Some(s) = next {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
                 self.set_status(s, None);
             }
         }
+    }
+
+    fn apply(&mut self, e: BackendEvent) {
+        self.event_status(&e);
         match e {
             BackendEvent::Started { session_id, .. } => {
                 if self.kind == BackendKind::Claude && !session_id.is_empty() {
@@ -438,6 +458,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             ctx.set_status("idle", None);
         }
         loop {
+            if rx.is_empty() {
+                settle_claude(&mut ctx, &mut stdin).await?;
+            }
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
@@ -535,7 +558,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 }
 
 async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), answers: bool) -> Result<()> {
-    if ctx.interrupting || ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
+    if ctx.interrupting || ctx.claude_submitted || ctx.claude_completion.is_some() || ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
         return Ok(());
     }
     // A running idle session can lose the slot between wake and receipt.
@@ -615,9 +638,24 @@ pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &st
     wire
 }
 
+async fn settle_claude(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
+    let Some(status) = ctx.claude_completion.take() else { return Ok(()) };
+    if !ctx.queued.is_empty() {
+        dispatch_message(ctx, stdin, None).await?;
+    }
+    if !ctx.claude_submitted {
+        ctx.set_status(status, None);
+    }
+    Ok(())
+}
+
 async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: Option<String>) -> Result<()> {
     if ctx.interrupting || ctx.st.store.delivery_paused(&ctx.thread_id)? { return Ok(()); }
     if let Some(text) = text { ctx.queued.push(text); }
+    if ctx.kind == BackendKind::Claude &&
+        (ctx.claude_submitted || ctx.claude_completion.is_some() || ctx.status == "usage_limit") {
+        return Ok(());
+    }
     if ctx.queued.is_empty() || (ctx.kind == BackendKind::Codex &&
         (ctx.codex_thread.is_none() || ctx.codex_start.is_some())) {
         return Ok(());
@@ -642,6 +680,10 @@ async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite
         state.store.set_thread_status(&thread.id, "starting", None)?;
     }
     drop(deferred);
+    if ctx.kind == BackendKind::Claude {
+        let text = ctx.queued.remove(0);
+        return send(ctx, stdin, text).await;
+    }
     for text in std::mem::take(&mut ctx.queued) {
         send(ctx, stdin, text).await?;
     }
@@ -685,13 +727,35 @@ pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, o
     assert!(matches!(rx.try_recv(), Ok(Cmd::RetryMessages)));
     assert!(rx.try_recv().is_err());
     for _ in 0..2 { dispatch_message(&mut ctx, &mut wire, None).await.unwrap(); }
+    assert_eq!(wire.iter().filter(|b| **b == b'\n').count(), 1);
+    assert!(ctx.claude_submitted);
+    assert_eq!(ctx.queued.len(), 1);
+    let project = st.store.thread(id).unwrap().project_id;
+    let waiting = st.store.create_thread(&project, "Waiting", "Next task", "claude", "a", None, "read_only", "user").unwrap();
+    st.store.set_thread_kind_status_queued(&waiting.id).unwrap();
+    ctx.event_status(&BackendEvent::TurnDone { ok:true, text:None, error:None, message:None });
+    assert!(!ctx.claude_submitted);
+    assert_eq!(super::coordinator::running_workers(st, None), 1);
+    super::coordinator::start_queued(st, sink).await;
+    assert_eq!(st.store.thread(&waiting.id).unwrap().status, "queued");
+    settle_claude(&mut ctx, &mut wire).await.unwrap();
+    assert!(ctx.claude_submitted && ctx.queued.is_empty());
     let lines = String::from_utf8(wire).unwrap();
     let messages: Vec<_> = lines.lines().map(|s| {
         serde_json::from_str::<Value>(s).unwrap()["message"]["content"].as_str().unwrap().to_owned()
     }).collect();
     assert_eq!(messages, ["[Coordinator]: one", "[Coordinator]: two"]);
+    let mut control = Vec::new();
+    interrupt(&mut ctx, &mut control).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&control).unwrap()["request"]["subtype"], "interrupt");
+    assert!(ctx.interrupting && ctx.claude_submitted);
     assert_eq!(super::coordinator::running_workers(st, None), 1);
     assert_eq!(st.store.thread(id).unwrap().status, "working");
+    ctx.event_status(&BackendEvent::TurnDone { ok:false, text:None, error:None, message:None });
+    settle_claude(&mut ctx, &mut control).await.unwrap();
+    assert_eq!(st.store.thread(id).unwrap().status, "idle");
+    super::coordinator::start_queued(st, sink).await;
+    assert_eq!(st.store.thread(&waiting.id).unwrap().status, "starting");
 }
 
 #[cfg(test)]
@@ -795,6 +859,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpi
     // A canceled command can own a slot before it owns a CLI turn.
     // There will be no completion event to release that slot.
     if ctx.kind == BackendKind::Claude && !ctx.claude_submitted {
+        ctx.claude_completion = None;
         ctx.interrupting = false;
         ctx.status = ctx.st.store.thread(&ctx.thread_id)?.status;
         ctx.set_status("idle", None);
@@ -1114,6 +1179,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         status: thread.status.clone(),
         interrupting: false,
         claude_submitted: false,
+        claude_completion: None,
         stopping: false,
         raw: vec![],
         approvals: HashMap::new(),

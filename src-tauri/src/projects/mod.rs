@@ -1198,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_messages_wait_for_single_slot_and_dispatch_in_order_once() {
+    async fn delayed_claude_messages_keep_single_slot_until_second_turn_interrupted() {
         let (_dir, st, sink, _, p) = setup(false);
         st.settings.write().unwrap().max_workers = 1;
         let make = |name| st.store.create_thread(&p.id,name,name,"claude","a",None,"read_only","user").unwrap();
@@ -1219,6 +1219,8 @@ mod tests {
             assert_eq!(id, queued.id);
             assert_eq!(first.as_deref(), Some("Next"));
             worker::delayed_message(&st,&sink,&t.id,&id,rx).await;
+            let (_, task, _rx) = starts.try_recv().unwrap();
+            assert_eq!(task.as_deref(), Some("Next task"));
             assert!(starts.try_recv().is_err());
         }).await;
     }
