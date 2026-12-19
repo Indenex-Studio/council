@@ -616,19 +616,20 @@ impl CloudLaunch {
 /// follow-up when resuming.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
-    if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env {
+    if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
+        || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
         bail!("Expected the configured Codex cloud worker");
-    }
-    if create {
-        st.store.begin_cloud_dispatch(&thread_id)?;
-    } else {
-        st.store.require_cloud_session(&thread)?;
     }
     let (tx, rx) = mpsc::unbounded_channel();
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
+        }
+        if create {
+            st.store.begin_cloud_dispatch(&thread_id)?;
+        } else {
+            st.store.require_cloud_session(&thread)?;
         }
         w.insert(thread_id.clone(), tx.clone());
     }
@@ -845,11 +846,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     ctx.raw.push(l.clone());
                     for e in codex::parse_exec_line(&l) {
                         match &e {
-                            BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
-                                    ctx.codex_thread = Some(session_id.clone());
-                                    ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id))?;
+                            BackendEvent::Started { session_id, .. } => {
+                                if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, session_id) {
+                                    ctx.flush_raw();
+                                    terminate(pid);
+                                    let _ = child.kill().await;
+                                    err_reader.abort();
+                                    return Err(error);
                                 }
+                                ctx.codex_thread.get_or_insert_with(|| session_id.clone());
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
                                 if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }

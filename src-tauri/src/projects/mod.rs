@@ -1376,6 +1376,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap(), first);
     }
 
+    #[tokio::test]
+    async fn codex_conflict_quarantines_new_and_reconnected_streams() {
+        for reconnect in [false, true] {
+            let (d, st, sink, project) = web_fixture();
+            let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+            let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+            st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+            st.store.set_thread_cloud(&t.id, None, "codex/work", "main").unwrap();
+            st.store.set_thread_started(&t.id).unwrap();
+            let msg = if reconnect {
+                st.store.begin_cloud_dispatch(&t.id).unwrap();
+                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+                st.store.mark_threads_interrupted().unwrap();
+                "conflict-resume"
+            } else {
+                "conflict-new"
+            };
+            let launch = worker::CloudLaunch {
+                program: fake("fake_codex_cloud.sh").into(), account, cwd: d.path().to_owned(), env: None, model: None,
+            };
+            worker::spawn_cloud(st.clone(), sink.clone(), t.id.clone(), launch.clone(), Some(msg.into()), !reconnect).await.unwrap();
+            wait_status(&st, &t.id, &["failed"]).await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while st.workers.lock().await.contains_key(&t.id) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            st.store.mark_threads_interrupted().unwrap();
+            let saved = st.store.thread(&t.id).unwrap();
+            assert_eq!(saved.session_id.as_deref(), Some("cloud-thread-1"));
+            let evidence = saved.error.as_deref().unwrap();
+            assert!(evidence.contains("cloud-thread-1") && evidence.contains("cloud-thread-2"), "{evidence}");
+            assert!(st.store.require_cloud_session(&saved).is_err());
+            assert!(st.store.set_thread_session(&t.id, None).is_err());
+            assert!(st.store.begin_cloud_dispatch(&t.id).is_err());
+            assert!(worker::spawn_cloud(st, sink, t.id, launch, Some("follow-up".into()), false).await.is_err());
+        }
+    }
+
     #[test]
     fn confirmed_codex_restart_keeps_the_original_environment() {
         let (_d, st, _, project) = web_fixture();
@@ -1385,7 +1425,7 @@ mod tests {
         st.store.set_thread_cloud(&t.id, Some("env_original"), "codex/work", "main").unwrap();
         st.store.set_thread_started(&t.id).unwrap();
         st.store.begin_cloud_dispatch(&t.id).unwrap();
-        st.store.set_thread_session(&t.id, Some("cloud-thread-1")).unwrap();
+        st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
         assert_eq!(st.store.mark_threads_interrupted().unwrap(), [t.id.clone()]);
         let recovered = st.store.thread(&t.id).unwrap();
         assert_eq!(recovered.cloud_env.as_deref(), Some("env_original"));

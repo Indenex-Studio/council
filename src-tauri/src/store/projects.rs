@@ -487,8 +487,40 @@ impl Store {
         Ok(())
     }
 
+    /// A second identity invalidates the stream, including the first event after reconnect.
+    /// Commit the quarantine before returning an error so restart cannot reuse either ID.
+    pub(crate) fn pin_codex_session(&self, id: &str, reported: &str) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let saved: Option<String> = tx.query_row(
+            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'",
+            [id], |r| r.get(0),
+        )?;
+        let valid = !reported.is_empty() && reported.len() <= 256 && !reported.starts_with('-')
+            && reported.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid || saved.as_deref().is_some_and(|old| old != reported) {
+            let old = saved.as_deref().unwrap_or("(none)");
+            let new = if valid { reported } else { "(invalid)" };
+            let message = format!("Codex cloud session conflict. Saved {old}, received {new}. Check chatgpt.com/codex manually. Reconnect disabled.");
+            tx.execute("UPDATE threads SET cloud_phase='conflict',status='failed',error=?2,updated_at=?3 WHERE id=?1",
+                params![id, message, now_ms()])?;
+            tx.commit()?;
+            bail!("{message}");
+        }
+        if saved.is_none() {
+            tx.execute("UPDATE threads SET session_id=?2,updated_at=?3 WHERE id=?1", params![id, reported, now_ms()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
-        self.set_thread(id, "session_id", &session)
+        let n = self.conn().execute(
+            "UPDATE threads SET session_id=?2,updated_at=?3 WHERE id=?1 AND NOT (cloud=1 AND backend='codex')",
+            params![id, session, now_ms()],
+        )?;
+        if n != 1 { bail!("Missing thread or protected Codex cloud identity"); }
+        Ok(())
     }
     pub fn set_thread_activity(&self, id: &str, text: &str) -> Result<()> {
         let t: String = text.chars().take(200).collect();

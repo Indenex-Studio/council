@@ -380,7 +380,8 @@ full SHA to `record_review` as `commit`. A new push requires another review.
 
 Council reserves each branch in SQLite before starting a local, device or cloud worker.
 The same SQLite write records the branch, base, repository and checkout path. Editing the project
-does not release the original reservation. It lasts until the thread is removed. Codex launcher
+does not release the original reservation or move it into the new repository. Two repositories
+can own the same branch name independently. Reservations last until the thread is removed. Codex launcher
 clones are separate for each repository and base. When upgrading older databases, Council uses
 the saved Claude repository pin where present and otherwise the repository recorded on the project.
 It cannot reconstruct previous project settings. GitHub ancestry proves the commit descends from the base.
@@ -388,9 +389,15 @@ It cannot prove who pushed it. Other installations and people with write access 
 change the branch. Stop the remote session before removing its thread or reusing its branch.
 
 While Claude launches, Council refuses to mark the thread done or delete it or its project.
-Council saves each validated Claude link for manual recovery as it arrives. Only a single
-unambiguous receipt after draining the launch terminal becomes a usable session ID, even if the
-CLI then reports failure. Duplicate or conflicting links stay in the timeline for manual inspection.
+Council saves each validated Claude link for manual recovery as it arrives. A usable session
+requires exactly one receipt, a fully drained terminal and a successful launcher exit within
+60 seconds. A launcher that stays open after printing a link will time out. For timeouts,
+nonzero exits and duplicate or conflicting receipts, inspect the timeline and claude.ai/code
+manually. Stopping the local launcher cannot cancel a remote task.
+
+Council pins the first Codex cloud thread ID. Every subsequent thread.started event must match,
+including the first event after reconnect. A conflict preserves the original ID, records the
+discrepancy and disables automatic follow-ups and reconnects. Inspect chatgpt.com/codex manually.
 
 For either backend, only the initial launch can consume the saved configuration to create a
 session. Recovery requires the original metadata and an existing session ID. If interrupted
