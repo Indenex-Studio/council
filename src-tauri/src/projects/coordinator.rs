@@ -192,7 +192,10 @@ fn handle_matches(tail: &str, name: &str) -> bool {
 fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown: bool) -> Result<bool> {
     let text = text.to_lowercase();
     let current = current.map(str::to_lowercase);
-    let former: Vec<_> = former.iter().map(|old| old.to_lowercase()).collect();
+    // The exact alias is reserved for the configured seat, even when an
+    // old account had that name. Longer former handles still take priority.
+    let former: Vec<_> = former.iter().filter(|n| !n.eq_ignore_ascii_case("reviewer"))
+        .map(|old| old.to_lowercase()).collect();
     let mut mentioned = false;
     for (i, _) in text.match_indices('@') {
         // Embedded @ in email addresses and identifiers is ordinary text.
@@ -837,6 +840,32 @@ mod tests {
         p.reviewer_account_id = Some(b.id.clone());
         p.both_reply = true;
         assert!(ProjectRoute::current(&s, &p, "both").is_err());
+    }
+
+    #[test]
+    fn reserved_alias_survives_a_former_account_named_reviewer() {
+        use crate::store::{ProjectInput, Store};
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let old = s.add_account(BackendKind::Codex, "Reviewer", None).unwrap();
+        let mut input = ProjectInput {
+            name: "Alias".into(), short: "al".into(), coordinator_account_id: Some(a.id.clone()),
+            reviewer_account_id: Some(old.id.clone()), both_reply: false, ..Default::default()
+        };
+        let p = s.create_project(&input).unwrap();
+        s.remove_account(&old.id).unwrap();
+        assert!(ProjectRoute::current(&s, &p, "@reviewer").is_err());
+        let new = s.add_account(BackendKind::Codex, "Alex", None).unwrap();
+        input.reviewer_account_id = Some(new.id.clone());
+        let p = s.update_project(&p.id, &input).unwrap();
+        for text in ["@reviewer check", "Hey (@REVIEWER), check", "@Alex: check"] {
+            assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("reviewer", new.id.clone())]);
+        }
+        for text in ["@reviewer-old", "@Reviewer.legacy", "@Reviewer+old", "@reviewer old"] {
+            assert!(reviewer_mentions(text, Some("Alex"), &["Reviewer", "Reviewer old"], true).is_err());
+        }
+        assert!(!reviewer_mentions("me@reviewer.test", Some("Alex"), &["Reviewer"], true).unwrap());
+        assert!(reviewer_mentions("@Reviewer!", Some("Alex"), &["Reviewer"], true).unwrap());
     }
 
     #[test]
