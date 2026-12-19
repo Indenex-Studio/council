@@ -53,7 +53,15 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
     // whether a question has been answered or a CLI request is safe to resume.
     let window = active(c, now)?;
     let mut blocked = std::collections::HashSet::new();
-    for id in ids.iter() {
+    // Failed or stopped workers may still have orphaned requests. Sweep
+    // those too, without adding them to the automatic resume candidates.
+    let orphaned = c
+        .prepare(
+            "SELECT DISTINCT thread_id FROM thread_items WHERE kind='approval' AND status='open'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &orphaned {
         let expired = c.execute(
             "UPDATE thread_items SET status='expired'
              WHERE thread_id=?1 AND kind='approval' AND status='open'",
@@ -62,6 +70,8 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
         if expired > 0 {
             hold_for_review(c, window.as_deref(), id, now)?;
         }
+    }
+    for id in ids.iter() {
         if pending_owner(c, id)? {
             blocked.insert(id.clone());
         }
@@ -409,6 +419,67 @@ mod tests {
             let resumed = s.mark_threads_interrupted().unwrap();
             assert!(resumed.contains(&cli) && resumed.contains(&ask));
             assert!(!s.finish_window(MAX_DATE_MS + 1).unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_exit_and_crash_before_cleanup_preserve_one_hold() {
+        for cleaned in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("exit.db");
+            let s = Store::open(&path).unwrap();
+            let p = s
+                .create_project(&ProjectInput {
+                    name: "Test".into(),
+                    short: "t".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let t = s
+                .create_thread(
+                    &p.id,
+                    "Worker",
+                    "Work",
+                    "codex",
+                    "a",
+                    None,
+                    "read_only",
+                    "user",
+                )
+                .unwrap();
+            let cards = ["A", "B"].map(|cmd| {
+                s.add_item(&t.id, "approval", "Bash", cmd, None, Some("open"), None)
+                    .unwrap()
+            });
+            let d = s
+                .add_decision(&p.id, &t.id, "Worker", "Proceed?", &[], None)
+                .unwrap();
+            if cleaned {
+                assert!(s.close_open_approvals(&t.id).unwrap().unwrap().owner_review);
+                assert!(s.close_open_approvals(&t.id).unwrap().is_none());
+            }
+            s.set_thread_status(&t.id, "failed", Some("broken pipe"))
+                .unwrap();
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            for _ in 0..2 {
+                assert!(s.mark_threads_interrupted().unwrap().is_empty());
+                assert_eq!(s.thread(&t.id).unwrap().status, "failed");
+                assert_eq!(s.open_decisions().unwrap().len(), 2);
+            }
+            for card in cards {
+                assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+            }
+            let hold = s
+                .open_decisions()
+                .unwrap()
+                .into_iter()
+                .find(|d| d.owner_review)
+                .unwrap();
+            s.answer_decision(&d.id, "Yes").unwrap();
+            assert!(s.require_owner_clear(&t.id).is_err());
+            s.answer_decision(&hold.id, "Reviewed").unwrap();
+            s.require_owner_clear(&t.id).unwrap();
         }
     }
 

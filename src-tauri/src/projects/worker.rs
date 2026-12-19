@@ -106,7 +106,29 @@ struct Ctx {
     spec: LaunchSpec,
 }
 
+// Early returns from the protocol loop (including failed approval writes)
+// and task cancellation must release dead CLI requests before a restart.
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.expire_all();
+        self.flush_raw();
+    }
+}
+
 impl Ctx {
+    fn expire_all(&mut self) {
+        if self.approvals.is_empty() { return; }
+        match self.st.store.close_open_approvals(&self.thread_id) {
+            Ok(review) => {
+                self.approvals.clear();
+                if let Some(review) = review {
+                    (self.sink)("decision", json!({"decision": review}));
+                }
+            }
+            Err(err) => eprintln!("Council could not expire worker approvals: {err:#}"),
+        }
+    }
+
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
@@ -412,9 +434,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             }
         }
 
-        if let Ok(Some(review)) = st.store.close_open_approvals(&thread_id) {
-            sink("decision", json!({"decision": review}));
-        }
+        ctx.expire_all();
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -476,7 +496,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
 }
 
 async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
-    let Some((req, input)) = ctx.approvals.remove(item_id) else {
+    let Some((req, input)) = ctx.approvals.get(item_id).cloned() else {
         bail!("That request isn't open any more");
     };
     match ctx.kind {
@@ -501,9 +521,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
-    if let Ok(it) = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" })) {
-        emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
-    }
+    let it = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" }))?;
+    ctx.approvals.remove(item_id);
+    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
     if ctx.approvals.is_empty() {
         ctx.set_status("working", None);
     }
