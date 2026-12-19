@@ -183,36 +183,42 @@ async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, c
     }
 }
 
-// Avoid treating an email address or a longer handle as a recipient.
-fn mentions_name(text: &str, name: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let text = text.to_lowercase();
-    let handle = format!("@{}", name.to_lowercase());
-    text.match_indices(handle.as_str()).any(|(i, found)| {
-        !text[..i].chars().next_back().is_some_and(word)
-            && !text[i + found.len()..].chars().next().is_some_and(word)
-    })
+// Account names can contain spaces and punctuation. Match the complete
+// stored name, allowing only trailing prose punctuation at a token boundary.
+// An internal dash, dot, plus, etc. is part of the handle.
+fn handle_matches(tail: &str, name: &str) -> bool {
+    let Some(rest) = tail.strip_prefix(name) else { return false };
+    let suffix = rest.split_once(char::is_whitespace).map_or(rest, |(first, _)| first);
+    suffix.chars().all(|c| ".,:;!?)]}’”'\"".contains(c))
 }
 
-fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
-    mentions_name(text, "reviewer") || reviewer_name.is_some_and(|name| mentions_name(text, name))
-}
-
-// A legacy reviewer may have been deleted before names were recorded.
-// Check each standalone handle separately, including mixed mentions.
-fn has_unresolved_mention(text: &str, current: Option<&str>) -> bool {
+fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown: bool) -> Result<bool> {
     let text = text.to_lowercase();
     let current = current.map(str::to_lowercase);
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices('@').any(|(i, _)| {
-        let tail = &text[i + 1..];
-        if text[..i].chars().next_back().is_some_and(word)
-            || !tail.chars().next().is_some_and(|c| !c.is_whitespace()) {
-            return false;
+    let former: Vec<_> = former.iter().map(|old| old.to_lowercase()).collect();
+    let mut mentioned = false;
+    for (i, _) in text.match_indices('@') {
+        // Embedded @ in email addresses and identifiers is ordinary text.
+        if text[..i].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([{‘“'\"".contains(c)) {
+            continue;
         }
-        let matches = |name: &str| tail.strip_prefix(name).is_some_and(|rest| !rest.chars().next().is_some_and(word));
-        !matches("reviewer") && !current.as_deref().is_some_and(matches)
-    })
+        let tail = &text[i + 1..];
+        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let active = current.as_deref().into_iter().chain(["reviewer"])
+            .filter(|name| handle_matches(tail, name)).map(str::len).max();
+        let stale = former.iter().filter(|name| handle_matches(tail, name)).map(String::len).max();
+        if stale.is_some() && stale >= active {
+            bail!("That reviewer changed. Check the recipient and update the mention before sending.");
+        }
+        if active.is_some() {
+            mentioned = true;
+        } else if unknown {
+            bail!("A previous reviewer was removed. Check the mention before sending.");
+        }
+    }
+    Ok(mentioned)
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -227,18 +233,13 @@ impl ProjectRoute {
         let mentioned = if text.contains('@') {
             let name = reviewer.map(|id| store.account_name(id)).transpose()?.flatten();
             let former = store.former_reviewers(&project.id)?;
-            for (id, old) in &former {
-                if !old.is_empty() && mentions_name(text, old)
-                    && (reviewer != Some(id.as_str()) || !name.as_ref().is_some_and(|n| n.to_lowercase() == old.to_lowercase())) {
-                    bail!("That reviewer changed. Check the recipient and update the mention before sending.");
-                }
-            }
             let unknown = former.iter().any(|(_, old)| old.is_empty())
                 || reviewer.is_some_and(|id| name.is_none() && !former.iter().any(|(a, _)| a == id));
-            if unknown && has_unresolved_mention(text, name.as_deref()) {
-                bail!("A previous reviewer was removed. Check the mention before sending.");
-            }
-            mentions_reviewer(text, name.as_deref())
+            let stale: Vec<_> = former.iter()
+                .filter(|(id, old)| !old.is_empty() && (reviewer != Some(id.as_str())
+                    || !name.as_ref().is_some_and(|n| n.to_lowercase() == old.to_lowercase())))
+                .map(|(_, old)| old.as_str()).collect();
+            reviewer_mentions(text, name.as_deref(), &stale, unknown)?
         } else {
             false
         };
@@ -790,6 +791,9 @@ mod tests {
                 assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("coordinator", a.id.clone())]);
             }
         }
+        for text in ["@Third-old private", "@Third.old private", "@Third+old private"] {
+            assert!(ProjectRoute::current(&s, &p, text).is_err());
+        }
         for text in ["@reviewer check", "@Third check"] {
             assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("reviewer", b.id.clone())]);
         }
@@ -834,9 +838,20 @@ mod tests {
     }
 
     #[test]
-    fn mentions() {
-        assert!(mentions_reviewer("hey @Reviewer what do you think", None));
-        assert!(mentions_reviewer("@chatgpt thoughts?", Some("ChatGPT")));
-        assert!(!mentions_reviewer("no mention", Some("ChatGPT")));
+    fn complete_reviewer_handles_preserve_punctuation_and_prose() {
+        let alex = |text: &str| reviewer_mentions(text, Some("Alex"), &[], true);
+        for text in ["@Alex-old private", "@Alex.old", "@alex+old", "@Alex/old", "@reviewer-old",
+                     "(@Alex:old)", "@Alex!old", "@Alex, @Alex-old", "@Alex#old", "@Alex🦀"] {
+            assert!(alex(text).is_err(), "{text}");
+        }
+        for text in ["hey @Reviewer what do you think", "(@aLex), please", "@Alex: check", "@Alex!"] {
+            assert!(alex(text).unwrap(), "{text}");
+        }
+        for text in ["please contact me@Alex-old.test", "a+tag@Alex", "meet @ noon", "no mention"] {
+            assert!(!alex(text).unwrap(), "{text}");
+        }
+        assert!(reviewer_mentions("@Alex-old private", Some("Alex-old"), &["Alex"], true).unwrap());
+        assert!(reviewer_mentions("@Alex Smith, check", Some("Alex Smith"), &["Alex"], true).unwrap());
+        assert!(reviewer_mentions("@Alex Smith, check", Some("Alex"), &["Alex Smith"], false).is_err());
     }
 }
