@@ -1304,3 +1304,65 @@ async fn t74_eof_during_initialization_and_verification_counts_all_unsent() {
         assert!(!log.contains("turn/"));
     }
 }
+
+#[tokio::test]
+async fn t74_startup_failures_count_accepted_followups_exactly_once() {
+    use crate::projects::{self, worker::Cmd};
+    for (stage, cause) in [
+        ("discovery", "Codex discovery or isolation override failed"),
+        ("account", "Worker account changed after discovery"),
+        ("spawn", "could not start"),
+    ] {
+        let (folder, st, t) = discovery(&format!("startup-fail-{stage}"));
+        let executable = folder.path().join("fake-codex");
+        std::fs::copy(fake_codex(), &executable).unwrap();
+        st.settings.write().unwrap().codex_path = executable.to_str().unwrap().into();
+        let launch =
+            projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()));
+        let followups = async {
+            wait_for_file(&folder.path().join("barrier"), "ready").await;
+            for text in ["second", "third"] {
+                projects::command(&st, &t.id, Cmd::Send(text.into()))
+                    .await
+                    .unwrap();
+            }
+            match stage {
+                "account" => {
+                    st.store
+                        .rename_account(t.account_id.as_deref().unwrap(), "Changed fixture")
+                        .unwrap();
+                }
+                "spawn" => std::fs::rename(&executable, folder.path().join("moved")).unwrap(),
+                _ => {}
+            }
+            std::fs::write(folder.path().join("release"), "").unwrap();
+        };
+        let (result, ()) = tokio::join!(launch, followups);
+        assert_eq!(result.is_err(), stage == "discovery");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let thread = st.store.thread(&t.id).unwrap();
+        assert_eq!(thread.status, "failed");
+        let error = thread.error.unwrap();
+        assert!(error.contains(cause), "{error}");
+        assert_eq!(
+            error.matches("3 queued messages were not sent").count(),
+            1,
+            "{error}"
+        );
+        assert!(!error.contains("uncertain"));
+        let items = st.store.items(&t.id, None).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.kind == "error" && i.text == error)
+                .count(),
+            1
+        );
+    }
+}

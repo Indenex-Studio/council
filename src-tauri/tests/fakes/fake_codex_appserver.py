@@ -76,6 +76,13 @@ if sys.argv[1:3] == ["features", "list"]:
     sys.exit(0)
 if sys.argv[1:4] == ["mcp", "list", "--json"]:
     checking = len(sys.argv) > 4
+    if checking and mode.startswith("startup-fail-"):
+        import time
+        Path("barrier").write_text("ready")
+        while not Path("release").exists():
+            time.sleep(.005)
+        if mode == "startup-fail-discovery":
+            sys.exit(1)
     if mode == "discovery-error" or (checking and mode == "override-error"):
         sys.stderr.write("private fixture detail")
         sys.exit(1)

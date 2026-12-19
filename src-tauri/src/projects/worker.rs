@@ -75,7 +75,7 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 /// Report discovery errors to the caller while the task owns cleanup.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let signals = Signals::default();
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
@@ -107,8 +107,22 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
             Err(e) => Err(e),
             Ok(spec) => {
                 let _ = ready.take().unwrap().send(Ok(()));
-                run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, signals).await
+                run(st.clone(), sink.clone(), thread_id.clone(), spec, &mut rx, has_first, signals).await
             }
+        };
+        // Retain the receiver through discovery, account validation and
+        // spawn. A started session has already drained it during teardown.
+        let remaining = seal_queue(&mut rx).await;
+        let r = match r {
+            Err(e) if remaining > 0 => Err(anyhow::anyhow!("{e:#}{}", delivery_warning(remaining, false))),
+            Ok(()) if remaining > 0 => {
+                let msg = format!("Startup cancelled.{}", delivery_warning(remaining, false));
+                if let Ok(it) = st.store.add_item(&thread_id, "system", "Council", &msg, None, None, None) {
+                    emit_item(&sink, &it);
+                }
+                Ok(())
+            }
+            other => other,
         };
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = &r {
@@ -371,7 +385,7 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
     Ok(())
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, signals: Signals) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, has_first: bool, signals: Signals) -> Result<()> {
     let Signals { startup, stop } = signals;
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -465,7 +479,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.set_status("idle", None);
             }
             loop {
-                ctx.publish_completion(&rx);
+                ctx.publish_completion(rx);
                 tokio::select! {
                     // A ready verification reply must never outrun a pending cancellation.
                     // Return here between prompts, including those queued before startup.
@@ -479,14 +493,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
                         Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                         Some(Cmd::Interrupt) => {
-                            let discarded = !ctx.queued.is_empty();
-                            ctx.queued.clear();
-                            ctx.steer = None;
-                            ctx.wait_for_completion = false;
                             if codex_worker && ctx.codex_thread.is_none() {
                                 ctx.stopping = true;
                                 break;
                             }
+                            let discarded = !ctx.queued.is_empty();
+                            ctx.queued.clear();
+                            ctx.steer = None;
+                            ctx.wait_for_completion = false;
                             if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
                                 if discarded { ctx.completion = Some("idle"); }
                             } else if !codex_worker || !ctx.interrupting {
@@ -512,7 +526,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                                     tokio::select! {
                                         biased;
                                         _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                                        result = codex_line(&mut ctx, &mut stdin, &mut lines, &mut rx, v) => result?,
+                                        result = codex_line(&mut ctx, &mut stdin, &mut lines, rx, v) => result?,
                                     }
                                     if ctx.stopping {
                                         break;
@@ -571,16 +585,16 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         let _ = st.store.close_open_approvals(&thread_id);
         // Account for the sealed queue on every exit, including failures
         // inside initialize and verify_session. Preserve the original cause.
-        let mut unsent = ctx.queued.len();
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, Cmd::Send(_)) { unsent += 1; }
-        }
+        let unsent = ctx.queued.len() + seal_queue(rx).await;
         let uncertain = ctx.writing_prompt || ctx.pending_turn();
         let report = ctx.writing_prompt || (!ctx.stopping && (unsent > 0 || uncertain));
         let warning = if report { delivery_warning(unsent, uncertain) } else { String::new() };
         let outcome = cleanup.context("Reaping worker process group").and(session);
         if let Err(error) = outcome {
             bail!("{error:#}{warning}");
+        }
+        if ctx.stopping && codex_worker && ctx.codex_thread.is_none() && unsent > 0 {
+            ctx.add("system", "Council", &format!("Startup cancelled.{}", delivery_warning(unsent, false)), None, None, None);
         }
         if ctx.stopping && ctx.writing_prompt {
             ctx.add("error", "Council", &format!("Stopped during a message write.{warning}"), None, None, None);
@@ -613,6 +627,16 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         ctx.set_status(final_status, why.as_deref());
         Ok(())
     }
+}
+
+// Close first and await the final None, including sends racing with close.
+async fn seal_queue(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> usize {
+    rx.close();
+    let mut count = 0;
+    while let Some(cmd) = rx.recv().await {
+        if matches!(cmd, Cmd::Send(_)) { count += 1; }
+    }
+    count
 }
 
 fn delivery_warning(unsent: usize, uncertain: bool) -> String {
@@ -776,7 +800,6 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                             cmd = rx.recv() => match cmd {
                                 Some(Cmd::Send(text)) => ctx.queued.push(text),
                                 Some(Cmd::Stop | Cmd::Interrupt) | None => {
-                                    ctx.queued.clear();
                                     ctx.stopping = true;
                                     return Ok(());
                                 }
