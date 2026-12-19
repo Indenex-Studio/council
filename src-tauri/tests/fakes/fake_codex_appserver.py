@@ -7,6 +7,7 @@ the answer, reports it, and completes. `thread/resume` keeps the same thread id.
 print fixed answers.
 """
 import json, sys
+from pathlib import Path
 
 if sys.argv[1:3] == ["features", "list"]:
     print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
@@ -56,10 +57,10 @@ while True:
             if s.get("method") == "turn/interrupt": continue
         if "file-approval-fixture" in text:
             scope = {"threadId": TID, "turnId": tid}
-            changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "diff": "Expected contents\n"}]
+            changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "pathUri": (Path.cwd() / "docs/test.md").as_uri(), "diff": "Expected contents\n"}]
             note("item/started", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "inProgress", "changes": changes}})
             send({"jsonrpc": "2.0", "id": 900 + turn, "method": "item/fileChange/requestApproval",
-                  "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None}})
+                  "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None, "startedAtMs": 1770073200123}})
         else:
             note("item/started", {"item": {"type": "commandExecution", "id": "c2", "command": "touch /x"}})
             send({"jsonrpc": "2.0", "id": 900 + turn, "method": "item/commandExecution/requestApproval", "params": {"command": "touch /x", "reason": "Outside the workspace"}})

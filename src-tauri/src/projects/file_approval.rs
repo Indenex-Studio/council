@@ -142,11 +142,23 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
     }
     for c in list {
         let raw = c["path"].as_str()?;
-        if !clean(raw) || c.as_object()?.len() != 3 {
+        if !clean(raw)
+            || c.as_object()?
+                .keys()
+                .any(|k| !matches!(k.as_str(), "path" | "pathUri" | "kind" | "diff"))
+        {
             return None;
         }
         let path = root.join(raw);
         let relative = path.strip_prefix(root).ok()?;
+        // The native path is authoritative. Compare the wire spelling before
+        // any URI parser can silently normalize traversal or a foreign host.
+        if !c["pathUri"].is_null() {
+            let expected = tauri::Url::from_file_path(&path).ok()?;
+            if c["pathUri"].as_str()? != expected.as_str() {
+                return None;
+            }
+        }
         if relative.as_os_str().is_empty() || !seen.insert(path.clone()) {
             return None;
         }
@@ -327,14 +339,14 @@ impl Pending {
             return card;
         }
         e.claimed = Some((req.clone(), p.clone()));
-        card["changes"] = e.changes.clone();
         if !(req.is_i64() || req.is_u64() || id(req).is_some())
             || p.as_object().unwrap().keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "threadId" | "turnId" | "itemId" | "reason" | "grantRoot"
+                    "threadId" | "turnId" | "itemId" | "reason" | "grantRoot" | "startedAtMs"
                 )
             })
+            || (!p["startedAtMs"].is_null() && !p["startedAtMs"].is_u64())
             || !p["grantRoot"].is_null()
         {
             e.operation = None;
@@ -342,6 +354,7 @@ impl Pending {
         if let Some(op) = self.verified(req, p) {
             card["verified"] = json!(true);
             card["root"] = json!(op.root);
+            card["changes"] = self.items[key].as_ref().unwrap().changes.clone();
         } else if let Some(Some(e)) = self.items.get_mut(key) {
             e.operation = None;
         }
@@ -392,6 +405,42 @@ mod tests {
         p.turn(Some("worker"), Some("turn"));
         p.observe(&event(changes));
         p
+    }
+
+    #[test]
+    fn realistic_metadata_must_agree_with_the_native_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut change = add("docs/test case.md");
+        let uri = format!("file://{}/docs/test%20case.md", root.display());
+        change["pathUri"] = json!(uri);
+        let mut req = request();
+        req["startedAtMs"] = json!(1770073200123_i64);
+        req["grantRoot"] = Value::Null;
+        let mut p = pending(Some(root), json!([change]));
+        assert_eq!(p.claim(&json!(99), &req)["verified"], true);
+        assert!(p.verified(&json!(99), &req).is_some());
+        for invalid in [
+            json!("file:///outside"),
+            json!("file://host/other"),
+            json!(uri.replace("/docs/", "/other/../docs/")),
+            json!(uri.replace("/docs/", "/other/%2e%2e/docs/")),
+            json!(format!("{uri}?query")),
+            json!(42),
+        ] {
+            change["pathUri"] = invalid;
+            let mut p = pending(Some(root), json!([change]));
+            assert_eq!(
+                p.claim(&json!(99), &req),
+                json!({"verified":false,"changes":[]})
+            );
+        }
+        req["startedAtMs"] = json!("not a timestamp");
+        let mut p = pending(Some(root), json!([add("doc")]));
+        assert_eq!(
+            p.claim(&json!(99), &req),
+            json!({"verified":false,"changes":[]})
+        );
     }
 
     #[test]
