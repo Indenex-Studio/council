@@ -96,7 +96,7 @@ pub(super) fn branch_commit(repo: &Path, base: &str) -> Result<String> {
 
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    super::workspace::add_from_commit(repo, dir, branch, |root| branch_commit(root, base))
+    super::workspace::add_from_commit(repo, dir, branch, |root| branch_commit(root, base)).map(|_| ())
 }
 
 /// Whether the worktree has uncommitted or untracked changes.
@@ -121,28 +121,38 @@ pub struct Delivery {
 /// Resolve exact branch names to object IDs before passing them to revision
 /// commands. Even a fully spelled revision can match a tag in another namespace.
 /// Use the device-aware Git transport for both delivery and Changes.
-fn comparison_base(wt: &Path, base: &str) -> Result<String> {
+fn comparison_bases(wt: &Path, base: &str) -> Result<Vec<String>> {
     let local = format!("refs/heads/{base}");
     let remote = format!("refs/remotes/origin/{base}");
-    let refs = git(wt, &["for-each-ref", "--format=%(refname)%09%(objectname)", "--", &local, &remote])?;
-    // for-each-ref also lists descendants of a prefix. Accept only an exact match.
-    for name in [local, remote] {
-        if let Some((_, oid)) = refs.lines().filter_map(|line| line.split_once('\t')).find(|(r, _)| *r == name) {
-            return Ok(oid.to_owned());
-        }
+    let pin = super::workspace::start_ref(base);
+    let refs = git(wt, &["for-each-ref", "--format=%(refname)%09%(objectname)", "--", &local, &remote, &pin])?;
+    // for-each-ref also lists descendants of a prefix. Accept only exact names.
+    let oid = |name: &str| refs.lines().filter_map(|line| line.split_once('\t'))
+        .find(|(r, _)| *r == name).map(|(_, id)| id.to_owned());
+    let origin = oid(&remote);
+    let device = wt.to_str().and_then(crate::devices::split).is_some();
+    // Origin starts compare against both the pinned commit and upstream ancestry.
+    // Older device worktrees lack the pin. Their local branch can be stale.
+    let start = oid(&pin).or_else(|| if device && origin.is_some() { None } else { oid(&local) });
+    let mut bases: Vec<_> = start.into_iter().chain(origin).collect();
+    bases.dedup();
+    if bases.is_empty() {
+        bail!("No local or origin branch for base {base:?}");
     }
-    bail!("No local or origin branch for base {base:?}")
+    Ok(bases)
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
-    let count = |oid: &str| -> Result<i64> {
-        git(wt, &["rev-list", "--count", &format!("{oid}..HEAD"), "--"])?.trim().parse().context("Invalid commit count")
+    let count = |bases: &[String]| -> Result<i64> {
+        let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+        args.extend(bases.iter().map(String::as_str));
+        args.push("--");
+        git(wt, &args)?.trim().parse().context("Invalid commit count")
     };
-    let base_oid = comparison_base(wt, base)?;
-    let commits = count(&base_oid)?;
+    let commits = count(&comparison_bases(wt, base)?)?;
     let remote = format!("refs/remotes/origin/{branch}");
     let (pushed, unpushed) = match git(wt, &["show-ref", "--verify", "--hash", &remote]) {
-        Ok(oid) => (true, count(oid.trim())?),
+        Ok(oid) => (true, count(&[oid.trim().to_owned()])?),
         Err(_) => (false, commits),
     };
     Ok(Delivery { uncommitted: is_dirty(wt)?, unpushed, pushed, commits })
@@ -186,8 +196,11 @@ const MAX_PATCH: usize = 200_000;
 /// Everything this worker changed since it branched off `base`: commits plus uncommitted and untracked
 /// files, by file.
 pub fn changes(wt: &Path, base: &str) -> Result<Vec<FileChange>> {
-    let base_oid = comparison_base(wt, base)?;
-    let mb = git(wt, &["merge-base", &base_oid, "HEAD"])?.trim().to_string();
+    // Git compares HEAD to the hypothetical merge of the remaining commits.
+    let bases = comparison_bases(wt, base)?;
+    let mut args = vec!["merge-base", "HEAD"];
+    args.extend(bases.iter().map(String::as_str));
+    let mb = git(wt, &args)?.trim().to_string();
     let mut out = vec![];
     let numstat = git(wt, &["diff", "--numstat", "-M", &mb])?;
     let names = git(wt, &["diff", "--name-status", "-M", &mb])?;

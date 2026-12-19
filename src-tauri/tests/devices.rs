@@ -121,6 +121,12 @@ async fn worker_runs_on_another_computer() {
     assert!(hello["programs"]["claude"].as_str().is_some() && hello["programs"]["git"].as_str().is_some());
     assert!(hello["programs"]["sh"].is_null());
 
+    // Leave the device's local main behind the branch the worker will fetch.
+    std::fs::write(seed.join("upstream.txt"), "upstream\n").unwrap();
+    git(&seed, &["add", "upstream.txt"]);
+    git(&seed, &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "advance main"]);
+    git(&seed, &["push", "-q", "origin", "main"]);
+
     // A worker there: its worktree is in the laptop's home, and it runs like a local worker.
     let th = projects::start_thread(
         st.clone(),
@@ -133,6 +139,10 @@ async fn worker_runs_on_another_computer() {
     assert!(wt.starts_with("@laptop:~/.local/share/council/device-worktrees/"), "{wt}");
     let on_disk = lap_home.join(wt.trim_start_matches("@laptop:~/"));
     assert!(on_disk.join("a.txt").exists(), "the worktree is on the laptop: {}", on_disk.display());
+    assert!(!lap_home.join("Hearthwood/upstream.txt").exists());
+    assert!(on_disk.join("upstream.txt").exists());
+    assert_eq!(projects::delivery_of(&th).unwrap().commits, 0);
+    assert!(projects::changes(&st, &th.id).unwrap().is_empty());
     assert!(!desk_repo.join(".git/worktrees").exists(), "nothing on the desktop");
 
     // The fake CLI asks to run a command; approving it finishes the turn.
@@ -212,6 +222,14 @@ async fn worker_runs_on_another_computer() {
     let status_out = projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap();
     assert!(status_out.contains("b.txt"));
     assert!(projects::delivery_of(&st.store.thread(&th.id).unwrap()).unwrap().uncommitted);
+
+    git(&on_disk, &["add", "b.txt"]);
+    git(&on_disk, &["commit", "-qm", "worker change"]);
+    let delivery = projects::delivery_of(&th).unwrap();
+    assert_eq!((delivery.commits, delivery.unpushed), (1, 1));
+    let files = projects::changes(&st, &th.id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "b.txt");
 
     // A file from there (share_media), and only from under its home.
     assert_eq!(devices::read_file("laptop", "~/Hearthwood/a.txt").unwrap(), b"a\n");

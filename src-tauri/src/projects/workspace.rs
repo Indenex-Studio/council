@@ -258,11 +258,24 @@ impl OriginBranch {
     }
 }
 
-pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    add_from_origin(repo, dir, branch, |root| OriginBranch::lookup(root, base))
+pub(super) fn start_ref(base: &str) -> String {
+    format!("refs/worktree/council/start/{base}")
 }
 
-fn add_from_origin(repo: &Path, dir: &Path, branch: &str, lookup: impl FnOnce(&Path) -> Result<OriginBranch>) -> Result<()> {
+pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
+    let start = add_from_origin(repo, dir, branch, |root| OriginBranch::lookup(root, base))?;
+    // Retain the exact fetched commit across restarts and tracking-ref changes.
+    // This ref lives in the linked worktree's metadata and disappears with it.
+    // Key by source branch so a continuation never replaces the project's base.
+    let checkout = inspect(dir, repo, branch)?;
+    let (guard, metadata) = pinned(&checkout.own)?;
+    let m = guard.metadata()?;
+    ensure!((m.dev(), m.ino()) == checkout.directories[2], "worker metadata was replaced");
+    git(&metadata, &["--git-dir=.", "update-ref", "--no-deref", &start_ref(base), &start, ""])?;
+    Ok(())
+}
+
+fn add_from_origin(repo: &Path, dir: &Path, branch: &str, lookup: impl FnOnce(&Path) -> Result<OriginBranch>) -> Result<String> {
     add_from_commit(repo, dir, branch, |root| lookup(root)?.fetch(root))
 }
 
@@ -271,7 +284,7 @@ fn add_from_origin(repo: &Path, dir: &Path, branch: &str, lookup: impl FnOnce(&P
 /// even if the checkout loses its marker after the initial validation.
 pub(super) fn add_from_commit(
     repo: &Path, dir: &Path, branch: &str, resolve: impl FnOnce(&Path) -> Result<String>,
-) -> Result<()> {
+) -> Result<String> {
     let dest = dir.to_str().context("invalid worktree path")?;
     ensure!(dir.is_absolute(), "worktree must be absolute");
     let (_guard, root) = verified_repo(repo)?;
@@ -282,7 +295,7 @@ pub(super) fn add_from_commit(
     let start = resolve(&root)?;
     metadata_at(&root, &repo.canonicalize()?)?;
     git(&root, &["--git-dir=.git", "worktree", "add", "-q", "-b", branch, dest, &start])?;
-    Ok(())
+    Ok(start)
 }
 
 pub(crate) fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<()> {
@@ -449,6 +462,52 @@ pub(super) mod tests {
         let continued = home.path().join("continued");
         add_from_commit(&repo, &continued, "continued", |_| Ok(pinned))?;
         assert_eq!(git(&continued, &["rev-parse", "HEAD"])?, real);
+        Ok(())
+    }
+
+    #[test]
+    fn device_delivery_and_changes_exclude_the_pinned_upstream_commit() -> Result<()> {
+        use crate::projects::git::{changes, delivery};
+
+        let (home, repo, _) = fixture()?;
+        let origin = bare_origin(&repo, home.path())?;
+        let seed = home.path().join("upstream");
+        git(&repo, &["clone", "-q", origin.to_str().unwrap(), seed.to_str().unwrap()])?;
+        fs::write(seed.join("upstream.txt"), "from main")?;
+        git(&seed, &["add", "upstream.txt"])?;
+        git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "advance main"])?;
+        git(&seed, &["push", "-q", "origin", "main"])?;
+        let fresh = git(&seed, &["rev-parse", "HEAD"])?;
+        let stale = git(&repo, &["rev-parse", "HEAD"])?;
+        assert_ne!(fresh, stale);
+
+        let wt = home.path().join("worker");
+        add_worktree(&repo, &wt, "worker", "main")?;
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, fresh);
+        assert_eq!(git(&wt, &["show-ref", "--verify", "--hash", &start_ref("main")])?, fresh);
+        assert!(git(&repo, &["show-ref", "--verify", &start_ref("main")]).is_err());
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/main"])?, stale);
+        assert_eq!(delivery(&wt, "worker", "main")?.commits, 0);
+        assert!(changes(&wt, "main")?.is_empty());
+
+        fs::write(wt.join("worker.txt"), "from worker")?;
+        git(&wt, &["add", "worker.txt"])?;
+        git(&wt, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "worker change"])?;
+        for tracking in [&fresh, &stale] {
+            git(&repo, &["update-ref", "refs/remotes/origin/main", tracking])?;
+            let d = delivery(&wt, "worker", "main")?;
+            assert_eq!((d.commits, d.unpushed), (1, 1));
+            let files = changes(&wt, "main")?;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "worker.txt");
+        }
+        // Once upstream incorporates the worker commit it is no longer outstanding.
+        let head = git(&wt, &["rev-parse", "HEAD"])?;
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &head])?;
+        assert_eq!(delivery(&wt, "worker", "main")?.commits, 0);
+        assert!(changes(&wt, "main")?.is_empty());
         Ok(())
     }
 
