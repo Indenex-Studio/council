@@ -141,10 +141,20 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
     st.store.update_project(id, &p)
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProjectDeletion {
+    pub groups: Vec<String>,
+    pub cleanup_warning: Option<String>,
+}
+
 /// Delete a project's record and its Council folder (files, scratch folders, artifacts). Refuses while
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
-pub async fn delete_project(st: &AppState, id: &str) -> Result<Vec<String>> {
+pub async fn delete_project(st: &AppState, id: &str) -> Result<ProjectDeletion> {
+    delete_project_with_cleanup(st, id, |dir| std::fs::remove_dir_all(dir)).await
+}
+
+async fn delete_project_with_cleanup(st: &AppState, id: &str, cleanup: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<ProjectDeletion> {
     let threads = st.store.threads(Some(id))?;
     if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| (crate::devices::split(w).is_some() || Path::new(w).exists()) && t.branch.is_some()).unwrap_or(false)) {
         bail!("Remove this project's threads first (their worktrees still exist)");
@@ -164,10 +174,14 @@ pub async fn delete_project(st: &AppState, id: &str) -> Result<Vec<String>> {
     st.store.delete_project(id)?;
     drop(engines);
     let dir = st.paths.data.join("projects").join(id);
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
-    }
-    Ok(groups.into_iter().map(|g| g.id).collect())
+    // SQLite has committed. Always return the removed IDs so every client
+    // can invalidate history, even if the Council folder could not be removed.
+    let cleanup_warning = match cleanup(&dir) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("Project deleted. Council could not remove {}: {e}", dir.display())),
+    };
+    Ok(ProjectDeletion { groups: groups.into_iter().map(|g| g.id).collect(), cleanup_warning })
 }
 
 // ---- threads ----------------------------------------------------------------------------------
@@ -1092,6 +1106,13 @@ mod tests {
         assert!(delete_project(&st, &p.id).await.unwrap_err().to_string().contains("group replies"));
         assert_eq!(st.store.message(&m.id).unwrap().status, "running");
         assert!(st.store.project(&p.id).is_ok());
+
+        st.store.finish_message(&m.id, "done", "done", None, None).unwrap();
+        let removed = delete_project_with_cleanup(&st, &p.id, |_| Err(std::io::ErrorKind::PermissionDenied.into())).await.unwrap();
+        assert_eq!(removed.groups, vec![group.id.clone()]);
+        assert!(removed.cleanup_warning.unwrap().contains("Project deleted"));
+        assert!(st.store.project(&p.id).is_err());
+        assert!(st.store.chat(&group.id).is_err());
     }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;

@@ -6,6 +6,7 @@ import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
 import { dictation, installShortcut } from "./voice.svelte";
 import { draftFor } from "./timeline.svelte";
+import * as devmock from "./devmock";
 import { mockInvoke } from "./devmock";
 import ArtifactPreview from "./ArtifactPreview.svelte";
 import { app } from "./state.svelte";
@@ -431,4 +432,22 @@ it.each([false, true])("removes a deleted project group from the mounted sidebar
     projects.list = [];
     projects.groupChats = {};
   }
+});
+
+it("invalidates deleted project and group history even when folder cleanup failed", async () => {
+  const projectId = "cleanup";
+  const id = await mockInvoke<string>("project_group_start", { projectId });
+  await chat.open(id, projectId);
+  historyCache.put(projectId, { coordinator: null, reviewer: null, items: [] } as unknown as ProjectChat);
+  expect(chat.view?.chat.id).toBe(id);
+  expect(historyCache.get("chat", id, projectId)).toBeDefined();
+  const original = devmock.mockInvoke;
+  vi.spyOn(devmock, "mockInvoke").mockImplementation(async (cmd, args) => {
+    const result = await original(cmd, args);
+    return cmd === "project_delete" ? { ...result as object, cleanup_warning: "Project deleted. Folder remains." } : result;
+  });
+  expect(await api.projectDelete(projectId)).toContain("Folder remains");
+  expect(chat.view).toBeNull();
+  expect(historyCache.get("project", projectId)).toBeUndefined();
+  expect(historyCache.get("chat", id, projectId)).toBeUndefined();
 });
