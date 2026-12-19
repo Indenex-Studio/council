@@ -25,8 +25,28 @@ struct Receipts {
     partial: Vec<u8>,
     first: Option<String>,
     views: usize,
+    created: bool,
     unexpected: bool,
     resume: Option<String>,
+}
+
+// Accept PTY line endings and SGR styling only. Cursor motion, embedded
+// carriage returns and malformed bytes could conceal a prompt or another ID.
+fn terminal_line(raw: &[u8]) -> Option<String> {
+    let raw = raw.strip_suffix(b"\n")?;
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let mut rest = std::str::from_utf8(raw).ok()?;
+    let mut text = String::new();
+    while let Some((plain, escape)) = rest.split_once('\x1b') {
+        text.push_str(plain);
+        let (params, next) = escape.strip_prefix('[')?.split_once('m')?;
+        if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+            return None;
+        }
+        rest = next;
+    }
+    text.push_str(rest);
+    (!text.chars().any(|c| c.is_control() && c != '\t')).then_some(text)
 }
 
 impl Receipts {
@@ -36,25 +56,38 @@ impl Receipts {
             if !part.ends_with(b"\n") {
                 continue;
             }
-            let line = String::from_utf8_lossy(&self.partial);
-            if let Some(value) = line.trim().strip_prefix("View:") {
+            let line = terminal_line(&self.partial);
+            self.partial.clear();
+            let Some(line) = line else {
+                self.unexpected = true;
+                continue;
+            };
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("View:") {
                 self.views += 1;
                 if let Some(id) = value.trim().strip_prefix(URL).filter(|id| valid_id(id)) {
                     remember(id).with_context(|| format!("Cannot save recovery link {URL}{id}"))?;
                     self.first.get_or_insert_with(|| id.to_owned());
                 }
-            } else if let Some(id) = line.trim().strip_prefix("Resume with: claude --teleport ") {
+            } else if let Some(id) = line.strip_prefix("Resume with: claude --teleport ") {
                 self.unexpected |= self.resume.replace(id.to_owned()).is_some();
-            } else if !matches!(
-                line.trim(),
-                "" | "Created cloud session"
-                    | "Created cloud session…"
-                    | "Created cloud session..."
-            ) {
-                // Even a clean exit with a link cannot authorize a prompt.
-                self.unexpected = true;
+            } else if !line.is_empty() {
+                // A creation banner is optional and informational. Never scan
+                // its title for a session identifier or a recovery link.
+                let banner = matches!(
+                    line,
+                    "Created cloud session" | "Created cloud session…" | "Created cloud session..."
+                ) || line.strip_prefix("Created cloud session: ").is_some_and(
+                    |title| {
+                        !title.trim().is_empty()
+                            && !title.contains("View:")
+                            && !title.contains("Resume with:")
+                            && !title.contains("Created cloud session:")
+                    },
+                );
+                self.unexpected |= !banner || self.created;
+                self.created = true;
             }
-            self.partial.clear();
         }
         Ok(())
     }
@@ -268,6 +301,74 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn titled_transcript_accepts_pty_styling_at_every_byte_split() {
+        let output = format!(
+            "  \x1b[1;32mCreated cloud session: \x1b[0mFix café: retry\r\n\
+             \tView: \x1b[4m{URL}session_12345678\x1b[0m\r\n\
+             Resume with: claude --teleport session_12345678\r\n"
+        );
+        for split in 0..=output.len() {
+            let mut parser = Receipts::default();
+            let links = std::cell::RefCell::new(Vec::new());
+            let remember = |id: &str| {
+                links.borrow_mut().push(id.to_owned());
+                Ok(())
+            };
+            parser.push(&output.as_bytes()[..split], &remember).unwrap();
+            parser.push(&output.as_bytes()[split..], &remember).unwrap();
+            assert_eq!(parser.finish().unwrap(), "session_12345678");
+            assert_eq!(links.into_inner(), ["session_12345678"]);
+        }
+    }
+
+    #[test]
+    fn title_is_never_a_receipt_and_bad_banners_cannot_hide_behind_a_good_view() {
+        let mut only_title = Receipts::default();
+        only_title
+            .push(
+                b"Created cloud session: https://claude.ai/code/session_12345678\n",
+                &|_| panic!("title saved as recovery link"),
+            )
+            .unwrap();
+        assert!(only_title.finish().is_err());
+
+        let valid = "Created cloud session: Test";
+        for bad in [
+            "Created cloud session:",
+            "Created cloud session: \t ",
+            "Created cloud session:missing space",
+            "Created cloud session: Test\rTrust folder?",
+            "Created cloud session: Test\x1b[2K",
+            "Created cloud session: Test\x1b[31",
+            "Created cloud session: View: https://claude.ai/code/session_87654321",
+            "Created cloud session: Test\nDo you trust this folder?",
+            "Created cloud session: Test\nCreated cloud session: Test",
+            "Created cloud session…\nCreated cloud session: Other",
+            "Created cloud session: Test\nResume with: claude --teleport session_12345678",
+        ] {
+            let mut parser = Receipts::default();
+            let output = format!("{bad}\nView: {URL}session_12345678\nResume with: claude --teleport session_12345678\n");
+            parser.push(output.as_bytes(), &|_| Ok(())).unwrap();
+            assert!(parser.finish().is_err(), "{bad:?}");
+        }
+        for banner in [
+            "Created cloud session",
+            "Created cloud session...",
+            "Created cloud session…",
+            valid,
+        ] {
+            let mut parser = Receipts::default();
+            parser
+                .push(
+                    format!("{banner}\nView: {URL}session_12345678\n").as_bytes(),
+                    &|_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(parser.finish().unwrap(), "session_12345678");
+        }
+    }
+
+    #[test]
     fn resume_hint_must_match_the_only_receipt() {
         for hint in ["session_12345678", "session_87654321"] {
             let output=format!("Created cloud session…\r\nView: {URL}session_12345678\r\nResume with: claude --teleport {hint}\r\n");
@@ -319,7 +420,9 @@ else:
         print('{"ok":true,"session_id":"session_12345678"}')
     else:
         assert args[3:]==['--cloud','Council task'] and sys.stdin.isatty()
-        print('View: https://claude.ai/code/session_12345678', flush=True)
+        print('\x1b[1mCreated cloud session: \x1b[0mCouncil task')
+        print('View: https://claude.ai/code/session_12345678')
+        print('Resume with: claude --teleport session_12345678', flush=True)
         if mode=='hang':
             import time
             time.sleep(30)

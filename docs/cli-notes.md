@@ -343,9 +343,13 @@ shown as an error by itself; only JSON error events count.
   follow-up; while a turn is running it fails with "remote thread already has an active turn". There's
   no way to re-attach without a prompt. Tasks can commit and push branches.
 - **Claude Code:** `--cloud "<task>"` creates a cloud session only interactively (`--print` is refused);
-  in a pseudo-terminal it prints `Created cloud session…`, `View: https://claude.ai/code/session_…` and
-  `Resume with: claude --teleport session_…`, then needs the folder-trust and first-run prompts answered
-  once per config dir. `claude -p "<msg>" --cloud <session-id>` sends a message (json output is only
+  static inspection of the installed 2.1.353 binary found the separate strings
+  `Created cloud session: ` and `Resume with: claude --teleport `. This does not establish the
+  complete terminal transcript, line order or exit behavior. The offline fixtures model a
+  nonempty title, a `View: https://claude.ai/code/session_…` line and a matching resume hint,
+  including PTY line endings and optional ANSI styling. This transcript was not verified live.
+  Council accepts at most one creation banner. Only the View link identifies the session.
+  A resume hint, if present, must match. Council never executes it. `claude -p "<msg>" --cloud <session-id>` sends a message (json output is only
   `{ok, session_id, url}`; stream-json is refused), so replies can't be read from the CLI. Self-hosted
   environments (`--environment ccpool_…`) can be started with `-p` (not tested). A cloud session runs
   under the account that started it; one on an account at its usage limit did nothing.

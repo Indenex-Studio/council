@@ -89,7 +89,9 @@ elif '--cloud' in a:
             if (root/'release').exists(): break
             time.sleep(0.01)
         else: sys.exit('test did not release launch')
-    print('View: https://claude.ai/code/'+sid, flush=True)
+    print('Created cloud session: Council task')
+    print('View: https://claude.ai/code/'+sid)
+    print('Resume with: claude --teleport '+sid, flush=True)
     if (root/'trust-prompt').exists():
         print('Do you trust this folder?')
     if (root/'split').exists():
