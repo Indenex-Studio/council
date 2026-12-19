@@ -632,7 +632,7 @@ async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite
     if state.store.require_dispatch_clear(&thread.id).is_err()
         || !super::coordinator::admit(&state, &thread, super::coordinator::Entry::Direct)? {
         deferred.wait_for_slot(&thread.id);
-        if thread.status == "starting" && ctx.status == "idle" {
+        if thread.status == "starting" && matches!(ctx.status.as_str(), "idle" | "starting") {
             ctx.status = thread.status;
             ctx.set_status("idle", None);
         }
@@ -646,6 +646,26 @@ async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite
         send(ctx, stdin, text).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn reject_start(st: &Arc<AppState>, sink: &Sink, id: &str, error: bool) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.kind = BackendKind::Codex;
+    ctx.codex_thread = Some("thread".into());
+    ctx.status = "idle".into();
+    let mut wire = Vec::new();
+    send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
+    let request = ctx.codex_start.unwrap();
+    let response = if error {
+        json!({"id":request,"error":{"message":"start rejected"}})
+    } else {
+        json!({"id":request,"result":{"turn":{}}})
+    };
+    wire.clear();
+    codex_line(&mut ctx, &mut wire, response).await.unwrap();
+    assert!(wire.is_empty() && ctx.heartbeat.idle() && ctx.codex_start.is_none());
+    assert_eq!(ctx.status, "idle");
 }
 
 #[cfg(test)]
@@ -696,6 +716,13 @@ pub(super) async fn cancel_first_claude(st: &Arc<AppState>, sink: &Sink, id: &st
     assert_eq!(sent.matches("Pending answer").count(), 1);
     assert!(!sent.contains("Canceled task"));
     assert!(st.store.answer_recipients().unwrap().is_empty());
+    let mut live = Vec::new();
+    dispatch_message(&mut ctx, &mut live, Some("Next".into())).await.unwrap();
+    live.clear();
+    interrupt(&mut ctx, &mut live).await.unwrap();
+    let control: Value = serde_json::from_slice(&live).unwrap();
+    assert_eq!(control["request"]["subtype"], "interrupt");
+    assert!(ctx.interrupting);
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: String) -> Result<()> {
@@ -800,8 +827,14 @@ async fn bind_turn(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpi
     ctx.codex_turn = Some(turn.to_owned());
     ctx.heartbeat.bind(request, turn);
     if let Some(done) = ctx.early_completion.take().filter(|v| super::dispatch::active_completion(Some(turn), v)) {
-        ctx.queued.clear();
         finish_codex(ctx, &done).await?;
+        if ctx.interrupting {
+            ctx.queued.clear();
+        } else if !ctx.queued.is_empty() {
+            // Completion overtook the start response. These follow-ups
+            // were never steered and need their own slot after release.
+            ctx.st.queue_lock.lock().await.wait_for_slot(&ctx.thread_id);
+        }
         for event in codex::parse_appserver(&done) { ctx.apply(event); }
         return Ok(());
     }
@@ -913,20 +946,18 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unp
                     return bind_turn(ctx, stdin, turn).await;
                 }
                 ctx.codex_start = None;
-                ctx.queued.clear();
                 ctx.heartbeat.rejected(&v);
-                if ctx.interrupting {
-                    ctx.interrupting = false;
-                    ctx.set_status("idle", None);
-                }
+                ctx.interrupting = false;
                 ctx.add("error", "Codex", v["error"]["message"].as_str().unwrap_or("Missing Codex turn ID"), None, None, None);
-                if ctx.codex_turn.is_none() && ctx.status == "working" {
-                    // Let the next scheduled heartbeat retry. A supervisor idle
-                    // notification here would immediately redispatch in a loop.
-                    ctx.status = "idle".into();
-                    ctx.st.store.set_thread_status(&ctx.thread_id, "idle", None)?;
-                    emit(&ctx.sink, &ctx.thread_id, "status", json!({"status":"idle"}));
+                // Preserve separate messages received while awaiting this
+                // response. The rejected start itself is never re-enqueued.
+                if !ctx.queued.is_empty() {
+                    ctx.st.queue_lock.lock().await.wait_for_slot(&ctx.thread_id);
                 }
+                ctx.st.store.set_thread_status(&ctx.thread_id, "idle", None)?;
+                let old = std::mem::replace(&mut ctx.status, "idle".into());
+                super::report_status(&ctx.st, &ctx.thread_id, &old, "idle", true);
+                emit(&ctx.sink, &ctx.thread_id, "status", json!({"status":"idle"}));
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             }

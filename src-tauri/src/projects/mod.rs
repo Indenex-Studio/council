@@ -30,10 +30,15 @@ pub struct StatusChange {
     pub thread_id: String,
     pub old: String,
     pub new: String,
+    pub start_rejected: bool,
 }
 
 /// Report a status change to the supervisor (coordinator notes, the queue, notifications).
 pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
+    report_status(st, thread_id, old, new, false);
+}
+
+fn report_status(st: &AppState, thread_id: &str, old: &str, new: &str, start_rejected: bool) {
     if old == new {
         return;
     }
@@ -41,7 +46,7 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
         clean_worker_tmp(st, thread_id);
     }
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
+        let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into(), start_rejected });
     }
 }
 
@@ -1151,6 +1156,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_codex_start_advances_queue_outside_window_without_answer_retry_loop() {
+        for error in [true, false] {
+            let (_dir, st, sink, _, p) = setup(false);
+            st.settings.write().unwrap().max_workers = 1;
+            assert!(!unattended::active(&st));
+            let make = |name| st.store.create_thread(&p.id,name,name,"codex","a",None,"read_only","user").unwrap();
+            let t = make("Active");
+            let queued = make("Next");
+            st.store.set_thread_kind_status_queued(&queued.id).unwrap();
+            st.store.set_thread_status(&t.id,"idle",None).unwrap();
+            let d = st.store.add_decision(&p.id,&t.id,"Worker","Which?",&[],None).unwrap();
+            st.store.answer_decision(&d.id,"Pending").unwrap();
+            st.store.route_answer(&t.id,&d.id,false).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(),tx);
+            let (events, mut changes) = tokio::sync::mpsc::unbounded_channel();
+            *st.status_tx.lock().unwrap() = Some(events);
+            worker::reject_start(&st,&sink,&t.id,error).await;
+            assert_eq!(changes.try_recv().unwrap().new,"working");
+            let released = changes.try_recv().unwrap();
+            assert!(released.start_rejected && released.old == "working" && released.new == "idle");
+            assert!(changes.try_recv().is_err());
+            let (log, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            coordinator::TEST_LAUNCH.scope(log, async {
+                coordinator::on_status(&st,&sink,&released).await;
+                let (next, task, _rx) = starts.try_recv().unwrap();
+                assert_eq!(next,queued.id);
+                assert_eq!(task.as_deref(),Some("Next"));
+                assert!(starts.try_recv().is_err());
+                assert!(rx.try_recv().is_err());
+                assert_eq!(st.store.answer_batch(&t.id).unwrap().len(),1);
+                st.store.set_thread_status(&next,"idle",None).unwrap();
+                coordinator::start_queued(&st,&sink).await;
+                assert!(rx.try_recv().is_err());
+                coordinator::wake_answers(&st,&sink,&t.id,false).await.unwrap();
+                assert!(matches!(rx.try_recv(),Ok(Cmd::PendingAnswers)));
+                assert!(rx.try_recv().is_err());
+            }).await;
+        }
+    }
+
+    #[tokio::test]
     async fn delayed_messages_wait_for_single_slot_and_dispatch_in_order_once() {
         let (_dir, st, sink, _, p) = setup(false);
         st.settings.write().unwrap().max_workers = 1;
@@ -1227,7 +1274,7 @@ mod tests {
         interrupt(&st, &t.id).await.unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
         st.store.set_thread_status(&t.id, "idle", None).unwrap();
-        let change = StatusChange { thread_id: t.id.clone(), old: "working".into(), new: "idle".into() };
+        let change = StatusChange { start_rejected: false, thread_id: t.id.clone(), old: "working".into(), new: "idle".into() };
         coordinator::on_status(&st, &sink, &change).await;
         coordinator::wake_answers(&st, &sink, &t.id, true).await.unwrap();
         assert!(rx.try_recv().is_err());
@@ -1361,7 +1408,7 @@ mod tests {
             assert_eq!(coordinator::running_workers(&st,None),1);
             st.store.set_delivery_paused(&first,true).unwrap();
             st.store.set_thread_status(&first,"idle",None).unwrap();
-            let change = StatusChange{thread_id:first,old:"working".into(),new:"idle".into()};
+            let change = StatusChange{start_rejected:false,thread_id:first,old:"working".into(),new:"idle".into()};
             coordinator::on_status(&st,&sink,&change).await;
             coordinator::start_queued(&st,&sink).await;
             let (id, task, rx) = starts.try_recv().unwrap();
@@ -1390,7 +1437,7 @@ mod tests {
             assert!(starts.try_recv().is_err());
             st.store.set_delivery_paused(&active.id,true).unwrap();
             st.store.set_thread_status(&active.id,"idle",None).unwrap();
-            let change=StatusChange{thread_id:active.id.clone(),old:"working".into(),new:"idle".into()};
+            let change=StatusChange{start_rejected:false,thread_id:active.id.clone(),old:"working".into(),new:"idle".into()};
             for _ in 0..2 { coordinator::on_status(&st,&sink,&change).await; }
             let (id, first, _rx) = starts.try_recv().unwrap();
             assert_eq!(id,queued.id);

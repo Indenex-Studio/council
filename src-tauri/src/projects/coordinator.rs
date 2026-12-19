@@ -322,6 +322,12 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
 /// The supervisor: reacts to every thread status change.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    if ch.start_rejected {
+        // Release capacity without treating the rejected turn as completed.
+        // The monitor can retry the pending batch on its next scheduled tick.
+        advance_queue(st, sink, Some(&ch.thread_id)).await;
+        return;
+    }
     // The slot belongs to the scheduler even if the recipient stays paused.
     let was_running = status::RUNNING.contains(&ch.old.as_str());
     let is_running = status::RUNNING.contains(&ch.new.as_str());
@@ -473,6 +479,10 @@ async fn launch_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, first: Option
 
 /// Start queued workers while there is room under the cap.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
+    advance_queue(st, sink, None).await;
+}
+
+async fn advance_queue(st: &Arc<AppState>, sink: &Sink, rejected: Option<&str>) {
     let mut deferred = st.queue_lock.lock().await;
     while let Ok(Some(t)) = super::unattended::next(&st.store) {
         if !matches!(admit(st, &t, Entry::Queue), Ok(true)) { break; }
@@ -490,6 +500,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         let _ = super::command(st, &id, super::worker::Cmd::RetryMessages).await;
     }
     for id in retry {
+        if rejected == Some(id.as_str()) { continue; }
         if let Err(e) = wake_answers(st, sink, &id, true).await {
             eprintln!("Council could not retry pending answers: {e:#}");
         }
