@@ -87,7 +87,7 @@
 </script>
 
 {#if v?.chat.kind === "group"}
-  <GroupChat />
+  {#key v.chat.id}<GroupChat />{/key}
 {:else}
   <div class="ask">
     <div class="top row">

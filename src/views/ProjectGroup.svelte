@@ -12,7 +12,7 @@
 </script>
 
 {#if chat.view?.chat.id === chatId && chat.view.chat.kind === "group"}
-  <GroupChat />
+  {#key chatId}<GroupChat />{/key}
 {:else}
   <div class="page small muted">{chat.error || "Loading…"}</div>
 {/if}
