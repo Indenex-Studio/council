@@ -126,7 +126,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                     a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
                 }
             }
-            if spec.web_research {
+            if spec.scoped {
+                a.extend(["-c".into(), "web_search=\"disabled\"".into()]);
+            } else if spec.web_research {
                 a.extend(["-c".into(), "web_search=\"live\"".into()]);
             }
             for m in &spec.mcp_servers {
@@ -159,7 +161,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                     a.extend(["--disable".into(), f.clone()]);
                 }
             }
-            if spec.web_research && spec.role != Role::ChatSeat {
+            if spec.scoped && spec.role != Role::ChatSeat {
+                a.extend(["-c".into(), "web_search=\"disabled\"".into()]);
+            } else if spec.web_research && spec.role != Role::ChatSeat {
                 a.extend(["-c".into(), "web_search=\"live\"".into()]);
             }
             if spec.ephemeral {
@@ -262,6 +266,9 @@ fn with_sites(spec: &LaunchSpec) -> Value {
             }},
         },
     });
+    if spec.scoped {
+        p["config"]["web_search"] = json!("disabled");
+    }
     if !domains.is_empty() {
         p["config"]["features"] = json!({"network_proxy": true});
     }
@@ -541,6 +548,21 @@ mod tests {
         assert!(t["config"]["permissions"]["council"]["filesystem"].get(":tmpdir").is_none());
         assert_eq!(t["config"]["permissions"]["council"]["filesystem"][":slash_tmp"], "deny");
         assert!(plan(&s).env_set.iter().any(|(k, v)| k == "TMPDIR" && v == "/w/.council-tmp"));
+    }
+
+    #[test]
+    fn scoped_search_is_off_at_launch_start_and_resume() {
+        for role in [Role::Worker, Role::Coordinator] {
+            let mut s = spec(BackendKind::Codex, None, role, PermissionProfile::ReadOnly);
+            s.input = InputMode::Streaming;
+            s.scoped = true;
+            s.web_research = true;
+            let args = plan(&s).args_str();
+            assert!(args.windows(2).any(|w| w == ["-c", "web_search=\"disabled\""]));
+            assert!(!args.iter().any(|a| a.contains("live")));
+            assert_eq!(thread_start_params(&s)["config"]["web_search"], "disabled");
+            assert_eq!(thread_resume_params(&s, "fixture")["config"]["web_search"], "disabled");
+        }
     }
 
     #[test]

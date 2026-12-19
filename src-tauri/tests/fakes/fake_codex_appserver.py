@@ -40,6 +40,9 @@ while True:
     m = read()
     meth, mid = m.get("method"), m.get("id")
     if meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
+    elif meth == "config/read":
+        disabled = 'web_search="disabled"' in sys.argv and account != "fixture-unverified"
+        send({"id": mid, "result": {"config": {"web_search": "disabled" if disabled else "live"}}})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
     elif meth == "turn/interrupt":

@@ -1389,6 +1389,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_codex_checks_search_before_sending_the_task() {
+        for (folder, expected) in [("fixture-unverified", "failed"), ("fixture-verified", "waiting_for_you")] {
+            let (dir, st, sink, _, project) = setup(false);
+            let a = st.store.add_account(BackendKind::Codex, "Scoped", Some(&dir.path().join(folder))).unwrap();
+            let t = st.store.create_thread_kind(&project.id, "Test", "Check", "codex", &a.id, None, "edit_in_worktree", "user", "worker").unwrap();
+            st.store.set_thread_worktree(&t.id, dir.path().to_str().unwrap(), None, None).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            routine::save(&st, vec![], vec![routine::Grant {
+                scope: routine::scope(&t).unwrap(), tool: "commandExecution".into(), operation: council_permissions::Operation::Test,
+                target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+            }]).unwrap();
+            let spec = worker_spec(&st, &t).await.unwrap();
+            worker::spawn(st.clone(), sink, t.id.clone(), spec, Some(t.task.clone())).await.unwrap();
+            assert_eq!(wait_status(&st, &t.id, &["failed", "waiting_for_you"]).await, expected);
+            if expected == "failed" {
+                assert!(st.store.thread(&t.id).unwrap().session_id.is_none());
+            }
+            stop_and_wait(&st, &t.id).await;
+        }
+    }
+
+    #[tokio::test]
     async fn rejected_restriction_never_restarts_with_more_tools() {
         for scoped in [false, true] {
             let (dir, st, sink, _, project) = setup(false);

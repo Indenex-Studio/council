@@ -69,6 +69,15 @@ pub fn feature_names(features: std::io::Result<Output>) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Require an affirmative effective setting from the app-server before opening a scoped thread.
+pub fn search_disabled(reply: &serde_json::Value) -> bool {
+    let config = &reply["result"]["config"];
+    let settings = [config.get("web_search"), config.get("webSearch")];
+    reply.get("error").is_none()
+        && settings.iter().any(Option::is_some)
+        && settings.into_iter().flatten().all(|v| v == "disabled")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +89,24 @@ mod tests {
             stderr: b"private diagnostics".to_vec(),
         })
     }
+    #[test]
+    fn effective_search_policy_must_be_verified() {
+        use serde_json::json;
+        for config in [
+            json!({}),
+            json!({"web_search":null}),
+            json!({"web_search":"cached"}),
+            json!({"webSearch":"live"}),
+            json!({"web_search":"disabled","webSearch":"live"}),
+        ] {
+            assert!(!search_disabled(&json!({"result":{"config":config}})));
+        }
+        let mut reply = json!({"result":{"config":{"web_search":"disabled"}}});
+        assert!(search_disabled(&reply));
+        reply["error"] = json!({"message":"denied"});
+        assert!(!search_disabled(&reply));
+    }
+
     #[test]
     fn same_executable_different_inventories_and_denial() {
         let inventory = |folder: Option<&str>| {

@@ -331,8 +331,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         }
         let mut policy_check = tokio::time::interval(std::time::Duration::from_millis(250));
         let mut paused = false;
+        let scoped_codex = account.kind == BackendKind::Codex && spec.scoped;
+        let startup = tokio::time::sleep(std::time::Duration::from_secs(20));
+        tokio::pin!(startup);
         loop {
             tokio::select! {
+                _ = &mut startup, if scoped_codex && ctx.thread_req_id == 0 => {
+                    bail!("Timed out verifying Codex web search restrictions");
+                },
                 _ = policy_check.tick() => {
                     if !routine::current(&st, &thread_id, &spec.policy_stamp) {
                         paused = true;
@@ -341,14 +347,21 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 },
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
-                        ctx.raw.push(l.clone());
-                        if ctx.raw.len() >= 200 { ctx.flush_raw(); }
+                        // Effective configuration can include private settings. Never store the handshake.
+                        if !scoped_codex || ctx.thread_req_id != 0 {
+                            ctx.raw.push(l.clone());
+                            if ctx.raw.len() >= 200 { ctx.flush_raw(); }
+                        }
                         match account.kind {
                             BackendKind::Claude => {
                                 for e in claude::parse_line(&l) { ctx.apply(e); }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                                if scoped_codex && ctx.thread_req_id == 0 && v.get("method").is_some() {
+                                    if v.get("id").is_some() { bail!("Unexpected Codex request before policy verification"); }
+                                    continue;
+                                }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
@@ -518,11 +531,24 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
         // A response to one of our requests.
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
-            if id == ctx.init_id {
+            if id == ctx.init_id && ctx.rpc_next == ctx.init_id {
                 if v.get("error").is_some() || !v["result"].is_object() {
                     bail!("Codex initialization failed. Session stopped without changing restrictions.");
                 }
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
+                if ctx.spec.scoped {
+                    ctx.rpc_next += 1;
+                    let params = json!({"cwd":ctx.spec.cwd, "includeLayers":false});
+                    write_line(stdin, &codex::rpc_request(ctx.rpc_next, "config/read", params)).await?;
+                    return Ok(());
+                }
+            } else if ctx.thread_req_id == 0 {
+                if !ctx.spec.scoped || ctx.rpc_next != ctx.init_id + 1 || id != ctx.rpc_next
+                    || !council_permissions::discovery::search_disabled(&v) {
+                    bail!("Codex did not confirm web search is disabled. Scoped launch refused.");
+                }
+            }
+            if ctx.thread_req_id == 0 {
                 ctx.rpc_next += 1;
                 ctx.thread_req_id = ctx.rpc_next;
                 let thread = ctx.st.store.thread(&ctx.thread_id)?;
@@ -535,7 +561,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
-                    if ctx.resuming {
+                    if ctx.resuming && !ctx.spec.scoped {
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
                         ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
@@ -546,7 +572,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     }
                     bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
                 }
-                let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
+                let tid = v["result"]["thread"]["id"].as_str().filter(|id| !id.is_empty()).context("Codex did not return a thread id")?.to_string();
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
