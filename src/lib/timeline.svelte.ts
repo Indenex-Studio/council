@@ -400,6 +400,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
       if (snapshot && this.limit === PAGE) this.view = this.verified ? { ...snapshot, decisions: v.decisions } : this.preview(snapshot);
+      // Expanded or evicted windows cannot be replaced by the cached tail.
+      // Publish the final item in the same flush as clearing its stream.
+      if (e.kind === "item" && e.item.kind === "assistant" && this.view &&
+          !this.view.items.some(i => i.id === e.item.id)) {
+        this.view = { ...this.view, revision: "", items: [...this.view.items, e.item] };
+      }
     }
     // Keep the first visible row when new items arrive while reading older history.
     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&

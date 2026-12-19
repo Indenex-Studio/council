@@ -10,7 +10,7 @@ import { app } from "./state.svelte";
 // Keep the actual API wrappers and devmock revision comparison. A rendered
 // preview alone cannot tell us whether validation fetched every row again.
 it("reuses project and worker rows through zero-row validation without sharing drafts", async () => {
-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const scrollTo = HTMLElement.prototype.scrollTo;
   HTMLElement.prototype.scrollTo = vi.fn();
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));

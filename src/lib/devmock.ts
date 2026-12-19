@@ -39,7 +39,7 @@ export function mockListen(name: string, cb: (p: unknown) => void): () => void {
   listeners.get(name)!.add(cb);
   return () => listeners.get(name)?.delete(cb);
 }
-function fire(name: string, payload: unknown) {
+export function fire(name: string, payload: unknown) {
   for (const cb of listeners.get(name) ?? []) cb(payload);
 }
 let chats: Chat[] = [];

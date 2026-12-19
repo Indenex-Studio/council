@@ -34,6 +34,7 @@ function deferred<T>() {
 
 const target = document.createElement("main");
 HTMLElement.prototype.scrollTo = vi.fn();
+vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 afterEach(() => {
   app.view = { kind: "ask" };
   forgetHistory(null);

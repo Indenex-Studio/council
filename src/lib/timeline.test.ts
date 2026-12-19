@@ -1163,3 +1163,18 @@ it("catches up in order across multiple forward pages and drops a late page afte
   expect(chat.view?.chat.id).toBe("away");
   expect(get).toHaveBeenCalledTimes(8);
 });
+
+it("replaces live text once in an expanded project before the next snapshot", async () => {
+  vi.mocked(api.projectChat).mockResolvedValueOnce(project("A"));
+  const timeline = new Timeline<ProjectChat>("A", false, () => undefined);
+  await timeline.older();
+  const item = { id: "final", kind: "assistant", thread_id: "A", text: "reply" } as ProjectChat["items"][number];
+  timeline.event({ kind: "delta", thread_id: "A", text: item.text });
+  expect(timeline.live.A).toBe(item.text);
+  timeline.event({ kind: "item", thread_id: "A", item });
+  expect(timeline.live.A).toBeUndefined();
+  expect(timeline.view?.items).toEqual([item]);
+  timeline.event({ kind: "item", thread_id: "A", item });
+  expect(timeline.view?.items).toEqual([item]);
+  timeline.active = false;
+});

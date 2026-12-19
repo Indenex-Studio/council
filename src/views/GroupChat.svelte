@@ -1,6 +1,5 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -32,13 +31,6 @@
   $effect(() => {
     if (!summarizer && seats.length) summarizer = seats[0].account_id;
   });
-  // Follow new messages.
-  $effect(() => {
-    void v.messages.length;
-    for (const m of v.messages) if (m.status === "running") void chat.live[m.id];
-    queueMicrotask(() => follow(scroller));
-  });
-
   function seatKind(seatId: string | null) {
     return v.seats.find((s) => s.id === seatId)?.backend ?? "claude";
   }
@@ -57,7 +49,9 @@
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
     const only = named?.id ?? (to || null);
-    void chat.postGroup(id, only, running);
+    void chat.postGroup(id, only, running).then(() => {
+      if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
+    });
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {

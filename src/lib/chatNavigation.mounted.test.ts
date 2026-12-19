@@ -8,6 +8,10 @@ import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
 import { app } from "./state.svelte";
 
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
+
 const events = vi.hoisted(() => new Map<string, (event: unknown) => void>());
 vi.mock("./api.svelte", async original => ({
   ...await original<typeof import("./api.svelte")>(),

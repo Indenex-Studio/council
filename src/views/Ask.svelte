@@ -49,10 +49,7 @@
   function send() {
     if (chat.verificationFailed || (!v && chat.loading) || !draft.text.trim() || chosen.length === 0 || draft.posting) return;
     void chat.send(draft.text, chosen, () => {
-      // Your question near the top, its answers growing below it.
-      const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
-      const el = all?.[all.length - 1];
-      if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
+      if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
     });
   }
   function onKey(e: KeyboardEvent) {

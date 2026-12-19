@@ -2,7 +2,6 @@
   import { Timeline } from "../lib/timeline.svelte";
   import { projectDraft } from "../lib/projectDrafts.svelte";
   import { onMount, tick, untrack } from "svelte";
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -118,6 +117,15 @@
   const coordinator = $derived(!changingSeat && project.coordinator_account_id && c?.coordinator?.account_id === project.coordinator_account_id ? c.coordinator : null);
   const reviewer = $derived(!changingSeat && project.reviewer_account_id && c?.reviewer?.account_id === project.reviewer_account_id ? c.reviewer : null);
   const currentSeat = (id: string) => coordinator?.id === id || reviewer?.id === id;
+  // Read pending scroll input before removing a live seat can shorten the
+  // scroll range. The derived count stays constant across text deltas.
+  const liveCount = $derived([coordinator, reviewer].filter(th => th && timeline.live[th.id]).length);
+  let previousLive = 0;
+  $effect.pre(() => {
+    if (liveCount < previousLive) scroller?.dispatchEvent(new Event("before-final"));
+    previousLive = liveCount;
+  });
+
   const coordinatorId = $derived(c?.coordinator?.id);
   const reviewerId = $derived(c?.reviewer?.id);
   const seatIds = $derived([coordinatorId, reviewerId].filter((x): x is string => !!x));
@@ -134,12 +142,6 @@
   });
   const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
-
-  $effect(() => {
-    void items;
-    for (const id of seatIds) void timeline.live[id];
-    queueMicrotask(() => follow(scroller));
-  });
 
   // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
   function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
@@ -165,7 +167,10 @@
   async function send() {
     if (!project.coordinator_account_id) return;
     const sent = await timeline.mutate(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
-    if (sent) await timeline.refresh();
+    if (sent) {
+      if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
+      await timeline.refresh();
+    }
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -183,7 +188,7 @@
     const ok = await timeline.mutate(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
     if (ok !== undefined) savedItems[i.id] = true;
   }
-  function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
+  function seatOf(i: Pick<Item, "thread_id">): { name: string; kind: "claude" | "codex" } {
     const isRev = c?.reviewer?.id === i.thread_id;
     const acct = app.accounts.find(a => a.id === (isRev ? c?.reviewer : c?.coordinator)?.account_id);
     const th = isRev ? c?.reviewer : c?.coordinator;
@@ -227,6 +232,17 @@
 </script>
 
 <svelte:window onkeydown={onWinKey} />
+
+{#snippet replyHeader(thread_id: string, item?: Item)}
+  {@const seat = seatOf({ thread_id })}
+  <div class="who small row">
+    <BackendMark kind={seat.kind} size={13} />
+    <span class="muted grow">{seat.name}</span>
+    <span class="save"><CopyButton text={item?.text ?? ""} /></span>
+    <button class="ghost tiny save" onclick={() => item && saveItem(item)} disabled={!timeline.canAct || !item || savedItems[item.id]} title="Save this reply to Knowledge">{item && savedItems[item.id] ? "Saved" : "Save to Knowledge"}</button>
+    <button class="ghost tiny save" onclick={() => item && parkItem(item)} disabled={!timeline.canAct || !item || parkedItems[item.id]} title="Put this on the parking lot">{item && parkedItems[item.id] ? "Parked" : "Park"}</button>
+  </div>
+{/snippet}
 
 <div class="chat">
   <header class="row">
@@ -331,9 +347,8 @@
       {#if i.kind === "user"}
         <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
-        {@const s = seatOf(i)}
-        <div class="assistant" data-item={i.id}>
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={!timeline.canAct || savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={!timeline.canAct || parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
+        <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
+          {@render replyHeader(i.thread_id, i)}
           <Markdown text={i.text} />
           {#if i.id === lastReply && currentSeat(i.thread_id)}
             {@const opts = questionOptions(i.text)}
@@ -367,7 +382,10 @@
     {/each}
     {#each [coordinator, reviewer] as th, k (k)}
       {#if th && timeline.live[th.id]}
-        <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
+        <div class="assistant live" data-seat={th.id}>
+          {@render replyHeader(th.id)}
+          <Markdown streaming text={timeline.live[th.id]} />
+        </div>
       {:else if th && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
@@ -445,4 +463,9 @@
   .hov { opacity: 0; }
   .user:hover .hov, .hov:focus-within { opacity: 1; }
   @media (hover: none) { .hov { opacity: 0.7; } }
+
+  /* Keep the same line breaks when streaming ends or seat controls change. */
+  .live .save, .seat button:disabled { visibility: hidden; }
+  .chat .seat, .chat .seat select { min-width: 0; }
+  .assistant .who { flex-wrap: wrap; }
 </style>

@@ -1,7 +1,6 @@
 <script lang="ts">
   import { Timeline, draftFor } from "../lib/timeline.svelte";
   import { onMount, untrack } from "svelte";
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -86,13 +85,6 @@
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
-  // Follow the timeline while near the bottom.
-  $effect(() => {
-    void items;
-    void (timeline.live[id] ?? "").length;
-    queueMicrotask(() => follow(scroller));
-  });
-
   async function loadChanges() {
     changesErr = null;
     try {
@@ -120,7 +112,10 @@
     draft.posting = true;
     try {
       const sent = await timeline.mutate(async () => { await api.threadSend(id, m); return true; });
-      if (sent && draft.revision === revision) draft.text = "";
+      if (sent && draft.revision === revision) {
+        draft.text = "";
+        scroller?.dispatchEvent(new Event("sent"));
+      }
     } finally {
       draft.posting = false;
     }
@@ -270,7 +265,7 @@
           {#if i.kind === "user"}
             <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
-            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
+            <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -332,7 +327,7 @@
           {/if}
         {/each}
         {#if (timeline.live[id] ?? "")}
-          <div class="assistant live"><Markdown streaming text={(timeline.live[id] ?? "")} /></div>
+          <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
@@ -416,6 +411,7 @@
   textarea { resize: vertical; }
   .mact { display: flex; justify-content: flex-end; opacity: 0; }
   .assistant:hover .mact, .mact:focus-within { opacity: 1; }
+  .live .mact { visibility: hidden; }
   .mact button { font-size: 11.5px; padding: 0 6px; }
   @media (hover: none) { .mact { opacity: 0.7; } }
   .hov { opacity: 0; }

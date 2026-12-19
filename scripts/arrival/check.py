@@ -23,12 +23,6 @@ def run(origin):
                 page.route(origin + "/src/main.ts*", lambda route: route.fulfill(
                     content_type="text/javascript", body='import "/scripts/arrival/fixture.js"'))
 
-                # Drive the dev event bus without shipping a test hook.
-                def mock_events(route):
-                    response = route.fetch()
-                    route.fulfill(response=response, body=response.text() + "\nexport { fire };\n")
-
-                page.route(origin + "/src/lib/devmock.ts*", mock_events)
                 try:
                     page.goto(f"{origin}/?view={view}")
                     page.wait_for_selector("main .scroll [data-item='row-39']")

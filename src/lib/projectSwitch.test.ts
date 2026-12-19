@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
 import { api, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
 import { PAGE } from "./historyCache";
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
 
 let reconnect: () => void;
 let emit: (e: ThreadEvent) => void;
@@ -37,7 +41,6 @@ function history(id: string, label = id): ProjectChat {
 
 it("switches the shell before history arrives and ignores superseded responses", async () => {
   HTMLElement.prototype.scrollTo = vi.fn();
-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
   vi.spyOn(app, "load").mockResolvedValue();
   app.view = { kind: "project_new" };
@@ -299,7 +302,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       emit({ kind: "delta", thread_id: id, turn_id: "turn", message_id: answer.id, text: "partial" });
       if (worker) emit({ kind: "pr", thread_id: id, url: "https://example.invalid/pull/1" });
       await tick();
-      expect(document.querySelector(".assistant.live")?.textContent).toContain("partial");
+      expect(document.querySelector(".assistant.live .md")?.textContent).toContain("partial");
       const complete = () => emit({ kind: "item", thread_id: id, item: answer });
       if (order === "normal") complete();
       if (order === "short reconnect" || order === "new message") reconnect();
@@ -311,7 +314,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       await vi.advanceTimersByTimeAsync(750);
       expect(document.querySelectorAll('[data-item="saved"]')).toHaveLength(1);
       expect(document.querySelector('[data-item="saved"]')?.textContent).toContain("persisted reply");
-      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "new message" ? "newer" : "");
+      expect(document.querySelector(".assistant.live .md")?.textContent?.trim() ?? "").toBe(order === "new message" ? "newer" : "");
       const reads: unknown[][] = worker ? [[id, PAGE], [id, 0]] : [];
       if (worker) reads.push([id, 0]);
       if (order !== "normal") reads.push([id, 0, "saved"]);
@@ -440,7 +443,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
         expect([...document.querySelectorAll("[data-item]")].map(el => el.getAttribute("data-item"))).toEqual(["A", "B"]);
       }
       const newer = order.includes("next");
-      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "")
+      expect(document.querySelector(".assistant.live .md")?.textContent?.trim() ?? "")
         .toBe(stillWorking ? "partial B" : newer ? "reply B" : "");
     } finally {
       open();
@@ -504,7 +507,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       expect(get.mock.calls).toEqual([...(worker ? [[id, PAGE], [id, 0]] : []), ...Array(expected).fill([id, 0, "B"])]);
       expect(chat.mock.calls).toEqual(worker ? [] : [[projectId, PAGE]]);
       expect(document.querySelectorAll('[data-item="B"]')).toHaveLength(order === "navigation" ? 0 : 1);
-      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "superseded" ? "new C" : "");
+      expect(document.querySelector(".assistant.live .md")?.textContent?.trim() ?? "").toBe(order === "superseded" ? "new C" : "");
     } finally {
       release();
       await unmount(shell);
@@ -554,7 +557,7 @@ it.each(["opening", "mounted", "superseded", "existing PR push"])(
       release();
       await vi.advanceTimersByTimeAsync(750);
       expect(get.mock.calls).toEqual([[id, PAGE], ...Array(phase === "opening" ? 1 : phase === "superseded" ? 3 : 2).fill([id, 0])]);
-      expect(document.querySelector(".assistant.live")?.textContent).toContain("still working");
+      expect(document.querySelector(".assistant.live .md")?.textContent).toContain("still working");
       expect(document.body.textContent).toContain("all on GitHub");
     } finally {
       release();

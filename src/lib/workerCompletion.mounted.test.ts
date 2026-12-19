@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import ThreadView from "../views/ThreadView.svelte";
 import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
 import { forgetHistory, PAGE } from "./historyCache";
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
 
 const events = vi.hoisted(() => new Map<string, (event: ThreadEvent) => void>());
 vi.mock("./api.svelte", async original => ({
