@@ -276,6 +276,7 @@ fn terminate(pid: Option<u32>) {
 async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+    if account != spec.account { bail!("Worker account changed after discovery"); }
     // Never retry a refused override with a weaker isolation plan.
     {
         let mut ctx = Ctx {
@@ -307,6 +308,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         let mut stderr = child.stderr.take().expect("piped");
         let err_buf = Arc::new(StdMutex::new(String::new()));
         let eb = err_buf.clone();
+        let refused = tokio_util::sync::CancellationToken::new();
+        let notify = refused.clone();
+        let codex_worker = account.kind == BackendKind::Codex;
         let err_reader = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = stderr.read(&mut buf).await {
@@ -315,8 +319,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 }
                 let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
                 s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if codex_worker && codex::refused_mcp_override(&s).is_some() {
+                    notify.cancel();
+                }
                 if s.len() > 64_000 {
-                    let cut = s.len() - 32_000;
+                    let mut cut = s.len() - 32_000;
+                    while !s.is_char_boundary(cut) { cut += 1; }
                     s.drain(..cut);
                 }
             }
@@ -336,6 +344,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         }
         loop {
             tokio::select! {
+                _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -349,7 +358,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
-                                codex_line(&mut ctx, &mut stdin, v).await?;
+                                tokio::select! {
+                                    biased;
+                                    _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
+                                    result = codex_line(&mut ctx, &mut stdin, &mut lines, v) => result?,
+                                }
                             }
                         }
                     }
@@ -475,7 +488,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -499,10 +512,11 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
-                    if codex::refused_mcp_override(&err.to_string()).is_some() || err.to_string().contains("mcp_servers.") {
+                    let message = err["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    if message.contains("mcp") || message.contains("invalid transport") {
                         bail!("Codex rejected MCP configuration. Worker stopped without retrying.");
                     }
-                    if ctx.resuming {
+                    if ctx.resuming && (message.contains("not found") || message.contains("no rollout found") || message.contains("does not exist")) {
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
                         ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
@@ -513,7 +527,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     }
                     bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
                 }
-                let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
+                let tid = v["result"]["thread"]["id"].as_str().filter(|id| !id.is_empty()).context("No Codex thread to verify")?.to_string();
+                ctx.rpc_next += 1;
+                super::codex_discovery::verify_session(&ctx.spec, &tid, ctx.rpc_next, stdin, lines).await?;
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);

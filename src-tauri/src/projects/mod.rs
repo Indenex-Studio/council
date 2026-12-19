@@ -343,7 +343,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
-            codex_discovery::verify(&spec, &codex_servers).await?;
+            spec.verified_native_mcp = codex_discovery::verify(&spec, &codex_servers).await?;
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
@@ -511,7 +511,12 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
         return st.store.thread(&thread.id);
     }
-    let spec = worker_spec(&st, &thread).await?;
+    let spec = worker_spec(&st, &thread).await.inspect_err(|error| {
+        let msg = format!("{error:#}");
+        let _ = st.store.set_thread_status(&thread.id, "failed", Some(&msg));
+        emit(&sink, &thread.id, "status", json!({"status":"failed","error":msg}));
+        status_changed(&st, &thread.id, &thread.status, "failed");
+    })?;
     worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }

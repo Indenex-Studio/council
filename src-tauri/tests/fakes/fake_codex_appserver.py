@@ -52,6 +52,8 @@ if mode.startswith("refuse-"):
         print("protected" if "mcp_servers.claude-in-firefox.enabled=false" in sys.argv else "unprotected", file=attempts)
     name = mode.removeprefix("refuse-")
     sys.stderr.write(f"Error: invalid transport\nin `mcp_servers.{name}`\n")
+    if name == "still-running":
+        sys.stdin.read()
     sys.exit(1)
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -67,7 +69,26 @@ def read():
 while True:
     m = read()
     meth, mid = m.get("method"), m.get("id")
-    if meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
+    if mode.startswith("session-"):
+        with Path("requests").open("a") as f:
+            print(meth, file=f)
+    if meth == "initialize" and mode == "session-init-error":
+        send({"id": mid, "error": {"message": "invalid transport"}})
+    elif meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
+    elif meth == "thread/resume" and mode == "session-resume-error":
+        send({"id": mid, "error": {"message": "invalid transport in mcp_servers.other"}})
+    elif meth == "mcpServerStatus/list":
+        names = {"session-reserved": "firefox", "session-disabled": "other",
+                 "session-drift": "new-server"}
+        rows = [{"name": names[mode]}] if mode in names else []
+        if mode != "session-no-council" and any(a.startswith("mcp_servers.council.command=") for a in sys.argv):
+            rows.append({"name": "council"})
+        result = {"data": rows}
+        if mode == "session-pagination":
+            result["nextCursor"] = "more"
+        if mode == "session-invalid":
+            result = {}
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
     elif meth == "turn/interrupt":

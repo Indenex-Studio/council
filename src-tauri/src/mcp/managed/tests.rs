@@ -489,7 +489,7 @@ async fn t74_failed_discovery_or_unverified_disables_block_launch() {
 
 #[tokio::test]
 async fn t74_refused_override_never_retries_unprotected() {
-    for name in ["other", "claude-in-firefox"] {
+    for name in ["other", "claude-in-firefox", "still-running"] {
         let (folder, st, t) = discovery(&format!("refuse-{name}"));
         let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
         crate::projects::worker::spawn(
@@ -513,5 +513,51 @@ async fn t74_refused_override_never_retries_unprotected() {
             std::fs::read_to_string(folder.path().join("attempts")).unwrap(),
             "protected\n"
         );
+    }
+}
+
+#[tokio::test]
+async fn t74_app_server_session_must_confirm_isolation_before_first_turn() {
+    for mode in [
+        "session-init-error",
+        "session-resume-error",
+        "session-reserved",
+        "session-disabled",
+        "session-drift",
+        "session-pagination",
+        "session-invalid",
+        "session-no-council",
+    ] {
+        let (folder, mut st, t) = discovery(mode);
+        Arc::get_mut(&mut st).unwrap().mcp_helper = Some("/fake/council".into());
+        st.store
+            .set_thread_session(&t.id, Some("resume-fixture"))
+            .unwrap();
+        let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
+        crate::projects::worker::spawn(
+            st.clone(),
+            st.sink(),
+            t.id.clone(),
+            spec,
+            Some("fixture".into()),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while crate::projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(mode);
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "failed", "{mode}");
+        let requests = std::fs::read_to_string(folder.path().join("requests")).unwrap();
+        assert!(
+            !requests.contains("thread/start") && !requests.contains("turn/start"),
+            "{mode}: {requests}"
+        );
+        if !mode.ends_with("error") {
+            assert!(requests.contains("mcpServerStatus/list"));
+        }
     }
 }

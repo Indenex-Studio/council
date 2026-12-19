@@ -14,6 +14,23 @@ servers discovered in its configuration. Claude runs with strict MCP configurati
 when a reserved server is configured, which also disables account connectors.
 A server configured under another name remains a regular shared tool.
 
+## Codex isolation
+
+On each worker launch Council runs the CLI's feature and MCP list commands
+in the worker's directory with its account environment. For a default account,
+Council removes CODEX_HOME. Device launches use the device's default account
+and working directory through Council Node. No discovery cache or direct
+credential-file access is used. Only server names and enabled flags are
+parsed from the MCP list.
+
+Council checks the effective list again with the disable flags applied. Before
+sending queued work, it asks the new or resumed app-server thread for
+`mcpServerStatus/list`. The reply must fit one page (limit 100), contain only
+expected servers, and include Council when its helper is configured. This is
+a startup check, not continuous monitoring. Older CLI versions, unsupported
+names, failed discovery, incomplete replies and refused overrides can block
+launch. Council never removes a rejected disable flag to retry.
+
 ## Worker interface
 
 Only a local worker can request a read. The first call opens a Council decision.
@@ -69,6 +86,18 @@ two and returns the new process's first result.
 | `requested_tab_domain_argv_and_session_changes`, `changed_bridge_tab`, `conflicting_tab_ids`, `changed_bridge_domain`, `changed_tool_catalog` | Each rejects a scope or bridge change, then requires a fresh Allow. The changed hostname is another allowed host. |
 | `expiry_requires_new_approval`, `explicit_and_policy_revocation` | Two prompts and two Allows per case, one before expiry or revocation and one on the next read. The expiry test advances Tokio time by 15 minutes. |
 | `raw_terminal_input_never_authorized`, `terminal_input_never_inherits_routine_or_read_permissions` | Malformed reads create zero prompts or grants. After a valid read they revoke the grant. Terminal writes cannot inherit a grant, routine approval or a remembered answer. A user can still approve an individual CLI request. |
+
+Additional T74 cases exercise Codex isolation without live accounts or devices.
+
+- `account_scoped_discovery_same_executable_and_refresh` and
+  `probe_uses_launch_account_and_remote_default_without_forwarding` check
+  default and custom accounts, changes between launches and the device plan.
+- `failed_discovery_or_unverified_disables_block_launch` and
+  `refused_override_never_retries_unprotected` check discovery failure, drift,
+  ignored overrides and exactly one protected app-server launch on refusal.
+- `app_server_session_must_confirm_isolation_before_first_turn` and
+  `verified_session_accepts_known_servers_and_rejects_disabled_or_reserved`
+  check the actual thread's inventory and prevent work on a failed check.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and

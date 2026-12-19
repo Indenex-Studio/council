@@ -115,7 +115,7 @@ pub(super) async fn inventory(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<Str
 
 /// A successful exit alone does not show that Codex honored the overrides.
 /// Reject newly appeared servers too, even if there was nothing to disable.
-pub(super) async fn verify(spec: &LaunchSpec, discovered: &[String]) -> Result<()> {
+pub(super) async fn verify(spec: &LaunchSpec, discovered: &[String]) -> Result<Vec<String>> {
     let effective = native(spec, true).await?;
     ensure!(
         effective.iter().all(|name| discovered.contains(name)
@@ -123,5 +123,147 @@ pub(super) async fn verify(spec: &LaunchSpec, discovered: &[String]) -> Result<(
             && !crate::mcp::managed::reserved(name)),
         "Codex could not verify MCP isolation for this worker"
     );
-    Ok(())
+    Ok(effective)
+}
+
+/// Check the actual thread before draining any queued prompts. Consume status
+/// replies outside the event log because they can contain connector metadata.
+pub(super) async fn verify_session(
+    spec: &LaunchSpec,
+    thread: &str,
+    id: u64,
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+    lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+) -> Result<()> {
+    use serde_json::{json, Value};
+    let params = json!({"threadId":thread,"limit":100,"detail":"full"});
+    let request = codex::rpc_request(id, "mcpServerStatus/list", params);
+    let verify = async {
+        stdin.write_all(request.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        loop {
+            let line = lines
+                .next_line()
+                .await?
+                .context("Codex closed during isolation check")?;
+            let v: Value = serde_json::from_str(&line)
+                .map_err(|_| anyhow::anyhow!("Invalid Codex startup response"))?;
+            if v.get("id").is_none() && v["method"].is_string() {
+                continue;
+            }
+            ensure!(
+                v["id"] == id
+                    && v.get("method").is_none()
+                    && v.get("error").is_none()
+                    && v["result"]["nextCursor"].is_null(),
+                "Incomplete Codex session inventory"
+            );
+            let rows = v["result"]["data"]
+                .as_array()
+                .context("Missing Codex session inventory")?;
+            let mut seen = HashSet::new();
+            for row in rows {
+                let name = row["name"]
+                    .as_str()
+                    .context("Unnamed Codex session server")?;
+                let expected = (name == "council" && spec.mcp.is_some())
+                    || spec.verified_native_mcp.iter().any(|n| n == name)
+                    || spec.mcp_servers.iter().any(|m| m.name == name);
+                ensure!(
+                    expected
+                        && seen.insert(name)
+                        && !crate::mcp::managed::reserved(name)
+                        && !spec.disable_mcp.iter().any(|n| n == name),
+                    "Unexpected MCP server in Codex session"
+                );
+            }
+            ensure!(
+                spec.mcp.is_none() || seen.contains("council"),
+                "Council MCP missing from Codex session"
+            );
+            return Ok(());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), verify)
+        .await
+        .context("Codex session isolation check timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::{Account, BackendKind, RemoteTarget};
+
+    #[tokio::test]
+    async fn t74_verified_session_accepts_known_servers_and_rejects_disabled_or_reserved() {
+        use tokio::io::AsyncBufReadExt;
+        let mut spec = LaunchSpec::chat_seat(
+            "test-cli".into(),
+            Account {
+                id: "a".into(),
+                kind: BackendKind::Codex,
+                name: "fake".into(),
+                folder: None,
+            },
+            "/work".into(),
+        );
+        spec.mcp = Some(crate::backends::McpLaunch {
+            command: "/fake/council".into(),
+            args: vec![],
+            env: vec![],
+        });
+        spec.verified_native_mcp = vec!["known".into(), "blocked".into(), "firefox".into()];
+        spec.disable_mcp = vec!["blocked".into()];
+        for name in ["known", "blocked", "firefox", "unexpected"] {
+            let reply =
+                serde_json::json!({"id":3,"result":{"data":[{"name":"council"},{"name":name}]}});
+            let input = format!("{reply}\n");
+            let mut lines = tokio::io::BufReader::new(input.as_bytes()).lines();
+            let mut out = vec![];
+            let result = verify_session(&spec, "fixture", 3, &mut out, &mut lines).await;
+            assert_eq!(result.is_ok(), name == "known", "{name}");
+            let request: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(request["params"]["threadId"], "fixture");
+        }
+    }
+
+    #[test]
+    fn t74_probe_uses_launch_account_and_remote_default_without_forwarding() {
+        let mut spec = LaunchSpec::chat_seat(
+            "test-cli".into(),
+            Account {
+                id: "a".into(),
+                kind: BackendKind::Codex,
+                name: "fake".into(),
+                folder: None,
+            },
+            "/local/work".into(),
+        );
+        let args = ["mcp", "list", "--json"];
+        let default = probe_plan(&spec, &args, false);
+        assert!(default.env_remove.contains(&"CODEX_HOME".into()));
+        spec.account.folder = Some("/local/account".into());
+        let local = probe_plan(&spec, &args, false);
+        assert_eq!(local.cwd, spec.cwd);
+        assert!(local
+            .env_set
+            .contains(&("CODEX_HOME".into(), "/local/account".into())));
+        spec.remote = Some(RemoteTarget {
+            device: crate::devices::DeviceConfig {
+                host: "offline".into(),
+                ..Default::default()
+            },
+            cwd: "~/work".into(),
+            forwards: vec![("unused".into(), "/unused".into())],
+        });
+        let remote = probe_plan(&spec, &args, false);
+        let req: serde_json::Value =
+            serde_json::from_str(remote.preamble.as_ref().unwrap()).unwrap();
+        assert_eq!(req["cwd"], "~/work");
+        assert_eq!(req["program"], "codex");
+        assert_eq!(req["env_remove"], serde_json::json!(["CODEX_HOME"]));
+        assert_eq!(req["env_set"], serde_json::json!([]));
+        assert!(!remote.args_str().iter().any(|a| a.contains("unused")));
+    }
 }

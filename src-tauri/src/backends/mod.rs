@@ -116,6 +116,8 @@ pub struct LaunchSpec {
     pub extra_allow: Vec<String>,
     /// Codex: the user's own MCP servers to switch off for this session (`-c mcp_servers.<n>.enabled=false`).
     pub disable_mcp: Vec<String>,
+    /// Native Codex servers that survived this worker's isolation preflight.
+    pub verified_native_mcp: Vec<String>,
     /// Codex: extra writable folders besides the working folder (a worktree's shared `.git`, so it can commit).
     pub writable_roots: Vec<PathBuf>,
     /// The user's MCP servers to give this session (Claude: added to `--mcp-config` and allowed; Codex:
@@ -159,6 +161,7 @@ impl LaunchSpec {
             disable_features: vec![],
             extra_allow: vec![],
             disable_mcp: vec![],
+            verified_native_mcp: vec![],
             writable_roots: vec![],
             mcp_servers: vec![],
             account_connectors: false,
