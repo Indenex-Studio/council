@@ -111,6 +111,18 @@ while True:
                     note("serverRequest/resolved", {"threadId": TID, "requestId": rpc})
             note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
             continue
+        if "permissions-fixture" in text:
+            params = {"threadId": TID, "turnId": tid, "itemId": "permissions",
+                      "permissions": {"network": {"enabled": True}, "fileSystem": {"write": ["/private-permission"]}}}
+            req = {"jsonrpc": "2.0", "id": "permission-id", "method": "item/permissions/requestApproval", "params": params}
+            send(req)
+            response = read()
+            assert response["id"] == req["id"] and response["result"] == {"permissions": {}, "scope": "turn"}
+            send(req)
+            note("item/completed", {"item": {"type": "agentMessage", "id": "ack", "text": "Permission refusal received"}})
+            assert read().get("method") == "turn/steer"
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+            continue
         if "probe-approval-fixture" in text:
             params = {"threadId": TID, "turnId": tid, "itemId": "cmd"}
             for mode, cmd in [("blank", "  "), ("outside", "touch /tmp/council-real-probe"),

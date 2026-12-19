@@ -766,6 +766,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     if review.thread_id != ctx.thread_id || review.status.as_deref() != Some("open") {
         bail!("That request isn't open any more");
     }
+    if allow && ctx.kind == BackendKind::Codex && review.label == "permissions" {
+        bail!("Council does not grant expanded Codex permissions. Decline this request.");
+    }
     if allow && review.label == "commandExecution" && !input["command"].as_str().is_some_and(|c| !c.trim().is_empty()) {
         bail!("The exact command is unavailable");
     }
@@ -803,7 +806,11 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
         }
         BackendKind::Codex => {
-            let decision = if file { codex::approval_result(false) } else { codex::approval_decision(&input, allow, remember) };
+            let decision = match review.label.as_str() {
+                "permissions" => codex::permission_refusal(),
+                _ if file => codex::approval_result(false),
+                _ => codex::approval_decision(&input, allow, remember),
+            };
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
@@ -973,7 +980,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                         if !approval { return Err(err); }
                         let refusal = match m {
                             "item/fileChange/requestApproval" => codex::approval_result(false),
-                            "item/permissions/requestApproval" => json!({"permissions": {}, "scope": "turn"}),
+                            "item/permissions/requestApproval" => codex::permission_refusal(),
                             _ => codex::approval_decision(p, false, false),
                         };
                         write_line(stdin, &codex::rpc_result(&v["id"], refusal)).await?;

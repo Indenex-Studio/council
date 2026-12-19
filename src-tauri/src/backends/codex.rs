@@ -285,6 +285,11 @@ pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
     json!({"threadId": thread_id, "input": input(text)})
 }
 
+/// Permission requests use an empty turn grant, never a command decision.
+pub fn permission_refusal() -> Value {
+    json!({"permissions": {}, "scope": "turn"})
+}
+
 /// Answer to `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`.
 pub fn approval_result(allow: bool) -> Value {
     json!({"decision": if allow { "accept" } else { "decline" }})
@@ -449,7 +454,7 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" if is_request => {
             let summary = match method {
                 "item/commandExecution/requestApproval" => "Review requested command",
-                "item/permissions/requestApproval" => "Review requested permissions",
+                "item/permissions/requestApproval" => "Expanded permissions are unsupported. Only denial is available.",
                 _ => "Review proposed file changes",
             }.to_owned();
             vec![BackendEvent::ApprovalNeeded { id: v["id"].to_string(), tool: method.trim_start_matches("item/").trim_end_matches("/requestApproval").into(), summary, input: p.clone() }]

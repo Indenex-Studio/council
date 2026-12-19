@@ -30,6 +30,12 @@ const summary: Item = {
   text: "Review requested command", status: "open", data: null, ref: null, created_at: 1,
 };
 const live = { ...summary, data: { live: true, tool: summary.label, input: { command: "private" } } };
+it("offers denial only for expanded Codex permissions", () => {
+  expect(canApprove({ ...live, label: "permissions", data: {
+    live: true, tool: "permissions", input: { permissions: { network: { enabled: true } } },
+  } })).toBe(false);
+});
+
 const closed = { ...summary, status: "expired" };
 const view = (item: Item) => ({ thread: { id: item.thread_id }, items: [item] });
 

@@ -1365,6 +1365,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_permissions_approval_refuses_once_even_on_insert_failure() {
+        for abort in [false, true] {
+            let (_dir, st, sink, events, proj) = setup(true);
+            if abort {
+                st.store.conn().execute_batch(
+                    "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON thread_items
+                     WHEN NEW.kind='approval' BEGIN SELECT RAISE(ABORT, 'private-permission'); END;"
+                ).unwrap();
+            }
+            let mut launch = new(&proj, &st, BackendKind::Codex, "Permission");
+            launch.task = "permissions-fixture".into();
+            let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+            if !abort {
+                wait_status(&st, &th.id, &["waiting_for_you"]).await;
+                let card = open_approval(&st, &th.id);
+                assert_eq!(card.label, "permissions");
+                assert_eq!(card.data.unwrap()["input"]["permissions"]["network"]["enabled"], true);
+                assert!(answer(&st, &th.id, &card.id, true, true).await.is_err());
+                answer(&st, &th.id, &card.id, false, false).await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Permission refusal received") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
+            wait_status(&st, &th.id, &["idle"]).await;
+            let rows = st.store.items(&th.id, None).unwrap();
+            assert_eq!(rows.iter().filter(|i| i.kind == "approval").count(), usize::from(!abort));
+            assert!(!json!(rows).to_string().contains("private-permission"));
+            assert!(!persisted_events(&st, &th.id).contains("private-permission"));
+            assert!(!json!(*events.lock().unwrap()).to_string().contains("private-permission"));
+            stop_and_wait(&st, &th.id).await;
+        }
+    }
+
+    #[tokio::test]
     async fn probe_approval_denies_missing_or_prohibited_live_evidence() {
         let (_dir, st, sink, _events, proj) = setup(true);
         for mode in ["missing", "blank", "outside", "network"] {
