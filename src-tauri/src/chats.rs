@@ -368,6 +368,10 @@ pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, pro
 }
 
 pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, reply_to: Option<&crate::replies::Target>, send_id: Option<&str>) -> Result<AskSent> {
+    // Serialize just the submission, including first sends that have no
+    // chat ID yet. Do not let a later exchange register any of its seats
+    // before this exchange has registered all of its own.
+    let submission = st.ask_turns.submission.lock().await;
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(chat_id.as_deref().unwrap_or_default()), reply_to)?;
     validate_prompt(&prompt)?;
     if account_ids.is_empty() {
@@ -377,6 +381,9 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
     let accounts: Vec<Account> = account_ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
     let (chat, seats, exchange) = prepare_ask(&st, &attempt, chat_id, &prompt, &accounts, reply.as_ref())?;
     let prompt = crate::replies::context(&prompt, reply.as_ref());
+    // No suspension between inserting a running receipt and registering
+    // its cancellation handle and queue position.
+    let mut replies = st.replies.lock().await;
     for a in &accounts {
         let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
         let receipt = format!("{}-{}", attempt.id, seat.id);
@@ -385,8 +392,11 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
         }
         st.store.account(&a.id)?;
         let m = st.store.insert_message(&receipt, NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange }, None)?;
-        start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, false).await?;
+        let owner = claim_reply(&st, &mut replies, &m.id, CancellationToken::new(), false)?;
+        spawn_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, owner);
     }
+    drop(replies);
+    drop(submission);
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(AskSent { chat_id: chat.id })
 }
@@ -395,6 +405,10 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
 // message unclaimed and there is no await between reservation and spawn.
 async fn reserve_reply(st: &AppState, id: &str, cancel: CancellationToken, restart: bool) -> Result<Arc<CancellationToken>> {
     let mut replies = st.replies.lock().await;
+    claim_reply(st, &mut replies, id, cancel, restart)
+}
+
+fn claim_reply(st: &AppState, replies: &mut ReplyOwners, id: &str, cancel: CancellationToken, restart: bool) -> Result<Arc<CancellationToken>> {
     let std::collections::hash_map::Entry::Vacant(slot) = replies.entry(id.to_owned()) else {
         bail!("That reply is still running");
     };
@@ -419,12 +433,15 @@ async fn finish_owned<T>(st: &AppState, id: &str, owner: &Arc<CancellationToken>
 // Register in FIFO order before spawning, so scheduling a newer task first
 // cannot give it the older turn's place. Only live seats retain a mutex.
 #[derive(Default)]
-pub(crate) struct AskTurns(std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>);
+pub(crate) struct AskTurns {
+    submission: tokio::sync::Mutex<()>,
+    seats: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
 
 impl AskTurns {
     fn queue(&self, seat: &str) -> impl std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>> + Send + 'static {
         use futures_util::FutureExt;
-        let mut seats = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
         seats.retain(|_, lock| lock.strong_count() != 0);
         let lock = seats.get(seat).and_then(std::sync::Weak::upgrade).unwrap_or_default();
         seats.insert(seat.to_owned(), Arc::downgrade(&lock));
@@ -442,6 +459,11 @@ impl AskTurns {
 
 async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, restart: bool) -> Result<()> {
     let owner = reserve_reply(&st, &message_id, CancellationToken::new(), restart).await?;
+    spawn_reply(st, app, seat, message_id, prompt, mode, owner);
+    Ok(())
+}
+
+fn spawn_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, owner: Arc<CancellationToken>) {
     let queued = matches!(mode, Mode::Ask).then(|| st.ask_turns.queue(&seat.id));
     tokio::spawn(async move {
         // Read the session and advance generation only after the previous
@@ -464,7 +486,6 @@ async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: Strin
         };
         run_reply(st, app, seat, message_id, prompt, mode, owner).await;
     });
-    Ok(())
 }
 
 pub async fn stop_reply(st: &AppState, message_id: &str) -> Result<()> {
@@ -820,7 +841,8 @@ pub async fn chat_view(st: &AppState, id: &str) -> Result<ChatView> {
     })
 }
 
-pub type Replies = tokio::sync::Mutex<HashMap<String, Arc<CancellationToken>>>;
+type ReplyOwners = HashMap<String, Arc<CancellationToken>>;
+pub type Replies = tokio::sync::Mutex<ReplyOwners>;
 
 #[cfg(test)]
 mod tests {
@@ -843,7 +865,8 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     #[tokio::test]
-    async fn overlapping_first_ask_success_then_failure_resumes_original_session() {
+    async fn interleaved_ask_registration_preserves_exchange_order_and_session_after_failure() {
+        use futures_util::FutureExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::{UnixListener, UnixStream};
 
@@ -875,10 +898,25 @@ mod tests {
         let (sink, _) = collector();
         let send = |text: &str| ask_send(st.clone(), sink.clone(), Some(chat.id.clone()), text.to_owned(), vec![a.id.clone()]);
 
-        send("first").await.unwrap();
+        // Freeze registration immediately after the first exchange is
+        // persisted. Poll the competing real send first on both sides of
+        // the barrier. Neither a timer nor CLI scheduling decides the order.
+        let registry = st.replies.lock().await;
+        let mut older = Box::pin(send("first"));
+        let mut newer = Box::pin(send("second"));
+        let prompts = || st.store.messages(&chat.id).unwrap().into_iter()
+            .filter(|m| m.speaker == "user").map(|m| (m.exchange, m.text)).collect::<Vec<_>>();
+        assert!(older.as_mut().now_or_never().is_none());
+        assert_eq!(prompts(), [(0, "first".to_owned())]);
+        assert!(newer.as_mut().now_or_never().is_none());
+        assert_eq!(prompts(), [(0, "first".to_owned())]);
+        drop(registry);
+        assert!(newer.as_mut().now_or_never().is_none());
+        older.await.unwrap();
+        newer.await.unwrap();
+        assert_eq!(prompts(), [(0, "first".to_owned()), (1, "second".to_owned())]);
+
         let (mut first, session) = turn(&gate, "first", "--session-id").await;
-        // The second send is accepted before the first process can succeed.
-        send("second").await.unwrap();
         let seat = st.store.seats(&chat.id).unwrap().remove(0);
         assert!(seat.session_id.is_none());
         assert_eq!(st.replies.lock().await.len(), 2);
