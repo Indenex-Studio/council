@@ -73,5 +73,25 @@ it("switches the shell before history arrives and ignores superseded responses",
   await tick();
   expect(projects.chat?.items[0].text).toBe("latest0");
   expect(groups).toBe(2);
+  const composer = () => document.querySelector<HTMLTextAreaElement>('main textarea[aria-label="Message"]')!;
+  function type(text: string) {
+    composer().value = text;
+    composer().dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+  type("draft A");
+  click(b);
+  expect(composer().value).toBe("");
+  type("draft B");
+  click(a);
+  expect(composer().value).toBe("draft A");
+  expect(document.querySelector<HTMLButtonElement>(".composer button.primary")?.disabled).toBe(false);
+  type("");
+  click(b);
+  expect(composer().value).toBe("draft B");
+  click(a);
+  expect(composer().value).toBe("");
   await unmount(shell);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 }, 15000);
