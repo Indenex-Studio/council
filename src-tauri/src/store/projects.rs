@@ -106,6 +106,7 @@ pub struct Thread {
     pub branch: Option<String>,
     pub base: Option<String>,
     pub start_sha: Option<String>,
+    pub start_branch: Option<String>,
     pub issue: Option<i64>,
     pub pr_url: Option<String>,
     pub started_at: Option<i64>,
@@ -197,9 +198,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
         start_sha: r.get(27)?,
+        start_branch: r.get(28)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha, start_branch";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -554,8 +556,13 @@ impl Store {
     }
 
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
-    pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
-        self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;
+    pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str, source: &str, sha: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL,
+             start_branch = ?4, start_sha = ?5 WHERE id = ?6 AND start_sha IS NULL AND start_branch IS NULL",
+            params![env, branch, base, source, sha, id],
+        )?;
+        anyhow::ensure!(changed == 1, "Cloud starting commit already set or thread missing");
         Ok(())
     }
 
@@ -668,8 +675,9 @@ mod tests {
         let w = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "edit_in_worktree", "user").unwrap();
         assert_eq!(w.start_sha, None);
         let start = "a".repeat(40);
-        s.record_thread_start(&w.id, &start).unwrap();
-        s.set_thread_cloud(&w.id, None, "worker", "main").unwrap();
+        s.set_thread_cloud(&w.id, None, "worker", "main", "topic", &start).unwrap();
+        assert!(s.set_thread_cloud(&w.id, None, "worker", "main", "other", &"c".repeat(40)).is_err());
+        assert_eq!(s.thread(&w.id).unwrap().start_branch.as_deref(), Some("topic"));
         s.set_thread_session(&w.id, Some("resume")).unwrap();
         s.set_thread_started(&w.id).unwrap();
         s.record_thread_start(&w.id, &"b".repeat(40)).unwrap();

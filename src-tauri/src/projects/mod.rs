@@ -550,8 +550,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         Ok(launch) => launch,
         Err(e) => return fail(e),
     };
-    st.store.record_thread_start(&thread.id, &start)?;
-    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
+    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base, source, &start)?;
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
@@ -579,7 +578,14 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
-    let (cwd, _) = cloud::prepare_launcher(&st, &project, thread.base.as_deref().unwrap_or("main"), thread.start_sha.as_deref()).await?;
+    let (source, pin) = cloud::reconnect_source(thread)?;
+    let (cwd, _) = cloud::prepare_launcher(&st, &project, source, pin).await?;
+    let first = if thread.session_id.is_none() {
+        let rules = house_rules(&st.settings(), thread);
+        Some(cloud::retry_brief(&project, thread, &rules, first.as_deref()))
+    } else {
+        first
+    };
     launch_cloud(st, sink, thread, first, cwd).await
 }
 
@@ -841,7 +847,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         let first = match (msg, &thread.session_id) {
             (Some(m), _) => Some(m),
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
+            (None, None) => None, // start_cloud rebuilds the original brief before session creation.
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
@@ -1174,7 +1180,7 @@ mod tests {
         let (t, st, sink, _ev, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
-        st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
+        st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main", "main", &"1".repeat(40)).unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);

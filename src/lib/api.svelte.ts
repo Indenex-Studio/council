@@ -393,6 +393,7 @@ export interface Thread {
   cloud: boolean;
   cloud_env: string | null;
   start_sha: string | null;
+  start_branch: string | null;
 }
 
 export interface Item {

@@ -110,6 +110,26 @@ async fn checkout(dir: &Path, branch: &str, pin: Option<&str>, source: &str, hel
     Ok(sha)
 }
 
+/// A pre-session retry is a new exec, so neither half of its source can be guessed.
+/// An established session already has its own cloud checkout (including legacy tasks).
+pub fn reconnect_source(thread: &Thread) -> Result<(&str, Option<&str>)> {
+    if thread.session_id.is_some() {
+        return Ok((thread.base.as_deref().unwrap_or("main"), None));
+    }
+    let branch = thread.start_branch.as_deref().context("Cannot retry without the original cloud source branch")?;
+    let sha = thread.start_sha.as_deref().context("Cannot retry without the original cloud commit")?;
+    Ok((branch, Some(sha)))
+}
+
+pub fn retry_brief(project: &Project, thread: &Thread, rules: &str, message: Option<&str>) -> String {
+    let mut text = brief(project, thread, rules);
+    if let Some(extra) = message {
+        text.push_str("\n\nFollow-up:\n");
+        text.push_str(extra);
+    }
+    text
+}
+
 /// What a cloud worker is told (its first message, before the task).
 pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     let base = thread.base.clone().unwrap_or_else(|| "main".into());
@@ -185,14 +205,38 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
+    #[tokio::test]
+    async fn reconnect_before_session_pins_original_source_after_it_moves() {
+        let repo = temp_repo();
+        let r = repo.path();
+        git(r, &["checkout", "-qb", "topic"]).unwrap();
+        git(r, &["commit", "--allow-empty", "-qm", "selected"]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (dir, selected) = fixture_launch(root.path(), r, "topic", None).await;
+        drop(dir);
+        let store = Store::in_memory().unwrap();
+        let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let t = store.create_thread(&p.id, "Fix", "original task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+        assert!(reconnect_source(&t).is_err());
+        store.set_thread_cloud(&t.id, None, "worker", "main", "topic", &selected).unwrap();
+        git(r, &["commit", "--allow-empty", "-qm", "moved"]).unwrap();
+        let t = store.thread(&t.id).unwrap();
+        assert!(t.session_id.is_none());
+        let (source, pin) = reconnect_source(&t).unwrap();
+        let (retry, sha) = fixture_launch(root.path(), r, source, pin).await;
+        assert_eq!(sha, selected);
+        assert_eq!(current_branch(retry.path()).unwrap(), "topic");
+        let text = retry_brief(&p, &t, "", Some("more tests"));
+        assert!(text.contains(&selected) && text.contains("original task") && text.ends_with("more tests"));
+    }
+
     #[test]
     fn brief_pins_start_separately_from_pr_base() {
         let store = Store::in_memory().unwrap();
         let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
         let t = store.create_thread(&p.id, "Fix", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
         let start = "1".repeat(40);
-        store.record_thread_start(&t.id, &start).unwrap();
-        store.set_thread_cloud(&t.id, None, "codex/fix", "main").unwrap();
+        store.set_thread_cloud(&t.id, None, "codex/fix", "main", "topic", &start).unwrap();
         let t = store.thread(&t.id).unwrap();
         let text = brief(&p, &t, "");
         assert!(text.contains(&format!("Start from `{start}` (PR base `main`)")));

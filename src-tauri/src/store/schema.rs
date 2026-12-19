@@ -251,6 +251,8 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 16: Legacy workers have no trustworthy launch commit.
     "ALTER TABLE threads ADD COLUMN start_sha TEXT;",
+    // 17: Cloud retries need the original source branch as well as its commit.
+    "ALTER TABLE threads ADD COLUMN start_branch TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
