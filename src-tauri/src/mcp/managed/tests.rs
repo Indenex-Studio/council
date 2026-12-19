@@ -1028,10 +1028,14 @@ async fn queued_turn(case: &str, retry: bool) {
         .items(&t.id, None)
         .unwrap()
         .iter()
-        .any(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"));
+        .filter(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"))
+        .count();
     assert_eq!(
         uncertain,
-        matches!(case, "mixed" | "internal" | "missing" | "overdue"),
+        usize::from(
+            case.starts_with("conflict-")
+                || matches!(case, "mixed" | "internal" | "missing" | "overdue")
+        ),
         "{case}"
     );
 }
@@ -1470,5 +1474,12 @@ async fn t74_exited_launcher_blocks_queued_start_and_steer_before_next_poll() {
         );
         assert_eq!(warning.contains("uncertain"), kind == "steer", "{warning}");
         assert!(warning.contains("did not replay"));
+    }
+}
+
+#[tokio::test]
+async fn t74_conflicting_steer_replies_in_either_order_cancel_only_the_retry() {
+    for case in ["conflict-reject-first", "conflict-accept-first"] {
+        queued_turn(case, false).await;
     }
 }

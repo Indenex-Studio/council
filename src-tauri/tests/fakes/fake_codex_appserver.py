@@ -267,6 +267,13 @@ while True:
             assert turn == 1 and text == "second"
             refusal = {"id": mid, "error": {"code": -32600, "message": "no active turn"}}
             accepted = {"id": mid, "result": {"turnId": tid}}
+            if case.startswith("conflict-"):
+                pair = [refusal, accepted] if case.endswith("reject-first") else [accepted, refusal]
+                # Both replies precede completion, with a duplicate after
+                # the conflict to ensure it cannot restore the retry.
+                frames = pair + [pair[0], done]
+                os.write(1, "".join(json.dumps(v) + "\n" for v in frames).encode())
+                continue
             if case == "overdue":
                 # Place the clock barrier, continuous output and refusal in
                 # one atomic write. The worker reads these from one buffer.
@@ -306,7 +313,7 @@ while True:
             else:
                 send(refusal)
             # Neither a duplicate nor an unrelated response may trigger replay.
-            send(refusal)
+            send(accepted if case == "accepted" else refusal)
             send({**refusal, "id": 99999})
     elif mode.startswith("session-delayed-") and meth == "turn/start":
         import time
