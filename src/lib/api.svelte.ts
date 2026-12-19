@@ -265,6 +265,8 @@ export interface Message {
 }
 
 export interface ChatView {
+  revision: string;
+  unchanged: boolean;
   has_older: boolean;
   latest_summary: string | null;
   has_answer: boolean;
@@ -448,6 +450,8 @@ export function visualUrl(id: string): string {
 }
 
 export interface ProjectChat {
+  revision: string;
+  unchanged: boolean;
   has_older: boolean;
   coordinator: Thread | null;
   reviewer: Thread | null;
@@ -505,6 +509,8 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  revision: string;
+  unchanged: boolean;
   has_older: boolean;
   thread: Thread;
   items: Item[];
@@ -663,7 +669,7 @@ export const api = {
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
-  chatGet: (id: string, limit?: number) => invoke<ChatView>("chat_get", { id, limit }),
+  chatGet: (id: string, limit?: number, known?: string) => invoke<ChatView>("chat_get", { id, limit, known }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>
@@ -718,7 +724,7 @@ export const api = {
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
-  projectChat: (projectId: string, limit?: number) => invoke<ProjectChat>("project_chat", { projectId, limit }),
+  projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
   projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
   /** Save a pasted image (a data: URL); returns its id for the message. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
@@ -763,7 +769,7 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string, limit?: number) => invoke<ThreadView>("thread_get", { id, limit }),
+  threadGet: (id: string, limit?: number, known?: string) => invoke<ThreadView>("thread_get", { id, limit, known }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),

@@ -708,6 +708,11 @@ mod tests {
         for t in [&a, &b] {
             s.add_item(&t.id, "user", "", "both", Some(&shared), None, None).unwrap();
         }
+        let before = s.thread_revision(&b.id).unwrap();
+        s.close_open_approvals(&b.id).unwrap();
+        assert_eq!(s.thread_revision(&b.id).unwrap(), before + 1);
+        assert_eq!(s.thread_revision(&a.id).unwrap(), 1);
+        s.conn().execute("UPDATE thread_items SET status = 'open' WHERE kind = 'approval'", []).unwrap();
         s.conn().execute("UPDATE thread_items SET created_at = 1", []).unwrap();
         let (tail, more) = s.timeline(&b.id, 2, true, Some(&a.id)).unwrap();
         assert!(more);

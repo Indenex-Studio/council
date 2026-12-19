@@ -332,7 +332,9 @@ mod tests {
         assert_eq!(ms.len(), 2);
         assert_eq!((ms[1].text.as_str(), ms[1].status.as_str(), ms[1].elapsed_ms), ("hello", "done", Some(1200)));
 
+        let before = s.chat_revision(&c.id).unwrap();
         s.restart_message(&r.id).unwrap();
+        assert_eq!(s.chat_revision(&c.id).unwrap(), before + 1);
         assert_eq!(s.message(&r.id).unwrap().status, "running");
         assert_eq!(s.mark_interrupted().unwrap(), 1);
 
