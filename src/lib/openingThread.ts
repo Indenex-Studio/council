@@ -10,6 +10,7 @@ export function endsReply(e: ThreadEvent) {
 // Keep only the latest value per changed field/item during one navigation.
 // Deltas are already accumulated separately in the store's live streams.
 export class OpeningThread {
+  private generation?: number;
   private running?: boolean;
   needsWorktreeCheck = false;
   private patch: Partial<Thread> = {};
@@ -24,6 +25,11 @@ export class OpeningThread {
 
   record(e: ThreadEvent) {
     if (e.thread_id !== this.id) return;
+    if (e.generation !== undefined) {
+      if (this.generation !== undefined && e.generation < this.generation) return;
+      if (this.generation !== undefined && e.generation > this.generation) this.resetRun();
+      this.generation = e.generation;
+    }
     // Git state is sampled before history. Coalesce all completions in
     // this read and discard a prior generation's check on a restart.
     if (e.kind === "process") this.needsWorktreeCheck = !e.running;
@@ -57,7 +63,18 @@ export class OpeningThread {
     return this.running === undefined && (this.patch.status === "failed" || this.patch.status === "usage_limit");
   }
 
+  private resetRun() {
+    this.patch = {};
+    this.running = undefined;
+    this.needsWorktreeCheck = false;
+    this.added.clear();
+    this.updates.clear();
+  }
+
   merge(view: ThreadView) {
+    // A cold mount has no seat against which to validate incoming events
+    // until the first snapshot establishes the current generation.
+    if (this.generation !== undefined && this.generation < (view.thread.generation ?? -1)) this.resetRun();
     Object.assign(view.thread, this.patch);
     const status = this.patch.status;
     // A failed or rate-limited turn can leave the CLI alive. In those

@@ -196,6 +196,19 @@ it("retains a delayed worktree check after exit and clears a missed exit on reco
   }
 });
 
+it("rejects previous-run completion during a cold worker read", async () => {
+  const worker = {
+    thread: { id: "W", generation: 3, status: "working" }, items: [], running: true,
+  } as unknown as ThreadView;
+  vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);
+  const timeline = new Timeline<ThreadView>("W", true, () => undefined);
+  const loading = timeline.refresh();
+  timeline.event({ kind: "status", thread_id: "W", generation: 2, status: "done" });
+  timeline.event({ kind: "process", thread_id: "W", generation: 2, running: false });
+  await loading;
+  expect(timeline.view).toMatchObject({ running: true, thread: { status: "working", generation: 3 } });
+});
+
 it("checks process registration after a mid-read failure without reloading history", async () => {
   const worker = { thread: { id: "W" }, items: [], running: true } as unknown as ThreadView;
   const get = vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);

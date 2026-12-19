@@ -56,7 +56,7 @@ export function idleSnapshot() {
     else streams.delete(id);
   };
 }
-type Pending = { generation?: number; account?: string | null; patch: Progress; refresh: boolean; status?: ThreadEvent };
+type Pending = { generation?: number; account?: string | null; patch: Progress; refresh: boolean; approval?: boolean; status?: ThreadEvent };
 // Filter process events before they can clear a newer stream or patch any
 // observer. A snapshot only needs overrides that arrived during its read.
 const processes = new Map<string, { generation: number; running: boolean; revision: number }>();
@@ -268,7 +268,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (pending.account !== undefined && e.account_id !== undefined && pending.account !== e.account_id) return;
       if (pending.generation === e.generation && patch) Object.assign(pending.patch, patch);
       if (pending.generation === e.generation && e.kind === "status") pending.status = e;
-      if (!patch || e.kind === "status") pending.refresh = true;
+      if (!this.worker && (!patch || e.kind === "status")) pending.refresh = true;
+      if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval") pending.approval = true;
     }
     const restart = seat && restartPatch(seat, e);
     if (!v || !seat || (newer && !restart)) {
@@ -399,9 +400,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         if (v.coordinator) v.coordinator_running = changed(v.coordinator.id) ?? v.coordinator_running;
         if (v.reviewer) v.reviewer_running = changed(v.reviewer.id) ?? v.reviewer_running;
       }
+      let actionsCurrent = true;
       for (const seat of seats) {
         const pending = seat && progress.get(seat.id);
         if (!seat || !pending) continue;
+        if (pending.approval) {
+          actionsCurrent = false;
+          this.schedule();
+        }
         if (pending.account !== undefined && pending.account !== seat.account_id) {
           if ((pending.generation ?? -1) > (seat.generation ?? -1)) this.schedule();
           continue;
@@ -429,7 +435,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         if (v.reviewer && v.reviewer_running === false) clearStream(v.reviewer.id);
       }
       this.syncLive(v);
-      this.verified = true;
+      this.verified = actionsCurrent;
       this.cached = undefined;
       if (this.limit && this.limit <= MAX_WINDOW) historyCache.put(this.id, v, this.scope, this.limit);
       else {
@@ -438,7 +444,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
           historyCache.put(this.id, { ...v, revision: "", items: v.items.slice(-PAGE), has_older: v.has_older || v.items.length > PAGE }, this.scope);
         }
       }
-      this.view = { ...v, ...this.git } as T;
+      this.view = { ...(actionsCurrent ? v : this.preview(v as T)), ...this.git } as T;
       if (this.worker && (!this.gitRequest || opening?.needsWorktreeCheck)) void this.metadata();
       if (opening?.needsLivenessCheck) void this.checkRunning(request, this.gitRequest);
       if (restore) {
