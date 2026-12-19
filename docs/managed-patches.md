@@ -42,9 +42,9 @@ If a nested transfer or post-publication check fails after staging, Council expi
 
 ## Scoped policy integration
 
-This branch exposes `projects::file_approval::policy::Evaluator` through `AppState.file_policy`. The standalone build has no T12 evaluator. An existing or unreadable permissions file disables legacy delegation. A worker launched with a blocked policy stays blocked even if the file disappears. An installed evaluator never falls back to legacy on an error.
+At build time `src-tauri/build.rs` detects T12's local `permissions/Cargo.toml` and sets `council_t12`. With that crate present, AppState installs the production adapter for `projects::routine`. An incompatible or partial API fails compilation. Without the crate, the standalone build blocks coordinator file decisions. An owner may still review eligible creates. Missing grants, unreadable policies, legacy stamps and missing evaluators never confer delegated authority.
 
-For T12 at `d799edd0d66cf0883a56154fa08d8ab0a5894db0`, install a trusted evaluator when constructing AppState, before launching workers. Implement the three methods using the following calls.
+The integration fixture uses T12 commit `436f8da7b91927b214d965a9be7903ce297de4e9` with the following adapter calls.
 
 | Method | T12 call |
 | --- | --- |
@@ -52,7 +52,13 @@ For T12 at `d799edd0d66cf0883a56154fa08d8ab0a5894db0`, install a trusted evaluat
 | with_current | `routine::with_current(st, &worker.id, stamp, commit)` |
 | permits | `routine::permits(st, worker, routine::Request::File { tool: request.tool, path: &request.path })` |
 
-The adapter captures the worker launch stamp. It checks eligibility at coordinator disclosure and answer time, then evaluates again under the policy save guard after the provider refusal. It supplies the verified relative path, exact workspace and Write for creation only. Keep T12’s coordinator session checks and same-issuance revocation guard. The coordinator’s grants cannot substitute for the worker’s. Acquire the policy guard before the database and MCP registry locks. Release temporary store reads before calling the publication callback. The scoped regression uses a fixture implementation of this contract. The combined T12 build still needs integration testing.
+The adapter captures the worker launch stamp. It checks eligibility at coordinator disclosure and answer time, then evaluates again under the policy save guard after the provider refusal. It supplies the verified relative path, exact workspace and Write for creation only. Keep T12’s coordinator session checks and same-issuance revocation guard. The coordinator’s grants cannot substitute for the worker’s. Acquire the policy guard before the database and MCP registry locks. Release temporary store reads before calling the publication callback. The isolated integration build used the real T12 permissions crate and routine module, its cloud profile check and workspace helper, and T13's existing command classifiers and MCP issuance registry. It did not merge the T12 desktop UI, cloud runner or MCP registry. Run `cargo test --lib managed_production` in the combined checkout. The scoped create and revoke test only compiles with the T12 adapter. It uses temporary grant storage and a fake provider. Other lifecycle tests explicitly install a limited fixture evaluator.
+
+## Shutdown and revocation
+
+Every delegated answer including a refusal carries a weak reference to the exact coordinator issuance. Dispatch checks the current registry, seat and project. Rotation for the same seat invalidates the previous issuance. A file decision also requires the current worker policy.
+
+Local and cloud supervisors retain the worker registration through synchronous publication, process reaping and final status handling. A closed command channel does not prove termination. Removal waits up to five seconds and returns an error on timeout. The final registration check and removal exclude concurrent registration. An unconfirmed process exit leaves removal blocked. This protects against Council's own active worker and publication thread. It cannot establish termination of a detached external process or a remote cloud job.
 
 ## Devices and scratch
 

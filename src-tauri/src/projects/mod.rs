@@ -2056,6 +2056,57 @@ mod tests {
         stop_and_wait(&st, &th.id).await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_removal_waits_for_publication_guard_and_child_exit() {
+        // Stop the fake worker inside its final synchronous policy guard,
+        // after Codex's terminal decline and before the filesystem commit.
+        struct Paused {
+            entered: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: StdMutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl file_approval::policy::Evaluator for Paused {
+            fn stamp(&self, _: &AppState, t: &Thread) -> Result<String> { Ok(t.id.clone()) }
+            fn permits(&self, _: &AppState, _: &Thread, req: &file_approval::policy::FileRequest) -> bool {
+                req.tool == "Write" && req.path == "test.md"
+            }
+            fn with_current(&self, st: &AppState, t: &Thread, stamp: &str,
+                commit: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
+                anyhow::ensure!(stamp == t.id, "wrong worker");
+                if st.approval_reviews.lock().unwrap().is_empty() {
+                    if let Some(entered) = self.entered.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        tokio::task::block_in_place(||
+                            self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)))?;
+                    }
+                }
+                commit()
+            }
+        }
+        let (entered, inside) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let policy = Paused { entered: StdMutex::new(Some(entered)), release: StdMutex::new(resume) };
+        let (_dir, st, sink, _, proj) = setup_with_policy(true, Some(Arc::new(policy)));
+        enable_test_coordinator(&st, &proj);
+        let token = fixture_coordinator(&st, &proj);
+        let seat = st.grants.get(&token).unwrap();
+        let (th, card) = queued_file_request(&st, &sink, &proj, "managed-create").await;
+        let root = PathBuf::from(th.worktree_path.as_ref().unwrap());
+        let state = st.clone();
+        let worker = th.clone();
+        let attempt = tokio::spawn(async move { approve_fixture(&state, &token, &worker, &card).await });
+        tokio::time::timeout(Duration::from_secs(3), inside).await.unwrap().unwrap();
+        let err = remove_after_shutdown(&st, &th.id, true, false, Duration::from_millis(50)).await.unwrap_err();
+        assert!(err.to_string().contains("shutdown is unconfirmed"));
+        assert!(root.join("a.txt").exists());
+        assert!(is_running(&st, &th.id).await);
+        st.grants.revoke_thread(&seat.thread_id);
+        release.send(()).unwrap();
+        assert!(!attempt.await.unwrap());
+        stop_and_wait(&st, &th.id).await.unwrap();
+        assert!(!root.join("test.md").exists());
+        assert!(st.store.thread(&th.id).is_ok());
+    }
+
     #[tokio::test]
     async fn managed_removal_requires_quiescence_even_when_worker_channel_closes() {
         let (_dir, st, sink, _, proj) = setup(true);
