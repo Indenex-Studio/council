@@ -491,6 +491,7 @@ pub(super) mod tests {
         assert!(result.unwrap_err().to_string().contains("Origin changed before fetch"));
         assert!(!dest.exists());
         assert!(git(&repo, &["show-ref", "--verify", TRACKING]).is_err());
+        Ok(())
     }
 
     #[test]
