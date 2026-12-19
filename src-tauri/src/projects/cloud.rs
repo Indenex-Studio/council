@@ -24,16 +24,62 @@ fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
-async fn run(args: Vec<String>, cwd: Option<PathBuf>) -> Result<String> {
+async fn run(args: Vec<String>, cwd: &Path) -> Result<String> {
     let mut c = tokio::process::Command::new("git");
-    if let Some(d) = &cwd {
-        c.arg("-C").arg(d);
-    }
+    c.current_dir(cwd);
     let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
     if !out.status.success() {
         bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn matches_destination(urls: &str, repo: &str) -> bool {
+    let url = urls.strip_suffix('\n').unwrap_or(urls);
+    let url = url.to_ascii_lowercase();
+    let Some(path) = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+        .iter()
+        .find_map(|prefix| url.strip_prefix(*prefix))
+    else {
+        return false;
+    };
+    path.eq_ignore_ascii_case(&format!("{repo}.git")) || path.eq_ignore_ascii_case(repo)
+}
+
+// Use the identical Git invocation for resolution and cloning. --get-url
+// expands insteadOf without opening a transport. Pass the original URL to
+// clone so Git applies the same rewrite once.
+async fn clone_launcher(
+    dir: &Path,
+    repo: &str,
+    base: &str,
+    helper: &str,
+    git: impl Fn() -> tokio::process::Command,
+) -> Result<()> {
+    let parent = dir.parent().context("Missing launcher parent")?;
+    std::fs::create_dir_all(parent)?;
+    let command = || {
+        let mut cmd = git();
+        cmd.current_dir(parent)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .args(["-c", "credential.helper=", "-c", helper]);
+        cmd
+    };
+    let url = format!("https://github.com/{repo}.git");
+    let resolved = command().args(["ls-remote", "--get-url", &url]).output().await?;
+    if !resolved.status.success() || !matches_destination(std::str::from_utf8(&resolved.stdout)?, repo) {
+        bail!("Cannot verify the cloud clone destination for {repo}");
+    }
+    let cloned = command()
+        .args(["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", base, &url])
+        .arg(dir)
+        .output()
+        .await?;
+    if !cloned.status.success() {
+        bail!("git clone failed: {}", String::from_utf8_lossy(&cloned.stderr).trim());
+    }
+    Ok(())
 }
 
 // Council creates HTTPS clones. Check Git's effective URLs (including rewrites)
@@ -50,16 +96,8 @@ async fn matches_origin(dir: &Path, repo: &str) -> bool {
             args.push("--push".into());
         }
         args.push("origin".into());
-        let Ok(urls) = run(args, Some(dir.to_owned())).await else { return false };
-        let url = urls.strip_suffix('\n').unwrap_or(&urls);
-        let url = url.to_ascii_lowercase();
-        let Some(path) = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
-            .iter()
-            .find_map(|prefix| url.strip_prefix(*prefix))
-        else {
-            return false;
-        };
-        if !path.eq_ignore_ascii_case(&format!("{repo}.git")) && !path.eq_ignore_ascii_case(repo) {
+        let Ok(urls) = run(args, dir).await else { return false };
+        if !matches_destination(&urls, repo) {
             return false;
         }
     }
@@ -99,20 +137,15 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let helper = gh_helper(st)?;
     match launcher {
         Launcher::Clone(dir) => {
-            std::fs::create_dir_all(dir.parent().unwrap())?;
-            run(
-                vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper, "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--filter=blob:none".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
-                None,
-            )
-            .await?;
+            clone_launcher(&dir, &repo, &base, &helper, || tokio::process::Command::new("git")).await?;
             if !matches_origin(&dir, &repo).await {
                 bail!("Cannot verify the new cloud launcher for {repo}");
             }
             Ok(dir)
         }
         Launcher::Reuse(dir) => {
-            run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper, "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), base.clone()], Some(dir.clone())).await?;
-            run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], Some(dir.clone())).await?;
+            run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper, "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), base.clone()], &dir).await?;
+            run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], &dir).await?;
             Ok(dir)
         }
     }
@@ -161,6 +194,44 @@ mod tests {
         let status = std::process::Command::new("git").args(["init", "--quiet"]).arg(dir).status().unwrap();
         assert!(status.success());
         std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n{urls}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_rewrites_before_clone_or_transport() {
+        for target in ["https://unexpected.invalid/", "git@github.com:other/", "file:///unrelated/"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("launcher");
+            let trace = tmp.path().join("git.trace");
+            let config = tmp.path().join("gitconfig");
+            std::fs::write(&config, format!("[url \"{target}\"]\n    insteadOf = https://github.com/Indenex-Studio/\n")).unwrap();
+            let result = clone_launcher(&dir, "Indenex-Studio/council", "main", "credential.helper=", || {
+                let mut cmd = tokio::process::Command::new("git");
+                // No process-wide config changes, credentials or network, even on regression.
+                cmd.env_clear()
+                    .env("HOME", tmp.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", &config)
+                    .env("GIT_CEILING_DIRECTORIES", tmp.path().parent().unwrap())
+                    .env("GIT_ALLOW_PROTOCOL", "")
+                    .env("GIT_TRACE", &trace);
+                cmd
+            })
+            .await;
+            assert!(result.unwrap_err().to_string().contains("Cannot verify the cloud clone destination"));
+            let log = std::fs::read_to_string(trace).unwrap();
+            assert!(log.contains("ls-remote --get-url"));
+            assert!(!log.contains("git clone"));
+            assert!(!log.contains("run_command:"));
+            assert!(!dir.exists());
+        }
+    }
+
+    #[test]
+    fn accepts_only_the_configured_github_destination() {
+        let repo = "Indenex-Studio/council";
+        assert!(matches_destination("https://github.com/Indenex-Studio/council.git\n", repo));
+        assert!(matches_destination("git@github.com:indenex-studio/Council.git\n", repo));
+        assert!(!matches_destination("https://github.com/other/council.git\n", repo));
     }
 
     #[tokio::test]
