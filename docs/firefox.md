@@ -52,3 +52,26 @@ and never survive a process restart. No decision authorizes terminal writes.
 
 Run `cargo test --lib managed` and `cargo test --lib t74` from src-tauri.
 The fixture uses Python 3 and an in-memory database without a live browser.
+
+## T74 regression coverage
+
+Run `cargo test --lib t74`. Each row below lists test names with the common
+`t74_` prefix omitted. Counts come from decision records in the fixture's
+in-memory database. A rejected change leaves the cumulative count at one
+prompt and one Allow. The next successful fresh read brings both totals to
+two and returns the new process's first result.
+
+| Test names | Expected decisions and outcome |
+| --- | --- |
+| `five_reads_one_decision_same_process_then_revoke` | One Allow covers five reads across both operations. A separate token gets one Deny. After revocation the original token needs a fresh Allow. Total of three prompts and two Allows. Thread teardown rejects the old token. |
+| `same_pid_process_replacement`, `process_exit`, `replaced_executable_at_same_path` | Each rejects the changed process or file, then requires a fresh Allow. |
+| `running_argv_change`, `running_cwd_change`, `running_security_context_change` | Each rejects a change after read one, then requires a fresh Allow. The security fixture changes its own umask. |
+| `requested_tab_domain_argv_and_session_changes`, `changed_bridge_tab`, `conflicting_tab_ids`, `changed_bridge_domain`, `changed_tool_catalog` | Each rejects a scope or bridge change, then requires a fresh Allow. The changed hostname is another allowed host. |
+| `expiry_requires_new_approval`, `explicit_and_policy_revocation` | Two prompts and two Allows per case, one before expiry or revocation and one on the next read. The expiry test advances Tokio time by 15 minutes. |
+| `raw_terminal_input_never_authorized`, `terminal_input_never_inherits_routine_or_read_permissions` | Malformed reads create zero prompts or grants. After a valid read they revoke the grant. Terminal writes cannot inherit a grant, routine approval or a remembered answer. A user can still approve an individual CLI request. |
+
+The Linux image check supplements PID, start time, executable identity and argv
+with the initial stack location from procfs. It requires readable process
+metadata. Detection of an otherwise identical same-PID re-exec via the stack
+location depends on address randomization. The checks observe snapshots and
+cannot prove that state never changed between them.
