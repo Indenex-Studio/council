@@ -49,6 +49,10 @@ impl<'a> LauncherGit<'a> {
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.run_bytes(args).await?)?)
+    }
+
+    async fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
         let mut cmd = tokio::process::Command::new("git");
         cmd.kill_on_drop(true);
         #[cfg(test)]
@@ -71,6 +75,7 @@ impl<'a> LauncherGit<'a> {
             cmd.args(["--git-dir=.git", "--work-tree=."]);
         }
         let out = cmd.current_dir(&self.dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
             .args(["-c", "gc.auto=0", "-c", "credential.helper=", "-c", self.helper])
@@ -80,7 +85,7 @@ impl<'a> LauncherGit<'a> {
         if !out.status.success() {
             bail!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(String::from_utf8(out.stdout)?)
+        Ok(out.stdout)
     }
 
     async fn check_origin(&self, repo: &str) -> Result<()> {
@@ -110,7 +115,7 @@ impl<'a> LauncherGit<'a> {
         Ok(())
     }
 
-    async fn prepare(self, repo: &str, base: &str) -> Result<PathBuf> {
+    async fn prepare(self, repo: &str, base: &str) -> Result<Launcher> {
         self.initialize(repo, base).await?;
         // includeIf.gitdir and onbranch apply here, at the final path and branch.
         // Checkout can fetch missing blobs, so verify before both operations.
@@ -127,8 +132,19 @@ impl<'a> LauncherGit<'a> {
         self.run(&["fetch", "--quiet", "--depth", "1", "--filter=blob:none", source, &format!("{branch}:{tracking}")]).await?;
         self.check_origin(repo).await?;
         self.run(&["checkout", "--quiet", "-B", base, "FETCH_HEAD"]).await?;
+        // Take the manifest before the final clean-tree check. Accept only
+        // links recorded by the checked-out commit, never arbitrary links
+        // appearing in the working directory or Git metadata.
+        use std::os::unix::ffi::OsStrExt;
+        let tree = self.run_bytes(&["ls-tree", "-r", "-z", "HEAD"]).await?;
+        let links = tree.split(|b| *b == 0)
+            .filter(|row| row.starts_with(b"120000 blob "))
+            .filter_map(|row| row.splitn(2, |b| *b == b'\t').nth(1))
+            .map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+            .collect();
+        let lease = Launcher::verified(self.dir.clone(), &links);
         self.verify(repo, &branch, &tracking).await?;
-        Ok(self.dir)
+        Ok(lease)
     }
 
     async fn verify(&self, repo: &str, branch: &str, tracking: &str) -> Result<()> {
@@ -193,8 +209,7 @@ pub(super) async fn prepare_launcher(st: &AppState, project: &Project) -> Result
     let base = project.base_branch.as_deref().unwrap_or("main");
     let parent = st.paths.data.join("projects").join(&project.id);
     let helper = gh_helper(st)?;
-    let dir = LauncherGit::new(&parent, &helper)?.prepare(repo, base).await?;
-    Ok(Launcher::verified(dir))
+    LauncherGit::new(&parent, &helper)?.prepare(repo, base).await
 }
 
 /// What a cloud worker is told (its first message, before the task).
@@ -271,7 +286,7 @@ mod tests {
                     format!("[includeIf \"{test}\"]\n path = ./rewrite\n")
                 };
                 fs::write(home.join("gitconfig"), config).unwrap();
-                let err = git.prepare(REPO, "main").await.unwrap_err();
+                let err = git.prepare(REPO, "main").await.err().expect("rewrite must fail");
                 assert!(err.to_string().contains("Cannot verify"), "{err}");
                 let trace = fs::read_to_string(home.join("git.trace")).unwrap();
                 assert!(trace.contains("remote get-url"));
@@ -309,9 +324,10 @@ mod tests {
     async fn checkout_recovery() {
         if let Some(home) = std::env::var_os("COUNCIL_TEST_LAUNCHER_HOME") {
             let home = PathBuf::from(home);
-            let dir = attempt(&home).prepare(REPO, "main").await.unwrap();
+            let lease = attempt(&home).prepare(REPO, "main").await.unwrap();
+            let dir = lease.path().to_owned();
+            assert_eq!(fs::read_link(dir.join("external-link")).unwrap(), Path::new("../outside"));
             if std::env::var_os("COUNCIL_TEST_RETIRE").is_some() {
-                let lease = Launcher::verified(dir.clone());
                 lease.retire().unwrap();
                 assert!(!dir.exists());
                 println!("RETIRED {}", dir.display());

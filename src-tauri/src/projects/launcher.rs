@@ -1,7 +1,7 @@
 //! Only the creating worker may retire a checkout. No startup sweeper or
 //! Drop cleanup: an interrupted Git or Codex child can outlive its parent.
 use anyhow::{bail, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -27,6 +27,7 @@ struct Stamp {
     dev: u64,
     ino: u64,
     directory: bool,
+    link: Option<PathBuf>,
     size: u64,
     changed: (i64, i64),
 }
@@ -35,13 +36,17 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
     let m = fs::symlink_metadata(path)?;
     let git_lock = path.extension().is_some_and(|ext| ext == "lock")
         && path.components().any(|part| part.as_os_str() == ".git");
-    if git_lock || (!m.is_dir() && (!m.is_file() || m.nlink() != 1)) {
+    // Both calls operate on the link itself, including dangling links. Only
+    // real directories are traversed. Never classify a link as a directory.
+    let link = m.is_symlink().then(|| fs::read_link(path)).transpose()?;
+    if git_lock || (!m.is_dir() && ((!m.is_file() && link.is_none()) || m.nlink() != 1)) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(Stamp {
         dev: m.dev(),
         ino: m.ino(),
         directory: m.is_dir(),
+        link,
         size: m.len(),
         changed: (m.ctime(), m.ctime_nsec()),
     })
@@ -70,8 +75,17 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub(super) fn verified(dir: PathBuf) -> Self {
-        Self { original: snapshot(&dir).ok(), dir }
+    pub(super) fn verified(dir: PathBuf, tracked_links: &HashSet<PathBuf>) -> Self {
+        let original = snapshot(&dir).ok().filter(|entries| {
+            entries.iter().all(|(path, entry)| {
+                if entry.link.is_none() {
+                    return true;
+                }
+                let Ok(relative) = path.strip_prefix(&dir) else { return false };
+                !relative.as_os_str().is_empty() && !relative.starts_with(".git") && tracked_links.contains(relative)
+            })
+        });
+        Self { original, dir }
     }
 
     #[cfg(test)]
@@ -133,7 +147,7 @@ mod tests {
         let dir = allocate(parent).unwrap();
         fs::create_dir(dir.join(".git")).unwrap();
         fs::write(dir.join(".git/HEAD"), "main").unwrap();
-        Launcher::verified(dir)
+        Launcher::verified(dir, &HashSet::new())
     }
 
     #[test]
@@ -176,6 +190,31 @@ mod tests {
         let _ = lease.retire();
         assert!(moved.join(".git/HEAD").exists());
         assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn retain_untracked_and_replaced_links_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("owner-data");
+        fs::write(&target, "preserve").unwrap();
+        for tracked in [false, true] {
+            let dir = allocate(home.path()).unwrap();
+            let link = dir.join("link");
+            symlink(&target, &link).unwrap();
+            let mut links = HashSet::new();
+            if tracked {
+                links.insert(PathBuf::from("link"));
+            }
+            let lease = Launcher::verified(dir, &links);
+            if tracked {
+                fs::rename(&link, home.path().join("original")).unwrap();
+                symlink(&target, &link).unwrap();
+            }
+            lease.retire().unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "preserve");
+        }
     }
 
     #[test]

@@ -39,6 +39,11 @@ def exercise(home, command, kill_parent):
     git(home, "init", "-q", "--template=", "-b", "main", str(seed))
     (seed / ".gitattributes").write_text("test.txt filter=hold\n")
     (seed / "test.txt").write_text("complete\n")
+    outside = home / "outside"
+    outside.mkdir()
+    sentinel = outside / "owner-data"
+    sentinel.write_text("untouched")
+    (seed / "external-link").symlink_to("../outside")
     git(seed, "add", ".")
     git(seed, "-c", "user.name=Indenex", "-c", "user.email=15364122+Indenex@users.noreply.github.com",
         "commit", "-qm", "Offline checkout fixture")
@@ -97,13 +102,17 @@ def exercise(home, command, kill_parent):
         # Stopping a separate verified launcher must free only its own
         # slot, even while another process still owns a locked checkout.
         retired = set()
-        for _ in range(2):
+        # Exceed the slot cap in the killed-Git case so the long run is
+        # independent of the surviving filter's safety timeout.
+        cycles = 2 if kill_parent else 34
+        for _ in range(cycles):
             result = subprocess.check_output(command, cwd=home, env={**env, "COUNCIL_TEST_RETIRE": "1"},
                                              text=True, timeout=20)
             path = Path(result.split("RETIRED ", 1)[1].splitlines()[0])
             assert path.parent == home and path not in paths and not path.exists()
             retired.add(path)
         assert len(retired) == 1
+        assert sentinel.read_text() == "untouched"
         assert all((path / ".git/council-launcher.json").is_file() for path in paths)
         assert lock.stat().st_ino == inode
     finally:
@@ -117,7 +126,7 @@ def exercise(home, command, kill_parent):
         assert git(first, "rev-parse", "HEAD") == expected
     else:
         assert lock.stat().st_ino == inode
-    print(home.name, "passed")
+    print(home.name, "passed", cycles, "clean retirements")
 
 
 if __name__ == "__main__":
