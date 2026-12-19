@@ -53,6 +53,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        st.store.require_owner_clear(&thread_id)?;
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
@@ -657,6 +658,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        st.store.require_owner_clear(&thread_id)?;
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {

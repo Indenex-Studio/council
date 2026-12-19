@@ -744,6 +744,9 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
+    if from == "Coordinator" || from == "Council" {
+        st.store.require_owner_clear(thread_id)?;
+    }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -796,6 +799,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     if is_running(&st, thread_id).await {
         bail!("This worker is already running");
     }
+    st.store.require_owner_clear(thread_id)?;
     // One resume at a time per worker (the restart, the coordinator and the user can ask at once).
     static RESUMING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     struct Guard(String);
@@ -1033,6 +1037,21 @@ mod tests {
 
     fn fake(name: &str) -> String {
         format!("{}/tests/fakes/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[tokio::test]
+    async fn coordinator_message_cannot_restart_held_local_or_cloud_worker() {
+        let (_dir, st, sink, _, p) = setup(false);
+        for cloud in [false, true] {
+            let t = st.store.create_thread(&p.id, "Held", "Task", "codex", "a", None, "read_only", "user").unwrap();
+            if cloud { st.store.set_thread_cloud(&t.id, None, "worker", "main").unwrap(); }
+            st.store.add_item(&t.id, "approval", "Bash", "Run?", None, Some("open"), None).unwrap();
+            st.store.mark_threads_interrupted().unwrap();
+            let err = send(st.clone(), sink.clone(), &t.id, "Continue", "Coordinator").await.unwrap_err();
+            assert!(err.to_string().contains("owner review"));
+            assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
+            assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "user"));
+        }
     }
 
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {

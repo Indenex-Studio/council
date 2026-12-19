@@ -85,6 +85,13 @@ impl Store {
         pending_owner(&self.conn(), thread)
     }
 
+    pub fn require_owner_clear(&self, thread: &str) -> Result<()> {
+        if self.pending_owner(thread)? {
+            bail!("This thread is waiting for owner review or a decision");
+        }
+        Ok(())
+    }
+
     pub fn unattended_at(&self, now: i64) -> Result<Option<String>> {
         active(&self.conn(), now)
     }
@@ -388,10 +395,16 @@ mod tests {
             let s = Store::open(&path).unwrap();
             assert!(s.mark_threads_interrupted().unwrap().is_empty());
             assert_eq!(s.open_decisions().unwrap().len(), 2);
+            for id in [&cli, &ask] {
+                assert!(s.require_owner_clear(id).is_err());
+            }
             s.answer_decision(&d.id, "Proceed").unwrap();
             s.answer_decision(&review.id, "Reviewed").unwrap();
             for id in [&cli, &ask] {
                 s.set_thread_status(id, "working", None).unwrap();
+            }
+            for id in [&cli, &ask] {
+                s.require_owner_clear(id).unwrap();
             }
             let resumed = s.mark_threads_interrupted().unwrap();
             assert!(resumed.contains(&cli) && resumed.contains(&ask));

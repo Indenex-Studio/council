@@ -167,6 +167,8 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
+    // Keep the answer on the timeline without waking a still-held worker.
+    if item_kind == "note" && st.store.pending_owner(thread_id)? { return Ok(()); }
     if super::is_running(st, thread_id).await {
         super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
     } else {
