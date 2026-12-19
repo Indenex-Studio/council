@@ -826,12 +826,15 @@ it.each(["chat", "project"] as const)("removing one %s preserves other active an
     pending.resolve(groupView("other"));
     await opening;
     expect(chat.view?.chat.id).toBe("other");
+    // A late delta or activity after the backend deletion cannot recreate it.
+    stream("G");
     expect(chat.live.G).toBeUndefined();
     expect(chat.activity.G).toBeUndefined();
     expect(chat.live.other).toBe("other");
     expect(chat.activity.other).toBe("reading other");
     forgetHistory({ kind: "chat", id: "other" });
     expect(chat.view).toBeNull();
+    stream("other");
     expect(chat.live.other).toBeUndefined();
     expect(chat.live.offscreen).toBe("offscreen");
     expect(chat.activity.offscreen).toBe("reading offscreen");

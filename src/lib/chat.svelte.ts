@@ -45,6 +45,9 @@ class ChatStore {
   private request = 0;
   private limit: number | undefined = PAGE;
   private finished = new Set<string>();
+  // A queued Remote event can arrive after the removal notification. Chat
+  // IDs are never reused. Retain only IDs for this webview session.
+  private removedChats = new Set<string>();
   private streamOwners = new Map<string, { chat: string; project: string | null }>();
   private retries = new Map<string, { prefix: number; activity: boolean }>();
   private streamsDuringRead = new Set<string>();
@@ -54,14 +57,20 @@ class ChatStore {
   constructor() {
     onForget(removal => {
       if (!removal) {
+        this.removedChats.clear();
         this.live = {};
         this.activity = {};
         this.streamOwners.clear();
         this.retries.clear();
       } else {
+        if (removal.kind === "chat") this.removedChats.add(removal.id);
+        if (removal.kind === "project" && this.target && this.expectedProject === removal.id) this.removedChats.add(this.target);
         for (const [id, owner] of this.streamOwners) {
           if ((removal.kind === "chat" && owner.chat === removal.id) ||
-              (removal.kind === "project" && owner.project === removal.id)) this.clearStream(id);
+              (removal.kind === "project" && owner.project === removal.id)) {
+            this.removedChats.add(owner.chat);
+            this.clearStream(id);
+          }
         }
       }
       if (!removal || (removal.kind === "chat" && removal.id === this.target) ||
@@ -91,7 +100,7 @@ class ChatStore {
     });
     await onEvent<ChatEvent>("chat-event", (e) => this.onChatEvent(e));
     await onEvent<GroupState>("group-state", (g) => {
-      if (this.target !== g.chat_id) return;
+      if (this.removedChats.has(g.chat_id) || this.target !== g.chat_id) return;
       this.group = g;
       if (!g.running) void this.reload();
     });
@@ -262,6 +271,7 @@ class ChatStore {
   }
 
   private onChatEvent(e: ChatEvent) {
+    if (this.removedChats.has(e.chat_id)) return;
     // Running retries may be older than the window and vanish from the next
     // snapshot. Finish them by ID, before any delayed reload can race a retry.
     if (e.kind === "finished") this.clearStream(e.message_id);

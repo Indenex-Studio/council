@@ -279,6 +279,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "visual_delete": return null;
       case "visual_get": return { id: args.id, mime: "image/png" };
       case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
+      case "project_delete": {
+        const groups = chats.filter(c => c.project_id === args.id).map(c => c.id);
+        if (groups.some(id => engines.has(id) || messages.some(m => m.chat_id === id && m.status === "running"))) {
+          throw new Error("Stop this project's running group replies first");
+        }
+        chats = chats.filter(c => c.project_id !== args.id);
+        const index = mockProjects.findIndex(p => p.id === args.id);
+        if (index >= 0) mockProjects.splice(index, 1);
+        return groups;
+      }
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {
         const id = crypto.randomUUID();
