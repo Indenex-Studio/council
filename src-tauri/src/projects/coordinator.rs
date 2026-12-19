@@ -245,6 +245,7 @@ pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: Strin
 /// with them if it isn't running, provided the user has used it before (it has a session), the
 /// heartbeat is on, and it isn't at a usage limit.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
+    if st.store.pending_owner(&c.id).unwrap_or(true) { return; }
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
             if t.status == "idle" {
@@ -258,7 +259,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         return;
     }
     let notes = take_notes(st, &t.project_id);
-    if notes.is_empty() {
+    if notes.is_empty() && !has_heartbeat(st, &t.id) {
         return;
     }
     let text = notes.join("\n");
@@ -268,7 +269,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, (!notes.is_empty()).then_some(text.clone())).await
     }
     .await;
     if let Err(e) = started {
@@ -278,9 +279,17 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     }
 }
 
+fn has_heartbeat(st: &AppState, id: &str) -> bool {
+    st.store.heartbeat_batch(id, crate::store::now_ms()).is_ok_and(|batch| !batch.is_empty())
+}
+
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
+    if st.store.pending_owner(&coordinator.id).unwrap_or(true) { return; }
     let notes = take_notes(st, &coordinator.project_id);
     if notes.is_empty() {
+        if has_heartbeat(st, &coordinator.id) {
+            let _ = super::command(st, &coordinator.id, super::worker::Cmd::Heartbeat).await;
+        }
         return;
     }
     for n in &notes {

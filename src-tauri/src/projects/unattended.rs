@@ -77,11 +77,9 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     let decisions = store.open_decisions()?;
     // An interrupted approval holds its whole project even after expiry, and
     // even if the original thread was removed. Keep other projects eligible.
-    let mut candidates = queue.into_iter().filter(|t| {
-        !decisions
-            .iter()
-            .any(|d| d.project_id == t.project_id)
-    });
+    let mut candidates = queue
+        .into_iter()
+        .filter(|t| !decisions.iter().any(|d| d.project_id == t.project_id));
     if !active {
         return Ok(candidates.next());
     }
@@ -136,13 +134,14 @@ pub async fn monitor(st: &Arc<AppState>, sink: &Sink) -> anyhow::Result<()> {
     {
         for i in st.store.items(&t.id, None)? {
             if let Some(cmd) = delegated_command(&st.store, &t, &i) {
-                if st.store.record_finding(
-                    now_ms(),
+                let text = format!("[Council] Thread {} asks to run `{cmd}`. Only if its task needs it, use approve_worker_request with worker {} and request {}. Leave other decisions for the owner.", t.number,t.number,i.id);
+                if let Some(item) = st.store.queue_heartbeat(
                     &t.id,
                     &format!("delegate:{}", i.id),
-                    "Routine request",
+                    &text,
+                    now_ms(),
                 )? {
-                    coordinator::note(st,sink,&t.project_id,format!("[Council] Thread {} asks to run `{cmd}`. Only if its task needs it, use approve_worker_request with worker {} and request {}. Leave other decisions for the owner.",t.number,t.number,i.id)).await;
+                    super::worker::emit_item(sink, &item);
                 }
             }
         }
@@ -382,7 +381,8 @@ mod tests {
         s.cancel_window(&s.latest_window().unwrap().unwrap().id, now_ms())
             .unwrap();
         assert_eq!(next(&s).unwrap().unwrap().id, independent);
-        s.answer_decision(&s.open_decisions().unwrap()[0].id, "Proceed").unwrap();
+        s.answer_decision(&s.open_decisions().unwrap()[0].id, "Proceed")
+            .unwrap();
         assert_eq!(next(&s).unwrap().unwrap().id, related);
     }
 

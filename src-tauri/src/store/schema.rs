@@ -264,6 +264,10 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 18: historical sign-offs with no request SHA cannot authorize a commit.
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
+    // 19: heartbeat notes double as the durable delivery queue.
+    "CREATE INDEX heartbeat_pending ON thread_items(thread_id,status) WHERE kind='note';
+     CREATE UNIQUE INDEX heartbeat_key ON thread_items(thread_id,ref)
+        WHERE kind='note' AND substr(ref,1,10)='heartbeat:';",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

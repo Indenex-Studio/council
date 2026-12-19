@@ -10,25 +10,8 @@
 use super::{coordinator, status, Thread};
 use crate::chats::Sink;
 use crate::state::AppState;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
-
-/// What has been reported, so a state is only reported once: thread id → key.
-fn reported() -> &'static Mutex<HashMap<String, String>> {
-    static R: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Report `key` for `thread` unless it was the last thing reported for it.
-fn first_time(thread: &str, key: &str) -> bool {
-    let mut r = reported().lock().unwrap_or_else(|p| p.into_inner());
-    if r.get(thread).map(|k| k == key).unwrap_or(false) {
-        return false;
-    }
-    r.insert(thread.to_string(), key.to_string());
-    true
-}
 
 pub fn start(st: Arc<AppState>) {
     tokio::spawn(async move {
@@ -72,14 +55,16 @@ pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minut
     out
 }
 
-fn take_finding(store: &crate::store::Store, thread: &str, key: &str, text: &str, now: i64) -> bool {
+fn take_finding(store: &crate::store::Store, thread: &str, key: &str, text: &str, now: i64) -> Option<crate::store::Item> {
     if !super::unattended::may_prompt(store, thread) {
-        return false;
+        return None;
     }
-    match store.unattended_at(now) {
-        Ok(Some(_)) => store.record_finding(now, thread, key, text).unwrap_or(false),
-        Ok(None) => first_time(thread, key),
-        Err(_) => false,
+    match store.queue_heartbeat(thread, key, text, now) {
+        Ok(item) => item,
+        Err(e) => {
+            eprintln!("Council could not persist a heartbeat finding: {e:#}");
+            None
+        }
     }
 }
 
@@ -88,10 +73,11 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
-        let mut notes: Vec<String> = vec![];
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
-            let _ = st.store.fire_followup(&f.id);
-            notes.push(format!("[Council] Follow-up you scheduled is due: {}", f.note));
+            let text = format!("[Council] Follow-up you scheduled is due: {}", f.note);
+            if let Some(item) = take_finding(&st.store, &coord.id, &format!("followup:{}", f.id), &text, now) {
+                super::worker::emit_item(sink, &item);
+            }
         }
         if full {
             let workers: Vec<(Thread, Option<String>, i64)> = st
@@ -108,17 +94,14 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                 })
                 .collect();
             for (thread, key, text) in findings(&workers, now, s.stall_minutes) {
-                if take_finding(&st.store, &thread, &key, &text, crate::store::now_ms()) {
-                    notes.push(text);
+                if let Some(item) = take_finding(&st.store, &thread, &key, &text, now) {
+                    super::worker::emit_item(sink, &item);
                 }
             }
         }
-        for n in notes {
-            coordinator::note(st, sink, &p.id, n).await;
-        }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if full || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
+        if full || st.store.heartbeat_batch(&coord.id, now).is_ok_and(|batch| !batch.is_empty()) || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
             coordinator::wake(st, sink, &coord).await;
         }
     }
@@ -146,11 +129,12 @@ mod tests {
         let s = Store::open(&path).unwrap();
         let p = s.create_project(&ProjectInput { name: "Demo".into(), short: "demo".into(), ..Default::default() }).unwrap();
         let t = s.create_thread(&p.id, "Docs", "Write", "claude", "a", None, "read_only", "user").unwrap();
+        s.create_thread_kind(&p.id, "Coordinator", "Plan", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
         s.set_thread_status(&t.id, "idle", None).unwrap();
         s.schedule_window(0, crate::store::unattended::MAX_DATE_MS, 0).unwrap();
         let request = s.add_decision(&p.id, &t.id, "Worker", "Publish?", &[], None).unwrap();
         let (id, key, msg) = findings(&[(s.thread(&t.id).unwrap(), Some("one commit".into()), 0)], 10, 20).pop().unwrap();
-        let take = |s: &Store| take_finding(s, &id, &key, &msg, 10);
+        let take = |s: &Store| take_finding(s, &id, &key, &msg, 10).is_some();
         assert!(!take(&s));
         drop(s);
         let s = Store::open(&path).unwrap();
@@ -178,8 +162,5 @@ mod tests {
         let ids: Vec<(&str, &str)> = f.iter().map(|(i, k, _)| (i.as_str(), k.split(':').next().unwrap())).collect();
         assert_eq!(ids, [("a", "stall"), ("d", "delivery")], "running work isn't reported as unpublished; cloud workers don't stall");
         assert!(f[0].2.contains("no progress for 25 minutes"));
-        assert!(first_time("x", "k1"));
-        assert!(!first_time("x", "k1"), "once per state");
-        assert!(first_time("x", "k2"), "again when it changes");
     }
 }

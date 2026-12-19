@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    /// Poll durable coordinator notes from the single consumer when idle.
+    Heartbeat,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     Interrupt,
@@ -99,6 +101,7 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<String>,
+    heartbeat_ids: Vec<String>,
     spec: LaunchSpec,
 }
 
@@ -135,6 +138,16 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
+        // A channel send or a successful process spawn is not a receipt. Only
+        // acknowledge this batch when the coordinator completes its turn.
+        if matches!(&e, BackendEvent::TurnDone { .. }) && !self.heartbeat_ids.is_empty() {
+            let ids = std::mem::take(&mut self.heartbeat_ids);
+            if matches!(&e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting {
+                if let Err(err) = self.st.store.acknowledge_heartbeat(&self.thread_id, &ids) {
+                    eprintln!("Council could not acknowledge coordinator notes: {err:#}");
+                }
+            }
+        }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
@@ -297,6 +310,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
+            heartbeat_ids: vec![],
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
@@ -361,6 +375,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         terminate(pid);
                         break;
                     }
+                    Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin).await?,
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
                     Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
@@ -413,6 +428,26 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         return Ok(());
     }
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
+}
+
+async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+    if ctx.status != "idle" || !ctx.heartbeat_ids.is_empty() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
+        return Ok(());
+    }
+    let mut batch = ctx.st.store.heartbeat_batch(&ctx.thread_id, crate::store::now_ms())?;
+    // A delegation may have been revoked between discovery and retry.
+    batch.retain(|note| {
+        let Some(reason) = note.data.as_ref().and_then(|d| d["reason"].as_str()) else { return false };
+        let Some(request) = reason.strip_prefix("delegate:") else { return true };
+        let Ok(card) = ctx.st.store.item(request) else { return false };
+        let Ok(t) = ctx.st.store.thread(&card.thread_id) else { return false };
+        super::unattended::active(&ctx.st) && super::unattended::delegated_command(&ctx.st.store, &t, &card).is_some()
+    });
+    if batch.is_empty() { return Ok(()); }
+    let text = batch.iter().map(|i| format!("[Note {}] {}", i.id, i.text)).collect::<Vec<_>>().join("\n");
+    send(ctx, stdin, text).await?;
+    ctx.heartbeat_ids = batch.into_iter().map(|i| i.id).collect();
+    Ok(())
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
@@ -662,6 +697,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: first.into_iter().collect(),
+        heartbeat_ids: vec![],
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     // When the live stream ended mid-turn: check back later.
@@ -688,7 +724,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
                     continue;
                 }
-                Some(Cmd::Answer { .. }) => continue,
+                Some(Cmd::Heartbeat | Cmd::Answer { .. }) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -862,7 +898,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Answer { .. }) => {}
+                Some(Cmd::Heartbeat | Cmd::Answer { .. }) => {}
             }
         }
     }
