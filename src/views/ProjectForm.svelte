@@ -166,7 +166,7 @@
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.codex_computer_use} /> Codex computer use <span class="small muted">(controls your whole desktop)</span></label>
       <label class="check"><input type="checkbox" bind:checked={f.worker_tools.account_connectors} /> Account connectors <span class="small muted">(claude.ai: Slack, Docs…; ChatGPT apps: GitHub, Spotify, wallet…; can post, spend or merge)</span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.repo_settings} /> <span>Claude uses the repo's CLAUDE.md, skills and .claude settings <span class="small muted block">For the coordinator and Claude workers. Includes the repo's .claude/settings.json (its hooks and permissions), never your personal ~/.claude settings. Codex always reads AGENTS.md.</span></span></label>
-      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator approve workers' routine commands <span class="small muted block">Builds, tests, git commits, your tools. Anything that pushes, deletes, uses the network or needs sudo still asks you, and you can always answer first.</span></span></label>
+      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator answer granted browser requests <span class="small muted block">Requires a matching tool and domain or exact download URL in desktop Settings.</span></span></label>
     </div>
     <label for="pc">Coordinator<span class="small muted block">Answers in the project chat and runs the workers.</span></label>
     <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">

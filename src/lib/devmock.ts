@@ -120,7 +120,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: true, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true, devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -153,6 +153,7 @@ const indexMock: IndexTopic[] = [
   { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
+let grants: import("./api.svelte").PermissionGrant[] = [];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -162,6 +163,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
+      case "grants_get": return structuredClone(grants);
+      case "grants_set": grants = structuredClone(args.next as typeof grants); return;
+      case "threads_list": return mockThreads.filter((t) => t.project_id === args.projectId);
       case "settings_get": return settings;
       case "settings_set": settings = args.settings as Settings; return settings;
       case "accounts_list": return accounts;

@@ -122,6 +122,17 @@ export interface WorkerTools {
   knowledge_paths: string[];
 }
 
+export interface PermissionGrant {
+  scope: { project: string; device: string; workspace: string; role: Thread["kind"] };
+  tool: string;
+  operation: "read" | "edit" | "build" | "test" | "stage" | "commit" | "branch" | "server" | "github" | "browse" | "download" | "publish";
+  argv: string[];
+  target: string;
+  expires_ms: number | null;
+  persistent: boolean;
+  revoked: boolean;
+}
+
 export interface Settings {
   claude_path: string;
   codex_path: string;
@@ -161,7 +172,6 @@ export interface Settings {
   chunked_replies: boolean;
   coordinator_delegates: boolean;
   web_research: boolean;
-  auto_approve: "off" | "reads" | "routine";
   devices: DeviceConfig[];
   runner_units: string[];
   default_device: string;
@@ -648,6 +658,8 @@ export interface ComputerRunners { device: string; label: string; runners: Runne
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  grantsGet: () => invoke<PermissionGrant[]>("grants_get"),
+  grantsSet: (before: PermissionGrant[], next: PermissionGrant[]) => invoke<void>("grants_set", { before, next }),
   settingsGet: () => invoke<Settings>("settings_get"),
   settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
   accountsList: () => invoke<Account[]>("accounts_list"),
