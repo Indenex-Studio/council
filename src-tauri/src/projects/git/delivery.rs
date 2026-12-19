@@ -48,6 +48,11 @@ fn counts(wt: &Path, branch: &str, head: &str, start: &str, local: Option<&str>,
     let mut args = vec!["rev-list", head, "--not", start];
     args.extend(upstream);
     ensure!(local.is_some() || upstream.is_some(), "No base ancestry available");
+    if upstream.is_none() {
+        // Local refs alone cannot account for every side of an unpublished merge.
+        let merges = git(wt, &["rev-list", "--merges", "-1", head, "--not", start])?;
+        ensure!(merges.trim().is_empty(), "Missing remote merge ancestry");
+    }
     let history = git(wt, &args)?;
     let mut work: HashSet<_> = history.lines().collect();
     // A local base can advance in either direction: the worker can inherit its
@@ -180,7 +185,7 @@ mod tests {
         assert_eq!(check().unpushed, Some(3));
         commit(r);
         git(&w, &["merge", "-q", "--no-edit", "main"]).unwrap();
-        assert_eq!(check().commits, Some(4));
+        assert_eq!(check().commits, None);
         git(r, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
         let d = check();
         assert_eq!((d.commits, d.unpushed), (Some(4), Some(4)));
