@@ -586,8 +586,15 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
+    if thread.session_id.is_some() {
+        crate::mcp::review::recover_legacy_base(&st,thread,&cloud::launcher_dir(&st,&project.id),
+            project.github_repo.as_deref().context("Missing cloud repository")?)
+            .context("Cannot establish the original cloud base. Capture remains protected for desktop owner recovery")?;
+    }
     let cwd = cloud::prepare_launcher(&st, &project).await?;
-    crate::mcp::review::pin(&st.paths.data,&project.id,&thread.id,&cwd)?;
+    if thread.session_id.is_none() {
+        crate::mcp::review::pin(&st.paths.data,&project.id,&thread.id,&cwd)?;
+    }
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }

@@ -85,7 +85,35 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     let launcher = crate::projects::cloud::launcher_dir(&st,&p.id);
     std::fs::create_dir_all(launcher.parent().unwrap())?;
     git(repo,&["clone","--no-local","--depth=1",".",launcher.to_str().unwrap()]);
-    review::pin(data,&p.id,&producer.id,&launcher)?;
+    // Simulate a legacy session, with a host-observed checkout of the original
+    // revision followed by an unrelated advance of main before recovery.
+    git(&launcher,&["remote","set-url","origin","https://github.com/example/fixture.git"]);
+    let original = String::from_utf8(git(repo,&["rev-parse","main"]))?;
+    let advance = |date: &str, args: &[&str]| -> Result<()> {
+        let status = Command::new("git").current_dir(&launcher)
+            .env("GIT_COMMITTER_DATE",date)
+            .args(["-c","user.name=Indenex","-c","user.email=15364122+Indenex@users.noreply.github.com",
+                "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null"])
+            .args(args).status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    advance("1700000000 +0000",&["commit","--allow-empty","-qm","prior checkout"])?;
+    advance("1700000010 +0000",&["update-ref","refs/heads/main",original.trim()])?;
+    advance("1700000020 +0000",&["commit","--allow-empty","-qm","advanced main"])?;
+    assert_ne!(git(&launcher,&["rev-parse","HEAD"]),original.as_bytes());
+    st.store.set_thread_session(&producer.id,Some("old-producer"))?;
+    st.store.add_events("thread",&producer.id,&["{}".to_string()])?;
+    let mut producer = st.store.thread(&producer.id)?;
+    producer.started_at = Some(1700000010000);
+    let event_at = |ts: i64| st.store.conn().execute("UPDATE events SET ts=? WHERE owner_id=?",params![ts,producer.id]);
+    event_at(1700000021000)?;
+    assert!(review::recover_legacy_base(&st,&producer,&launcher,"example/fixture").is_err());
+    assert!(owner_recovery(data,&producer)?.is_legacy());
+    event_at(1700000012000)?;
+    review::recover_legacy_base(&st,&producer,&launcher,"example/fixture")?;
+    let source = Grant { owner:Owner::Worker,project_id:p.id.clone(),thread_id:producer.id.clone() };
+    assert_eq!(review::base(&private::open(data)?,&source)?.as_deref(),Some(original.trim()));
     git(repo,&["switch","-qc","unpublished"]);
     let bytes: Vec<u8> = (0..384u32).flat_map(|i| Sha256::digest(i.to_le_bytes()).to_vec()).collect();
     std::fs::write(repo.join("binary.dat"),&bytes)?;

@@ -17,6 +17,48 @@ pub(crate) fn pin(data: &Path, project: &str, author: &str, launcher: &Path) -> 
     Ok(())
 }
 
+/// Legacy tasks predate cloud_bases. A refreshed checkout, a commit timestamp
+/// and a worker-provided merge-base are all insufficient evidence. Use the
+/// launcher's own branch updates during the original host-observed launch.
+pub(crate) fn recover_legacy_base(st: &crate::state::AppState, t: &crate::store::Thread,
+                                  launcher: &Path, repo: &str) -> Result<()> {
+    let db = private::open(&st.paths.data)?;
+    let source = Grant { project_id:t.project_id.clone(),thread_id:t.id.clone(),owner:Owner::Worker };
+    if base(&db,&source)?.is_some() { return Ok(()) }
+    let start = t.started_at.context("No original launch time")?;
+    let first: Option<i64> = st.store.conn().query_row(
+        "SELECT min(ts) FROM events WHERE owner_kind='thread' AND owner_id=?", [&t.id], |r|r.get(0))?;
+    let end = first.context("No original CLI event")?;
+    let branch = t.base.as_deref().context("Missing original base branch")?;
+    ensure!(launcher.join(".git").is_dir(), "Missing original launcher");
+    let origin = git(launcher,&["config","--local","--get","remote.origin.url"],Stdio::null())?;
+    ensure!(std::str::from_utf8(&origin)?.trim().eq_ignore_ascii_case(&format!("https://github.com/{repo}.git")),
+        "Launcher repository changed");
+    let oid = observed_base(launcher,branch,start,end)?;
+    db.execute("INSERT INTO cloud_bases VALUES(?,?,?)",params![t.project_id,t.id,oid])?;
+    Ok(())
+}
+
+fn observed_base(launcher: &Path, branch: &str, start: i64, end: i64) -> Result<String> {
+    ensure!(start > 0 && end >= start, "Invalid original launch interval");
+    let reference = format!("refs/heads/{branch}");
+    git(launcher,&["check-ref-format",&reference],Stdio::null())?;
+    let log = git(launcher,&["reflog","show","--date=raw","--format=%H%x09%gD",&reference],Stdio::null())?;
+    let mut candidate: Option<&str> = None;
+    for entry in std::str::from_utf8(&log)?.lines() {
+        let (oid,selector) = entry.split_once('\t').context("Invalid launcher reflog")?;
+        let (_,stamp) = selector.rsplit_once("@{").context("Invalid reflog selector")?;
+        let seconds: i64 = stamp.split_whitespace().next().context("Missing reflog time")?.parse()?;
+        if !(start/1000..=end/1000).contains(&seconds) { continue }
+        ensure!(candidate.map_or(true, |previous| previous == oid), "Ambiguous original launcher revisions");
+        candidate = Some(oid);
+    }
+    let oid = candidate.context("No launcher revision recorded at the original launch")?;
+    ensure!(oid.len()==40 && oid.bytes().all(|b| b.is_ascii_hexdigit()),"Invalid launcher revision");
+    git(launcher,&["cat-file","-e",&format!("{oid}^{{commit}}")],Stdio::null())?;
+    Ok(oid.into())
+}
+
 pub(super) fn base(db: &Connection, source: &Grant) -> Result<Option<String>> {
     Ok(db.query_row("SELECT oid FROM cloud_bases WHERE project=? AND author=?",
         params![source.project_id,source.thread_id], |r| r.get(0)).optional()?)
