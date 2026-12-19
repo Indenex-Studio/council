@@ -551,3 +551,14 @@ it.each(["away", "edited", "same text", "rejected"])("settles a delayed Ask send
     app.accounts = accounts;
   }
 });
+
+it.each(["threadStop", "threadInterrupt"] as const)("limits %s to workers and keeps dedicated seat controls available", async command => {
+  const view = await api.projectChat("p1", 40);
+  for (const kind of ["coordinator", "reviewer"] as const) {
+    const seat = view[kind]!;
+    await expect(api[command](seat.id)).rejects.toThrow("project seat controls");
+    const dedicated = command === "threadStop" ? api.seatStop : api.seatInterrupt;
+    await expect(dedicated("p1", kind, seat)).resolves.toBeNull();
+  }
+  await expect(api[command]("t1")).resolves.toBeNull();
+});

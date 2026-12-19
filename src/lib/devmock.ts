@@ -378,7 +378,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
-      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
+      case "thread_stop": case "thread_interrupt":
+        if (!mockThreads.some(t => t.id === args.id && t.kind === "worker")) throw new Error("Use the project seat controls for this thread");
+        return null;
+      case "thread_send": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
