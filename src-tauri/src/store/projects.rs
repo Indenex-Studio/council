@@ -253,6 +253,16 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
     Ok(())
 }
 
+// A project can move while an older worker still owns a branch in the original repo.
+// Use the same identity rule when claiming a branch and when verifying delivery.
+const BRANCH_OWNER: &str = "
+    SELECT t.id, t.project_id FROM threads t JOIN projects p ON t.project_id=p.id
+    WHERE t.branch=?1 AND CASE
+        WHEN t.reserved_repo IS NOT NULL THEN t.reserved_repo=?3 COLLATE NOCASE
+            OR (?3 IS NULL AND t.reserved_path=?4)
+        ELSE p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR coalesce(t.reserved_path,p.repo_path)=?4
+    END";
+
 impl Store {
     // ---- projects ----
 
@@ -494,15 +504,11 @@ impl Store {
     /// Reserve before touching Git or a device. Keep ownership until thread removal.
     pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
         let changed = self.conn().execute(
-            "UPDATE threads SET branch=?1, base=?2, reserved_repo=?5, reserved_path=?6
-             WHERE id=?3 AND project_id=?4 AND branch IS NULL AND status='starting'
-             AND EXISTS (SELECT 1 FROM projects WHERE id=?4 AND github_repo IS ?5 AND repo_path IS ?6)
-             AND NOT EXISTS (
-                SELECT 1 FROM threads t JOIN projects p ON t.project_id=p.id
-                WHERE t.branch=?1 AND (p.id=?4 OR p.github_repo=?5 COLLATE NOCASE OR p.repo_path=?6
-                    OR t.reserved_repo=?5 OR t.reserved_path=?6)
-             )",
-            params![branch, base, id, project.id, project.github_repo, project.repo_path],
+            &format!("UPDATE threads SET branch=?1, base=?5, reserved_repo=?3, reserved_path=?4
+             WHERE id=?6 AND project_id=?2 AND branch IS NULL AND status='starting'
+             AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 AND repo_path IS ?4)
+             AND NOT EXISTS ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, base, id],
         )?;
         if changed != 1 {
             bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
@@ -513,11 +519,10 @@ impl Store {
     /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
     pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
         let unique: bool = self.conn().query_row(
-            "SELECT count(*)=1 AND count(CASE WHEN t.id=?1 AND p.id=?2 AND p.github_repo IS ?3 AND t.reserved_repo IS ?3 THEN 1 END)=1
-             FROM threads t JOIN projects p ON t.project_id=p.id
-             WHERE t.branch=?4 AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?5
-                OR t.reserved_repo=?3 OR t.reserved_path=?5)",
-            params![id, project.id, project.github_repo, branch, project.repo_path], |r| r.get(0),
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2 THEN 1 END)=1
+                AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 COLLATE NOCASE AND repo_path IS ?4)
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, id], |r| r.get(0),
         )?;
         if !unique { bail!("Cannot verify exclusive ownership of branch {branch}"); }
         Ok(())
@@ -783,6 +788,34 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn retargeting_does_not_steal_or_block_another_repos_branch() {
+        let store = Store::in_memory().unwrap();
+        let mut first = input("A");
+        let a = store.create_project(&first).unwrap();
+        let mut second = input("B");
+        second.short = "bb".into();
+        second.github_repo = Some("other/repo".into());
+        let b = store.create_project(&second).unwrap();
+        let claim = |p: &Project, branch: &str| {
+            let t = store.create_thread(&p.id, "Task", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+            store.reserve_branch(&t.id, p, branch, "main").unwrap();
+            t.id
+        };
+        let original = claim(&a, "shared");
+        let legitimate = claim(&b, "shared");
+        claim(&a, "also-shared");
+        first.github_repo = b.github_repo.clone();
+        let moved = store.update_project(&a.id, &first).unwrap();
+        store.check_branch_owner(&b, &legitimate, "shared").unwrap();
+        assert!(store.check_branch_owner(&moved, &original, "shared").is_err());
+        assert!(store.check_branch_owner(&a, &original, "shared").is_err());
+        let new_owner = claim(&b, "also-shared");
+        store.check_branch_owner(&b, &new_owner, "also-shared").unwrap();
+        let duplicate = store.create_thread(&moved.id, "Task", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        assert!(store.reserve_branch(&duplicate.id, &moved, "shared", "main").is_err());
     }
 
     #[test]
