@@ -1,0 +1,109 @@
+//! Per-process receipts. The outbox stays pending until the exact turn succeeds.
+use serde_json::Value;
+
+#[derive(Default)]
+pub(super) enum Dispatch {
+    #[default]
+    Idle,
+    Claude(Vec<String>),
+    Starting(u64, Vec<String>),
+    Running(String, Vec<String>),
+}
+
+impl Dispatch {
+    pub fn idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Returns true on rejection, including a response with no usable turn ID.
+    pub fn rejected(&mut self, response: &Value) -> bool {
+        let Self::Starting(request, ids) = self else {
+            return false;
+        };
+        if response["id"].as_u64() != Some(*request) {
+            return false;
+        }
+        if let Some(turn) = response["result"]["turn"]["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && response.get("error").is_none())
+        {
+            *self = Self::Running(turn.to_owned(), std::mem::take(ids));
+            false
+        } else {
+            *self = Self::Idle;
+            true
+        }
+    }
+
+    // Claude stream-json is serial and emits a result for the submitted message.
+    pub fn claude_done(&mut self, success: bool) -> Option<Vec<String>> {
+        if !matches!(self, Self::Claude(_)) {
+            return None;
+        }
+        let Self::Claude(ids) = std::mem::take(self) else {
+            unreachable!()
+        };
+        success.then_some(ids)
+    }
+
+    pub fn codex_done(&mut self, event: &Value, interrupted: bool) -> Option<Vec<String>> {
+        let Self::Running(id, _) = self else {
+            return None;
+        };
+        let turn = &event["params"]["turn"];
+        if event["method"] != "turn/completed" || turn["id"].as_str() != Some(id.as_str()) {
+            return None;
+        }
+        let Self::Running(_, ids) = std::mem::take(self) else {
+            unreachable!()
+        };
+        (!interrupted && turn["status"] == "completed").then_some(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn done(id: &str, status: &str) -> Value {
+        json!({"method":"turn/completed","params":{"turn":{"id":id,"status":status}}})
+    }
+    #[test]
+    fn rejected_dispatch_then_unrelated_success_keeps_note_for_retry() {
+        let notes = vec!["note".to_string()];
+        for response in [
+            json!({"id":7,"error":{"message":"busy"}}),
+            json!({"id":7,"result":{}}),
+        ] {
+            let mut d = Dispatch::Starting(7, notes.clone());
+            assert!(d.rejected(&response));
+            assert!(d.idle());
+            assert!(d.codex_done(&done("other", "completed"), false).is_none());
+            d = Dispatch::Starting(9, notes.clone());
+            assert!(!d.rejected(&json!({"id":7,"result":{"turn":{"id":"old"}}})));
+            assert!(d.codex_done(&done("old", "completed"), false).is_none());
+            assert!(!d.rejected(&json!({"id":9,"result":{"turn":{"id":"retry"}}})));
+            assert!(d.codex_done(&done("other", "completed"), false).is_none());
+            assert!(d.claude_done(true).is_none());
+            assert_eq!(
+                d.codex_done(&done("retry", "completed"), false),
+                Some(notes.clone())
+            );
+            assert!(d.codex_done(&done("retry", "completed"), false).is_none());
+        }
+    }
+
+    #[test]
+    fn failed_or_interrupted_turn_releases_without_receipt() {
+        for (status, interrupted) in [
+            ("failed", false),
+            ("completed", true),
+            ("interrupted", false),
+        ] {
+            let mut d = Dispatch::Running("mine".into(), vec!["note".into()]);
+            assert!(d.codex_done(&done("mine", status), interrupted).is_none());
+            assert!(d.idle());
+            assert!(d.codex_done(&done("other", "completed"), false).is_none());
+        }
+    }
+}

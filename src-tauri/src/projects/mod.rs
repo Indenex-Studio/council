@@ -2,6 +2,7 @@
 
 pub mod cloud;
 pub mod coordinator;
+mod dispatch;
 pub mod files;
 pub mod git;
 pub mod heartbeat;

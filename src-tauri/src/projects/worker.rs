@@ -102,7 +102,7 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<String>,
-    heartbeat_ids: Vec<String>,
+    heartbeat: super::dispatch::Dispatch,
     spec: LaunchSpec,
 }
 
@@ -160,15 +160,16 @@ impl Ctx {
         }
     }
 
+    fn receipt(&self, ids: Vec<String>) {
+        if let Err(err) = self.st.store.acknowledge_heartbeat(&self.thread_id, &ids) {
+            eprintln!("Council could not acknowledge coordinator notes: {err:#}");
+        }
+    }
+
     fn apply(&mut self, e: BackendEvent) {
-        // A channel send or a successful process spawn is not a receipt. Only
-        // acknowledge this batch when the coordinator completes its turn.
-        if matches!(&e, BackendEvent::TurnDone { .. }) && !self.heartbeat_ids.is_empty() {
-            let ids = std::mem::take(&mut self.heartbeat_ids);
-            if matches!(&e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting {
-                if let Err(err) = self.st.store.acknowledge_heartbeat(&self.thread_id, &ids) {
-                    eprintln!("Council could not acknowledge coordinator notes: {err:#}");
-                }
+        if let BackendEvent::TurnDone { ok, .. } = &e {
+            if let Some(ids) = self.heartbeat.claude_done(*ok && !self.interrupting) {
+                self.receipt(ids);
             }
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
@@ -333,7 +334,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
-            heartbeat_ids: vec![],
+            heartbeat: Default::default(),
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
@@ -452,7 +453,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 }
 
 async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
-    if ctx.status != "idle" || !ctx.heartbeat_ids.is_empty() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
+    if ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
         return Ok(());
     }
     let mut batch = ctx.st.store.heartbeat_batch(&ctx.thread_id, crate::store::now_ms())?;
@@ -467,7 +468,11 @@ async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -
     if batch.is_empty() { return Ok(()); }
     let text = batch.iter().map(|i| format!("[Note {}] {}", i.id, i.text)).collect::<Vec<_>>().join("\n");
     send(ctx, stdin, text).await?;
-    ctx.heartbeat_ids = batch.into_iter().map(|i| i.id).collect();
+    let ids = batch.into_iter().map(|i| i.id).collect();
+    ctx.heartbeat = match ctx.kind {
+        BackendKind::Claude => super::dispatch::Dispatch::Claude(ids),
+        BackendKind::Codex => super::dispatch::Dispatch::Starting(ctx.rpc_next, ids),
+    };
     Ok(())
 }
 
@@ -588,6 +593,15 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 for q in queued {
                     send(ctx, stdin, q).await?;
                 }
+            } else if ctx.heartbeat.rejected(&v) {
+                ctx.add("error", "Codex", v["error"]["message"].as_str().unwrap_or("Missing heartbeat turn ID"), None, None, None);
+                if ctx.codex_turn.is_none() && ctx.status == "working" && id == ctx.rpc_next {
+                    // Let the next scheduled heartbeat retry. A supervisor idle
+                    // notification here would immediately redispatch in a loop.
+                    ctx.status = "idle".into();
+                    ctx.st.store.set_thread_status(&ctx.thread_id, "idle", None)?;
+                    emit(&ctx.sink, &ctx.thread_id, "status", json!({"status":"idle"}));
+                }
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
@@ -597,6 +611,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
         (Some(m), _) => {
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+            }
+            if let Some(ids) = ctx.heartbeat.codex_done(&v, ctx.interrupting) {
+                ctx.receipt(ids);
             }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
@@ -719,7 +736,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: first.into_iter().collect(),
-        heartbeat_ids: vec![],
+        heartbeat: Default::default(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     // When the live stream ended mid-turn: check back later.
