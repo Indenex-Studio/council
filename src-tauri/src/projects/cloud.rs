@@ -24,14 +24,98 @@ fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
-async fn run(args: Vec<String>, cwd: &Path) -> Result<String> {
-    let mut c = tokio::process::Command::new("git");
-    c.current_dir(cwd);
-    let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
-    if !out.status.success() {
-        bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
+// Every operation, including URL inspection and transport, uses the same
+// working directory, Git options and environment.
+struct LauncherGit<'a> {
+    dir: &'a Path,
+    helper: &'a str,
+    #[cfg(test)]
+    isolated_home: Option<&'a Path>,
+}
+
+impl<'a> LauncherGit<'a> {
+    fn new(dir: &'a Path, helper: &'a str) -> Self {
+        Self {
+            dir,
+            helper,
+            #[cfg(test)]
+            isolated_home: None,
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+
+    async fn run(&self, args: &[&str]) -> Result<String> {
+        let mut cmd = tokio::process::Command::new("git");
+        #[cfg(test)]
+        if let Some(home) = self.isolated_home {
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+                .env("GIT_CEILING_DIRECTORIES", home)
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_TRACE", home.join("git.trace"));
+        }
+        // An incomplete cache must never fall back to an enclosing repository.
+        if args[0] != "init" {
+            cmd.args(["--git-dir=.git", "--work-tree=."]);
+        }
+        let out = cmd.current_dir(self.dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .args(["-c", "credential.helper=", "-c", self.helper])
+            .args(args)
+            .output()
+            .await?;
+        if !out.status.success() {
+            bail!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    async fn matches_origin(&self, repo: &str) -> bool {
+        for path in [self.dir.to_owned(), self.dir.join(".git")] {
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+        }
+        for args in [
+            &["remote", "get-url", "--all", "origin"][..],
+            &["remote", "get-url", "--all", "--push", "origin"][..],
+        ] {
+            let Ok(urls) = self.run(args).await else { return false };
+            if !matches_destination(&urls, repo) {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn refresh(&self, repo: &str, base: &str, fresh: bool) -> Result<()> {
+        if fresh {
+            std::fs::create_dir_all(self.dir.parent().context("Missing launcher parent")?)?;
+            std::fs::create_dir(self.dir)?;
+            self.run(&["init", "--quiet", "--initial-branch", base]).await?;
+            self.run(&["remote", "add", "-t", base, "origin", &format!("https://github.com/{repo}.git")]).await?;
+            self.run(&["sparse-checkout", "set", "--cone"]).await?;
+        }
+        // includeIf.gitdir and onbranch can activate only after initialization.
+        // Never fetch from a directory other than the one checked here.
+        if !self.matches_origin(repo).await {
+            bail!("Cannot verify the cloud launcher destination for {repo}");
+        }
+        self.run(&["fetch", "--quiet", "--depth", "1", "--filter=blob:none", "origin", base]).await?;
+        self.run(&["checkout", "--quiet", "-B", base, "FETCH_HEAD"]).await?;
+        if !self.matches_origin(repo).await {
+            bail!("Cannot verify the updated cloud launcher for {repo}");
+        }
+        if fresh {
+            self.run(&["branch", "--set-upstream-to", &format!("origin/{base}"), base]).await?;
+        }
+        Ok(())
+    }
 }
 
 fn matches_destination(urls: &str, repo: &str) -> bool {
@@ -46,64 +130,6 @@ fn matches_destination(urls: &str, repo: &str) -> bool {
     path.eq_ignore_ascii_case(&format!("{repo}.git")) || path.eq_ignore_ascii_case(repo)
 }
 
-// Use the identical Git invocation for resolution and cloning. --get-url
-// expands insteadOf without opening a transport. Pass the original URL to
-// clone so Git applies the same rewrite once.
-async fn clone_launcher(
-    dir: &Path,
-    repo: &str,
-    base: &str,
-    helper: &str,
-    git: impl Fn() -> tokio::process::Command,
-) -> Result<()> {
-    let parent = dir.parent().context("Missing launcher parent")?;
-    std::fs::create_dir_all(parent)?;
-    let command = || {
-        let mut cmd = git();
-        cmd.current_dir(parent)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .args(["-c", "credential.helper=", "-c", helper]);
-        cmd
-    };
-    let url = format!("https://github.com/{repo}.git");
-    let resolved = command().args(["ls-remote", "--get-url", &url]).output().await?;
-    if !resolved.status.success() || !matches_destination(std::str::from_utf8(&resolved.stdout)?, repo) {
-        bail!("Cannot verify the cloud clone destination for {repo}");
-    }
-    let cloned = command()
-        .args(["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", base, &url])
-        .arg(dir)
-        .output()
-        .await?;
-    if !cloned.status.success() {
-        bail!("git clone failed: {}", String::from_utf8_lossy(&cloned.stderr).trim());
-    }
-    Ok(())
-}
-
-// Council creates HTTPS clones. Check Git's effective URLs (including rewrites)
-// and reject extra destinations. Never include a cached URL in diagnostics.
-async fn matches_origin(dir: &Path, repo: &str) -> bool {
-    for path in [dir.to_owned(), dir.join(".git")] {
-        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return false;
-        }
-    }
-    for push in [false, true] {
-        let mut args = vec!["--git-dir=.git".into(), "remote".into(), "get-url".into(), "--all".into()];
-        if push {
-            args.push("--push".into());
-        }
-        args.push("origin".into());
-        let Ok(urls) = run(args, dir).await else { return false };
-        if !matches_destination(&urls, repo) {
-            return false;
-        }
-    }
-    true
-}
-
 #[derive(Debug, PartialEq)]
 enum Launcher {
     Clone(PathBuf),
@@ -115,7 +141,7 @@ async fn select_launcher(legacy: &Path, repo: &str) -> Result<Launcher> {
     if repo.split('/').any(|part| matches!(part, "." | "..")) {
         bail!("Invalid GitHub repository");
     }
-    if matches_origin(legacy, repo).await {
+    if LauncherGit::new(legacy, "credential.helper=").matches_origin(repo).await {
         return Ok(Launcher::Reuse(legacy.to_owned()));
     }
     // Old threads may still use the previous clone. Never repoint or remove it.
@@ -124,7 +150,7 @@ async fn select_launcher(legacy: &Path, repo: &str) -> Result<Launcher> {
     match dir.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Launcher::Clone(dir)),
         Err(e) => Err(e.into()),
-        Ok(_) if matches_origin(&dir, repo).await => Ok(Launcher::Reuse(dir)),
+        Ok(_) if LauncherGit::new(&dir, "credential.helper=").matches_origin(repo).await => Ok(Launcher::Reuse(dir)),
         Ok(_) => bail!("Cannot verify the cached cloud launcher for {repo}"),
     }
 }
@@ -135,20 +161,12 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let launcher = select_launcher(&launcher_dir(st, &project.id), &repo).await?;
     let helper = gh_helper(st)?;
-    match launcher {
-        Launcher::Clone(dir) => {
-            clone_launcher(&dir, &repo, &base, &helper, || tokio::process::Command::new("git")).await?;
-            if !matches_origin(&dir, &repo).await {
-                bail!("Cannot verify the new cloud launcher for {repo}");
-            }
-            Ok(dir)
-        }
-        Launcher::Reuse(dir) => {
-            run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper, "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), base.clone()], &dir).await?;
-            run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], &dir).await?;
-            Ok(dir)
-        }
-    }
+    let (dir, fresh) = match launcher {
+        Launcher::Clone(dir) => (dir, true),
+        Launcher::Reuse(dir) => (dir, false),
+    };
+    LauncherGit::new(&dir, &helper).refresh(&repo, &base, fresh).await?;
+    Ok(dir)
 }
 
 /// What a cloud worker is told (its first message, before the task).
@@ -197,33 +215,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_rewrites_before_clone_or_transport() {
-        for target in ["https://unexpected.invalid/", "git@github.com:other/", "file:///unrelated/"] {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path().join("launcher");
-            let trace = tmp.path().join("git.trace");
-            let config = tmp.path().join("gitconfig");
-            std::fs::write(&config, format!("[url \"{target}\"]\n    insteadOf = https://github.com/Indenex-Studio/\n")).unwrap();
-            let result = clone_launcher(&dir, "Indenex-Studio/council", "main", "credential.helper=", || {
-                let mut cmd = tokio::process::Command::new("git");
-                // No process-wide config changes, credentials or network, even on regression.
-                cmd.env_clear()
-                    .env("HOME", tmp.path())
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", &config)
-                    .env("GIT_CEILING_DIRECTORIES", tmp.path().parent().unwrap())
-                    .env("GIT_ALLOW_PROTOCOL", "")
-                    .env("GIT_TRACE", &trace);
-                cmd
-            })
-            .await;
-            assert!(result.unwrap_err().to_string().contains("Cannot verify the cloud clone destination"));
-            let log = std::fs::read_to_string(trace).unwrap();
-            assert!(log.contains("ls-remote --get-url"));
-            assert!(!log.contains("git clone"));
-            assert!(!log.contains("run_command:"));
-            assert!(!dir.exists());
+    async fn rejects_rewrites_before_transport() {
+        for conditional in [false, true] {
+            for target in ["https://unexpected.invalid/", "git@github.com:other/", "file:///unrelated/"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let home = tmp.path().canonicalize().unwrap();
+                let dir = home.join("launcher");
+                let rewrite = format!("[url \"{target}\"]\n    insteadOf = https://github.com/Indenex-Studio/\n");
+                let config = if conditional {
+                    std::fs::write(home.join("rewrite"), rewrite).unwrap();
+                    format!("[includeIf \"gitdir:{}/.git\"]\n    path = ./rewrite\n", dir.display())
+                } else {
+                    rewrite
+                };
+                std::fs::write(home.join("gitconfig"), config).unwrap();
+                let mut git = LauncherGit::new(&dir, "credential.helper=");
+                git.isolated_home = Some(&home);
+                let repo = "Indenex-Studio/council";
+                if conditional {
+                    let url = format!("https://github.com/{repo}.git");
+                    let parent = std::process::Command::new("git")
+                        .current_dir(&home)
+                        .env_clear()
+                        .env("HOME", &home)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+                        .env("GIT_ALLOW_PROTOCOL", "")
+                        .args(["ls-remote", "--get-url", &url])
+                        .output()
+                        .unwrap();
+                    assert!(parent.status.success());
+                    assert_eq!(String::from_utf8(parent.stdout).unwrap().trim(), url);
+                }
+                let err = git.refresh(repo, "main", true).await.unwrap_err();
+                assert!(err.to_string().contains("Cannot verify the cloud launcher destination"), "{err}");
+                let effective = git.run(&["remote", "get-url", "origin"]).await.unwrap();
+                assert_eq!(effective.trim(), format!("{target}council.git"));
+                let log = std::fs::read_to_string(home.join("git.trace")).unwrap();
+                assert!(log.contains("remote get-url"));
+                for forbidden in ["git clone", "git fetch", "git-remote-", "git-upload-pack", "ssh "] {
+                    assert!(!log.contains(forbidden), "{log}");
+                }
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn verified_destination_reaches_fetch_with_network_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("launcher");
+        let mut git = LauncherGit::new(&dir, "credential.helper=");
+        git.isolated_home = Some(tmp.path());
+        let err = git.refresh("Indenex-Studio/council", "main", true).await.unwrap_err();
+        assert!(err.to_string().starts_with("git fetch failed"), "{err}");
+        let log = std::fs::read_to_string(tmp.path().join("git.trace")).unwrap();
+        let verified = log.find("remote get-url --all --push origin").unwrap();
+        assert!(verified < log.find("git fetch").unwrap());
+        assert!(!log.contains("git-remote-https"));
     }
 
     #[test]
