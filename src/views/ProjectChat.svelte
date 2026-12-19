@@ -196,6 +196,17 @@
 
 <svelte:window onkeydown={onWinKey} />
 
+{#snippet replyHeader(thread_id: string, item?: Item)}
+  {@const seat = seatOf({ thread_id })}
+  <div class="who small row">
+    <BackendMark kind={seat.kind} size={13} />
+    <span class="muted grow">{seat.name}</span>
+    <span class="save"><CopyButton text={item?.text ?? ""} /></span>
+    <button class="ghost tiny save" onclick={() => item && saveItem(item)} disabled={!item || savedItems[item.id]} title="Save this reply to Knowledge">{item && savedItems[item.id] ? "Saved" : "Save to Knowledge"}</button>
+    <button class="ghost tiny save" onclick={() => item && parkItem(item)} disabled={!item || parkedItems[item.id]} title="Put this on the parking lot">{item && parkedItems[item.id] ? "Parked" : "Park"}</button>
+  </div>
+{/snippet}
+
 <div class="chat">
   <header class="row">
     <div class="grow head">
@@ -281,9 +292,8 @@
       {#if i.kind === "user"}
         <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
-        {@const s = seatOf(i)}
         <div class="assistant" data-item={i.id}>
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
+          {@render replyHeader(i.thread_id, i)}
           <Markdown text={i.text} />
           {#if i.id === lastReply}
             {@const opts = questionOptions(i.text)}
@@ -317,9 +327,8 @@
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
       {#if th && projects.chatLive[th.id]}
-        {@const s = seatOf({ thread_id: th.id })}
         <div class="assistant live">
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /><span class="muted grow">{s.name}</span></div>
+          {@render replyHeader(th.id)}
           <Markdown text={projects.chatLive[th.id]} />
         </div>
       {:else if th && th.status === "working"}
@@ -359,17 +368,13 @@
   .menu button { text-align: left; padding: 6px 10px; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
-  /* Keep the same line breaks when Interrupt and Stop become available. */
-  .seat button:disabled { visibility: hidden; }
-  .seat { gap: 6px; min-width: 0; }
-  .seat select { min-width: 0; width: auto; padding: 3px 6px; }
+  .seat { gap: 6px; }
+  .seat select { width: auto; padding: 3px 6px; }
   .seat button { padding: 2px 8px; }
   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
   .empty { padding: 30px 10px; text-align: center; }
   .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
-  .assistant .who { height: 22px; }
-  .assistant .who .grow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
@@ -403,4 +408,9 @@
   .hov { opacity: 0; }
   .user:hover .hov, .hov:focus-within { opacity: 1; }
   @media (hover: none) { .hov { opacity: 0.7; } }
+
+  /* Keep the same line breaks when streaming ends or seat controls change. */
+  .live .save, .seat button:disabled { visibility: hidden; }
+  .chat .seat, .chat .seat select { min-width: 0; }
+  .assistant .who { flex-wrap: wrap; }
 </style>

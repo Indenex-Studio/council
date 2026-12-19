@@ -125,10 +125,9 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
   overflow: clip;
 }
 .centre > :is(.chat, .thread, .ask, .group) { flex: 1; min-height: 0; }
-:is(.chat, .thread, .ask, .group) > .scroll {
+:where(.chat, .thread, .ask, .group) > .scroll {
   min-height: 0;
   scrollbar-gutter: stable;
   overflow-anchor: none;
 }
 :is(.chat, .thread, .ask, .group) > .scroll > * { flex-shrink: 0; min-width: 0; }
-:is(.chat, .thread, .ask, .group) > :is(.composer, .controls) { flex: none; }
