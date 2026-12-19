@@ -3,6 +3,7 @@
 //! The SSH command is always the fixed `council node`; the request comes as one JSON line on stdin,
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
+//! * `add_worktree` and `remove_worktree` → verify the exact checkout root before modifying it;
 //! * `prepare_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
 //! * `{"op": "run", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
@@ -25,6 +26,8 @@ const MAX_READ: u64 = 500 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Hello,
+    AddWorktree { repo: String, dir: String, branch: String, base: String },
+    RemoveWorktree { repo: String, dir: String, force: bool },
     PrepareWorker { cwd: String, repo: String, branch: String },
     Run {
         program: String,
@@ -94,11 +97,19 @@ fn serve() -> Result<()> {
     }
     std::mem::forget(fd0); // stdin stays open for the program
     let req: Request = serde_json::from_slice(&raw).context("not a request")?;
+    use crate::projects::workspace::{self, target_path};
     match req {
-        Request::PrepareWorker { cwd, repo, branch } => {
-            use crate::projects::workspace::{prepare, target_path};
+        Request::AddWorktree { repo, dir, branch, base } => {
             let home = dirs::home_dir().context("device home unavailable")?;
-            let ws = prepare(&target_path(&cwd, &home)?, &target_path(&repo, &home)?, &branch)?;
+            workspace::add_worktree(&target_path(&repo, &home)?, &target_path(&dir, &home)?, &branch, &base)
+        }
+        Request::RemoveWorktree { repo, dir, force } => {
+            let home = dirs::home_dir().context("device home unavailable")?;
+            workspace::remove_worktree(&target_path(&repo, &home)?, &target_path(&dir, &home)?, force)
+        }
+        Request::PrepareWorker { cwd, repo, branch } => {
+            let home = dirs::home_dir().context("device home unavailable")?;
+            let ws = workspace::prepare(&target_path(&cwd, &home)?, &target_path(&repo, &home)?, &branch)?;
             println!("{}", serde_json::to_string(&ws)?);
             Ok(())
         }

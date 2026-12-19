@@ -97,27 +97,62 @@ impl Workspace {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args)
+    let out = std::process::Command::new("git").current_dir(dir).args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_INDEX_FILE").stdin(std::process::Stdio::null()).output()?;
     ensure!(out.status.success(), "checking {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8(out.stdout)?.trim_end_matches('\n').to_owned())
 }
 
-fn metadata(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+fn metadata_at(dir: &Path, expected: &Path) -> Result<(PathBuf, PathBuf)> {
     let output = git(dir, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"])?;
     let lines: Vec<_> = output.lines().map(PathBuf::from).collect();
-    ensure!(lines.len() == 3 && lines[0] == dir && lines.iter().all(|p| p.is_absolute() && p.is_dir() && p.canonicalize().as_ref().ok() == Some(p)), "invalid Git root or metadata at {}", dir.display());
+    ensure!(lines.len() == 3 && lines[0] == expected && lines.iter().all(|p| p.is_absolute() && p.is_dir() && p.canonicalize().as_ref().ok() == Some(p)), "invalid Git root or metadata at {}", expected.display());
     Ok((lines[1].clone(), lines[2].clone()))
+}
+
+/// Git normally discovers a checkout above its cwd. Require the configured directory itself
+/// to be its root, and use the same open directory for validation and subsequent commands.
+fn device_repo(repo: &Path) -> Result<(File, PathBuf)> {
+    ensure!(repo.is_absolute(), "device repository must be absolute");
+    let root = repo.canonicalize()?;
+    let (dir, path) = pinned(&root)?;
+    ensure!(path.canonicalize()? == root, "device repository changed");
+    metadata_at(&path, &root)?;
+    Ok((dir, path))
+}
+
+pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
+    let dest = dir.to_str().context("invalid device worktree path")?;
+    ensure!(dir.is_absolute(), "device worktree must be absolute");
+    let (_guard, root) = device_repo(repo)?;
+    git(&root, &["check-ref-format", "--branch", branch])?;
+    // Preserve the offline fallback to an existing local base.
+    let _ = git(&root, &["fetch", "-q", "origin", base]);
+    let remote = format!("origin/{base}");
+    let start = if git(&root, &["rev-parse", "-q", "--verify", &remote]).is_ok() { remote.as_str() } else { base };
+    metadata_at(&root, &repo.canonicalize()?)?;
+    git(&root, &["worktree", "add", "-q", "-b", branch, dest, start])?;
+    Ok(())
+}
+
+pub(crate) fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<()> {
+    let (_guard, root) = device_repo(repo)?;
+    let mut args = vec!["worktree", "remove"];
+    if force { args.push("--force"); }
+    args.push(dir.to_str().context("invalid device worktree path")?);
+    git(&root, &args)?;
+    Ok(())
 }
 
 fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
     ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
     let cwd = cwd.canonicalize()?;
-    let (common, own) = metadata(&cwd)?;
+    let (common, own) = metadata_at(&cwd, &cwd)?;
     let repo = repo.canonicalize()?;
-    let (expected, _) = metadata(&repo)?;
+    let (expected, _) = metadata_at(&repo, &repo)?;
     ensure!(common == expected, "worker belongs to a different repository");
     let head = git(&cwd, &["symbolic-ref", "HEAD"])?;
     let directories = [identity(&cwd)?, identity(&common)?, identity(&own)?];
@@ -279,6 +314,24 @@ pub(super) mod tests {
         let cwd = target_path("~/worker space", home.path())?;
         git(&repo, &["worktree", "add", "-qb", "test/topic", cwd.to_str().unwrap()])?;
         Ok((home, repo, cwd))
+    }
+
+    #[test]
+    fn device_mutations_refuse_discovered_parent_checkout() -> Result<()> {
+        let (home, repo, existing) = fixture()?;
+        let nested = repo.join("nested");
+        fs::create_dir(&nested)?;
+        git(&repo, &["remote", "add", "origin", repo.to_str().unwrap()])?;
+        let before = git(&repo, &["show-ref"])?;
+        let worktrees = git(&repo, &["worktree", "list", "--porcelain"])?;
+        let dest = home.path().join("new/worker");
+        assert!(add_worktree(&nested, &dest, "new", "main").is_err());
+        assert!(remove_worktree(&nested, &existing, false).is_err());
+        assert!(!repo.join(".git/FETCH_HEAD").exists());
+        assert!(!home.path().join("new").exists());
+        assert_eq!(git(&repo, &["show-ref"])?, before);
+        assert_eq!(git(&repo, &["worktree", "list", "--porcelain"])?, worktrees);
+        Ok(())
     }
 
     #[test]

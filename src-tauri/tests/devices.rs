@@ -85,6 +85,30 @@ async fn worker_runs_on_another_computer() {
     assert!(!git_dir.join("refs/heads/must-not-exist").exists());
     assert!(!git_dir.join("worktrees").exists());
 
+    // A syntactically valid subdirectory would let Git discover the parent checkout.
+    // Snapshot every directory and file in the fake device home, including Git metadata.
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files.extend(snapshot(&path));
+                files.insert(path, None);
+            } else {
+                files.insert(path.clone(), Some(std::fs::read(path).unwrap()));
+            }
+        }
+        files
+    }
+    std::fs::create_dir(lap_home.join("Hearthwood/nested")).unwrap();
+    invalid.repos.insert(project.id.clone(), "~/Hearthwood/nested/".into());
+    let before = snapshot(&lap_home);
+    let error = devices::add_worktree(&invalid, &project.id, "must-not-exist", "main").unwrap_err();
+    assert!(format!("{error:#}").contains("invalid Git root"), "{error:#}");
+    assert_eq!(snapshot(&lap_home), before, "invalid root changed the device");
+    assert!(!git_dir.join("FETCH_HEAD").exists());
+
     // What's there.
     let hello = devices::hello(laptop.clone()).await.unwrap();
     assert_eq!(hello["home"].as_str().unwrap(), lap_home.to_str().unwrap());
