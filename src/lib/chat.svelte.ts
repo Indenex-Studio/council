@@ -300,9 +300,6 @@ class ChatStore {
         }
         if (patched) restore = anchor(expanded.scroller?.deref());
         v = { ...v, messages, revision: "", has_older: false };
-        // Finish each scan before restarting for changes behind its cursor.
-        // Without this extra pass a new retry on an earlier page could be lost.
-        expanded.rescan ||= this.followup;
         expanded.runningAfter = response.running_after ?? undefined;
         this.followup ||= !!expanded.runningAfter || !!expanded.rescan || !!response.has_newer || this.finished.size > finished.length;
         if (!expanded.runningAfter) expanded.rescan = false;
@@ -375,8 +372,12 @@ class ChatStore {
   // continuous traffic, then service the entire burst with one more read.
   private eventReload() {
     if (!this.target || this.relinking.has(this.target)) return;
-    if (this.loading) this.followup = true;
-    else void this.reload(true);
+    if (this.loading) {
+      // A replacement read can consume followup before this page returns.
+      // Keep changes behind the cursor on the visit until the scan finishes.
+      if (this.expanded) this.expanded.rescan = true;
+      this.followup = true;
+    } else void this.reload(true);
   }
 
   async reload(background = false) {

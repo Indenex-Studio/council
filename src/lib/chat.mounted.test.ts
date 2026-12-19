@@ -630,19 +630,24 @@ it.each(["before", "during", "after", "delayed relink"])("keeps a moved group li
   } finally { await unmount(component); }
 });
 
-it("pages 81 simultaneous retries in an expanded Ask without stale buttons or text", async () => {
+it.each([81, 82])("pages %i retries in an expanded Ask without stale buttons or text", async count => {
+  await chat.init();
   const id = "retry-pages";
-  const rows = Array.from({ length: 81 }, (_, i) => ({
+  const overlap = count === 82;
+  const pageTwo = deferred<void>();
+  let firstRunning = overlap ? 1 : 0;
+  const rows = Array.from({ length: count }, (_, i) => ({
     id: "reply" + i, chat_id: id, speaker: "seat", label: "Seat", status: "done", text: "prior answer " + i,
     created_at: 1, exchange: i,
   }));
   const view = { chat: { id, kind: "ask", project_id: null }, seats: [], messages: rows } as unknown as ChatView;
   const pages: number[] = [];
-  vi.spyOn(api, "chatGet").mockImplementation(async (_, limit, _known, after, _refresh, runningAfter) => {
+  const get = vi.spyOn(api, "chatGet").mockImplementation(async (_, limit, _known, after, _refresh, runningAfter) => {
     if (!after) return limit ? { ...view, messages: view.messages.slice(-limit), has_older: true } : view;
-    const start = rows.findIndex(row => row.id === runningAfter) + 1;
+    const start = Math.max(firstRunning, rows.findIndex(row => row.id === runningAfter) + 1);
     const messages = view.messages.slice(start, start + limit!).map(m => ({ ...m, status: "running" as const }));
     pages.push(messages.length);
+    if (overlap && pages.length === 2) await pageTwo.promise;
     return { ...view, messages, running_after: start + messages.length < rows.length ? messages.at(-1)!.id : null };
   });
   await chat.open(id);
@@ -651,10 +656,23 @@ it("pages 81 simultaneous retries in an expanded Ask without stale buttons or te
   try {
     await chat.older(undefined, true);
     await tick();
-    expect(buttons("Retry")).toHaveLength(81);
+    expect(buttons("Retry")).toHaveLength(count);
     await chat.reload();
-    await vi.waitFor(() => expect(buttons("Stop")).toHaveLength(81));
-    expect(pages).toEqual([40, 40, 1]);
+    if (overlap) {
+      // Row zero restarts behind the cursor while page two is blocked.
+      // Replace that pending read before it can process the notification.
+      expect(pages).toEqual([40, 40]);
+      firstRunning = 0;
+      events.get("chat-event")!({ kind: "changed", chat_id: id });
+      await chat.reload();
+      pageTwo.resolve();
+    }
+    await vi.waitFor(() => expect(chat.loading).toBe(false));
+    await tick();
+    expect(buttons("Stop")).toHaveLength(count);
+    expect(pages).toEqual(overlap ? [40, 40, 40, 1, 40, 40, 2] : [40, 40, 1]);
+    expect(get.mock.calls.filter(call => call[1] === undefined)).toHaveLength(1);
+    expect(get.mock.calls.slice(2).every(call => call[1] === 40 && call[3] === rows.at(-1)!.id)).toBe(true);
     expect(buttons("Retry")).toHaveLength(0);
     expect(target.textContent).not.toContain("prior answer");
   } finally { await unmount(component); }
