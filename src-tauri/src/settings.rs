@@ -196,7 +196,7 @@ impl Default for Settings {
             device_name: String::new(),
             devices: vec![],
             default_device: String::new(),
-            runner_units: vec!["actions.runner.*".into(), "hearthwood-d*".into()],
+            runner_units: vec!["actions.runner.*".into(), "hearthwood-*".into(), "*-laptop-*".into()],
             parking_auto: true,
             index_auto: true,
             font: "inter".into(),

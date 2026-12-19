@@ -21,7 +21,7 @@ for a in "$@"; do
   esac
 done
 # Runner services Council may start and stop here: the desktop's and the laptop script's names.
-read -ra PATTERNS <<< "${COUNCIL_RUNNER_UNITS:-actions.runner.* hearthwood-d* *-laptop-*}"
+read -ra PATTERNS <<< "${COUNCIL_RUNNER_UNITS:-actions.runner.* hearthwood-* *-laptop-*}"
 HW_REPO="Indenex-Studio/Hearthwood"
 HW_DIR="${HW_DIR:-$HOME/Hearthwood}"
 
@@ -150,7 +150,16 @@ if [ $RUNNERS = 1 ]; then
   gh auth status >/dev/null 2>&1 || { echo "    Sign in to GitHub (needed to fetch the private Hearthwood repo):"; gh auth login; }
   if [ -d "$HW_DIR/.git" ]; then git -C "$HW_DIR" pull -q --ff-only || true; else gh repo clone "$HW_REPO" "$HW_DIR" -- -q --filter=blob:none; fi
   echo "    Starting Hearthwood's runner setup (it asks for a registration token from GitHub's runner page):"
-  bash "$HW_DIR/tools/laptop-runners.sh" setup
+  if command -v apt-get >/dev/null; then
+    # Ubuntu/Debian: root Podman CPU runners (<host>-laptop-N) and host GPU runners.
+    bash "$HW_DIR/tools/laptop-runners.sh" setup
+  elif command -v podman >/dev/null; then
+    # Bazzite/Fedora and others with rootless Podman: the desktop script's laptop profile, user services
+    # hearthwood-l1, hearthwood-l2 and the render runner hearthwood-render-l (skip it with NO_RENDER=1).
+    bash "$HW_DIR/pm/hearthwood-desktop-runners.sh" laptop
+  else
+    die "the Hearthwood runners need apt (Ubuntu/Debian) or Podman. Install podman, then run this again."
+  fi
 fi
 
 cat <<EOF
@@ -158,6 +167,6 @@ cat <<EOF
 $(printf '\033[1m')All set on this computer.$(printf '\033[0m') Now on the desktop, in Council → Settings → Devices:
   1. Add device:   Name: laptop   SSH address: ${TS_NAME:-$(hostname -s)}
   2. Council there:  ~/.local/bin/council        then press Check (should say ✓ Connected) and Save devices.
-  3. Runners → Runner services: make sure the list has  *-laptop-*  (the laptop's runner names), and Save.
+  3. Runners → Runner services: make it  actions.runner.*, hearthwood-*, *-laptop-*  (covers the laptop's names), and Save.
 The laptop's runners then show up under Runners, with Stop all / Start all / Move runners here.
 EOF
