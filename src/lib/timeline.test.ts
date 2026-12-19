@@ -173,6 +173,29 @@ it("keeps the newest seat registration and stream across a delayed page and late
   }
 });
 
+it("retains a delayed worktree check after exit and clears a missed exit on reconnect", async () => {
+  const worker = { thread: { id: "W" }, items: [], running: true } as unknown as ThreadView;
+  const metadata = deferred<ThreadView>();
+  vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockReturnValueOnce(metadata.promise)
+    .mockResolvedValueOnce({ ...worker, running: false });
+  const timeline = new Timeline<ThreadView>("W", true, () => undefined);
+  const stop = timeline.start();
+  try {
+    await vi.waitFor(() => expect(timeline.verified).toBe(true));
+    const emit = listeners.get("thread-event")!;
+    emit({ kind: "process", thread_id: "W", generation: 1, running: false });
+    metadata.resolve({ ...worker, dirty: true });
+    await vi.waitFor(() => expect(timeline.gitReady).toBe(true));
+    expect(timeline.view).toMatchObject({ running: false, dirty: true });
+    emit({ kind: "delta", thread_id: "W", text: "disconnected" });
+    await timeline.refresh();
+    expect(timeline.live.W).toBeUndefined();
+    expect(new Timeline<ThreadView>("W", true, () => undefined).live.W).toBeUndefined();
+  } finally {
+    stop();
+  }
+});
+
 it("checks process registration after a mid-read failure without reloading history", async () => {
   const worker = { thread: { id: "W" }, items: [], running: true } as unknown as ThreadView;
   const get = vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);

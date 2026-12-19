@@ -82,6 +82,10 @@ export function streamText(id: string) {
   return streams.get(id);
 }
 
+export function clearStream(id: string) {
+  streams.delete(id);
+}
+
 export function observeThreads(cb: (e: ThreadEvent) => void) {
   observers.add(cb);
   if (!listening) {
@@ -92,7 +96,7 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
         if (last && (e.generation < last.generation ||
             (e.generation === last.generation && (!last.running || e.running)))) return;
         processes.set(e.thread_id, { ...e, revision: ++processRevision });
-        if (!e.running) streams.delete(e.thread_id);
+        clearStream(e.thread_id);
       }
       if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
       else if (ended(e)) streams.delete(e.thread_id);
@@ -218,7 +222,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
     this.opening?.record(e);
     if (e.kind === "process") {
-      if (!e.running) delete this.live[id];
+      delete this.live[id];
+      if (this.worker && e.running) {
+        // A replacement invalidates the previous worktree probe. An exit
+        // still needs its result for the removal prompt.
+        this.gitReady = false;
+        this.git = undefined;
+        void this.metadata();
+      }
       if (v && "thread" in v) this.view = { ...v, running: e.running };
       else if (v?.coordinator?.id === id) this.view = { ...v, coordinator_running: e.running };
       else if (v?.reviewer?.id === id) this.view = { ...v, reviewer_running: e.running };
@@ -270,7 +281,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const current = () => this.active && this.request === request && this.gitRequest === statusRequest && changed(this.id) === undefined;
     try {
       const running = await api.threadRunning(this.id);
-      if (current() && this.view) this.view = { ...this.view, running };
+      if (current() && this.view) {
+        if (!running) {
+          clearStream(this.id);
+          delete this.live[this.id];
+        }
+        this.view = { ...this.view, running };
+      }
     } catch (e) {
       if (current()) this.error = String(e);
     }
@@ -340,6 +357,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       }
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
+      // On reconnect, a missed process exit must not leave ghost replies.
+      // Check the merged snapshot, never the provisional cache preview.
+      if ("thread" in v) {
+        if (v.running === false) clearStream(v.thread.id);
+      } else {
+        if (v.coordinator && v.coordinator_running === false) clearStream(v.coordinator.id);
+        if (v.reviewer && v.reviewer_running === false) clearStream(v.reviewer.id);
+      }
       this.syncLive(v);
       this.verified = true;
       this.cached = undefined;
