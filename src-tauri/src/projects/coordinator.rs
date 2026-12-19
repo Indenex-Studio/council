@@ -135,31 +135,28 @@ pub fn notify_desktop(st: &AppState, title: &str, body: &str) {
 
 /// The coordinator or reviewer thread for a project, created on first use.
 pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
-    if let Some(t) = st.store.seat_thread(&project.id, kind)? {
-        let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
-        if want.is_some() && t.account_id != want {
-            // The project setting changed: move the seat to the new account (a fresh session).
-            let a = st.store.account(want.as_deref().unwrap_or(""))?;
-            st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
+    let account = match kind {
+        "reviewer" => project.reviewer_account_id.as_deref().context("Pick a second seat in the project chat first")?,
+        "coordinator" => project.coordinator_account_id.as_deref().context("Pick the coordinator's account in the project chat first")?,
+        _ => bail!("Unknown project seat"),
+    };
+    let t = match st.store.seat_thread(&project.id, kind)? {
+        Some(t) => t,
+        None => {
+            let files = super::files::dir(&st.paths.data, &project.id);
+            crate::paths::private_dir(&files)?;
+            let dir = project.repo_path.as_deref().map(Path::new).unwrap_or(&files);
+            st.store.acquire_seat(&project.id, kind, account, &dir.to_string_lossy())?
         }
-        return st.store.thread(&t.id);
+    };
+    if t.account_id.as_deref() == Some(account) {
+        return Ok(t);
     }
-    let account_id = match kind {
-        "reviewer" => project.reviewer_account_id.clone().context("Pick a second seat in the project chat first")?,
-        _ => project.coordinator_account_id.clone().context("Pick the coordinator's account in the project chat first")?,
-    };
-    let a = st.store.account(&account_id)?;
-    let title = if kind == "reviewer" { "Reviewer" } else { "Coordinator" };
-    let t = st.store.create_thread_kind(&project.id, title, "Project chat", a.kind.as_str(), &a.id, None, "read_only", "user", kind)?;
-    // Read-only, in the repo (or the files folder when there is no repo).
-    let dir = match &project.repo_path {
-        Some(r) => std::path::PathBuf::from(r),
-        None => super::files::dir(&st.paths.data, &project.id),
-    };
-    crate::paths::private_dir(&super::files::dir(&st.paths.data, &project.id))?;
-    st.store.set_thread_worktree(&t.id, &dir.to_string_lossy(), None, None)?;
-    st.store.set_thread_status(&t.id, "stopped", None)?;
-    st.store.thread(&t.id)
+    let workers = st.workers.try_lock().map_err(|_| anyhow::anyhow!("Seat is changing, retry the message"))?;
+    if workers.contains_key(&t.id) {
+        bail!("Stop the previous {kind} session before sending with the new account");
+    }
+    st.store.reassign_seat(&t, account)
 }
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
@@ -654,6 +651,7 @@ mod tests {
                 assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "private"));
             }
             assert!(rx.try_recv().is_err());
+            st.workers.lock().await.remove(&c.id);
         }
         assert!(st.pending_notes.lock().unwrap().is_empty());
     }

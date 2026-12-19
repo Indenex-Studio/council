@@ -384,6 +384,51 @@ impl Store {
             .with_context(|| format!("no thread with id {id}"))
     }
 
+    // Publish a fully initialized seat in one write. A racing first send
+    // reads the winner without resetting its session, path, status or run.
+    pub(crate) fn acquire_seat(&self, project: &str, kind: &str, account: &str, dir: &str) -> Result<Thread> {
+        let title = match kind {
+            "coordinator" => "Coordinator",
+            "reviewer" => "Reviewer",
+            _ => bail!("Unknown project seat"),
+        };
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, profile,
+                                 status, created_by, updated_at, kind, worktree_path)
+             SELECT ?1, p.id, 0, ?2, 'Project chat', a.kind, a.id, 'read_only',
+                    'stopped', 'user', ?3, ?4, ?5
+             FROM projects p JOIN accounts a ON a.id=?6
+             WHERE p.id=?7 AND (CASE ?4 WHEN 'reviewer' THEN p.reviewer_account_id
+                                        ELSE p.coordinator_account_id END)=a.id
+             AND NOT EXISTS (SELECT 1 FROM threads WHERE project_id=p.id AND kind=?4)",
+            params![uuid::Uuid::new_v4().to_string(), title, now_ms(), kind, dir, account, project],
+        )?;
+        let seat = tx.query_row(
+            &format!("SELECT {THREAD_COLS} FROM threads WHERE project_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
+            params![project, kind], thread_row,
+        ).optional()?.context("Seat changed during creation. Refresh before sending.")?;
+        tx.commit()?;
+        Ok(seat)
+    }
+
+    // Caller holds the worker registry lock and verified the old process
+    // has detached. Never apply a stale reassignment over a newer session.
+    pub(crate) fn reassign_seat(&self, seat: &Thread, account: &str) -> Result<Thread> {
+        let db = self.conn();
+        db.query_row(
+            &format!("UPDATE threads SET account_id=?1, backend=(SELECT kind FROM accounts WHERE id=?1),
+                model=NULL, session_id=NULL, generation=generation+1, updated_at=?2, status='stopped'
+                WHERE id=?3 AND generation=?4 AND EXISTS (
+                    SELECT 1 FROM projects p JOIN accounts a ON a.id=?1 WHERE p.id=threads.project_id
+                    AND CASE threads.kind WHEN 'reviewer' THEN p.reviewer_account_id
+                                          WHEN 'coordinator' THEN p.coordinator_account_id END=a.id)
+                RETURNING {THREAD_COLS}"),
+            params![account, now_ms(), seat.id, seat.generation], thread_row,
+        ).context("Seat changed. Refresh before sending.")
+    }
+
     /// The project's coordinator or reviewer thread, if it has one.
     pub fn seat_thread(&self, project_id: &str, kind: &str) -> Result<Option<Thread>> {
         Ok(self
@@ -705,6 +750,41 @@ mod tests {
             reviewer_account_id: None,
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
+        }
+    }
+
+    #[test]
+    fn concurrent_first_sends_acquire_one_initialized_seat_and_keep_its_session() {
+        use crate::backends::BackendKind;
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let mut config = input("Concurrent");
+        config.coordinator_account_id = Some(a.id.clone());
+        config.reviewer_account_id = Some(b.id.clone());
+        let p = s.create_project(&config).unwrap();
+        for (kind, account) in [("coordinator", &a.id), ("reviewer", &b.id)] {
+            let gate = std::sync::Barrier::new(8);
+            let first = || {
+                assert!(s.seat_thread(&p.id, kind).unwrap().is_none());
+                gate.wait();
+                s.acquire_seat(&p.id, kind, account, "/fixture").unwrap()
+            };
+            let seats = std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..8).map(|_| scope.spawn(&first)).collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+            });
+            let seat = &seats[0];
+            assert!(seats.iter().all(|t| t == seat));
+            assert_eq!(seat.worktree_path.as_deref(), Some("/fixture"));
+            assert_eq!(seat.status, "stopped");
+            assert_eq!(s.threads(Some(&p.id)).unwrap().iter().filter(|t| t.kind == kind).count(), 1);
+            let run = s.begin_run(seat, account).unwrap();
+            assert!(s.set_run_session(&run.id, run.generation, account, "keep").unwrap());
+            let again = s.acquire_seat(&p.id, kind, account, "/other").unwrap();
+            assert_eq!(again, s.thread(&run.id).unwrap());
+            assert_eq!(again.session_id.as_deref(), Some("keep"));
+            assert_eq!(again.worktree_path.as_deref(), Some("/fixture"));
         }
     }
 
