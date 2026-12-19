@@ -6,7 +6,7 @@
 # It installs ~/.local/share/council/app/council and an app-menu entry that starts it in this box.
 # After this, Council updates itself; you don't need to run this again.
 set -euo pipefail
-repo="Indenex/council"
+repo="Indenex-Studio/council"
 tag="${1:-}"
 box="${CONTAINER_ID:-}"
 [ -n "$box" ] || { echo "Run this inside your distrobox (distrobox enter <name>)." >&2; exit 1; }

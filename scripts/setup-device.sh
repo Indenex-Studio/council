@@ -2,7 +2,7 @@
 # Set up another Linux computer (a laptop) so Council on your main computer can run workers and control the
 # CI runners there (Settings → Devices). Run it ON THE LAPTOP, as yourself (not root); it asks for sudo.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-device.sh -o setup-device.sh
+#   curl -fsSL https://raw.githubusercontent.com/Indenex-Studio/council/main/scripts/setup-device.sh -o setup-device.sh
 #   bash setup-device.sh                 # Tailscale SSH, Council, the runner rule
 #   bash setup-device.sh --runners       # …and install the Hearthwood CI runners (tools/laptop-runners.sh)
 #   bash setup-device.sh --clis          # …and install the claude and codex CLIs (to run workers there)
@@ -83,10 +83,10 @@ APP="$HOME/.local/share/council/app"
 mkdir -p "$APP" "$HOME/.local/bin" "$HOME/.local/share/applications"
 if [ ! -x "$APP/council" ]; then
   tmp="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$tmp/council" https://github.com/Indenex/council/releases/latest/download/council-linux-x86_64
+  curl -fsSL --retry 3 -o "$tmp/council" https://github.com/Indenex-Studio/council/releases/latest/download/council-linux-x86_64
   chmod +x "$tmp/council"; mv -f "$tmp/council" "$APP/council"; rm -rf "$tmp"
   curl -fsSL --retry 3 -o "$HOME/.local/share/icons/hicolor/128x128/apps/council.png" --create-dirs \
-    https://github.com/Indenex/council/releases/latest/download/council.png || true
+    https://github.com/Indenex-Studio/council/releases/latest/download/council.png || true
 fi
 ln -sf "$APP/council" "$HOME/.local/bin/council"
 cat > "$HOME/.local/share/applications/council.desktop" <<DESK

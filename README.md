@@ -182,7 +182,7 @@ Setting up a computer: on it, run [scripts/setup-device.sh](scripts/setup-device
 through its `tools/laptop-runners.sh`). It ends by printing what to enter in Settings → Devices.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-device.sh -o setup-device.sh && bash setup-device.sh --runners --clis
+curl -fsSL https://raw.githubusercontent.com/Indenex-Studio/council/main/scripts/setup-device.sh -o setup-device.sh && bash setup-device.sh --runners --clis
 ```
 
 **Runners** (same page): your GitHub self-hosted runners on each computer (systemd services matching `actions.runner.*` and `hearthwood-d*`, editable). "Move runners here" starts them on that computer and stops them on the others; the coordinator can do it when you ask. User services need nothing more; system services need a one-time polkit rule that Council shows you (it allows starting and stopping only those services).

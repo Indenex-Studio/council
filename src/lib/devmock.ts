@@ -4,6 +4,11 @@ import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
+mockProjects.push({
+  ...mockProjects[0], id: "p2", name: "Council", short: "co", instructions: "Linux desktop app built with Tauri and Svelte.",
+  repo_path: "/home/user/council", github_repo: "Indenex-Studio/council", board: null,
+  worker_tools: { ...mockProjects[0].worker_tools },
+});
 const baseThread = { kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
@@ -218,11 +223,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "runners_move": return "started 2 on laptop; stopped 8 on this computer";
       case "runners_rule": return { rule: "// rule", path: "/etc/polkit-1/rules.d/50-council-runners.rules" };
       case "runners_patterns": return null;
-      case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "Indenex/council-backup", hours: 24, media: true, sync: true, device: "desktop", device_name: "" };
+      case "backup_status": return { state: { last_at: Date.now() - 3_600_000, last_commit: "4f9dbe88bde642fa", last_error: null, skipped: ["data/projects/p1/visuals/big.mp4 (240 MB)"], files: 312, bytes: 48_000_000, restored_from: null }, running: false, repo: "example-user/council-backup", hours: 24, media: true, sync: true, device: "desktop", device_name: "" };
       case "backup_configure": case "backup_restore": return null;
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };
       case "backup_list": return [{ commit: "aa11bb22cc33dd44", at: Date.now() - 3_600_000, message: "Backup" }, { commit: "bb22cc33dd44ee55", at: Date.now() - 90_000_000, message: "Backup" }];
-      case "backup_create_repo": return "Indenex/" + args.name;
+      case "backup_create_repo": return "example-user/" + args.name;
       case "knowledge_overview": return { counts: kn.reduce((a, e) => { const f = a.find((x) => x[0] === e.kind); if (f) f[1]++; else a.push([e.kind, 1]); return a; }, [] as [string, number][]), recent: kn.filter((e) => e.kind !== "doc"), docs: [["docs/combat.md", 2], ["README.md", 1]] };
       case "knowledge_list": return args.file ? kn.filter((e) => e.source_id === args.file) : kn.filter((e) => !args.kind || e.kind === args.kind);
       case "knowledge_get": return kn.find((e) => e.id === args.id);

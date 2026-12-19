@@ -23,4 +23,4 @@ git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo
 git commit -q -m "release: v$v"
 git tag -a "v$v" -m "Council v$v"
 git push origin HEAD "v$v"
-echo "Pushed v$v. The build takes ~10 minutes: https://github.com/Indenex/council/actions"
+echo "Pushed v$v. The build takes ~10 minutes: https://github.com/Indenex-Studio/council/actions"
