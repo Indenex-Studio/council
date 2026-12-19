@@ -1,7 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { follow } from "../lib/follow";
-  import { draftFor } from "../lib/timeline.svelte";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -9,7 +8,7 @@
   import { joinText } from "../lib/voice.svelte";
   import { saveMessage } from "../lib/knowledge";
   import { app } from "../lib/state.svelte";
-  import { chat } from "../lib/chat.svelte";
+  import { chat, groupDraft } from "../lib/chat.svelte";
   import { api } from "../lib/api.svelte";
   import Reply from "../lib/Reply.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -22,7 +21,8 @@
   // Both parents key this composer by chat. Deferred textarea reads and mic
   // callbacks must still point at the same draft after the component unmounts.
   const id = untrack(() => v.chat.id);
-  const draft = draftFor("group:" + id);
+  const association = untrack(() => v.chat.project_id);
+  const draft = groupDraft(id, association);
   let summarizer = $state<string>("");
   let scroller: HTMLElement | undefined = $state();
 
@@ -69,8 +69,17 @@
     }
   }
   async function link(projectId: string) {
-    const id = v.chat.id;
-    if ((await chat.run(() => api.chatSetProject(id, projectId || null))) !== undefined && chat.view?.chat.id === id) await chat.open(id);
+    const route = app.view;
+    if (!await chat.relink(id, projectId || null)) return;
+    if (association) void projects.loadGroupChats(association);
+    if (projectId) void projects.loadGroupChats(projectId);
+    void chat.loadRecent();
+    if (app.view !== route) return;
+    if (projectId) app.view = { kind: "project", id: projectId, section: "group", chat: id };
+    else {
+      app.view = { kind: "ask" };
+      await chat.open(id);
+    }
   }
   const linked = $derived(projects.list.find((p) => p.id === v.chat.project_id) ?? null);
   const hasSummary = $derived(!!v.latest_summary);
@@ -86,7 +95,7 @@
     const pid = v.chat.project_id;
     if (!pid) return;
     const id = v.chat.id;
-    const ok = await chat.run(() => api.projectGroupToCoordinator(id));
+    const ok = await chat.run(() => api.projectGroupToCoordinator(id, pid));
     if (ok !== undefined && chat.view?.chat.id === id) app.view = { kind: "project", id: pid, section: "chat" };
   }
 </script>
@@ -98,7 +107,7 @@
       <div class="small muted">Group chat · {seats.map((s) => s.label).join(", ")} and you</div>
       <label class="small muted proj">
         Project
-        <select value={v.chat.project_id ?? ""} disabled={running} onchange={(e) => link((e.currentTarget as HTMLSelectElement).value)}>
+        <select value={v.chat.project_id ?? ""} disabled={!chat.contextReady || running || draft.posting} onchange={(e) => link((e.currentTarget as HTMLSelectElement).value)}>
           <option value="">None (no files, no repo)</option>
           {#each projects.list as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
@@ -134,23 +143,24 @@
 
   <div class="controls card">
     <div class="row wrap">
-      {#if running}
+      {#if !chat.contextReady}<span class="small muted">Checking chat…</span>
+      {:else if running}
         <span class="small">
           {#if chat.group?.speaker}Round {chat.group.round} of {chat.group.rounds} · {chat.group.speaker} is replying{:else}Working…{/if}
         </span>
         <span class="grow"></span>
         <button class="primary" onclick={() => chat.run(() => api.groupStop(v.chat.id))}>Stop</button>
       {:else}
-        <button onclick={() => chat.run(() => api.groupRun(v.chat.id, 1))} title="Each model replies once">Round</button>
+        <button onclick={() => chat.run(() => api.groupRun(id, 1, null, association))} title="Each model replies once">Round</button>
         <span class="row small">
-          <button onclick={() => chat.run(() => api.groupRun(v.chat.id, rounds))}>Auto rounds</button>
+          <button onclick={() => chat.run(() => api.groupRun(id, rounds, null, association))}>Auto rounds</button>
           <select bind:value={rounds} aria-label="Number of rounds" class="n">
             {#each [1, 2, 3, 4, 5] as n (n)}<option value={n}>{n}</option>{/each}
           </select>
         </span>
         <span class="grow"></span>
         <span class="row small">
-          <button onclick={() => chat.run(() => api.groupSummarize(v.chat.id, summarizer))}>Summarize with</button>
+          <button onclick={() => chat.run(() => api.groupSummarize(id, summarizer, association))}>Summarize with</button>
           <select bind:value={summarizer} aria-label="Model that summarizes" class="who-sel">
             {#each seats as s (s.id)}<option value={s.account_id}>{s.label}</option>{/each}
           </select>
@@ -169,7 +179,7 @@
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
       </select>
-      <button class="primary" onclick={post} disabled={draft.posting || !draft.text.trim()}>Send</button>
+      <button class="primary" onclick={post} disabled={!chat.contextReady || draft.posting || !draft.text.trim()}>Send</button>
     </div>
   </div>
 </div>

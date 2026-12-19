@@ -27,6 +27,9 @@ class ChatStore {
   onFinished: ((messageId: string) => void) | null = null;
   private started = false;
   private target: string | null = null;
+  private expectedProject: string | null = null;
+  private relinking = new Set<string>();
+  contextReady = $state(false);
   private visit = 0;
   private request = 0;
   private limit: number | undefined = PAGE;
@@ -50,6 +53,15 @@ class ChatStore {
     if (this.started) return;
     this.started = true;
     await onEvent<Removal>("history-removed", forgetHistory);
+    await onEvent<{ chat_id: string; project_id: string | null }>("chat-relinked", e => {
+      historyCache.drop("chat", e.chat_id);
+      if (this.target !== e.chat_id || this.expectedProject === e.project_id || this.relinking.has(e.chat_id)) return;
+      this.request++;
+      this.view = null;
+      this.contextReady = false;
+      this.loading = false;
+      this.error = "This chat moved to another project. Reopen it from its new location.";
+    });
     await onEvent<ChatEvent>("chat-event", (e) => this.onChatEvent(e));
     await onEvent<GroupState>("group-state", (g) => {
       if (this.target !== g.chat_id) return;
@@ -70,7 +82,9 @@ class ChatStore {
     }
   }
 
-  async open(id: string | null) {
+  async open(id: string | null, projectId: string | null = null) {
+    this.expectedProject = projectId;
+    this.contextReady = false;
     this.visit++;
     this.request++;
     this.target = id;
@@ -80,10 +94,41 @@ class ChatStore {
     this.error = null;
     this.group = null;
     this.loading = false;
-    const cached = id ? historyCache.get<ChatView>("chat", id) : undefined;
+    const cached = id ? historyCache.get<ChatView>("chat", id, projectId ?? "") : undefined;
     if (cached && id) this.limit = historyCache.windowSize("chat", id);
-    this.view = cached ?? null;
-    if (id) await this.read(id, cached);
+    this.view = (cached?.chat.project_id ?? null) === projectId ? cached ?? null : null;
+    if (id) await this.read(id, this.view ?? undefined);
+  }
+
+  async relink(id: string, project: string | null) {
+    const from = this.expectedProject;
+    if (!this.contextReady || this.view?.chat.id !== id || this.view.chat.kind !== "group" ||
+        from === project || groupDraft(id, from).posting) return false;
+    const visit = this.visit;
+    this.relinking.add(id);
+    this.request++;
+    this.contextReady = false;
+    this.view = null;
+    this.loading = true;
+    historyCache.drop("chat", id);
+    let failure: string | undefined;
+    try {
+      await api.chatSetProject(id, project, from);
+    } catch (e) {
+      failure = String(e);
+    } finally {
+      this.relinking.delete(id);
+      historyCache.drop("chat", id);
+    }
+    if (this.target !== id) return false;
+    if (visit !== this.visit || failure !== undefined) {
+      await this.open(id, this.expectedProject);
+      if (failure && this.target === id) this.error = failure;
+      return false;
+    }
+    // The caller opens the destination route. No old read can reattach here.
+    await this.open(null);
+    return true;
   }
 
   async older(scroller?: HTMLElement, all = false) {
@@ -96,6 +141,8 @@ class ChatStore {
   }
 
   private async read(id: string, cached?: ChatView) {
+    if (this.relinking.has(id)) return;
+    const scope = this.expectedProject ?? "";
     const request = ++this.request;
     this.streamsDuringRead.clear();
     const expansion = this.expansion;
@@ -104,19 +151,20 @@ class ChatStore {
     try {
       const response = cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
-      if (response.chat.id !== id || response.messages.some(m => m.chat_id !== id) ||
+      if (response.chat.id !== id || (response.chat.project_id ?? null) !== this.expectedProject || response.messages.some(m => m.chat_id !== id) ||
           (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
       const v = response.unchanged && cached
         ? { ...response, messages: cached.messages, has_older: cached.has_older, unchanged: false }
         : response;
-      if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, "", limit);
-      else if (!historyCache.get("chat", id)) {
-        historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE });
+      if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, scope, limit);
+      else if (!historyCache.get("chat", id, scope)) {
+        historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE }, scope);
       }
       const restore = anchor(expansion?.scroller);
       this.limit = limit;
       this.expansion = undefined;
       this.view = v;
+      this.contextReady = true;
       for (const m of v.messages) {
         if (m.status !== "running" && !this.streamsDuringRead.has(m.id)) this.clearStream(m.id);
       }
@@ -133,6 +181,7 @@ class ChatStore {
         if (!expansion || /no chat with id|mismatched chat/i.test(String(e))) {
           historyCache.drop("chat", id);
           this.view = null;
+          this.contextReady = false;
         }
       }
     } finally {
@@ -188,10 +237,11 @@ class ChatStore {
   // A post belongs to the originating chat even if the composer unmounts. Keep
   // the lock on its draft so a quick return cannot submit the same post twice.
   async postGroup(id: string, only: string | null, running: boolean) {
-    const draft = draftFor("group:" + id);
+    if (!this.contextReady || this.view?.chat.id !== id || this.view.chat.kind !== "group") return;
+    const project = this.expectedProject;
+    const draft = groupDraft(id, project);
     if (draft.posting || !draft.text.trim()) return;
     const revision = draft.revision;
-    const project = this.view?.chat.project_id;
     let removed = false;
     const stop = onForget(removal => {
       if (!removal || (removal.kind === "chat" && removal.id === id) ||
@@ -200,11 +250,11 @@ class ChatStore {
     draft.posting = true;
     draft.postError = "";
     try {
-      await api.groupPost(id, draft.text);
+      await api.groupPost(id, draft.text, project);
       if (removed) return;
       if (draft.revision === revision) draft.text = "";
       // An active round already picks up the posted message.
-      if (!running) await api.groupRun(id, 1, only);
+      if (!running) await api.groupRun(id, 1, only, project);
     } catch (e) {
       if (!removed) draft.postError = String(e);
     } finally {
@@ -225,6 +275,10 @@ class ChatStore {
     }
     return !!r;
   }
+}
+
+export function groupDraft(id: string, project: string | null) {
+  return draftFor("group:" + id + (project ? ":" + project : ""));
 }
 
 export const chat = new ChatStore();

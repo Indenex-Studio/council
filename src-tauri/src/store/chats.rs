@@ -103,6 +103,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn check_group_project(&self, id: &str, expected: Option<&str>) -> Result<()> {
+        let chat = self.chat(id)?;
+        if chat.kind != "group" || chat.project_id.as_deref() != expected {
+            bail!("The group chat's project changed. Reopen it before sending.");
+        }
+        Ok(())
+    }
+
+    pub fn has_running_message(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ?1 AND status = 'running')", [id], |r| r.get(0))?)
+    }
+
     pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
         Ok(())
@@ -297,6 +309,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_actions_require_the_current_association_including_unlinked() {
+        let s = Store::in_memory().unwrap();
+        let id = s.create_chat("group", "Context").unwrap().id;
+        s.check_group_project(&id, None).unwrap();
+        assert!(s.check_group_project(&id, Some("A")).is_err());
+        s.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'Test', 1)", []).unwrap();
+        s.set_chat_project_opt(&id, Some("A")).unwrap();
+        assert!(s.check_group_project(&id, None).is_err());
+        assert!(s.check_group_project(&id, Some("B")).is_err());
+        s.check_group_project(&id, Some("A")).unwrap();
+        assert!(!s.has_running_message(&id).unwrap());
+        s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "summary", label: "", text: "", status: "running", exchange: 0 }).unwrap();
+        assert!(s.has_running_message(&id).unwrap());
+    }
 
     #[test]
     fn recent_messages_keep_exchanges_and_older_retries() {

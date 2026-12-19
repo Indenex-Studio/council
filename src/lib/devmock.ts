@@ -165,6 +165,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     };
   }
   const r = ((): unknown => {
+    if (["group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
+      const chat = chats.find(c => c.id === args.chatId);
+      if (!chat || chat.kind !== "group" || chat.project_id !== args.expectedProject) throw new Error("Group project changed");
+      if (cmd === "chat_set_project") {
+        if (engines.has(chat.id)) throw new Error("Wait for the group chat to finish");
+        chat.project_id = args.projectId as string | null;
+        fire("chat-relinked", { chat_id: chat.id, project_id: chat.project_id });
+        return null;
+      }
+    }
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
@@ -194,7 +204,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         })),
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
-      case "chats_recent": return [...chats].sort((a, b) => b.updated_at - a.updated_at);
+      case "chats_recent": return chats.filter(c => !c.project_id).sort((a, b) => b.updated_at - a.updated_at);
       case "chat_get": {
         const chat = chats.find((c) => c.id === args.id);
         if (!chat) throw new Error("no chat");
@@ -202,7 +212,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
         while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
         return {
-          chat, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
+          chat: { ...chat }, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
           messages: all.filter((m, i) => i >= start || m.status === "running").map(m => ({ ...m })),
           has_older: start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
           latest_summary: [...all].reverse().find(m => m.speaker === "summary" && m.status === "done" && m.text.trim())?.text ?? null,
