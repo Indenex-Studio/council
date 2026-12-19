@@ -1,6 +1,7 @@
 //! SQLite store. One connection behind a mutex; every query lives in this module.
 
 mod board_cache;
+pub(crate) mod seat_binding;
 pub use board_cache::BoardKey;
 mod chats;
 mod projects;

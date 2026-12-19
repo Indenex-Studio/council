@@ -52,6 +52,17 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        if spec.role == crate::backends::Role::Coordinator {
+            let t = st.store.thread(&thread_id)?;
+            let project = st.store.project(&t.project_id)?;
+            if super::coordinator::workspace(&st, &project) != spec.cwd
+                || t.worktree_path.as_deref().map(std::path::Path::new) != Some(spec.cwd.as_path())
+                || t.account_id.as_deref() != Some(&spec.account.id)
+                || (spec.account.kind == BackendKind::Claude && t.session_id != spec.resume)
+                || !routine::current(&st, &thread_id, &spec.policy_stamp) {
+                bail!("Seat changed during startup. Restart with the current project settings.");
+            }
+        }
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {

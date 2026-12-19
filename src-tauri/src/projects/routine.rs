@@ -57,7 +57,9 @@ pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
     let rows = load(st)?;
     let scoped = rows.iter().any(|g| g.scope.project == t.project_id);
     // Legacy sessions carry no scoped authority. First opt-in invalidates every legacy launch.
-    if !scoped {
+    // A project seat must also pause on a workspace or account change before
+    // the project's first grant, so its live session can never follow the move.
+    if !scoped && t.kind == "worker" {
         return Ok("legacy".into());
     }
     let now = now_ms();

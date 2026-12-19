@@ -139,17 +139,37 @@ pub(super) fn workspace(st: &AppState, project: &Project) -> std::path::PathBuf 
         .unwrap_or_else(|| super::files::dir(&st.paths.data, &project.id))
 }
 
+/// Shared by chat and direct restarts. Never move a live process, reuse its
+/// provider session, or carry thread-local approvals into another directory.
+pub(super) fn bind_seat(st: &AppState, project: &Project, t: &Thread) -> Result<Thread> {
+    let dir = workspace(st, project);
+    let path = dir.to_str().context("Invalid seat workspace")?;
+    let want = match t.kind.as_str() {
+        "coordinator" => project.coordinator_account_id.as_deref(),
+        "reviewer" => project.reviewer_account_id.as_deref(),
+        _ => bail!("Not a project chat seat"),
+    };
+    if t.project_id != project.id || t.cloud { bail!("Invalid project seat"); }
+    if t.worktree_path.as_deref() == Some(path) && (want.is_none() || t.account_id.as_deref() == want) {
+        return Ok(t.clone());
+    }
+    let account = st.store.account(want.context("Select a seat account before restarting")?)?;
+    let workers = st.workers.try_lock().context("Seat startup in progress. Retry after it stops.")?;
+    if workers.contains_key(&t.id) {
+        bail!("Stop the running seat before changing its workspace or account");
+    }
+    crate::paths::private_dir(&super::files::dir(&st.paths.data, &project.id))?;
+    crate::store::seat_binding::rebind(&mut st.store.conn(), &t.id, project.updated_at, path,
+        account.kind.as_str(), &account.id, crate::store::now_ms())?;
+    st.grants.revoke_thread(&t.id);
+    st.store.thread(&t.id)
+}
+
 /// The coordinator or reviewer thread for a project, created on first use.
 pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
+    let project = &st.store.project(&project.id)?;
     if let Some(t) = st.store.seat_thread(&project.id, kind)? {
-        let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
-        if want.is_some() && t.account_id != want {
-            // The project setting changed: move the seat to the new account (a fresh session).
-            let a = st.store.account(want.as_deref().unwrap_or(""))?;
-            st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
-            st.store.set_thread_session(&t.id, None)?;
-        }
-        return st.store.thread(&t.id);
+        return bind_seat(st, project, &t);
     }
     let account_id = match kind {
         "reviewer" => project.reviewer_account_id.clone().context("Pick a second seat in the project chat first")?,

@@ -253,11 +253,16 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
 
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
+    let project = st.store.project(&thread.project_id)?;
+    let rebound;
+    let thread = if matches!(thread.kind.as_str(), "coordinator" | "reviewer") {
+        rebound = coordinator::bind_seat(st, &project, &st.store.thread(&thread.id)?)?;
+        &rebound
+    } else { thread };
     let policy_stamp = routine::stamp(st, thread)?;
     if routine::scoped(st, &thread.project_id) && routine::scope(thread).is_none() {
         bail!("Scoped sessions require a supported local workspace and permission profile");
     }
-    let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
@@ -1270,6 +1275,74 @@ mod tests {
         let changed = st.store.update_project(&p.id, &input).unwrap();
         assert_eq!(routine::coordinator_scope(&st, &changed).unwrap().workspace, "/fixture/repo");
         assert!(!routine::permits(&st, &t, request()));
+    }
+
+    #[tokio::test]
+    async fn stopped_seats_rebind_and_restart_only_with_fresh_workspace_grants() {
+        let (_dir, st, sink, _, project) = setup(true);
+        let repo = project.repo_path.clone().unwrap();
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let mut input = project_input(&project);
+        input.github_repo = Some("X/H".into());
+        input.coordinator_account_id = Some(account.id.clone());
+        input.reviewer_account_id = Some(account.id);
+        let mut p = update_project(&st, &project.id, input.clone()).unwrap();
+        let mut seat = coordinator::seat(&st, &p, "coordinator").unwrap();
+        let reviewer = coordinator::seat(&st, &p, "reviewer").unwrap();
+        let request = || routine::Request::Github { tool: "github_issue_list", repo: "X/H" };
+        let row = |scope| routine::Grant {
+            scope, tool: "github_issue_list".into(), operation: council_permissions::Operation::Github,
+            target: "X/H".into(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+        };
+        let mut rows = vec![row(routine::scope(&seat).unwrap())];
+        routine::save(&st, vec![], rows.clone()).unwrap();
+        for next in [None, Some(repo)] {
+            assert!(routine::permits(&st, &seat, request()));
+            st.store.set_thread_session(&seat.id, Some("old-provider")).unwrap();
+            st.store.set_thread_session(&reviewer.id, Some("old-reviewer")).unwrap();
+            st.store.set_thread_extra_allow(&seat.id, &["old-rule".into()]).unwrap();
+            let stale = worker_spec(&st, &seat).await.unwrap();
+            let old = crate::mcp::Grant {
+                owner: crate::mcp::Owner::Coordinator, thread_id: seat.id.clone(), project_id: p.id.clone(),
+                session: "old".into(), policy: stale.policy_stamp.clone(),
+            };
+            st.grants.issue(old.clone());
+            input.repo_path = next;
+            p = update_project(&st, &p.id, input.clone()).unwrap();
+            for grant in &mut rows { grant.revoked = true; }
+            assert!(!routine::permits(&st, &seat, request()));
+            // A process may still be registered after its stored status changed.
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(seat.id.clone(), tx);
+            assert!(coordinator::seat(&st, &p, "coordinator").is_err());
+            let unchanged = st.store.thread(&seat.id).unwrap();
+            assert_eq!(unchanged.worktree_path, seat.worktree_path);
+            assert_eq!(unchanged.session_id.as_deref(), Some("old-provider"));
+            st.workers.lock().await.remove(&seat.id);
+
+            let target = routine::coordinator_scope(&st, &p).unwrap();
+            let mut fresh = rows.clone();
+            fresh.push(row(target.clone()));
+            routine::save(&st, rows, fresh.clone()).unwrap();
+            rows = fresh;
+            assert!(!routine::permits(&st, &seat, request()));
+            // A direct restart can bypass the chat entry point.
+            let spec = worker_spec(&st, &seat).await.unwrap();
+            assert_eq!(spec.cwd, PathBuf::from(&target.workspace));
+            assert!(spec.resume.is_none() && spec.extra_allow.is_empty());
+            assert!(!st.grants.active(&old));
+            assert!(worker::spawn(st.clone(), sink.clone(), seat.id.clone(), stale, None).await.is_err());
+            seat = coordinator::seat(&st, &p, "coordinator").unwrap();
+            assert_eq!(routine::scope(&seat), Some(target));
+            assert!(routine::permits(&st, &seat, request()));
+            let r = coordinator::seat(&st, &p, "reviewer").unwrap();
+            assert_eq!(r.worktree_path, seat.worktree_path);
+            assert!(r.session_id.is_none() && !routine::permits(&st, &r, request()));
+            resume(st.clone(), sink.clone(), &seat.id, None).await.unwrap();
+            wait_status(&st, &seat.id, &["idle"]).await;
+            stop_and_wait(&st, &seat.id).await;
+            assert!(!is_running(&st, &seat.id).await);
+        }
     }
 
     #[tokio::test]
