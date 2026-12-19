@@ -11,6 +11,13 @@ pub const WORKER_TMP: &str = ".council-tmp";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Workspace {
+    pub checkout: Checkout,
+    // Captured from the open directory used for the write probe, never from a later lookup.
+    pub scratch_id: (u64, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Checkout {
     pub cwd: PathBuf,
     pub common: PathBuf,
     pub own: PathBuf,
@@ -46,45 +53,55 @@ fn identity(path: &Path) -> Result<(u64, u64)> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LocalWorkspace {
     Checkout(Box<Workspace>),
-    Folder(PathBuf, (u64, u64)),
+    Folder { cwd: PathBuf, id: (u64, u64), scratch_id: (u64, u64) },
 }
 
 impl LocalWorkspace {
-    pub(super) fn folder(cwd: &Path) -> Result<Self> {
-        Ok(Self::Folder(cwd.to_owned(), identity(cwd)?))
+    pub(super) fn folder(cwd: &Path, owner: &str) -> Result<Self> {
+        let id = identity(cwd)?;
+        let scratch_id = scratch(cwd, Some(owner))?;
+        Ok(Self::Folder { cwd: cwd.to_owned(), id, scratch_id })
     }
 
-    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<(File, PathBuf)> {
+    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<PinnedWorker> {
         match self {
             Self::Checkout(ws) => ws.pin_for_exec(cwd),
-            Self::Folder(expected, id) => {
+            Self::Folder { cwd: expected, id, scratch_id } => {
                 ensure!(cwd == expected, "worker launch directory mismatch");
-                pin_worker(cwd, *id)
+                pin_worker(cwd, *id, *scratch_id)
             }
         }
     }
 }
 
-fn pin_worker(cwd: &Path, id: (u64, u64)) -> Result<(File, PathBuf)> {
+// Retain both descriptors through spawn/exec. The process changes directory via the cwd fd.
+pub(crate) type PinnedWorker = ((File, File), PathBuf);
+
+fn pin_worker(cwd: &Path, id: (u64, u64), scratch_id: (u64, u64)) -> Result<PinnedWorker> {
     let (dir, path) = pinned(cwd)?;
     let m = dir.metadata()?;
     ensure!((m.dev(), m.ino()) == id, "worker folder was replaced");
     let (tmp, _) = pinned(&path.join(WORKER_TMP))?;
-    ensure!(tmp.metadata()?.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
-    Ok((dir, path))
+    let m = tmp.metadata()?;
+    ensure!((m.dev(), m.ino()) == scratch_id, "worker scratch was replaced");
+    ensure!(m.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
+    Ok(((dir, tmp), path))
 }
 
 impl Workspace {
     /// Called on the execution host, after all arguments and environment are ready. Keep the
     /// descriptor alive until exec so a rename cannot redirect the final chdir.
-    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<(File, PathBuf)> {
-        ensure!(cwd == self.cwd, "worker launch directory mismatch");
-        let pinned = pin_worker(cwd, self.directories[0])?;
-        let current = inspect(cwd, &self.repo, &self.branch)?;
-        ensure!(&current == self, "worker workspace changed since preparation");
-        Ok(pinned)
+    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<PinnedWorker> {
+        let expected = &self.checkout;
+        ensure!(cwd == expected.cwd, "worker launch directory mismatch");
+        ensure!(identity(cwd)? == expected.directories[0], "worker folder was replaced");
+        let current = inspect(cwd, &expected.repo, &expected.branch)?;
+        ensure!(&current == expected, "worker workspace changed since preparation");
+        pin_worker(cwd, expected.directories[0], self.scratch_id)
     }
+}
 
+impl Checkout {
     pub fn validate(&self, branch: &str) -> Result<()> {
         for path in [&self.cwd, &self.common, &self.own, &self.repo] {
             ensure!(path.is_absolute(), "relative worker path");
@@ -160,7 +177,7 @@ fn verify_backlink(own: &Path, marker: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
+fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Checkout> {
     ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
     ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
     let cwd = cwd.canonicalize()?;
@@ -170,7 +187,7 @@ fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(common == expected, "worker belongs to a different repository");
     let head = git(&cwd, &["symbolic-ref", "HEAD"])?;
     let directories = [identity(&cwd)?, identity(&common)?, identity(&own)?];
-    let ws = Workspace { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own, repo, directories };
+    let ws = Checkout { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own, repo, directories };
     ws.validate(branch)?;
     verify_backlink(&ws.own, &ws.cwd.join(".git"))?;
     git(&ws.cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -184,10 +201,10 @@ pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace
 }
 
 pub(super) fn prepare_for(cwd: &Path, repo: &Path, branch: &str, owner: Option<&str>) -> Result<Workspace> {
-    let ws = inspect(cwd, repo, branch)?;
-    exclude(&ws.common)?;
-    scratch(&ws.cwd, owner)?;
-    Ok(ws)
+    let checkout = inspect(cwd, repo, branch)?;
+    exclude(&checkout.common)?;
+    let scratch_id = scratch(&checkout.cwd, owner)?;
+    Ok(Workspace { checkout, scratch_id })
 }
 
 // Append under a lock so concurrent starts preserve existing rules.
@@ -227,7 +244,7 @@ fn receipt(dir: &File, owner: &str) -> Result<String> {
     Ok(format!("{}:{}:{}", owner, m.dev(), m.ino()))
 }
 
-pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<PathBuf> {
+pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<(u64, u64)> {
     let tmp = cwd.join(WORKER_TMP);
     let created = match fs::DirBuilder::new().mode(0o700).create(&tmp) {
         Ok(()) => true,
@@ -255,7 +272,7 @@ pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<PathBuf> {
     if let (true, Some(owner)) = (created, owner) {
         File::create_new(path.join(OWNER))?.write_all(receipt(&dir, owner)?.as_bytes())?;
     }
-    Ok(tmp)
+    Ok((original.dev(), original.ino()))
 }
 
 /// Cleanup is read-only until both the checkout and the exact directory we created are confirmed.
@@ -366,8 +383,8 @@ pub(super) mod tests {
         let (_home, repo, cwd) = fixture()?;
         let ws = prepare(&cwd, &repo, "test/topic")?;
         let tmp = cwd.join(WORKER_TMP);
-        assert_eq!(ws.common, repo.join(".git"));
-        assert_eq!(ws.cwd, cwd);
+        assert_eq!(ws.checkout.common, repo.join(".git"));
+        assert_eq!(ws.checkout.cwd, cwd);
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0))?;
         prepare(&cwd, &repo, "test/topic")?;
         assert_eq!(tmp.metadata()?.mode() & 0o777, 0o700);
@@ -375,7 +392,7 @@ pub(super) mod tests {
         prepare(&cwd, &repo, "test/topic")?;
         fs::write(tmp.join("output"), b"test")?;
         assert_eq!(git(&cwd, &["status", "--porcelain"])?, "");
-        assert_eq!(fs::read_to_string(ws.common.join("info/exclude"))?.matches("/.council-tmp/").count(), 1);
+        assert_eq!(fs::read_to_string(ws.checkout.common.join("info/exclude"))?.matches("/.council-tmp/").count(), 1);
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use council_lib::projects;
 use council_lib::settings::Settings;
 use council_lib::state::AppState;
 use council_lib::store::{ProjectInput, Store};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -176,6 +177,15 @@ async fn worker_runs_on_another_computer() {
     assert!(error.to_string().contains("wrong branch"), "{error:#}");
     git(&on_disk, &["switch", "-q", th.branch.as_deref().unwrap()]);
     let tmp = on_disk.join(projects::WORKER_TMP);
+    // Even with the same branch, owner and private mode, the prepared request is stale
+    // once the original scratch directory has been replaced.
+    std::fs::rename(&tmp, lap_home.join("previous-scratch")).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for _ in 0..2 {
+        let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
+        assert!(error.to_string().contains("scratch was replaced"), "{error:#}");
+    }
     std::fs::remove_dir(&tmp).unwrap();
     let mut malformed = st.store.thread(&th.id).unwrap();
     malformed.worktree_path = Some(format!("@laptop:{wt}"));
@@ -190,7 +200,6 @@ async fn worker_runs_on_another_computer() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(status, "waiting_for_you");
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(tmp.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(st.store.thread(&th.id).unwrap().worktree_path.as_deref(), Some(wt.as_str()));
     assert!(projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap().is_empty());

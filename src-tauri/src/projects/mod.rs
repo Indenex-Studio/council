@@ -1061,7 +1061,8 @@ mod tests {
         let repo = d.path();
         let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
         g(&["init", "-q", "-b", "main"]);
-        let tmp = workspace::scratch(repo, None).unwrap();
+        workspace::scratch(repo, None).unwrap();
+        let tmp = repo.join(WORKER_TMP);
         workspace::exclude(&repo.join(".git")).unwrap();
         workspace::exclude(&repo.join(".git")).unwrap();
         std::fs::write(tmp.join("x"), "x").unwrap();

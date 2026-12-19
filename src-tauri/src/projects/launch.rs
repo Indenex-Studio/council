@@ -39,8 +39,7 @@ pub(super) async fn prepare(
         apply(spec, ws)?;
     } else {
         ensure!(spec.cwd == scratch && scratch.is_absolute() && scratch.symlink_metadata()?.is_dir(), "invalid worker folder");
-        spec.local_workspace = Some(LocalWorkspace::folder(scratch)?);
-        workspace::scratch(scratch, Some(owner))?;
+        spec.local_workspace = Some(LocalWorkspace::folder(scratch, owner)?);
     }
     temp_env(spec)?;
     Ok(remote)
@@ -54,6 +53,7 @@ fn temp_env(spec: &mut LaunchSpec) -> Result<()> {
 }
 
 fn apply(spec: &mut LaunchSpec, ws: Workspace) -> Result<()> {
+    let ws = ws.checkout;
     ws.validate(spec.branch.as_deref().context("missing worker branch")?)?;
     spec.cwd = ws.cwd;
     if spec.account.kind == BackendKind::Codex && spec.profile != PermissionProfile::ReadOnly {
@@ -87,9 +87,12 @@ mod tests {
                 let mut s = worker(kind, profile, raw);
                 s.branch = Some("worker".into());
                 let ws = Workspace {
-                    repo: "/repo".into(), directories: [(1, 2); 3],
-                    cwd: cwd.clone(), common: "/repo/.git".into(),
-                    own: "/repo/.git/worktrees/worker".into(), branch: "worker".into(),
+                    checkout: workspace::Checkout {
+                        repo: "/repo".into(), directories: [(1, 2); 3],
+                        cwd: cwd.clone(), common: "/repo/.git".into(),
+                        own: "/repo/.git/worktrees/worker".into(), branch: "worker".into(),
+                    },
+                    scratch_id: (3, 4),
                 };
                 apply(&mut s, serde_json::from_value(json!(ws))?)?;
                 temp_env(&mut s)?;
@@ -156,6 +159,54 @@ mod tests {
             retry.args.clear();
             assert!(retry.spawn_piped().await.unwrap_err().to_string().contains("replaced"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_spawn_and_rebuilt_plans_reject_private_scratch_substitution() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for checkout in [true, false] {
+            let (home, repo, worktree) = workspace::tests::fixture()?;
+            let cwd = if checkout { worktree } else { home.path().join("folder") };
+            if !checkout { std::fs::create_dir(&cwd)?; }
+            let mut spec = worker(BackendKind::Claude, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
+            spec.program = "/bin/true".into();
+            spec.branch = checkout.then(|| "test/topic".into());
+            prepare(&mut spec, "fixture", repo.to_str(), &cwd, "worker").await?;
+            let plan = backends::plan(&spec);
+            let tmp = cwd.join(WORKER_TMP);
+            std::fs::rename(&tmp, home.path().join("previous"))?;
+            std::fs::create_dir(&tmp)?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))?;
+            for attempt in [plan, backends::plan(&spec)] {
+                let error = attempt.spawn_piped().await.unwrap_err();
+                assert!(error.to_string().contains("scratch was replaced"), "{error}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_retry_rejects_private_scratch_substitution() -> Result<()> {
+        let (home, repo, cwd) = workspace::tests::fixture()?;
+        let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
+        spec.branch = Some("test/topic".into());
+        spec.program = home.path().join("busy");
+        std::fs::copy("/bin/true", &spec.program)?;
+        let writer = std::fs::OpenOptions::new().write(true).open(&spec.program)?;
+        prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+        let plan = backends::plan(&spec);
+        let (result, changed) = tokio::join!(biased;
+            plan.spawn_piped(),
+            async {
+                std::fs::rename(cwd.join(WORKER_TMP), home.path().join("previous"))?;
+                let changed = workspace::scratch(&cwd, None);
+                drop(writer);
+                changed
+            }
+        );
+        changed?;
+        assert!(result.unwrap_err().to_string().contains("scratch was replaced"));
         Ok(())
     }
 
