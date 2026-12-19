@@ -8,7 +8,7 @@ export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
 class Draft {
-  constructor(private key: string) {}
+  constructor(private key: string, readonly projectId?: string) {}
 
   // Resolve ownership when the recording starts. A deleted draft must never
   // be recreated or receive text, even if its conversation ID is reused.
@@ -31,9 +31,9 @@ class Draft {
   adding = $state(0);
 }
 const drafts = new Map<string, Draft>();
-export function draftFor(key: string) {
+export function draftFor(key: string, projectId?: string) {
   let draft = drafts.get(key);
-  if (!draft) drafts.set(key, draft = new Draft(key));
+  if (!draft || (projectId && draft.projectId && draft.projectId !== projectId)) drafts.set(key, draft = new Draft(key, projectId));
   return draft;
 }
 
@@ -110,6 +110,11 @@ onForget(removal => {
   }
   if (kind === "project") {
     for (const [key, s] of streams) if (s.project_id === id) streams.delete(key);
+    for (const thread of removal.threads ?? []) {
+      drafts.delete("ThreadView:" + thread);
+      streams.delete(thread);
+    }
+    for (const [key, draft] of drafts) if (draft.projectId === id) drafts.delete(key);
   }
   if (kind === "chat") {
     drafts.delete("ask:" + id);
@@ -235,7 +240,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const stop = observeThreads(e => this.event(e));
     const forget = onForget(removal => {
       if (removal && !(removal.kind === this.kind && removal.id === this.id) &&
-          !(removal.kind === "project" && removal.id === this.projectId)) return;
+          !(removal.kind === "project" && (removal.id === this.projectId || (this.worker && removal.threads?.includes(this.id))))) return;
       this.active = false;
       this.view = null;
       this.cached = undefined;

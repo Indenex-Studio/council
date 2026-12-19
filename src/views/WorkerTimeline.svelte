@@ -24,10 +24,11 @@
   let tab = $state<"timeline" | "changes">("timeline");
   // The parent keys this component by conversation, including all asynchronous actions.
   const owner = untrack(() => projects.workers.find(w => w.thread.id === id)?.thread);
+  const projectId = untrack(() => app.view.kind === "thread" ? app.view.projectId : owner?.project_id);
   const timeline = new Timeline<import("../lib/api.svelte").ThreadView>(untrack(() => id), true, () => scroller,
     JSON.stringify([owner?.project_id, owner?.account_id, owner?.session_id]),
-    untrack(() => app.view.kind === "thread" ? app.view.projectId : owner?.project_id));
-  const draft = draftFor("ThreadView:" + timeline.id);
+    projectId);
+  const draft = draftFor("ThreadView:" + timeline.id, projectId);
   const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
   let changes = $state<FileChange[] | null>(null);

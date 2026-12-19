@@ -55,7 +55,7 @@ export function withProgress<T extends ProjectChat | ThreadView>(view: T, id: st
 }
 
 export type Kind = "project" | "thread" | "chat";
-export type Removal = { kind: Kind; id: string } | null;
+export type Removal = { kind: Kind; id: string; threads?: string[] } | null;
 type Entry = { limit: number; key: string; scope: string; view: History; bytes: number; project?: string };
 
 // Webview session only. No storage, shared worker or serialization to disk.

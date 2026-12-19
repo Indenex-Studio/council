@@ -441,12 +441,18 @@ it("invalidates deleted project and group history even when folder cleanup faile
   historyCache.put(projectId, { coordinator: null, reviewer: null, items: [] } as unknown as ProjectChat);
   expect(chat.view?.chat.id).toBe(id);
   expect(historyCache.get("chat", id, projectId)).toBeDefined();
+  const worker = draftFor("ThreadView:deleted");
+  worker.text = "private";
+  const delayed = worker.capture((_, value) => value);
   const original = devmock.mockInvoke;
   vi.spyOn(devmock, "mockInvoke").mockImplementation(async (cmd, args) => {
     const result = await original(cmd, args);
-    return cmd === "project_delete" ? { ...result as object, cleanup_warning: "Project deleted. Folder remains." } : result;
+    return cmd === "project_delete" ? { ...result as object, threads: ["deleted"], cleanup_warning: "Project deleted. Folder remains." } : result;
   });
   expect(await api.projectDelete(projectId)).toContain("Folder remains");
+  delayed("late");
+  expect(worker.text).toBe("private");
+  expect(draftFor("ThreadView:deleted").text).toBe("");
   expect(chat.view).toBeNull();
   expect(historyCache.get("project", projectId)).toBeUndefined();
   expect(historyCache.get("chat", id, projectId)).toBeUndefined();

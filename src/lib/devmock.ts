@@ -289,7 +289,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         chats = chats.filter(c => c.project_id !== args.id);
         const index = mockProjects.findIndex(p => p.id === args.id);
         if (index >= 0) mockProjects.splice(index, 1);
-        return { groups, cleanup_warning: null };
+        return { groups, threads: mockThreads.filter(t => t.project_id === args.id).map(t => t.id), cleanup_warning: null };
       }
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {

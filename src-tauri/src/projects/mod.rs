@@ -144,6 +144,7 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
 #[derive(Debug, Serialize)]
 pub struct ProjectDeletion {
     pub groups: Vec<String>,
+    pub threads: Vec<String>,
     pub cleanup_warning: Option<String>,
 }
 
@@ -207,7 +208,11 @@ async fn delete_project_with_cleanup(st: &AppState, id: &str, cleanup: impl FnOn
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(format!("Project deleted. Council could not remove {}: {e}", dir.display())),
     };
-    Ok(ProjectDeletion { groups: groups.into_iter().map(|g| g.id).collect(), cleanup_warning })
+    Ok(ProjectDeletion {
+        groups: groups.into_iter().map(|g| g.id).collect(),
+        threads: threads.into_iter().map(|t| t.id).collect(),
+        cleanup_warning,
+    })
 }
 
 // ---- threads ----------------------------------------------------------------------------------
@@ -1183,7 +1188,9 @@ mod tests {
         assert!(st.store.project(&p.id).is_ok());
 
         st.store.finish_message(&m.id, "done", "done", None, None).unwrap();
+        let worker = st.store.create_thread(&p.id, "test", "task", "claude", "a", None, "read_only", "user").unwrap();
         let removed = delete_project_with_cleanup(&st, &p.id, |_| Err(std::io::ErrorKind::PermissionDenied.into())).await.unwrap();
+        assert_eq!(removed.threads, vec![worker.id]);
         assert_eq!(removed.groups, vec![group.id.clone()]);
         assert!(removed.cleanup_warning.unwrap().contains("Project deleted"));
         assert!(st.store.project(&p.id).is_err());
