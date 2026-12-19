@@ -400,6 +400,12 @@ It cannot reconstruct previous project settings. GitHub ancestry proves the comm
 It cannot prove who pushed it. Other installations and people with write access can still
 change the branch. Stop the remote session before removing its thread or reusing its branch.
 
+Council checks the saved reservation again before dispatching queued messages, retries
+and detached check-ins, and before each GitHub write in an issue claim or release.
+If the destination changes, restore the original project settings before continuing.
+A command already sent may still finish. Check the original issue for partial changes
+such as a removed label without a release comment.
+
 While Claude launches, Council refuses to mark the thread done or delete it or its project.
 Council saves each validated Claude link for manual recovery as it arrives. A usable session
 requires exactly one receipt, a fully drained terminal and a successful launcher exit within
@@ -418,8 +424,11 @@ Council cannot tell whether the provider created a session before the interrupti
 
 Council binds publication to the original checkout, GitHub repository, branch, base and
 the exact review and visual sign-off entries. Replacing either decision, even at the same
-SHA, requires a fresh confirmation. Older visual approvals without branch metadata need
-a new sign-off. A stale review updates the open timeline immediately.
+SHA, requires a fresh confirmation. A visual request records the worker commit in
+`signoff_sha` alongside the image IDs. A changed or unknown commit, a newer request,
+or a missing pin expires the old request. Request fresh approval for that revision.
+Publication failures, including a changed HEAD during confirmation, mark only the
+captured review stale and update its open timeline immediately.
 
 For local workers, Council checks that the clean worktree belongs to the reserved checkout
 and that origin has exactly one fetch and one push destination for the configured repository.

@@ -5,6 +5,9 @@ a=sys.argv[1:]
 if a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)
+if a[0]=='issue' or a[:2]==['label','create']:
+    with (root/'writes').open('a') as log:
+        print(' '.join(a[:2]),a[a.index('--repo')+1],file=log)
 # Deterministic barriers for replacing an approval during a provider operation.
 if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
     import time
@@ -27,6 +30,8 @@ if a[:2]==['exec','resume']:
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
+elif a[0]=='issue' or a[:2]==['label','create']:
+    pass
 elif a[:2]==['label','list']:
     if (root/'race').read_text()=='before':
         (root/'head').write_text('b'*40)

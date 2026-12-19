@@ -80,3 +80,53 @@ async fn claude_rechecks_destination_after_auth_probe() {
     assert!(result.is_err());
     assert!(!d.path().join("launches").exists());
 }
+
+#[tokio::test]
+async fn retarget_stops_issue_claim_and_release_at_each_write() {
+    for phase in ["before", "label list", "label create", "issue edit"] {
+        let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+        st.store.set_thread_issue(&t.id, 42).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        let root = d.path();
+        fs::write(root.join("race"), "").unwrap();
+        fs::write(root.join("pause"), phase).unwrap();
+        if phase == "before" {
+            fs::write(root.join("waiting"), "").unwrap();
+            retarget_at(root, &st, &t.project_id, false).await;
+            assert!(release_issue(&st, &sink, &t.id, "done").await.is_err());
+        } else {
+            let action = async {
+                if phase == "issue edit" {
+                    release_issue(&st, &sink, &t.id, "done").await
+                } else {
+                    crate::github::claim(
+                        &st,
+                        "org/demo",
+                        42,
+                        &t.backend,
+                        t.branch.as_deref().unwrap(),
+                        "task",
+                        || st.store.check_worker_target(&t, Some("org/demo")),
+                    )
+                    .await
+                }
+            };
+            let change = async {
+                retarget_at(root, &st, &t.project_id, phase == "label create").await;
+                fs::write(root.join("release"), "").unwrap();
+            };
+            let (result, ()) = tokio::join!(action, change);
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("reservation"), "{phase}: {error:#}");
+        }
+        let writes = fs::read_to_string(root.join("writes")).unwrap_or_default();
+        assert_eq!(
+            writes.trim(),
+            match phase {
+                "issue edit" => "issue edit org/demo",
+                "label create" => "label create org/demo",
+                _ => "",
+            }
+        );
+    }
+}

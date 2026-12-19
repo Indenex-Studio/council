@@ -150,17 +150,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str, &(dyn Fn() -> Result<()> + Sync))>) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
-            if let Some((branch, commit, check)) = publication {
+            if let Some((branch, commit)) = publication {
                 if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
                     bail!("Remote branch changed during label lookup");
                 }
-                check()?;
             }
+            check()?;
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -210,11 +210,18 @@ impl IssueChange {
 
 /// Labels, assignees, a comment, closing. All through `gh issue edit/comment/close`.
 pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange) -> Result<()> {
+    update_issue_checked(st, repo, number, ch, &|| Ok(())).await
+}
+
+// Each gh process is a separate write. An earlier successful edit does not
+// authorize a later comment if the project or its reservation has changed.
+pub(crate) async fn update_issue_checked(st: &AppState, repo: &str, number: i64, ch: &IssueChange, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+    check()?;
     enabled(st)?;
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels, None).await?;
+        ensure_labels(st, repo, &ch.add_labels, None, check).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -231,12 +238,15 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
         args.extend(["--remove-assignee".into(), u.clone()]);
     }
     if args.len() > before {
+        check()?;
         gh(st, &args).await?;
     }
     if let Some(c) = ch.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        check()?;
         gh(st, &a(&["issue", "comment", &n, "--repo", repo, "--body", c])).await?;
     }
     if ch.close {
+        check()?;
         gh(st, &a(&["issue", "close", &n, "--repo", repo])).await?;
     }
     Ok(())
@@ -252,19 +262,19 @@ pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) ->
 }
 
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
-pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str) -> Result<()> {
+pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {
         add_labels: vec!["claimed".into(), lane_label(backend)],
         add_assignees: vec!["@me".into()],
         comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
         ..Default::default()
     };
-    update_issue(st, repo, number, &ch).await
+    update_issue_checked(st, repo, number, &ch, &check).await
 }
 
-pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str) -> Result<()> {
+pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange { remove_labels: vec!["claimed".into(), lane_label(backend)], comment: Some(format!("RELEASE {}", one_line(where_))), ..Default::default() };
-    update_issue(st, repo, number, &ch).await
+    update_issue_checked(st, repo, number, &ch, &check).await
 }
 
 fn one_line(s: &str) -> String {
@@ -292,7 +302,7 @@ pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, 
         bail!("Remote branch changed before label setup");
     }
     check()?;
-    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed, &check))).await?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed)), &check).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
         bail!("The remote branch no longer matches the reviewed commit");
     }
@@ -568,8 +578,8 @@ pub(crate) mod fake_gh_tests {
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (st, log) = state_with_fake_gh(t.path());
-        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip").await.unwrap();
-        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip").await.unwrap();
+        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip", || Ok(())).await.unwrap();
+        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip", || Ok(())).await.unwrap();
         let b = board::fetch(&st, "p1", "X/1").await.unwrap();
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();
         assert!(board::set_status(&st, &b, "PVTI_a", "Nope").await.is_err());

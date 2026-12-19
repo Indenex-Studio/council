@@ -446,7 +446,7 @@ impl Store {
     pub(crate) fn check_worker_target(&self, t: &Thread, repo: Option<&str>) -> Result<()> {
         let project = self.project(&t.project_id)?;
         if repo.is_some() && repo != project.github_repo.as_deref() {
-            bail!("Worker repository changed");
+            bail!("Worker reservation no longer matches the requested repository");
         }
         let valid: bool = self.conn().query_row(
             &format!("SELECT (SELECT count(*) FROM ({BRANCH_OWNER}))=1 AND EXISTS(
@@ -476,7 +476,7 @@ impl Store {
                AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
                AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
-               AND t.cloud_env IS ?4 AND p.github_repo=t.reserved_repo COLLATE NOCASE
+               AND t.cloud_env IS ?4 AND p.repo_path IS t.reserved_path AND p.github_repo=t.reserved_repo COLLATE NOCASE
                AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
             params![t.id, t.backend, t.session_id, t.cloud_env, initial], |r| r.get(0),
         )?;

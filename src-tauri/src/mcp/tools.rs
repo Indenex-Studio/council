@@ -602,7 +602,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
             }
-            crate::github::update_issue(st, &repo, n, &ch).await?;
+            crate::github::update_issue_checked(st, &repo, n, &ch, &|| {
+                anyhow::ensure!(repo_of(st, g)? == repo, "Project repository changed during confirmation");
+                Ok(())
+            }).await?;
             Ok(format!("Done: {}", ch.describe(n)))
         }
         "github_issue_create" => {
@@ -613,6 +616,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !confirm(st, g, &what).await? {
                 return Ok("The user declined; no issue was created.".into());
             }
+            anyhow::ensure!(repo_of(st, g)? == repo, "Project repository changed during confirmation");
             let url = crate::github::create_issue(st, &repo, title, args["body"].as_str().unwrap_or("")).await?;
             let mut on_board = String::new();
             if st.store.project(&g.project_id)?.board.is_some() {

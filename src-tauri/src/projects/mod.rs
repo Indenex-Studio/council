@@ -520,8 +520,10 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
         if st.settings().github_enabled {
             let (st2, sink2, tid, backend, next) = (st.clone(), sink.clone(), thread.id.clone(), account.kind.as_str().to_string(), thread.title.clone());
+            let reserved = thread.clone();
             tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next).await {
+                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next,
+                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
                     Ok(()) => format!("Claimed issue #{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment)."),
                     Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
                 };
@@ -593,8 +595,10 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         if st.settings().github_enabled {
             let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
             let branch = branch.clone();
+            let reserved = thread.clone();
             tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, backend, &branch, &next).await {
+                let msg = match crate::github::claim(&st2, &repo, issue, backend, &branch, &next,
+                    || st2.store.check_worker_target(&reserved, Some(&repo))).await {
                     Ok(()) => format!("Claimed issue #{issue} on GitHub."),
                     Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
                 };
@@ -712,7 +716,8 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
     let project = st.store.project(&t.project_id)?;
     let (Some(issue), Some(repo)) = (t.issue, project.github_repo) else { bail!("This worker isn't working on a GitHub issue") };
     let where_ = if where_.trim().is_empty() { format!("Work so far is on branch {}.", t.branch.clone().unwrap_or_default()) } else { where_.to_string() };
-    crate::github::release(st, &repo, issue, &t.backend, &where_).await?;
+    crate::github::release(st, &repo, issue, &t.backend, &where_,
+        || st.store.check_worker_target(&t, Some(&repo))).await?;
     note(st, sink, thread_id, &format!("Released issue #{issue} on GitHub."));
     Ok(())
 }
