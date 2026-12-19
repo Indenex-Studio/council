@@ -14,7 +14,7 @@ use crate::state::AppState;
 use crate::store::{Item, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -99,6 +99,9 @@ struct Ctx {
     resuming: bool,
     codex_thread: Option<String>,
     codex_turn: Option<String>,
+    // Codex turn IDs are opaque. Remember completed and superseded IDs for
+    // this process instead of trying to order them by string or timestamp.
+    retired_turns: HashSet<String>,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -113,6 +116,13 @@ impl Drop for Ctx {
 }
 
 impl Ctx {
+    fn retire_turn(&mut self) {
+        if let Some(turn) = self.codex_turn.take() {
+            self.retired_turns.insert(turn);
+        }
+        self.expire_all();
+    }
+
     fn expire(&mut self, key: &str) -> Result<()> {
         let Some((rpc, _, file)) = self.approvals.get(key) else { return Ok(()) };
         let updated = self.st.store.expire_approval(&self.thread_id, key)?;
@@ -204,7 +214,7 @@ impl Ctx {
     fn apply(&mut self, e: BackendEvent) {
         // A matching turn completion must retire the cards before publishing idle.
         if self.kind == BackendKind::Codex && matches!(&e, BackendEvent::TurnDone { .. }) {
-            self.expire_all();
+            self.retire_turn();
         }
         // Publish approval status only after the card exists for the supervisor.
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting).filter(|_| !matches!(&e, BackendEvent::ApprovalNeeded { .. })) {
@@ -336,7 +346,6 @@ impl Ctx {
                     self.add("system", "Council", "Interrupted.", None, None, None);
                 }
                 self.interrupting = false;
-                self.codex_turn = None;
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -389,6 +398,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             resuming: false,
             codex_thread: None,
             codex_turn: None,
+            retired_turns: HashSet::new(),
             queued: vec![],
             spec: spec.clone(),
         };
@@ -641,6 +651,13 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
+                if let Some(turns) = v["result"]["thread"]["turns"].as_array() {
+                    for old in turns {
+                        if matches!(old["status"].as_str(), Some("completed" | "interrupted" | "failed")) {
+                            if let Some(id) = old["id"].as_str() { ctx.retired_turns.insert(id.to_owned()); }
+                        }
+                    }
+                }
                 ctx.set_status("working", None);
                 if ctx.queued.is_empty() {
                     ctx.set_status("idle", None);
@@ -652,7 +669,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if v.get("error").is_some() {
                 ctx.add("error", "Codex", "Codex could not complete the request.", None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
-                ctx.codex_turn.get_or_insert_with(|| turn.to_string());
+                if !turn.trim().is_empty() && !ctx.retired_turns.contains(turn) {
+                    ctx.codex_turn.get_or_insert_with(|| turn.to_string());
+                }
             }
         }
         (Some(m), _) => {
@@ -664,12 +683,12 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if matches!(m, "turn/started" | "turn/completed") {
                 let Some(thread) = p["threadId"].as_str().filter(|id| !id.trim().is_empty()) else { return Ok(()) };
                 let Some(turn) = p["turn"]["id"].as_str().filter(|id| !id.trim().is_empty()) else { return Ok(()) };
-                if has_id || Some(thread) != ctx.codex_thread.as_deref() { return Ok(()); }
+                if has_id || Some(thread) != ctx.codex_thread.as_deref() || ctx.retired_turns.contains(turn) { return Ok(()); }
                 if m == "turn/completed" {
                     if Some(turn) != ctx.codex_turn.as_deref() { return Ok(()); }
                 } else {
                     if ctx.codex_turn.as_deref().is_some_and(|current| current != turn) {
-                        ctx.expire_all();
+                        ctx.retire_turn();
                         ctx.resume_after_expiry("Codex started a new turn");
                     }
                     ctx.codex_turn = Some(turn.to_owned());
@@ -831,6 +850,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
+        retired_turns: HashSet::new(),
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

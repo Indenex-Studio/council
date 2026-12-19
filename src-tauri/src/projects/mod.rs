@@ -1411,6 +1411,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_ignores_delayed_starts_and_accepts_the_next_turn() {
+        let (_dir, st, sink, _events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "out-of-order").await;
+        command(&st, &th.id, Cmd::Send("Replay older turns".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Delayed starts sent") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(st.store.thread(&th.id).unwrap().status, "waiting_for_you");
+        assert_eq!(open_approval(&st, &th.id), card);
+        assert!(coordinator::take_notes(&st, &proj.id).iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
+        answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        command(&st, &th.id, Cmd::Send("file-approval-fixture".into())).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let next = open_approval(&st, &th.id);
+        assert_ne!(next.id, card.id);
+        assert!(coordinator::approval_routine(&next).is_some());
+        answer(&st, &th.id, &next.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_cleanup_on_worker_errors() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);

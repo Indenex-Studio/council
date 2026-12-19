@@ -37,6 +37,10 @@ while True:
     elif meth == "turn/start":
         turn += 1; tid = f"turn-{turn}"
         text = m["params"]["input"][0]["text"]
+        if "out-of-order" in text:
+            note("turn/started", {"threadId": TID, "turn": {"id": "completed-old"}})
+            note("turn/completed", {"threadId": TID, "turn": {"id": "completed-old", "status": "completed", "items": []}})
+            note("turn/started", {"threadId": TID, "turn": {"id": "superseded-old"}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
         note("turn/started", {"threadId": TID, "turn": {"id": tid}})
         note("item/agentMessage/delta", {"delta": "Working on it. "})
@@ -85,6 +89,12 @@ while True:
                 time.sleep(8)  # keep stdout open until Council observes EPIPE
                 sys.exit(1)
             send(request)
+            if "out-of-order" in text:
+                assert read().get("method") == "turn/steer"
+                for old in ["completed-old", "superseded-old"]:
+                    note("turn/started", {"threadId": TID, "turn": {"id": old}})
+                    note("turn/completed", {"threadId": TID, "turn": {"id": old, "status": "failed", "items": []}})
+                note("item/completed", {"item": {"type": "agentMessage", "id": "ordered", "text": "Delayed starts sent"}})
             if "scope-fixture" in text:
                 assert read().get("method") == "turn/steer"
                 for thread, turn_id in [("foreign", tid), (TID, "older"), (TID, None), (None, tid)]:
