@@ -90,6 +90,9 @@ impl Launch {
 struct Process {
     pid: u32,
     start: u64,
+    // exec preserves pid and start time. Also compare the initial stack location
+    // of the current image on Linux, without logging process addresses.
+    image_stack: u64,
     security: Vec<String>,
 }
 impl Process {
@@ -99,11 +102,15 @@ impl Process {
         let pid = child.id().context("No Firefox bridge")?;
         let dir = PathBuf::from(format!("/proc/{pid}"));
         let stat = fs::read_to_string(dir.join("stat"))?;
-        let start = stat
+        // Fields 22 and 28, counting from field 3 after the parenthesized comm.
+        let mut fields = stat
             .rsplit_once(')')
-            .and_then(|(_, s)| s.split_whitespace().nth(19))
-            .context("Missing process start")?
-            .parse()?;
+            .context("Missing process state")?
+            .1
+            .split_whitespace();
+        let start = fields.nth(19).context("Missing process start")?.parse()?;
+        let image_stack = fields.nth(5).context("Missing process image")?.parse()?;
+        ensure!(image_stack != 0, "Cannot verify process image");
         ensure!(
             identity(&dir.join("exe"))? == launch.files[0].1
                 && fs::read_link(dir.join("cwd"))? == Path::new("/"),
@@ -122,9 +129,18 @@ impl Process {
         let mut security: Vec<_> = fs::read_to_string(dir.join("status"))?
             .lines()
             .filter(|s| {
-                ["Uid:", "Gid:", "Groups:", "Cap", "NoNewPrivs:", "Seccomp:"]
-                    .iter()
-                    .any(|k| s.starts_with(k))
+                [
+                    "Uid:",
+                    "Gid:",
+                    "Groups:",
+                    "Cap",
+                    "Umask:",
+                    "NoNewPrivs:",
+                    "Seccomp:",
+                    "Seccomp_filters:",
+                ]
+                .iter()
+                .any(|k| s.starts_with(k))
             })
             .map(str::to_owned)
             .collect();
@@ -139,6 +155,7 @@ impl Process {
         Ok(Self {
             pid,
             start,
+            image_stack,
             security,
         })
     }
@@ -274,16 +291,19 @@ impl Bridge {
                     .context("No tab metadata")?,
             )?,
         };
-        let mut matches = data["tabs"]
-            .as_array()
-            .context("Expected Firefox tabs")?
-            .iter()
-            .filter(|t| {
-                t.get("id")
-                    .or_else(|| t.get("tabId"))
-                    .and_then(Value::as_u64)
-                    == Some(tab)
-            });
+        let tabs = data["tabs"].as_array().context("Expected Firefox tabs")?;
+        ensure!(
+            tabs.iter().all(|t| t.get("id").is_none()
+                || t.get("tabId").is_none()
+                || t["id"] == t["tabId"]),
+            "Ambiguous Firefox tab identity"
+        );
+        let mut matches = tabs.iter().filter(|t| {
+            t.get("id")
+                .or_else(|| t.get("tabId"))
+                .and_then(Value::as_u64)
+                == Some(tab)
+        });
         let t = matches.next().context("Tab unavailable")?;
         let url = url::Url::parse(t["url"].as_str().context("No tab URL")?)?;
         ensure!(

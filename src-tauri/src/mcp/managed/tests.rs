@@ -111,13 +111,14 @@ async fn decide(st: &Arc<AppState>, token: &str, answer: &str) -> Value {
     .unwrap()
 }
 #[tokio::test]
-async fn t74_two_reads_one_decision_same_process_then_revoke() {
+async fn t74_five_reads_one_decision_same_process_then_revoke() {
     let (st, token, g) = fixture("normal");
     let first = decide(&st, &token, "Allow").await;
     assert_eq!(
         first["result"]["content"][0]["text"], "get_text 1",
         "{first}"
     );
+    counts(&st, &g, 1, 1);
     let mut next = args();
     next["operation"] = json!("read_page");
     let second = call(&st, &token, "firefox_read", next).await;
@@ -126,6 +127,14 @@ async fn t74_two_reads_one_decision_same_process_then_revoke() {
         "{second}"
     );
     assert_eq!(st.store.decisions(&g.project_id).unwrap().len(), 1);
+    for n in 3..=5 {
+        let reply = call(&st, &token, "firefox_read", args()).await;
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            format!("get_text {n}")
+        );
+        counts(&st, &g, 1, 1);
+    }
     let other = st.grants.issue(g.clone());
     assert_eq!(decide(&st, &other, "Deny").await["result"]["isError"], true);
     assert_eq!(
@@ -136,26 +145,109 @@ async fn t74_two_reads_one_decision_same_process_then_revoke() {
         decide(&st, &token, "Allow").await["result"]["content"][0]["text"],
         "get_text 1"
     );
+    counts(&st, &g, 3, 2);
     st.grants.revoke_thread(&g.thread_id);
     assert_eq!(
         call(&st, &token, "firefox_read", args()).await["error"]["code"],
         -32001
     );
 }
+fn counts(st: &AppState, g: &Grant, prompts: usize, allows: usize) {
+    let decisions = st.store.decisions(&g.project_id).unwrap();
+    assert_eq!(decisions.len(), prompts);
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.answer.as_deref() == Some("Allow"))
+            .count(),
+        allows
+    );
+    assert!(st.store.open_decisions().unwrap().is_empty());
+}
+
+async fn approve_fresh(st: &Arc<AppState>, token: &str, g: &Grant, total: usize) {
+    let reply = decide(st, token, "Allow").await;
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "get_text 1",
+        "{reply}"
+    );
+    counts(st, g, total, total);
+}
+
+async fn reject_then_renew(st: &Arc<AppState>, token: &str, g: &Grant, req: Value, reason: &str) {
+    let rejected = call(st, token, "firefox_read", req).await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert!(
+        rejected["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(reason),
+        "{rejected}"
+    );
+    counts(st, g, 1, 1);
+    approve_fresh(st, token, g, 2).await;
+}
+
+// Each fault is injected only after a successful, approved read.
+macro_rules! changed_child {
+    ($case:ident, $mode:literal, $reason:literal) => {
+        #[tokio::test]
+        async fn $case() {
+            let (st, token, g) = fixture($mode);
+            approve_fresh(&st, &token, &g, 1).await;
+            reject_then_renew(&st, &token, &g, args(), $reason).await;
+        }
+    };
+}
+changed_child!(
+    t74_same_pid_process_replacement,
+    "replace",
+    "security context changed"
+);
+changed_child!(
+    t74_process_exit,
+    "exit",
+    "Missing or oversized bridge reply"
+);
+changed_child!(t74_running_argv_change, "argv", "argv changed");
+changed_child!(t74_running_cwd_change, "cwd", "cwd changed");
+changed_child!(
+    t74_running_security_context_change,
+    "security",
+    "security context changed"
+);
+changed_child!(
+    t74_changed_bridge_domain,
+    "changed-domain",
+    "outside approved HTTPS origin"
+);
+changed_child!(t74_changed_bridge_tab, "changed-tab", "Tab unavailable");
+changed_child!(
+    t74_conflicting_tab_ids,
+    "ambiguous",
+    "Ambiguous Firefox tab"
+);
+changed_child!(t74_changed_tool_catalog, "tools", "Firefox tools changed");
+
 #[tokio::test]
-async fn t74_changed_scope_or_policy_drops_grant() {
+async fn t74_replaced_executable_at_same_path() {
     let (st, token, g) = fixture("normal");
-    for change in [
-        "tab_id",
-        "domain",
-        "operation",
-        "stdin",
-        "argv",
-        "session",
-        "revoke",
-    ] {
-        let ok = decide(&st, &token, "Allow").await;
-        assert_eq!(ok["result"]["isError"], false, "{ok}");
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("python3");
+    let replacement = folder.path().join("replacement");
+    std::fs::copy("/usr/bin/python3", &program).unwrap();
+    st.settings.write().unwrap().mcp_servers[0].command = Some(program.to_str().unwrap().into());
+    approve_fresh(&st, &token, &g, 1).await;
+    std::fs::copy("/usr/bin/python3", &replacement).unwrap();
+    std::fs::rename(replacement, program).unwrap();
+    reject_then_renew(&st, &token, &g, args(), "scope changed").await;
+}
+
+#[tokio::test]
+async fn t74_requested_tab_domain_argv_and_session_changes() {
+    for change in ["tab_id", "domain", "argv", "session"] {
+        let (st, token, g) = fixture("normal");
+        approve_fresh(&st, &token, &g, 1).await;
         let mut req = args();
         match change {
             "tab_id" => req[change] = json!(75),
@@ -167,29 +259,70 @@ async fn t74_changed_scope_or_policy_drops_grant() {
                 .store
                 .set_thread_session(&g.thread_id, Some("next"))
                 .unwrap(),
-            "revoke" => {
-                st.grants.revoke_managed(Some(&g.project_id));
-                break;
-            }
-            _ => req[change] = json!("write_stdin"),
+            _ => unreachable!(),
         }
+        reject_then_renew(&st, &token, &g, req, "scope changed").await;
+    }
+}
+
+#[tokio::test]
+async fn t74_expiry_requires_new_approval() {
+    let (st, token, g) = fixture("normal");
+    approve_fresh(&st, &token, &g, 1).await;
+    tokio::time::pause();
+    tokio::time::advance(GRANT_LIFETIME).await;
+    tokio::time::resume();
+    approve_fresh(&st, &token, &g, 2).await;
+}
+
+#[tokio::test]
+async fn t74_explicit_and_policy_revocation() {
+    for action in ["explicit", "project", "global", "interrupt"] {
+        let (st, token, g) = fixture("normal");
+        approve_fresh(&st, &token, &g, 1).await;
+        match action {
+            "explicit" => assert_eq!(
+                call(&st, &token, "firefox_revoke", json!({})).await["result"]["isError"],
+                false
+            ),
+            "project" => st.grants.revoke_managed(Some(&g.project_id)),
+            "global" => st.grants.revoke_managed(None),
+            "interrupt" => st.grants.revoke_managed_thread(&g.thread_id),
+            _ => unreachable!(),
+        }
+        counts(&st, &g, 1, 1);
+        approve_fresh(&st, &token, &g, 2).await;
+    }
+}
+
+#[tokio::test]
+async fn t74_raw_terminal_input_never_authorized() {
+    for key in ["stdin", "operation", "command", "arguments", "tool"] {
+        let (st, token, g) = fixture("normal");
+        let mut req = args();
+        req[key] = json!("write_stdin --session-id 74 'get_text\n'");
         assert_eq!(
-            call(&st, &token, "firefox_read", req).await["result"]["isError"],
+            call(&st, &token, "firefox_read", req.clone()).await["result"]["isError"],
             true
         );
+        counts(&st, &g, 0, 0);
+        approve_fresh(&st, &token, &g, 1).await;
+        reject_then_renew(&st, &token, &g, req, "Invalid Firefox read").await;
     }
-    assert_eq!(
-        decide(&st, &token, "Allow once").await["result"]["isError"],
-        true
-    );
 }
+
 #[tokio::test]
-async fn fail_closed_on_navigation_process_or_protocol_change() {
-    for mode in ["navigate", "cwd", "exit", "wrong-id", "tools"] {
-        let (st, token, _) = fixture(mode);
+async fn fail_closed_on_navigation_or_protocol_change() {
+    for mode in ["navigate", "wrong-id"] {
+        let (st, token, g) = fixture(mode);
         let response = decide(&st, &token, "Allow").await;
         assert_eq!(response["result"]["isError"], true, "{mode}: {response}");
-        assert_eq!(decide(&st, &token, "Deny").await["result"]["isError"], true);
+        counts(&st, &g, 1, 1);
+        assert_eq!(
+            decide(&st, &token, "Allow once").await["result"]["isError"],
+            true
+        );
+        counts(&st, &g, 2, 1);
     }
 }
 #[test]

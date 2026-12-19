@@ -113,7 +113,10 @@ fn allowed(host: &str, sites: &[String]) -> bool {
         })
 }
 
+const GRANT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
 struct Session {
+    deadline: tokio::time::Instant,
     policy: Policy,
     bridge: Bridge,
     cancel: CancellationToken,
@@ -158,7 +161,10 @@ impl Slot {
         }
         let mut guard = self.session.lock().await;
         // Take ownership before parsing so errors/cancellation always drop the child.
-        let old = guard.take();
+        // The cleanup task may still be waiting to run when another RPC arrives.
+        let old = guard
+            .take()
+            .filter(|s| !s.cancel.is_cancelled() && tokio::time::Instant::now() < s.deadline);
         let r: Read = serde_json::from_value(args.clone()).context("Invalid Firefox read")?;
         let policy = Policy::resolve(st, g, &r)?;
         let mut session = if let Some(session) = old {
@@ -187,6 +193,7 @@ impl Slot {
                 policy == Policy::resolve(st, g, &r)?,
                 "Firefox policy changed during approval"
             );
+            let deadline = tokio::time::Instant::now() + GRANT_LIFETIME;
             let bridge = tokio::select! {
                 biased;
                 _=cancel.cancelled()=>anyhow::bail!("Firefox permission revoked"),
@@ -197,7 +204,7 @@ impl Slot {
             tokio::spawn(async move {
                 tokio::select! {
                     _=expiry.cancelled()=>{},
-                    _=tokio::time::sleep(Duration::from_secs(900))=>expiry.cancel(),
+                    _=tokio::time::sleep_until(deadline)=>expiry.cancel(),
                 }
                 if let Some(slot) = weak.upgrade() {
                     let mut guard = slot.session.lock().await;
@@ -207,6 +214,7 @@ impl Slot {
                 }
             });
             Session {
+                deadline,
                 policy,
                 bridge,
                 cancel,
@@ -214,11 +222,14 @@ impl Slot {
         };
         let result = tokio::select! {
             biased;
+            _=tokio::time::sleep_until(session.deadline)=>anyhow::bail!("Firefox permission expired"),
             _=session.cancel.cancelled()=>anyhow::bail!("Firefox permission revoked"),
             result=tokio::time::timeout(Duration::from_secs(20),session.bridge.read(r.tab_id,&r.domain,r.operation))=>result??,
         };
         ensure!(
-            session.policy == Policy::resolve(st, g, &r)? && !session.cancel.is_cancelled(),
+            session.policy == Policy::resolve(st, g, &r)?
+                && !session.cancel.is_cancelled()
+                && tokio::time::Instant::now() < session.deadline,
             "Firefox permission changed"
         );
         *guard = Some(session);

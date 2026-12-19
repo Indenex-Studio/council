@@ -41,6 +41,7 @@ whisper-rs = { version = "0.16", features = ["vulkan"] }
 webkit2gtk = "=3.1.0"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 
 [profile.release]
