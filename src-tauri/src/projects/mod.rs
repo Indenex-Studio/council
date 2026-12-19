@@ -544,8 +544,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     };
     st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base, source, &start)?;
     let thread = st.store.thread(&thread.id)?;
-    st.store.set_thread_started(&thread.id)?;
-    note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
+    note(&st, &sink, &thread.id, &format!("Preparing a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
     if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
         if st.settings().github_enabled {
             let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
@@ -562,19 +561,20 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
-    launch_cloud(st.clone(), sink, project, &thread, None, cwd).await?;
+    launch_cloud(st.clone(), sink, project, &thread, None, cwd, None).await?;
     st.store.thread(&thread.id)
 }
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
-pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, confirmed: Option<i64>) -> Result<()> {
+    cloud::launch_generation(thread, confirmed)?;
     let project = st.store.project(&thread.project_id)?;
     let (source, pin) = cloud::reconnect_source(thread)?;
     let (cwd, _) = cloud::prepare_launcher(&st, &project, source, pin).await?;
-    launch_cloud(st, sink, &project, thread, first, cwd).await
+    launch_cloud(st, sink, &project, thread, first, cwd, confirmed).await
 }
 
-async fn launch_cloud(st: Arc<AppState>, sink: Sink, project: &Project, thread: &Thread, first: Option<String>, cwd: Arc<tempfile::TempDir>) -> Result<()> {
+async fn launch_cloud(st: Arc<AppState>, sink: Sink, project: &Project, thread: &Thread, first: Option<String>, cwd: Arc<tempfile::TempDir>, confirmed: Option<i64>) -> Result<()> {
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
@@ -582,7 +582,7 @@ async fn launch_cloud(st: Arc<AppState>, sink: Sink, project: &Project, thread: 
     let brief = cloud::brief(project, thread, &house_rules(&s, thread));
     // A fresh exec with no follow-up still needs one turn for the original task.
     let first = first.or_else(|| thread.session_id.is_none().then(String::new));
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, brief, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, brief, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, confirmed).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -760,6 +760,9 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
+    if thread.cloud {
+        cloud::launch_generation(&thread, None)?;
+    }
     let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
     emit_item(&sink, &it);
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
@@ -770,7 +773,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
     } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
+        start_cloud(st.clone(), sink, &thread, Some(labelled), None).await
     } else {
         restart_worker(st, sink, &thread, Some(labelled)).await
     }
@@ -805,6 +808,10 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
+    resume_with_confirmation(st, sink, thread_id, message, None).await
+}
+
+pub(crate) async fn resume_with_confirmation(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>, confirmed: Option<i64>) -> Result<()> {
     if is_running(&st, thread_id).await {
         bail!("This worker is already running");
     }
@@ -825,13 +832,20 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud || confirmed.is_some() {
+        cloud::launch_generation(&thread, confirmed)?;
+    }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
         let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
         emit_item(&sink, &it);
     }
-    note(&st, &sink, thread_id, "Resumed.");
+    note(&st, &sink, thread_id, if confirmed.is_some() {
+        "Retry requested after an unconfirmed cloud launch."
+    } else {
+        "Resumed."
+    });
     if thread.cloud {
         // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
         let first = match (msg, &thread.session_id) {
@@ -839,7 +853,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
             (None, None) => None, // The launcher adds the brief to every fresh exec.
         };
-        return start_cloud(st.clone(), sink, &thread, first).await;
+        return start_cloud(st.clone(), sink, &thread, first, confirmed).await;
     }
     restart_worker(st, sink, &thread, msg).await
 }
@@ -1179,7 +1193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_cloud_exec_keeps_brief_on_send_to_running_loop() {
+    async fn unconfirmed_cloud_exec_blocks_restart_and_followup_until_explicit_retry() {
         let (t, st, sink, _ev, proj) = setup(false);
         let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Fix", "Original task", "codex", &account.id, None, "edit_in_worktree", "user").unwrap();
@@ -1191,16 +1205,24 @@ mod tests {
         let launch = worker::CloudLaunch {
             program: fake("fake_codex_cloud.sh").into(), account, cwd: cwd.clone(), brief: brief.clone(), env: None, model: None,
         };
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch, Some(String::new())).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some(String::new()), None).await.unwrap();
         wait_status(&st, &th.id, &["failed"]).await;
-        assert!(is_running(&st, &th.id).await);
-        assert!(st.store.thread(&th.id).unwrap().session_id.is_none());
+        assert!(!is_running(&st, &th.id).await);
+        let uncertain = st.store.thread(&th.id).unwrap();
+        assert_eq!(uncertain.cloud_attempt, 1);
+        assert!(uncertain.session_id.is_none() && uncertain.started_at.is_none());
         assert_eq!(std::fs::read_to_string(cwd.path().join("first-message")).unwrap(), brief);
-        send(st.clone(), sink, &th.id, "Also test this", "Coordinator").await.unwrap();
+        assert!(resume(st.clone(), sink.clone(), &th.id, None).await.unwrap_err().to_string().contains("duplicate"));
+        assert!(send(st.clone(), sink.clone(), &th.id, "Also test this", "Coordinator").await.is_err());
+        assert!(worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some(String::new()), None).await.is_err());
+        assert!(!cwd.path().join("retry-message").exists());
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch, Some(String::new()), Some(1)).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
-        assert_eq!(std::fs::read_to_string(cwd.path().join("retry-message")).unwrap(),
-            format!("{brief}\n\nFollow-up:\n[Coordinator]: Also test this"));
-        assert_eq!(st.store.thread(&th.id).unwrap().session_id.as_deref(), Some("cloud-thread-1"));
+        assert_eq!(std::fs::read_to_string(cwd.path().join("retry-message")).unwrap(), brief);
+        let started = st.store.thread(&th.id).unwrap();
+        assert_eq!(started.cloud_attempt, 2);
+        assert!(started.started_at.is_some());
+        assert_eq!(started.session_id.as_deref(), Some("cloud-thread-1"));
         stop(&st, &th.id).await.unwrap();
     }
 
@@ -1218,7 +1240,7 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "task\n\nFollow-up:\ngo"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into()), None).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();

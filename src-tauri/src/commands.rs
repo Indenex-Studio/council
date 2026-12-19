@@ -554,8 +554,8 @@ pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn thread_resume(st: State<'_, Shared>, app: AppHandle, id: String, message: Option<String>) -> R<()> {
-    projects::resume(st.inner().clone(), chats::tauri_sink(app), &id, message).await.map_err(err)
+pub async fn thread_resume(st: State<'_, Shared>, app: AppHandle, id: String, message: Option<String>, retry_cloud_attempt: Option<i64>) -> R<()> {
+    projects::resume_with_confirmation(st.inner().clone(), chats::tauri_sink(app), &id, message, retry_cloud_attempt).await.map_err(err)
 }
 
 #[tauri::command]

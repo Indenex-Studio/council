@@ -392,6 +392,7 @@ export interface Thread {
   visual: boolean;
   cloud: boolean;
   cloud_env: string | null;
+  cloud_attempt: number;
   start_sha: string | null;
   start_branch: string | null;
 }
@@ -765,7 +766,7 @@ export const api = {
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),
-  threadResume: (id: string, message: string | null) => invoke<void>("thread_resume", { id, message }),
+  threadResume: (id: string, message: string | null, retryCloudAttempt: number | null = null) => invoke<void>("thread_resume", { id, message, retryCloudAttempt }),
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),

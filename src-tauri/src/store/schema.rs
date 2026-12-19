@@ -264,6 +264,13 @@ const MIGRATIONS: &[&str] = &[
       WHERE kind = 'worker' AND cloud = 0 AND (status = 'queued'
         OR (status IN ('starting', 'failed', 'stopped') AND NULLIF(trim(session_id), '') IS NULL));
     "#,
+    // 19: A pre-upgrade cloud launch without a session ID may already have
+    // reached the service. Never treat an old row as permission to submit it.
+    r#"
+    ALTER TABLE threads ADD COLUMN cloud_attempt INTEGER NOT NULL DEFAULT 0;
+    UPDATE threads SET cloud_attempt = 1, dispatch_attempted = 1 WHERE cloud = 1;
+    UPDATE threads SET session_id = NULL WHERE cloud = 1 AND trim(session_id) = '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -298,6 +305,27 @@ pub(crate) fn legacy_queue() -> super::Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pre_reservation_cloud_rows_cannot_dispatch_as_new() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..18] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch("
+            PRAGMA user_version = 18;
+            INSERT INTO projects(id, name, created_at) VALUES ('p','Fixture',0);
+            INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,cloud,session_id)
+            VALUES ('lost','p','Fix','task','codex','edit_in_worktree','failed','user',1,NULL),
+                   ('known','p','Fix','task','codex','edit_in_worktree','idle','user',1,'session');
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM threads WHERE cloud_attempt = 1 AND dispatch_attempted = 1",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        let session: String = c.query_row("SELECT session_id FROM threads WHERE id = 'known'", [], |r| r.get(0)).unwrap();
+        assert_eq!(session, "session");
+    }
+
     #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

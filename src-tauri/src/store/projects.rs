@@ -109,6 +109,7 @@ pub struct Thread {
     pub start_branch: Option<String>,
     #[serde(skip)]
     pub(crate) dispatch_attempted: bool,
+    pub cloud_attempt: i64,
     pub issue: Option<i64>,
     pub pr_url: Option<String>,
     pub started_at: Option<i64>,
@@ -202,9 +203,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         start_sha: r.get(27)?,
         start_branch: r.get(28)?,
         dispatch_attempted: r.get(29)?,
+        cloud_attempt: r.get(30)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha, start_branch, dispatch_attempted";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha, start_branch, dispatch_attempted, cloud_attempt";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -596,6 +598,30 @@ impl Store {
             "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
             params![project_id, data, now_ms()],
         )?;
+        Ok(())
+    }
+
+    /// Reserve before the command can transmit its argv. The user's retry
+    /// confirmation applies only to the specific attempt they saw.
+    pub fn reserve_cloud_launch(&self, id: &str, expected: i64) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET cloud_attempt = cloud_attempt + 1, dispatch_attempted = 1
+             WHERE id = ?1 AND cloud = 1 AND session_id IS NULL AND cloud_attempt = ?2
+               AND status != 'done' AND start_sha IS NOT NULL AND start_branch IS NOT NULL",
+            params![id, expected],
+        )?;
+        anyhow::ensure!(changed == 1, "Cloud launch changed or already reserved. Refresh the thread.");
+        Ok(())
+    }
+
+    pub fn confirm_cloud_session(&self, id: &str, attempt: i64, session: &str) -> Result<()> {
+        anyhow::ensure!(attempt > 0 && !session.trim().is_empty(), "Invalid cloud session");
+        let changed = self.conn().execute(
+            "UPDATE threads SET session_id = ?1, started_at = COALESCE(started_at, ?2)
+             WHERE id = ?3 AND cloud = 1 AND cloud_attempt = ?4 AND session_id IS NULL",
+            params![session, now_ms(), id, attempt],
+        )?;
+        anyhow::ensure!(changed == 1, "Cloud launch changed before the session was confirmed");
         Ok(())
     }
 

@@ -618,25 +618,30 @@ impl CloudLaunch {
                 a.extend(["-m".into(), m.clone()]);
             }
         }
-        // The same loop can start another exec after a failure before thread.started.
-        // Keep raw messages in the queue and attach the brief once per fresh exec.
+        // Only a reserved fresh exec receives the original brief.
         a.push(super::cloud::turn_message(remote, &self.brief, msg));
         a
     }
 }
 
 /// Start (or reconnect) a cloud worker. The first message is optional extra context.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>, confirmed: Option<i64>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
+    let mut thread;
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        thread = st.store.thread(&thread_id)?;
+        if let Some(expected) = super::cloud::launch_generation(&thread, confirmed)? {
+            st.store.reserve_cloud_launch(&thread_id, expected)?;
+            thread.cloud_attempt = expected + 1;
+        }
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
+        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
         st.workers.lock().await.remove(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -652,8 +657,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
-    let thread = st.store.thread(&thread_id)?;
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+    let thread_id = thread.id.clone();
     let mut ctx = Ctx {
         st: st.clone(),
         sink: sink.clone(),
@@ -704,7 +709,14 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        let outcome = cloud_turn(&mut ctx, &launch, thread.cloud_attempt, &msg, &mut rx).await;
+        // No outcome, including busy, stop, or success without thread.started,
+        // permits another fresh exec on this reservation.
+        if ctx.codex_thread.is_none() {
+            let reason = outcome.err().map(|e| format!(" {e:#}")).unwrap_or_default();
+            bail!("{}{reason}", super::cloud::UNCONFIRMED);
+        }
+        match outcome? {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
@@ -724,9 +736,6 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 }
             }
             CloudTurn::Dropped => {
-                if ctx.codex_thread.is_none() {
-                    bail!("The cloud task's stream ended before it started; try again");
-                }
                 if !detached {
                     ctx.add("system", "Council", "The live stream from the cloud ended, but the task keeps running there. Council checks back every couple of minutes and shows the result here.", None, None, None);
                 }
@@ -810,7 +819,7 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, attempt: i64, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.path().to_path_buf(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -844,10 +853,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     ctx.raw.push(l.clone());
                     for e in codex::parse_exec_line(&l) {
                         match &e {
-                            BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
+                            BackendEvent::Started { session_id, .. } if !session_id.trim().is_empty() => {
+                                if let Some(existing) = &ctx.codex_thread {
+                                    anyhow::ensure!(existing == session_id, "Cloud session changed during reconnect");
+                                } else {
+                                    ctx.st.store.confirm_cloud_session(&ctx.thread_id, attempt, session_id)?;
                                     ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+                                    // Refresh the header so follow-ups can resume immediately.
+                                    emit(&ctx.sink, &ctx.thread_id, "status", json!({"status": ctx.status}));
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {

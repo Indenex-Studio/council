@@ -73,6 +73,14 @@
   }
   const t = $derived(v?.thread);
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
+  const uncertain = $derived(!!t?.cloud && !t.session_id && t.cloud_attempt > 0);
+  function retryCloud() {
+    if (!t || !uncertain || v?.running) return;
+    const attempt = t.cloud_attempt;
+    if (confirm("Council did not receive a session ID. The original task may already be running. Check Codex first. Submit the original task again and risk a duplicate?")) {
+      void projects.run(() => api.threadResume(id, null, attempt));
+    }
+  }
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
   // Follow the timeline while near the bottom.
@@ -103,7 +111,7 @@
   });
 
   async function send() {
-    if (!text.trim()) return;
+    if (!text.trim() || uncertain) return;
     const m = text;
     const ok = await projects.run(() => api.threadSend(id, m));
     if (ok !== undefined) text = "";
@@ -188,7 +196,10 @@
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
       <div class="row actions">
-        {#if busy}
+        {#if uncertain && !v.running && t.status !== "done"}
+          <span class="warn-text">Cloud launch unconfirmed. Check Codex before retrying.</span>
+          <button onclick={retryCloud}>Retry cloud launch</button>
+        {:else if busy}
           <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if !v.running && t.status !== "done"}
@@ -345,7 +356,7 @@
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
       <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={uncertain || !text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

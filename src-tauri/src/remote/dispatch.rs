@@ -54,7 +54,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "thread_answer" => res(commands::thread_answer(app.state(), arg(&a, "id")?, arg(&a, "itemId")?, arg(&a, "allow")?, arg(&a, "remember")?).await),
         "thread_interrupt" => res(commands::thread_interrupt(app.state(), arg(&a, "id")?).await),
         "thread_stop" => res(commands::thread_stop(app.state(), arg(&a, "id")?).await),
-        "thread_resume" => res(commands::thread_resume(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "message")?).await),
+        "thread_resume" => res(commands::thread_resume(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "message")?, arg(&a, "retryCloudAttempt")?).await),
         "thread_switch" => res(commands::thread_switch(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "accountId")?, arg(&a, "model")?).await),
         "thread_mark_done" => res(commands::thread_mark_done(app.state(), app.clone(), arg(&a, "id")?).await),
         "thread_rerun_denied" => res(commands::thread_rerun_denied(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "itemId")?).await),

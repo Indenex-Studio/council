@@ -110,6 +110,23 @@ async fn checkout(dir: &Path, branch: &str, pin: Option<&str>, source: &str, hel
     Ok(sha)
 }
 
+pub const UNCONFIRMED: &str = "The cloud task may already be running. Check Codex before choosing Retry cloud launch. Retrying could create a duplicate task.";
+
+/// None means resume an established session. A fresh launch must atomically
+/// reserve the returned generation before starting the process.
+pub fn launch_generation(thread: &Thread, confirmed: Option<i64>) -> Result<Option<i64>> {
+    anyhow::ensure!(thread.cloud, "Expected a cloud worker");
+    if thread.session_id.is_some() {
+        anyhow::ensure!(confirmed.is_none(), "A session is now available. Use Resume.");
+        return Ok(None);
+    }
+    match (thread.cloud_attempt, confirmed) {
+        (0, None) => Ok(Some(0)),
+        (n, Some(seen)) if n > 0 && seen == n => Ok(Some(n)),
+        _ => bail!("{UNCONFIRMED}"),
+    }
+}
+
 /// A pre-session retry is a new exec, so neither half of its source can be guessed.
 /// An established session already has its own cloud checkout (including legacy tasks).
 pub fn reconnect_source(thread: &Thread) -> Result<(&str, Option<&str>)> {
@@ -205,6 +222,36 @@ mod tests {
         assert!(!matches_origin(b.path(), "fixture/project").await);
         drop((a, b));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reservation_survives_reopen_and_only_one_retry_can_consume_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.db");
+        let store = Store::open(&path).unwrap();
+        let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let t = store.create_thread(&p.id, "Task", "original", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+        store.set_thread_cloud(&t.id, None, "worker", "main", "topic", &"a".repeat(40)).unwrap();
+        assert_eq!(launch_generation(&store.thread(&t.id).unwrap(), None).unwrap(), Some(0));
+        store.reserve_cloud_launch(&t.id, 0).unwrap();
+        drop(store); // Simulate loss after dispatch but before thread.started.
+        let store = Store::open(&path).unwrap();
+        let pending = store.thread(&t.id).unwrap();
+        assert!(launch_generation(&pending, None).is_err());
+        assert!(launch_generation(&pending, Some(0)).is_err());
+        assert!(store.reserve_cloud_launch(&t.id, 0).is_err());
+        let seen = launch_generation(&pending, Some(1)).unwrap().unwrap();
+        store.reserve_cloud_launch(&t.id, seen).unwrap();
+        assert!(store.reserve_cloud_launch(&t.id, seen).is_err());
+        assert!(store.confirm_cloud_session(&t.id, 1, "stale").is_err());
+        assert!(store.confirm_cloud_session(&t.id, 2, "").is_err());
+        store.confirm_cloud_session(&t.id, 2, "confirmed").unwrap();
+        let confirmed = store.thread(&t.id).unwrap();
+        assert_eq!(launch_generation(&confirmed, None).unwrap(), None);
+        assert!(launch_generation(&confirmed, Some(2)).is_err());
+        assert!(store.reserve_cloud_launch(&t.id, 2).is_err());
+        assert_eq!(confirmed.start_sha, pending.start_sha);
+        assert_eq!(confirmed.start_branch, pending.start_branch);
     }
 
     #[tokio::test]
