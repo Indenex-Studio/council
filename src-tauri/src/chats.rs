@@ -674,20 +674,23 @@ pub struct ChatView {
     pub running_group: bool,
     pub has_older: bool,
     pub has_newer: bool,
+    pub running_after: Option<String>,
     pub revision: String,
     pub unchanged: bool,
     pub latest_summary: Option<String>,
     pub has_answer: bool,
 }
 
-pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>, after: Option<&str>, refresh: &[String]) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>, after: Option<&str>, refresh: &[String], running_after: Option<&str>) -> Result<ChatView> {
     let chat = st.store.chat(id)?;
     let seats = st.store.seats(id)?;
     let sessions: Vec<_> = seats.iter().map(|s| (&s.id, &s.session_id)).collect();
     let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, chat.association_generation, sessions, limit, st.store.chat_revision(id)?))?;
     let unchanged = after.is_none() && known == Some(revision.as_str());
+    let mut next_running = None;
     let (messages, has_older, has_newer) = if let Some(cursor) = after {
-        let (changes, more) = st.store.message_changes(id, cursor, refresh, limit.unwrap_or(40))?;
+        let (changes, more, next) = st.store.message_changes(id, cursor, refresh, limit.unwrap_or(40), running_after)?;
+        next_running = next;
         (changes, false, more)
     } else if unchanged {
         (Vec::new(), false, false)
@@ -705,6 +708,7 @@ pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Optio
         messages,
         has_older,
         has_newer,
+        running_after: next_running,
         latest_summary: st.store.latest_summary(id)?,
         has_answer: st.store.has_answer(id)?,
         running_group: st.engines.lock().await.contains_key(id),

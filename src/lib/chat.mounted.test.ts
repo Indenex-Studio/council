@@ -629,3 +629,33 @@ it.each(["before", "during", "after", "delayed relink"])("keeps a moved group li
     expect(groupDraft(id, "B").text).toBe("");
   } finally { await unmount(component); }
 });
+
+it("pages 81 simultaneous retries in an expanded Ask without stale buttons or text", async () => {
+  const id = "retry-pages";
+  const rows = Array.from({ length: 81 }, (_, i) => ({
+    id: "reply" + i, chat_id: id, speaker: "seat", label: "Seat", status: "done", text: "prior answer " + i,
+    created_at: 1, exchange: i,
+  }));
+  const view = { chat: { id, kind: "ask", project_id: null }, seats: [], messages: rows } as unknown as ChatView;
+  const pages: number[] = [];
+  vi.spyOn(api, "chatGet").mockImplementation(async (_, limit, _known, after, _refresh, runningAfter) => {
+    if (!after) return limit ? { ...view, messages: view.messages.slice(-limit), has_older: true } : view;
+    const start = rows.findIndex(row => row.id === runningAfter) + 1;
+    const messages = view.messages.slice(start, start + limit!).map(m => ({ ...m, status: "running" as const }));
+    pages.push(messages.length);
+    return { ...view, messages, running_after: start + messages.length < rows.length ? messages.at(-1)!.id : null };
+  });
+  await chat.open(id);
+  const component = mount(Ask, { target });
+  const buttons = (label: string) => [...target.querySelectorAll("button")].filter(b => b.textContent === label);
+  try {
+    await chat.older(undefined, true);
+    await tick();
+    expect(buttons("Retry")).toHaveLength(81);
+    await chat.reload();
+    await vi.waitFor(() => expect(buttons("Stop")).toHaveLength(81));
+    expect(pages).toEqual([40, 40, 1]);
+    expect(buttons("Retry")).toHaveLength(0);
+    expect(target.textContent).not.toContain("prior answer");
+  } finally { await unmount(component); }
+});

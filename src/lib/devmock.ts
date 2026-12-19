@@ -231,13 +231,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const n = Math.min(120, Math.max(1, Number(args.limit ?? 40)));
         const refresh = new Set((args.refresh as string[] | undefined)?.slice(0, n));
         const prior = all.slice(0, cursor + 1);
-        for (const m of prior.filter(m => m.status === "running").slice(-n)) refresh.add(m.id);
+        const lower = args.runningAfter ? prior.findIndex(m => m.id === args.runningAfter) : -1;
+        if (args.runningAfter && lower < 0) throw Error("Invalid running cursor");
+        const running = prior.slice(lower + 1).filter(m => m.status === "running");
+        for (const m of running.slice(0, n)) refresh.add(m.id);
         let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
         while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
         return {
           chat: { ...chat }, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
           messages: (cursor < 0 ? all.filter((m, i) => i >= start || m.status === "running")
             : [...prior.filter(m => refresh.has(m.id)), ...all.slice(cursor + 1, cursor + 1 + n)]).map(m => ({ ...m })),
+          running_after: running.length > n ? running[n - 1].id : null,
           has_newer: cursor >= 0 && cursor + 1 + n < all.length,
           has_older: cursor < 0 && start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
           latest_summary: [...all].reverse().find(m => m.speaker === "summary" && m.status === "done" && m.text.trim())?.text ?? null,

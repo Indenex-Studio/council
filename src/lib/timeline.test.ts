@@ -1113,7 +1113,7 @@ it.each(["ask", "group"] as const)("keeps the full %s jump anchored with bounded
     hold.resolve();
     await vi.advanceTimersByTimeAsync(0);
     expect(get.mock.calls.map(call => call[1])).toEqual([PAGE, undefined, PAGE, PAGE]);
-    expect(get.mock.calls.slice(2).map(call => call.slice(3))).toEqual([["m1199", []], ["m1200", ["m1"]]]);
+    expect(get.mock.calls.slice(2).map(call => call.slice(3, 5))).toEqual([["m1199", []], ["m1200", ["m1"]]]);
     expect(payloads).toEqual([1, 2]);
     expect(chat.view?.messages).toHaveLength(1202);
     expect(chat.view?.messages[1].text).toBe("updated");

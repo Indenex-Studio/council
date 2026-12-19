@@ -258,7 +258,7 @@ impl Store {
 
     /// An expanded view already has the rows through `after`. Page forward
     /// without rescanning history, and patch earlier retries by primary key.
-    pub fn message_changes(&self, chat_id: &str, after: &str, refresh: &[String], limit: u32) -> Result<(Vec<Message>, bool)> {
+    pub fn message_changes(&self, chat_id: &str, after: &str, refresh: &[String], limit: u32, running_after: Option<&str>) -> Result<(Vec<Message>, bool, Option<String>)> {
         let c = self.conn();
         let cursor: i64 = c.query_row("SELECT rowid FROM messages WHERE chat_id=?1 AND id=?2",
             params![chat_id, after], |r| r.get(0)).context("Invalid chat cursor")?;
@@ -270,9 +270,17 @@ impl Store {
 
         // A new retry can begin on a previously completed row. The partial
         // running index keeps this independent of the total history size.
-        let mut running = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND status='running' AND rowid<=?2 ORDER BY rowid DESC LIMIT ?3"))?;
-        let mut changed = running.query_map(params![chat_id, cursor, n as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        changed.reverse();
+        // Use the stable row key even if the previous page's last retry
+        // finishes between reads. An offset would skip a still-running row.
+        let lower: i64 = match running_after {
+            Some(id) => c.query_row("SELECT rowid FROM messages WHERE chat_id=?1 AND id=?2 AND rowid<=?3",
+                params![chat_id, id, cursor], |r| r.get(0)).context("Invalid running cursor")?,
+            None => 0,
+        };
+        let mut running = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND status='running' AND rowid<=?2 AND rowid>?3 ORDER BY rowid LIMIT ?4"))?;
+        let mut changed = running.query_map(params![chat_id, cursor, lower, (n + 1) as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (changed.len() > n).then(|| changed[n - 1].id.clone());
+        changed.truncate(n);
         let mut lookup = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND id=?2 AND rowid<=?3"))?;
         for id in refresh.iter().take(n) {
             if !changed.iter().any(|m| &m.id == id) {
@@ -282,7 +290,7 @@ impl Store {
             }
         }
         changed.append(&mut added);
-        Ok((changed, more))
+        Ok((changed, more, next))
     }
 
     /// Walk the chat index backwards, stopping between exchanges for side-by-side Ask.
@@ -409,6 +417,28 @@ mod tests {
     }
 
     #[test]
+    fn running_pages_survive_completion_at_the_boundary() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_chat("ask", "A").unwrap();
+        let ids: Vec<_> = (0..81).map(|i| s.add_message(NewMessage {
+            chat_id: &a.id, seat_id: None, speaker: "seat", label: "", text: "old", status: "done", exchange: i,
+        }).unwrap().id).collect();
+        for id in &ids { s.restart_message(id).unwrap(); }
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        for size in [40, 40, 1] {
+            let (page, more, next) = s.message_changes(&a.id, &ids[80], &[], 40, after.as_deref()).unwrap();
+            assert_eq!(page.len(), size);
+            assert!(!more);
+            seen.extend(page.into_iter().map(|m| m.id));
+            if let Some(id) = &next { s.finish_message(id, "finished", "done", None, None).unwrap(); }
+            after = next;
+        }
+        assert!(after.is_none());
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
     fn expanded_changes_page_forward_and_refresh_only_this_chats_retries() {
         let s = Store::in_memory().unwrap();
         let a = s.create_chat("group", "A").unwrap();
@@ -419,18 +449,18 @@ mod tests {
         let foreign = add(&b.id);
         let later: Vec<_> = (0..5).map(|_| add(&a.id)).collect();
         s.restart_message(&old).unwrap();
-        let (first, more) = s.message_changes(&a.id, &cursor, &[], 3).unwrap();
+        let (first, more, _) = s.message_changes(&a.id, &cursor, &[], 3, None).unwrap();
         assert!(more);
         assert_eq!(first.len(), 4);
         assert_eq!(first[0].status, "running");
         assert_eq!(first[3].id, later[2]);
         s.finish_message(&old, "final", "done", None, None).unwrap();
-        let (last, more) = s.message_changes(&a.id, &later[2], &[old, foreign.clone()], 3).unwrap();
+        let (last, more, _) = s.message_changes(&a.id, &later[2], &[old, foreign.clone()], 3, None).unwrap();
         assert!(!more);
         assert_eq!(last.len(), 3);
         assert_eq!(last[0].text, "final");
         assert_eq!(last[2].id, later[4]);
-        assert!(s.message_changes(&a.id, &foreign, &[], 3).is_err());
+        assert!(s.message_changes(&a.id, &foreign, &[], 3, None).is_err());
     }
 
     #[test]
