@@ -714,11 +714,12 @@ it("a late idle snapshot preserves a new worker generation, even with identical 
 });
 
 it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
-  ["idle", "waiting_for_you", "snapshot-only"].map(status => ({ role, status }))))(
-  "a $status read retires the prior turn when the new $role turn pauses", async ({ role, status }) => {
+  ["idle", "waiting_for_you", "snapshot-only"].flatMap(status =>
+    ["new", ""].map(prefix => ({ role, status, prefix })))))(
+  "a $status read retires the prior turn when $role pauses with '$prefix'", async ({ role, status, prefix }) => {
     await projects.init();
     vi.useFakeTimers();
-    const id = "turn-" + role + status;
+    const id = "turn-" + role + status + prefix;
     const worker = role === "worker";
     const live = () => worker ? projects.live : projects.chatLive[id];
     const snapshot = { id, status: status === "snapshot-only" ? "waiting_for_you" : status } as Thread;
@@ -733,7 +734,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       if (status === "snapshot-only") emit({ kind: "status", thread_id: id, status: "working" });
       const opening = worker ? projects.openThread(id) : projects.openChat(id);
       if (status !== "snapshot-only") emit({ kind: "status", thread_id: id, status: "working" });
-      emit({ kind: "delta", thread_id: id, text: "new" });
+      if (prefix) emit({ kind: "delta", thread_id: id, text: prefix });
       if (status !== "snapshot-only") emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
       if (worker) thread.resolve({ ...workerSnapshot(id, true), thread: snapshot });
       else chat.resolve({
@@ -741,16 +742,86 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
         coordinator_running: true, reviewer_running: true, items: [], decisions: [],
       });
       await opening;
-      expect(live()).toBe("new");
+      expect(live() ?? "").toBe(prefix);
       const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
       expect((worker ? projects.view?.thread : seat)?.status).toBe("waiting_for_you");
       emit({ kind: "status", thread_id: id, status: "working" });
       emit({ kind: "delta", thread_id: id, text: " resumed" });
-      expect(live()).toBe("new resumed");
+      expect(live()).toBe(prefix + " resumed");
+      emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: " again" });
+      expect(live()).toBe(prefix + " resumed again");
     } finally {
       await projects.openThread(null);
       await projects.openChat(null);
       await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("limits each status to two automatic confirmations under sustained deltas", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  const id = "sustained";
+  try {
+    const get = vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(workerSnapshot(id, true))
+      .mockImplementation(async () => {
+        emit({ kind: "delta", thread_id: id, text: "+" });
+        const idle = workerSnapshot(id, true);
+        idle.thread.status = "idle";
+        return idle;
+      });
+    await projects.openThread(id);
+    emit({ kind: "status", thread_id: id, status: "working" });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(get.mock.calls).toEqual([[id], [id, 0], [id, 0], [id, 0]]);
+    expect(projects.live).toBe("+++");
+    expect(projects.view?.thread.status).toBe("working");
+  } finally {
+    await projects.openThread(null);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["opening", "scheduled", "in flight"])(
+  "unmount cancels worker reads while %s and preserves cached replies", async stage => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "leave-" + stage;
+    const pending = deferred<ThreadView>();
+    const idle = workerSnapshot(id, true);
+    idle.thread.status = "idle";
+    try {
+      const get = vi.mocked(api.threadGet).mockReset()
+        .mockReturnValueOnce(stage === "opening" ? pending.promise : Promise.resolve(workerSnapshot(id, true)))
+        .mockResolvedValueOnce(idle).mockReturnValueOnce(pending.promise);
+      const leave = projects.mountThread(id);
+      await vi.advanceTimersByTimeAsync(0);
+      if (stage !== "opening") emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: "partial" });
+      await vi.advanceTimersByTimeAsync(stage === "in flight" ? 160 : 0);
+      leave();
+      pending.resolve(idle);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(projects.view).toBeNull();
+      emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      await vi.advanceTimersByTimeAsync(500);
+      const reads = stage === "opening" ? 1 : stage === "scheduled" ? 2 : 3;
+      expect(get).toHaveBeenCalledTimes(reads);
+      get.mockReset().mockImplementation(async key => workerSnapshot(key, true));
+      const leaveOther = projects.mountThread("other");
+      const leaveAgain = projects.mountThread(id);
+      leaveOther();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(projects.view?.thread.id).toBe(id);
+      expect(projects.live).toBe("partial");
+      expect(get.mock.calls).toEqual([["other"], [id]]);
+      leaveAgain();
+    } finally {
+      await projects.openThread(null);
+      await vi.advanceTimersByTimeAsync(500);
       vi.useRealTimers();
     }
   },
@@ -814,7 +885,7 @@ it.each(["none", "approval", "restart", "delta", "next turn"])(
       result.thread.status = "idle";
       header.resolve(result);
       await vi.advanceTimersByTimeAsync(0);
-      expect(projects.live).toBe(transition === "none" ? "" : transition === "approval" ? "old" : "new");
+      expect(projects.live).toBe(transition === "none" || transition === "approval" ? "" : "new");
       expect(projects.view?.thread.status).toBe(transition === "none" ? "idle" :
         transition === "approval" ? "waiting_for_you" : "working");
       expect(projects.view?.running).toBe(true);

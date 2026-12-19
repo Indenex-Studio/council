@@ -57,10 +57,9 @@
   }
 
   $effect(() => {
-    void id;
     tab = "timeline";
     changes = null;
-    void projects.openThread(id);
+    return projects.mountThread(id);
   });
   const v = $derived(projects.view?.thread.id === id ? projects.view : null);
   let parked = $state<Record<string, boolean>>({});

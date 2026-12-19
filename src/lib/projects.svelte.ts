@@ -158,13 +158,13 @@ class ProjectStore {
     this.keepSuffix(id, current, Math.max(before.text.length, start), current.phase?.paused ?? false);
   }
 
-  // Approval can be observed via an event or only on reconnect. Once
-  // text follows a new working boundary, only that suffix can resume.
+  // Only text after the working boundary can resume. An approval before
+  // the first delta has an empty suffix, even if the CLI stayed alive.
   private pauseStream(id: string) {
     const current = this.streams.get(id);
     if (!current || current.phase?.paused) return;
     const start = current.phase?.start ?? 0;
-    if (start && start < current.text.length) this.keepSuffix(id, current, start, true);
+    if (start) this.keepSuffix(id, current, start, true);
     else this.streams.set(id, { ...current, phase: { start: 0, paused: true } });
   }
 
@@ -273,7 +273,21 @@ class ProjectStore {
   private planRevision = 0;
   private processRevision = 0;
   private processes = new Map<string, { generation: number; running: boolean; revision: number }>();
+  private threadVisit = 0;
+
+  mountThread(id: string) {
+    void this.openThread(id);
+    const visit = this.threadVisit;
+    return () => {
+      // A late teardown must not close a newer visit, even to the same ID.
+      if (visit === this.threadVisit) void this.openThread(null);
+    };
+  }
+
   async openThread(id: string | null) {
+    ++this.threadVisit;
+    ++this.headerRequest;
+    ++this.runningRequest;
     this.opening = null;
     this.itemPositions.clear();
     this.live = "";
@@ -319,7 +333,7 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm") {
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm", retries = 2) {
     const request = ++this.headerRequest;
     const running = scope === "worktree" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
@@ -346,10 +360,11 @@ class ProjectStore {
         // earlier deltas if another one arrives during confirmation.
         if (scope !== "confirm" || !newerText) this.reconcileIdle(current.id, before);
         // The delta might precede or follow the backend's idle snapshot.
-        // Coalesce bursts and confirm with a header only, unless superseded.
-        if (newerText) window.setTimeout(() => {
+        // Bound Git metadata reads per status. If still ambiguous after
+        // two confirmations, keep the live reply until the next event.
+        if (newerText && retries > 0) window.setTimeout(() => {
           if (this.view === view && request === this.headerRequest && running === this.runningRequest)
-            void this.refreshHeader(view, "confirm");
+            void this.refreshHeader(view, "confirm", retries - 1);
         }, 150);
       }
       if (!newerText) this.applyRunning(view, running, fresh.running);
