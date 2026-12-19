@@ -53,7 +53,8 @@ async def large_shrink(browser, width):
     await page.add_style_tag(content="""
         .chat .scroll { flex: none !important; height: 600px !important; padding: 0 !important; gap: 0 !important; }
         .chat .scroll > * { display: none !important; }
-        .chat .scroll > [data-item="row0"] { display: block !important; height: 1000px !important; }
+        /* Fixed history survives eviction of older rows from the timeline cache. */
+        .chat .scroll::before { content: ""; flex: 0 0 1000px; }
         .chat .scroll > .assistant:is(.live,[data-item^=case]) {
             display: block !important; height: 2000px !important;
         }
