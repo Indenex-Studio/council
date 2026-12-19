@@ -577,6 +577,20 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn record_delivery(&self, item: &Item, status: &str) -> Result<Item> {
+        if item.data.as_ref().and_then(|v| v["chat"].as_str()).is_none() {
+            return self.update_item(&item.id, None, None, Some(status));
+        }
+        let role = self.thread(&item.thread_id)?.kind;
+        let key = item.ref_.as_deref().context("Missing delivery receipt")?;
+        self.conn().execute(
+            "UPDATE thread_items SET status=CASE WHEN id=?1 THEN ?2 ELSE status END,
+             data=json_set(data, '$.delivery.' || ?3, ?2) WHERE kind='user' AND ref=?4",
+            params![item.id, status, role, key],
+        )?;
+        self.item(&item.id)
+    }
+
     pub fn update_item(&self, id: &str, text: Option<&str>, data: Option<&serde_json::Value>, status: Option<&str>) -> Result<Item> {
         let c = self.conn();
         if let Some(t) = text {

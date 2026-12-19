@@ -465,8 +465,8 @@ class ChatStore {
     const project = this.expectedProject;
     const draft = groupDraft(id, project);
     if (draft.posting || draft.blocked || (!draft.text.trim() && !draft.pending.length)) return;
-    const images = draft.snapshot();
     const generation = this.view.chat.association_generation;
+    const images = draft.snapshot(draft.text, [project, generation]);
     const post = { id, project, generation, moved: false };
     this.pendingPosts.add(post);
     const revision = draft.revision;
@@ -478,7 +478,7 @@ class ChatStore {
     draft.posting = true;
     draft.postError = "";
     try {
-      await api.groupPost(id, draft.text, project, generation, ...images.args);
+      await api.groupPost(id, draft.text, project, generation, images.ids, images.sendId);
       images.accept();
       if (removed) return;
       if (post.moved) {
@@ -503,12 +503,12 @@ class ChatStore {
     const chatId = this.target;
     const owner = draftFor("ask:" + (chatId ?? "new"));
     if (owner.posting || owner.blocked) return false;
-    const images = owner.snapshot();
+    const images = owner.snapshot(prompt, accountIds);
     const revision = owner.revision;
     owner.posting = true;
     this.error = null;
     try {
-      const r = await api.askSend(chatId, prompt, accountIds, ...images.args);
+      const r = await api.askSend(chatId, prompt, accountIds, images.ids, images.sendId);
       images.accept();
       // Acceptance belongs to the submitted revision even after navigation.
       if (owner.revision === revision && owner.text === prompt) owner.text = "";

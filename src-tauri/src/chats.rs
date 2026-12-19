@@ -7,7 +7,7 @@ use crate::paths;
 use crate::setup;
 use crate::state::AppState;
 use crate::store::{Message, NewMessage, Seat};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -326,41 +326,27 @@ pub(crate) fn title_from(prompt: &str) -> String {
 }
 
 pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
-    ask_send_with(st, app, chat_id, prompt, account_ids, &[]).await
+    ask_send_with(st, app, chat_id, prompt, account_ids, &[], None).await
 }
 
-pub async fn ask_send_with(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: &[String]) -> Result<AskSent> {
+pub async fn ask_send_with(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: &[String], send_id: Option<&str>) -> Result<AskSent> {
     let input = crate::visuals::chat_prompt(&st.paths.data, &prompt, images)?;
     if account_ids.is_empty() {
         bail!("Pick at least one seat");
     }
-    let accounts: Vec<Account> = account_ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
-    let chat = match chat_id {
-        Some(id) => {
-            let c = st.store.chat(&id)?;
-            if c.kind != "ask" {
-                bail!("This chat is a group chat now; post in the group timeline instead");
-            }
-            c
-        }
-        None => st.store.create_chat("ask", &title_from(input.body()))?,
-    };
-    let mut seats = st.store.seats(&chat.id)?;
-    for a in &accounts {
-        if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
-            seats.push(st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?);
-        }
+    let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    // No cancellation point between commit and registering every reply.
+    let mut running = st.replies.lock().await;
+    let (chat_id, replies) = st.store.reserve_ask_exchange(&attempt, chat_id.as_deref(), &title_from(input.body()),
+        &account_ids, &st.settings().user_name, &prompt, images)?;
+    for (seat, id) in replies {
+        let cancel = CancellationToken::new();
+        running.insert(id.clone(), cancel.clone());
+        tokio::spawn(run_reply(st.clone(), app.clone(), seat, id, input.clone(), Mode::Ask, cancel));
     }
-    let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
-    let user_name = st.settings().user_name;
-    st.store.add_message_with_images(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange }, images)?;
-    for a in &accounts {
-        let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
-        let m = st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange })?;
-        start_reply(st.clone(), app.clone(), seat, m.id, input.clone(), Mode::Ask, CancellationToken::new()).await;
-    }
-    emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
-    Ok(AskSent { chat_id: chat.id })
+    drop(running);
+    emit(&app, ChatEvent::Changed { chat_id: chat_id.clone() });
+    Ok(AskSent { chat_id })
 }
 
 async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: crate::backends::Prompt, mode: Mode, cancel: CancellationToken) {
@@ -385,19 +371,18 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
     if chat.kind != "ask" || m.speaker != "seat" {
         bail!("Only Ask replies can be retried");
     }
-    if st.replies.lock().await.contains_key(&message_id) {
-        bail!("That reply is still running");
-    }
+    let mut running = st.replies.lock().await;
+    if running.contains_key(&message_id) { bail!("That reply is still running"); }
     let seat = st.store.seat(m.seat_id.as_deref().context("reply has no seat")?)?;
-    let prompt = st
-        .store
-        .messages(&chat.id)?
-        .into_iter()
-        .find(|x| x.speaker == "user" && x.exchange == m.exchange)
-        .ok_or_else(|| anyhow!("Couldn't find the prompt for this reply"))?;
+    if seat.chat_id != chat.id || seat.role != "ask" { bail!("Ask recipient changed"); }
+    let (prompt, newer) = st.store.ask_prompt(&m)?;
     let prompt = crate::visuals::chat_prompt(&st.paths.data, &prompt.text, &prompt.images)?;
     st.store.restart_message(&message_id)?;
-    start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
+    let cancel = CancellationToken::new();
+    running.insert(message_id.clone(), cancel.clone());
+    let mode = if newer { Mode::Fresh } else { Mode::Ask };
+    tokio::spawn(run_reply(st.clone(), app.clone(), seat, message_id, prompt, mode, cancel));
+    drop(running);
     emit(&app, ChatEvent::Changed { chat_id: chat.id });
     Ok(())
 }
@@ -431,17 +416,19 @@ pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Resul
 }
 
 pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: String) -> Result<()> {
-    group_post_with(st, app, chat_id, text, &[]).await
+    group_post_with(st, app, chat_id, text, &[], None).await
 }
 
-pub async fn group_post_with(st: Arc<AppState>, app: Sink, chat_id: String, text: String, images: &[String]) -> Result<()> {
+pub async fn group_post_with(st: Arc<AppState>, app: Sink, chat_id: String, text: String, images: &[String], send_id: Option<&str>) -> Result<()> {
+    groupchat::check_post(&st.paths.data, images)?;
     crate::visuals::chat_prompt(&st.paths.data, &text, images)?;
     let chat = st.store.chat(&chat_id)?;
     if chat.kind != "group" {
         bail!("Not a group chat");
     }
     let user_name = st.settings().user_name;
-    st.store.add_message_with_images(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 }, images)?;
+    let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    st.store.post_group_once(&attempt, &chat, &user_name, &text, images)?;
     emit(&app, ChatEvent::Changed { chat_id });
     Ok(())
 }
@@ -496,7 +483,10 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
                         break 'outer;
                     }
                 };
-                let (prompt, trimmed, ids) = groupchat::turn_prompt(&seat.label, &others, &lines);
+                let (prompt, trimmed, ids) = match groupchat::turn_prompt(&st.paths.data, &seat.label, &others, &lines) {
+                    Ok(turn) => turn,
+                    Err(e) => { g.error = Some(e.to_string()); break 'outer; }
+                };
                 let images = match crate::visuals::attachment_paths(&st.paths.data, &ids) {
                     Ok(images) => images,
                     Err(e) => { g.error = Some(e.to_string()); break 'outer; }
@@ -598,7 +588,7 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
     }
     let accounts: Vec<Account> = ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
     // Titled after the user's latest message in the project chat, when there is one.
-    let topic = st.store.seat_thread(&project_id, "coordinator")?.and_then(|c| st.store.items(&c.id, None).ok()?.into_iter().rev().find(|i| i.kind == "user" && i.label != "Council").map(|i| title_from(&i.text)));
+    let topic = st.store.seat_thread(&project_id, "coordinator")?.and_then(|c| st.store.items(&c.id, None).ok()?.into_iter().rev().find(|i| i.kind == "user" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending"))).map(|i| title_from(&i.text)));
     let chat = st.store.create_chat("group", &format!("{}: {}", project.name, topic.unwrap_or_else(|| "group chat".into())))?;
     st.store.set_chat_project(&chat.id, &project_id)?;
     for a in &accounts {
@@ -610,7 +600,7 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
         if let Some(t) = st.store.seat_thread(&project_id, kind)? {
             for i in st.store.items(&t.id, None)? {
                 match i.kind.as_str() {
-                    "user" if kind == "coordinator" && i.label != "Council" => lines.push((i.created_at, "user", i.label.clone(), i.text.clone(), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
+                    "user" if kind == "coordinator" && i.label != "Council" && !matches!(i.status.as_deref(), Some("failed" | "sending")) => lines.push((i.created_at, "user", i.label.clone(), i.text.clone(), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
                     "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone(), vec![])),
                     _ => {}
                 }
@@ -663,7 +653,7 @@ pub async fn group_summarize(st: Arc<AppState>, app: Sink, chat_id: String, acco
         .find(|s| s.role == "group" && s.account_id == account_id)
         .context("That model isn't in this group chat")?;
     let lines = groupchat::transcript_lines(&st.store.messages(&chat_id)?);
-    let (prompt, _, ids) = groupchat::summary_prompt(&seat.label, &lines);
+    let (prompt, _, ids) = groupchat::summary_prompt(&st.paths.data, &seat.label, &lines)?;
     let prompt = match chat.project_id.as_deref() {
         Some(p) => format!("{}{prompt}", project_context(&st, p)),
         None => prompt,
@@ -860,6 +850,83 @@ mod tests {
         assert!(project_group_start(st.clone(), sink, p.id.clone(), vec![]).await.unwrap_err().to_string().contains("two models"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_desktop_remote_ask_retry_uses_exact_prompt() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_image_seat.py");
+        {
+            let mut settings = st.settings.write().unwrap();
+            settings.claude_path = fake.into();
+            settings.codex_path = fake.into();
+        }
+        let (sink, _) = collector();
+        let id = st.store.create_chat("ask", "race").unwrap().id;
+        let account = st.store.accounts().unwrap()[0].id.clone();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut sends = Vec::new();
+        // Both transports enter ask_send_with. Race the same seat and caption.
+        for bytes in [b"GIF89a1", b"GIF89a2"] {
+            let image = crate::visuals::add_chat_image(&st, bytes).unwrap().0;
+            let token = uuid::Uuid::new_v4().to_string();
+            let (st, sink, id, account, barrier) =
+                (st.clone(), sink.clone(), id.clone(), account.clone(), barrier.clone());
+            sends.push(tokio::spawn(async move {
+                barrier.wait().await;
+                ask_send_with(st, sink, Some(id), "same".into(), vec![account],
+                    std::slice::from_ref(&image), Some(&token)).await.unwrap();
+                (image, token)
+            }));
+        }
+        for send in sends {
+            let (image, token) = send.await.unwrap();
+            ask_send_with(st.clone(), sink.clone(), Some(id.clone()), "same".into(),
+                vec![account.clone()], &[image], Some(&token)).await.unwrap();
+            assert!(ask_send_with(st.clone(), sink.clone(), Some(id.clone()), "same".into(),
+                vec![account.clone()], &[], Some(&token)).await.is_err());
+        }
+        settle(&st, &id).await;
+        let rows = st.store.messages(&id).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(st.store.seats(&id).unwrap().len(), 1);
+        for exchange in [0, 1] {
+            let reply = rows.iter().find(|m| m.exchange == exchange && m.speaker == "seat").unwrap();
+            let prompt = rows.iter().find(|m| m.exchange == exchange && m.speaker == "user").unwrap();
+            assert_eq!(st.store.ask_prompt(reply).unwrap().0.id, prompt.id);
+        }
+        // Simulate a legacy duplicate preceding the linked prompt.
+        st.store.conn().execute("UPDATE messages SET exchange=0 WHERE speaker='user'", []).unwrap();
+        let reply = rows.iter().find(|m| m.exchange == 1 && m.speaker == "seat").unwrap();
+        st.store.conn().execute("UPDATE messages SET exchange=0 WHERE id=?1", [&reply.id]).unwrap();
+        let prompt = rows.iter().find(|m| m.exchange == 1 && m.speaker == "user").unwrap();
+        let path = crate::visuals::chat_image(&st.paths.data, &prompt.images[0]).unwrap().0;
+        let byte = std::fs::read(path).unwrap()[6];
+        retry_reply(st.clone(), sink.clone(), reply.id.clone()).await.unwrap();
+        settle(&st, &id).await;
+        let dir = seat_dir(&st, reply.seat_id.as_ref().unwrap()).unwrap();
+        let log = std::fs::read_to_string(dir.join("received.jsonl")).unwrap();
+        assert_eq!(log.lines().last().unwrap(), format!("[\"474946383961{byte:02x}\"]"));
+        st.store.conn().execute("UPDATE messages SET prompt_id=NULL WHERE id=?1", [&reply.id]).unwrap();
+        assert!(retry_reply(st, sink, reply.id.clone()).await.unwrap_err().to_string().contains("Ambiguous"));
+    }
+
+    #[tokio::test]
+    async fn group_rejects_oversize_before_post_and_deduplicates_replay() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let (sink, _) = collector();
+        let id = st.store.create_chat("group", "budget").unwrap().id;
+        let token = uuid::Uuid::new_v4().to_string();
+        let (image, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(8 * 1024 * 1024).unwrap();
+        let post = |ids| group_post_with(st.clone(), sink.clone(), id.clone(), "".into(), ids, Some(&token));
+        let large = vec![image.clone(); 3];
+        assert!(post(&large).await.unwrap_err().to_string().contains("20 MiB"));
+        assert!(st.store.messages(&id).unwrap().is_empty());
+        for _ in 0..2 { post(std::slice::from_ref(&image)).await.unwrap(); }
+        assert_eq!(st.store.messages(&id).unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn delivers_exact_image_bytes_on_ask_retry_and_group_round() {
         let t = tempfile::tempdir().unwrap();
@@ -874,9 +941,9 @@ mod tests {
         let ids: Vec<_> = st.store.accounts().unwrap().into_iter().map(|a| a.id).collect();
         let (one, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
         let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
-        assert!(ask_send_with(st.clone(), sink.clone(), None, "bad".into(), ids.clone(), &["../file".into()]).await.is_err());
+        assert!(ask_send_with(st.clone(), sink.clone(), None, "bad".into(), ids.clone(), &["../file".into()], None).await.is_err());
         assert!(st.store.recent_chats(10).unwrap().is_empty());
-        let id = ask_send_with(st.clone(), sink.clone(), None, "".into(), ids, std::slice::from_ref(&one)).await.unwrap().chat_id;
+        let id = ask_send_with(st.clone(), sink.clone(), None, "".into(), ids, std::slice::from_ref(&one), None).await.unwrap().chat_id;
         settle(&st, &id).await;
         let messages = st.store.messages(&id).unwrap();
         assert_eq!(messages[0].images, [one]);
@@ -891,7 +958,7 @@ mod tests {
             assert_eq!(received(seat), "[\"47494638396131\"]\n".repeat(2));
         }
         group_start(st.clone(), sink.clone(), id.clone()).await.unwrap();
-        group_post_with(st.clone(), sink.clone(), id.clone(), "more".into(), &[two]).await.unwrap();
+        group_post_with(st.clone(), sink.clone(), id.clone(), "more".into(), &[two], None).await.unwrap();
         group_run(st.clone(), sink.clone(), id.clone(), 1, None).await.unwrap();
         settle(&st, &id).await;
         let seats = st.store.seats(&id).unwrap();

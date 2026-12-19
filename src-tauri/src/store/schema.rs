@@ -294,6 +294,12 @@ const MIGRATIONS: &[&str] = &[
     END;
     "#,
     "ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]';",
+    r#"
+    CREATE TABLE send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);
+    CREATE UNIQUE INDEX delivery_receipt ON thread_items(ref, thread_id) WHERE kind='user' AND ref IS NOT NULL;
+    ALTER TABLE messages ADD COLUMN prompt_id TEXT;
+    CREATE INDEX ask_exchange ON messages(chat_id, exchange);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

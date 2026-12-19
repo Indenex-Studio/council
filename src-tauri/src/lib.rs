@@ -4,6 +4,7 @@
 pub mod artifacts;
 pub mod backends;
 pub mod chats;
+mod outgoing;
 mod commands;
 pub mod github;
 pub mod groupchat;

@@ -45,6 +45,7 @@ export class ImageDraft {
   }
 
   forgetImages() {
+    this.attempt = undefined;
     this.cancelImages();
     this.pending = [];
   }
@@ -57,13 +58,27 @@ export class ImageDraft {
 
   get blocked() { return !!this.adding || !!this.imageError; }
 
-  snapshot() {
+  // Keep the same token through transport errors and keyed remounts.
+  // Only an acknowledgement or a different payload starts a new send.
+  private attempt?: { key: string; id: string };
+  snapshot(text: string, recipients?: unknown) {
     const sent = new Set(this.pending);
     const ids = [...sent].map(p => p.id);
+    Object.freeze(ids);
+    const key = JSON.stringify([this.scope, recipients, text, ids]);
+    if (this.attempt?.key !== key) {
+      // getRandomValues works on non-HTTPS Remote too.
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+      this.attempt = { key, id };
+    }
+    const attempt = this.attempt;
     return {
       ids,
-      args: ids.length ? [ids] as [string[]] : [] as [],
-      accept: () => { this.pending = this.pending.filter(p => !sent.has(p)); },
+      sendId: attempt.id,
+      accept: () => {
+        if (this.attempt === attempt) this.attempt = undefined;
+        this.pending = this.pending.filter(p => !sent.has(p));
+      },
     };
   }
 

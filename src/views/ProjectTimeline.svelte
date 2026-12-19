@@ -1,6 +1,7 @@
 <script lang="ts">
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
+  import DeliveryStatus from "../lib/DeliveryStatus.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
   import { imageInput } from "../lib/images.svelte";
   import { Timeline } from "../lib/timeline.svelte";
@@ -134,9 +135,8 @@
   }
   async function send() {
     if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images) => images.length
-      ? api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply])
-      : api.projectChatSend(timeline.id, text, images)));
+    const sent = await timeline.mutate(() => draft.send((text, images, sendId) =>
+      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
@@ -317,7 +317,7 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
         <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
           {@render replyHeader(i.thread_id, i)}

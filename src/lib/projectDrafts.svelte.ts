@@ -24,13 +24,13 @@ class ProjectDraft extends ImageDraft {
     this.revision++;
   }
 
-  async send(submit: (text: string, images: string[]) => Promise<void>) {
+  async send(submit: (text: string, images: string[], sendId: string) => Promise<void>) {
     if (this.sending || this.blocked || (!this.text.trim() && !this.pending.length)) return false;
     const revision = this.revision;
-    const images = this.snapshot();
+    const images = this.snapshot(this.text);
     this.sending = true;
     try {
-      await submit(this.text, images.ids);
+      await submit(this.text, images.ids, images.sendId);
       if (this.revision === revision) this.text = "";
       images.accept();
       return true;

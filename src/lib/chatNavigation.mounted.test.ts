@@ -104,7 +104,7 @@ it("drops a mounted cached group on external relink despite a late unchanged res
   edit("B only");
   button("Send").click();
   await settle();
-  expect(post).toHaveBeenCalledExactlyOnceWith("G", "B only", "B", 2);
+  expect(post).toHaveBeenCalledExactlyOnceWith("G", "B only", "B", 2, [], expect.any(String));
   expect(run).toHaveBeenCalledExactlyOnceWith("G", 1, null, "B", 2);
 });
 
@@ -132,7 +132,7 @@ it.each(["idle", "running", "moved"])("settles a pending group send across G-H-G
   if (mode === "moved") move();
   saved.resolve();
   await settle();
-  expect(post).toHaveBeenCalledExactlyOnceWith("G", "@Claude original", "A", 1);
+  expect(post).toHaveBeenCalledExactlyOnceWith("G", "@Claude original", "A", 1, [], expect.any(String));
   if (mode === "idle") expect(run).toHaveBeenCalledExactlyOnceWith("G", 1, "seat", "A", 1);
   else expect(run).not.toHaveBeenCalled();
   if (mode === "moved") expect(groupDraft("G", "A").postError).toContain("changed projects");

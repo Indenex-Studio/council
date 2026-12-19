@@ -250,7 +250,7 @@ it("blocks worker mutations through failed verification and retries without losi
     action("Retry").click();
     await vi.waitFor(() => expect(action("Send").disabled).toBe(false));
     action("Send").click();
-    expect(send).toHaveBeenCalledExactlyOnceWith("W", "keep this");
+    expect(send).toHaveBeenCalledExactlyOnceWith("W", "keep this", [], undefined, expect.any(String));
   } finally { await unmount(component); }
 });
 
@@ -527,7 +527,7 @@ it.each(["away", "edited", "same text", "rejected"])("settles a delayed Ask send
     b.text = "destination";
     await tick();
     action("Send").click();
-    expect(send).toHaveBeenCalledExactlyOnceWith("A", "submitted", ["seat"]);
+    expect(send).toHaveBeenCalledExactlyOnceWith("A", "submitted", ["seat"], [], expect.any(String));
     await chat.open("B");
     await tick();
     expect(action("Send").disabled).toBe(false);
@@ -890,10 +890,10 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
     expect(preview()).toBeTruthy();
     action("Send").click();
     await vi.waitFor(() => expect(preview()).toBeNull());
-    if (kind === "coordinator") expect(coordinator).toHaveBeenCalledExactlyOnceWith("P", "", ["shot"], ["a", null, false]);
-    else if (kind === "worker") expect(worker).toHaveBeenCalledExactlyOnceWith("W", "caption", ["shot"], "a");
-    else if (kind === "ask") expect(ask).toHaveBeenCalledExactlyOnceWith("G", "", ["a"], ["shot"]);
-    else expect(group).toHaveBeenCalledExactlyOnceWith("G", "", projectId, 3, ["shot"]);
+    if (kind === "coordinator") expect(coordinator).toHaveBeenCalledExactlyOnceWith("P", "", ["shot"], ["a", null, false], expect.any(String));
+    else if (kind === "worker") expect(worker).toHaveBeenCalledExactlyOnceWith("W", "caption", ["shot"], "a", expect.any(String));
+    else if (kind === "ask") expect(ask).toHaveBeenCalledExactlyOnceWith("G", "", ["a"], ["shot"], expect.any(String));
+    else expect(group).toHaveBeenCalledExactlyOnceWith("G", "", projectId, 3, ["shot"], expect.any(String));
   } finally {
     await unmount(component);
     target.remove();
@@ -927,7 +927,9 @@ it("keeps async paste private across Ask navigation, failure, retry and cancella
     expect(target.querySelector(".thumb")).toBeTruthy();
     action("Send").click();
     await vi.waitFor(() => expect(target.querySelector(".thumb")).toBeNull());
-    expect(send.mock.calls).toEqual([["A", "", ["seat"], ["private"]], ["A", "", ["seat"], ["private"]]]);
+    const token = send.mock.calls[0][4];
+    expect(token).toMatch(/^[a-f0-9]{32}$/);
+    expect(send.mock.calls).toEqual([["A", "", ["seat"], ["private"], token], ["A", "", ["seat"], ["private"], token]]);
     const later = deferred<string>();
     add.mockReturnValueOnce(later.promise);
     pasteFixture("items");

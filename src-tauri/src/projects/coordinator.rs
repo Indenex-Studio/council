@@ -166,18 +166,22 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     st.store.thread(&t.id)
 }
 
-/// Put an item on a thread's timeline and send text to its session, starting it if needed.
-async fn deliver(st: &Arc<AppState>, sink: &Sink, t: &Thread, item_kind: &str, label: &str, shown: &str, sent: crate::backends::Prompt, data: Option<serde_json::Value>) -> Result<()> {
-    let thread_id = &t.id;
-    let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
-    emit_item(sink, &it);
-    if super::is_running(st, thread_id).await {
-        st.workers.lock().await.get(thread_id).context("Seat stopped before delivery")?
-            .send_for_generation(t.generation, super::worker::Cmd::Send(sent))
-    } else {
-        let spec = super::worker_spec(st, t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), t.generation, spec, Some(sent)).await
+/// Queue acceptance is the delivery boundary. Recheck the actual runner
+/// under the registry lock, or let begin_local_run claim that exact runner.
+pub(super) async fn enqueue(st: &Arc<AppState>, sink: &Sink, t: &Thread, sent: crate::backends::Prompt) -> Result<()> {
+    {
+        let workers = st.workers.lock().await;
+        crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
+        if let Some(entry) = workers.get(&t.id) {
+            return entry.send_for_generation(t.generation, super::worker::Cmd::Send(sent));
+        }
     }
+    if t.cloud {
+        if !sent.images.is_empty() { bail!("Cloud workers cannot receive images"); }
+        return super::start_cloud(st.clone(), sink.clone(), t, Some(sent.text)).await;
+    }
+    let spec = super::worker_spec(st, t).await?;
+    super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(sent)).await
 }
 
 fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
@@ -187,11 +191,11 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
 
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    chat_send_with(st, sink, project_id, text, &[], None).await
+    chat_send_with(st, sink, project_id, text, &[], None, None).await
 }
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
-pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>) -> Result<()> {
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<&str>) -> Result<()> {
     let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let project = st.store.project(project_id)?;
     if let Some((lead, second, both)) = expected_seats {
@@ -202,32 +206,73 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
-    let chat = if images.is_empty() { json!({"chat": uuid::Uuid::new_v4().to_string()}) } else { json!({"chat": uuid::Uuid::new_v4().to_string(), "images": images}) };
-    let me = st.settings().user_name;
-    if to_coordinator {
-        let c = seat(&st, &project, "coordinator")?;
-        let notes = take_notes(&st, project_id);
-        let sent = if notes.is_empty() { text.to_string() } else { format!("{}\n\n{text}", notes.join("\n")) };
-        for n in &notes {
-            let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
-            emit_item(&sink, &it);
+    let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    let mut seats = vec![];
+    for (role, selected) in [("coordinator", to_coordinator), ("reviewer", to_reviewer)] {
+        if selected {
+            let t = seat(&st, &project, role)?;
+            crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
+            seats.push(t);
         }
-        deliver(&st, &sink, &c, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images.clone() }, Some(chat.clone())).await?;
     }
-    if to_reviewer {
-        let r = seat(&st, &project, "reviewer")?;
-        // The reviewer sees what the coordinator said since the reviewer last spoke.
-        let mut context = String::new();
-        if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
-            let last_r = st.store.items(&r.id, None)?.iter().filter(|i| i.kind == "assistant").map(|i| i.created_at).max().unwrap_or(0);
-            for i in st.store.items(&c.id, Some(last_r + 1))?.iter().filter(|i| i.kind == "assistant") {
-                context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
-            }
+    let route: Vec<_> = seats.iter().map(|t| (&t.kind, &t.id, &t.account_id, &t.model)).collect();
+    attempt.bind(&st.store.conn(), ("project", project_id, text, images, route,
+        &project.coordinator_account_id, &project.reviewer_account_id, project.both_reply))?;
+    let mut chat = json!({"chat": attempt.id, "delivery": {}});
+    if !images.is_empty() { chat["images"] = json!(images); }
+    for t in &seats { chat["delivery"][&t.kind] = json!("not_attempted"); }
+    let me = st.settings().user_name;
+    for t in &seats {
+        let current = st.store.project(project_id)?;
+        if (current.coordinator_account_id, current.reviewer_account_id, current.both_reply) !=
+            (project.coordinator_account_id.clone(), project.reviewer_account_id.clone(), project.both_reply) {
+            bail!("Project seats changed. Check delivery history before retrying.");
         }
-        let sent = format!("{context}[{me}]: {text}");
-        deliver(&st, &sink, &r, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images }, Some(chat)).await?;
+        attempt.deliver(&st.store, &sink, &t.id, &me, text, Some(&chat), async {
+            let mut sent = prompt.clone();
+            if t.kind == "coordinator" {
+                let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", notes.lines.join("\n")); }
+                enqueue(&st, &sink, t, sent).await?;
+                for note in std::mem::take(&mut notes.lines) {
+                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note, None, None, None) {
+                        emit_item(&sink, &it);
+                    }
+                }
+            } else {
+                let mut context = String::new();
+                if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
+                    let last = st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "assistant").map(|i| i.created_at).max().unwrap_or(0);
+                    for i in st.store.items(&c.id, Some(last + 1))?.iter().filter(|i| i.kind == "assistant") {
+                        context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
+                    }
+                }
+                sent.text = format!("{context}[{me}]: {text}");
+                enqueue(&st, &sink, t, sent).await?;
+            }
+            Ok(())
+        }).await?;
+        chat["delivery"][&t.kind] = json!("sent");
     }
     Ok(())
+}
+
+// A failed or cancelled enqueue returns the reserved notes ahead of newer ones.
+struct PendingNotes<'a> {
+    st: &'a AppState,
+    project: &'a str,
+    lines: Vec<String>,
+}
+
+impl Drop for PendingNotes<'_> {
+    fn drop(&mut self) {
+        if !self.lines.is_empty() {
+            let mut pending = self.st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+            let newer = pending.entry(self.project.to_owned()).or_default();
+            self.lines.append(newer);
+            *newer = std::mem::take(&mut self.lines);
+        }
+    }
 }
 
 fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
@@ -441,10 +486,18 @@ pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, know
         } else {
             st.store.items(&t.id, None)?
         };
-        for i in rows {
+        for mut i in rows {
             if let Some(cid) = i.data.as_ref().and_then(|d| d["chat"].as_str()) {
                 if !seen.insert(cid.to_string()) {
                     continue;
+                }
+            }
+            // The primary row carries both receipts even in a paged view.
+            // Keep its own status intact in storage for independent retries.
+            if let Some(states) = i.data.as_ref().and_then(|d| d.get("delivery")?.as_object()) {
+                if let Some(status) = ["failed", "sending", "not_attempted", "sent"].into_iter()
+                    .find(|status| states.values().any(|s| s.as_str() == Some(*status))) {
+                    i.status = Some(status.into());
                 }
             }
             items.push(i);
@@ -511,7 +564,10 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     // Nobody is waiting any more (timed out or restarted): send it as a message.
     let msg = format!("[Council] The user answered your earlier question \"{}\": {answer}", d.question.chars().take(200).collect::<String>());
-    deliver(&st, &sink, &st.store.thread(&d.thread_id)?, "note", "Council", &msg, msg.clone().into(), None).await
+    let t = st.store.thread(&d.thread_id)?;
+    let it = st.store.add_item(&t.id, "note", "Council", &msg, None, None, None)?;
+    emit_item(&sink, &it);
+    enqueue(&st, &sink, &t, msg.into()).await
 }
 
 #[cfg(test)]

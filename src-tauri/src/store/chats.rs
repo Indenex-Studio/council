@@ -222,6 +222,89 @@ impl Store {
         Ok(())
     }
 
+    // Allocate the exchange, prompt and every seat receipt in one commit.
+    // An acknowledgement lost after commit returns the same chat without
+    // launching another set of CLI turns, including for a brand new chat.
+    pub(crate) fn reserve_ask_exchange(
+        &self, attempt: &crate::outgoing::Attempt, existing: Option<&str>, title: &str,
+        accounts: &[String], label: &str, text: &str, images: &[String],
+    ) -> Result<(String, Vec<(Seat, String)>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !attempt.bind(&tx, ("ask", existing, accounts, text, images))? {
+            let chat = tx.query_row("SELECT chat_id FROM messages WHERE id=?1 AND speaker='user'",
+                [&attempt.id], |r| r.get(0)).context("The original Ask message is no longer available")?;
+            return Ok((chat, vec![]));
+        }
+        let now = now_ms();
+        let chat = match existing {
+            Some(id) => {
+                if tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1 AND kind='ask'", params![id, now])? != 1 {
+                    bail!("This Ask chat was deleted or switched to a group");
+                }
+                id.to_owned()
+            }
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO chats(id,kind,title,created_at,updated_at) VALUES (?1,'ask',?2,?3,?3)", params![id,title,now])?;
+                id
+            }
+        };
+        let exchange: i64 = tx.query_row(
+            "INSERT INTO messages(id,chat_id,speaker,label,text,exchange,created_at,images)
+             SELECT ?1,?2,'user',?3,?4,COALESCE(MAX(exchange)+1,0),?5,?6 FROM messages WHERE chat_id=?2 RETURNING exchange",
+            params![attempt.id,chat,label,text,now,serde_json::to_string(images)?], |r| r.get(0))?;
+        let mut replies = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for account in accounts {
+            if !seen.insert(account) { bail!("Duplicate Ask recipient"); }
+            tx.execute(
+                "INSERT INTO seats(id,chat_id,account_id,backend,label,role,sort)
+                 SELECT ?1,?2,id,kind,name,'ask',(SELECT COUNT(*) FROM seats WHERE chat_id=?2)
+                 FROM accounts WHERE id=?3 AND NOT EXISTS
+                 (SELECT 1 FROM seats WHERE chat_id=?2 AND account_id=?3 AND role='ask')",
+                params![uuid::Uuid::new_v4().to_string(),chat,account])?;
+            let seat = tx.query_row(&format!("SELECT {SEAT_COLS} FROM seats WHERE chat_id=?1 AND account_id=?2
+                AND role='ask' AND EXISTS (SELECT 1 FROM accounts WHERE id=?2) ORDER BY sort LIMIT 1"),
+                params![chat,account], seat_row).context("Ask account no longer available")?;
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO messages(id,chat_id,seat_id,speaker,label,text,status,exchange,created_at,prompt_id)
+                VALUES (?1,?2,?3,'seat',?4,'','running',?5,?6,?7)",
+                params![id,chat,seat.id,seat.label,exchange,now,attempt.id])?;
+            replies.push((seat, id));
+        }
+        tx.commit()?;
+        Ok((chat, replies))
+    }
+
+    pub(crate) fn ask_prompt(&self, reply: &Message) -> Result<(Message, bool)> {
+        let c = self.conn();
+        // Older seats have no pointer. Only accept an unambiguous legacy exchange.
+        let mut query = c.prepare(&format!("SELECT {MSG_COLS} FROM messages
+            WHERE chat_id=?1 AND exchange=?2 AND speaker='user'
+            AND id=COALESCE((SELECT prompt_id FROM messages WHERE id=?3),id) LIMIT 2"))?;
+        let mut matches = query.query_map(params![reply.chat_id,reply.exchange,reply.id], msg_row)?;
+        let prompt = matches.next().context("Original Ask prompt is missing")??;
+        if matches.next().is_some() { bail!("Ambiguous legacy Ask exchange. Send a new prompt instead."); }
+        let newer = c.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=?1 AND seat_id=?2 AND exchange>?3)",
+            params![reply.chat_id,reply.seat_id,reply.exchange], |r| r.get(0))?;
+        Ok((prompt, newer))
+    }
+
+    pub(crate) fn post_group_once(&self, attempt: &crate::outgoing::Attempt, chat: &Chat, label: &str, text: &str, images: &[String]) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        if attempt.bind(&tx, ("group", &chat.id, &chat.project_id, chat.association_generation, text, images))? {
+            let now = now_ms();
+            if tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1 AND kind='group' AND association_generation=?3",
+                params![chat.id,now,chat.association_generation])? != 1 { bail!("Group changed. Reopen it before sending."); }
+            tx.execute("INSERT INTO messages(id,chat_id,speaker,label,text,created_at,images)
+                VALUES (?1,?2,'user',?3,?4,?5,?6)", params![attempt.id,chat.id,label,text,now,serde_json::to_string(images)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn add_message(&self, m: NewMessage) -> Result<Message> {
         self.add_message_with_images(m, &[])
     }

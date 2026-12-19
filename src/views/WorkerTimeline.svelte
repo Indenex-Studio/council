@@ -1,6 +1,7 @@
 <script lang="ts">
   import Attachments from "../lib/Attachments.svelte";
   import AttachButton from "../lib/AttachButton.svelte";
+  import DeliveryStatus from "../lib/DeliveryStatus.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
   import { imageInput } from "../lib/images.svelte";
   import { Timeline, draftFor } from "../lib/timeline.svelte";
@@ -112,14 +113,13 @@
   async function send() {
     if (!timeline.canAct || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || !t || t.status === "done") return;
     const m = draft.text;
-    const images = draft.snapshot();
+    const images = draft.snapshot(m, t.account_id);
     const revision = draft.revision;
     draft.posting = true;
     try {
       const account = t.account_id;
       const sent = await timeline.mutate(async () => {
-        if (images.ids.length) await api.threadSend(id, m, images.ids, account ?? undefined);
-        else await api.threadSend(id, m);
+        await api.threadSend(id, m, images.ids, account ?? undefined, images.sendId);
         images.accept();
         return true;
       });
@@ -276,7 +276,7 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><MessageImages ids={i.data?.images} /><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} /><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}

@@ -169,8 +169,8 @@ pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Op
 }
 
 #[tauri::command]
-pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: Option<Vec<String>>) -> R<chats::AskSent> {
-    chats::ask_send_with(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids, &images.unwrap_or_default()).await.map_err(err)
+pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: Option<Vec<String>>, send_id: Option<String>) -> R<chats::AskSent> {
+    chats::ask_send_with(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids, &images.unwrap_or_default(), send_id.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -196,10 +196,10 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
 static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64, images: Option<Vec<String>>) -> R<()> {
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64, images: Option<Vec<String>>, send_id: Option<String>) -> R<()> {
     let _link = GROUP_LINK.read().await;
     st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
-    chats::group_post_with(st.inner().clone(), chats::tauri_sink(app), chat_id, text, &images.unwrap_or_default()).await.map_err(err)
+    chats::group_post_with(st.inner().clone(), chats::tauri_sink(app), chat_id, text, &images.unwrap_or_default(), send_id.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -565,9 +565,9 @@ pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, k
 }
 
 #[tauri::command]
-pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>, expected_account: Option<String>) -> R<()> {
+pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>, expected_account: Option<String>, send_id: Option<String>) -> R<()> {
     let me = st.settings().user_name;
-    projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default(), expected_account.as_deref()).await.map_err(err)
+    projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default(), expected_account.as_deref(), send_id.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -877,9 +877,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref()).await.map_err(err)
 }
 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
