@@ -63,28 +63,40 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
     }
     let history = git(wt, &args)?;
     let mut work: HashSet<_> = history.lines().collect();
-    // A local base can advance in either direction: the worker can inherit its
-    // commits, or main can absorb still-unpublished worker commits. Consult the
-    // branch reflog only when local ancestry changes attribution.
-    if let Some(base) = local.filter(|b| Some(*b) != upstream && *b != start) {
+    if work.is_empty() {
+        return Ok((0, 0));
+    }
+    // A base rewrite can remove *all* overlap. Check the worker's history even
+    // when the two current base refs coincide or point back at the launch SHA.
+    let movements = recorded_commits(wt, branch, base_name, start, head)?;
+    let unique_history = if let Some(base) = local.filter(|b| Some(*b) != upstream && *b != start) {
         let mut exclusions = args.clone();
         exclusions.push(base);
-        let unique = git(wt, &exclusions)?;
-        let unique: HashSet<_> = unique.lines().collect();
-        if unique.len() != work.len() {
-            let (own, inherited) = recorded_commits(wt, branch, base_name, start, head)?;
-            // Local main may have followed the worker, including a whole topic
-            // brought in by fast-forward. Only discard shared history proven
-            // to have entered through the base, never an unclassified commit.
-            let unexplained: HashSet<_> = work.difference(&unique).copied().filter(|sha| !own.contains(*sha)).collect();
-            if !unexplained.is_empty() {
-                ensure!(!inherited.is_empty(), "Unattributed local history");
-                let mut remaining = args.clone();
-                remaining.extend(inherited.iter().map(String::as_str));
-                let remaining = git(wt, &remaining)?;
-                ensure!(!remaining.lines().any(|sha| unexplained.contains(sha)), "Unattributed local history");
-                work.retain(|sha| !unexplained.contains(*sha));
-            }
+        git(wt, &exclusions)?
+    } else {
+        history.clone()
+    };
+    let unique: HashSet<_> = unique_history.lines().collect();
+    ensure!(!movements.base_tips.iter().any(|tip| unique.contains(tip.as_str())), "Base no longer contains an inherited fast-forward");
+
+    // A worker commit remains unpublished when local main follows it. Unlogged
+    // candidates (including side parents of a merge) need independent evidence.
+    let unexplained: HashSet<_> = work.iter().copied().filter(|sha| !movements.own.contains(*sha)).collect();
+    if !unexplained.is_empty() {
+        let shared = unique.len() != work.len();
+        let tips = if shared {
+            ensure!(movements.topic_tips.is_empty(), "Local base includes ambiguous topic history");
+            &movements.base_tips
+        } else {
+            &movements.topic_tips
+        };
+        ensure!(!tips.is_empty(), "Unattributed history");
+        let mut remaining = args.clone();
+        remaining.extend(tips.iter().map(String::as_str));
+        let remaining = git(wt, &remaining)?;
+        ensure!(!remaining.lines().any(|sha| unexplained.contains(sha)), "Unattributed history");
+        if shared {
+            work.retain(|sha| !unexplained.contains(*sha));
         }
     }
     let commits = work.len() as i64;
@@ -98,9 +110,16 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
     Ok((commits, unpushed))
 }
 
-fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str) -> Result<(HashSet<String>, Vec<String>)> {
-    let mut inherited = Vec::new();
-    let mut own = HashSet::new();
+#[derive(Default)]
+struct Movements {
+    own: HashSet<String>,
+    base_tips: Vec<String>,
+    topic_tips: Vec<String>,
+}
+
+fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str) -> Result<Movements> {
+    let mut movements = Movements::default();
+    let remote = format!("origin/{base}");
     let log = git(wt, &["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}")])?;
     ensure!(log.split_whitespace().next() == Some(head), "Branch moved or reflog unavailable");
     let mut reached_start = false;
@@ -112,15 +131,24 @@ fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str
         }
         if action.starts_with("commit:") || action.starts_with("commit (") || action.starts_with("cherry-pick:") ||
             (action.starts_with("merge ") && action.contains("Merge made by")) {
-            own.insert(sha.to_owned());
+            movements.own.insert(sha.to_owned());
         } else {
-            let source = action.strip_prefix("merge ").and_then(|s| s.strip_suffix(": Fast-forward"));
-            ensure!(source == Some(base) || source.and_then(|s| s.strip_prefix("refs/heads/")) == Some(base), "Ambiguous branch movement");
-            inherited.push(sha.to_owned());
+            let source = action.strip_prefix("merge ").and_then(|s| s.strip_suffix(": Fast-forward")).context("Ambiguous branch movement")?;
+            if source == base || source.strip_prefix("refs/heads/") == Some(base)
+                || source == remote || source.strip_prefix("refs/remotes/") == Some(remote.as_str()) {
+                movements.base_tips.push(sha.to_owned());
+            } else {
+                // An object ID, FETCH_HEAD or a rewritten topic is not proof
+                // that the imported history came from a separate local branch.
+                let topic = source.strip_prefix("refs/heads/").unwrap_or(source);
+                let tip = git(wt, &["show-ref", "--verify", "--hash", &format!("refs/heads/{topic}")])?;
+                ensure!(tip.trim() == sha, "Unconfirmed fast-forward source");
+                movements.topic_tips.push(sha.to_owned());
+            }
         }
     }
     ensure!(reached_start, "Incomplete branch reflog");
-    Ok((own, inherited))
+    Ok(movements)
 }
 
 impl Delivery {
@@ -242,6 +270,51 @@ mod tests {
             git(r, &["reflog", "expire", "--expire=all", "refs/heads/worker"]).unwrap();
             assert_eq!(check().commits, None);
         }
+    }
+
+    #[test]
+    fn rewritten_base_cannot_turn_an_inherited_fast_forward_into_worker_work() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        git(r, &["update-ref", "refs/remotes/origin/main", &start]).unwrap();
+        let w = r.join("worker");
+        add_worktree(r, &w, "worker", "main").unwrap();
+        let check = || delivery(&w, "worker", "main", Some(&start)).unwrap();
+        commit(r);
+        let partial = head_sha(r).unwrap();
+        commit(r);
+        let inherited = head_sha(r).unwrap();
+        git(&w, &["merge", "--ff-only", "main"]).unwrap();
+        assert_eq!(check().unpushed, Some(0));
+
+        // Move the fixture ref without changing any files in the worktree.
+        git(r, &["update-ref", "refs/heads/main", &start, &inherited]).unwrap();
+        let d = check();
+        assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
+        commit(&w);
+        git(r, &["update-ref", "refs/heads/main", &partial, &start]).unwrap();
+        let d = check();
+        assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
+        git(r, &["update-ref", "refs/remotes/origin/main", &inherited]).unwrap();
+        let d = check();
+        assert_eq!((d.commits, d.unpushed), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn anonymous_fast_forward_after_base_rewrite_is_unknown() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        let w = r.join("worker");
+        add_worktree(r, &w, "worker", "main").unwrap();
+        git(r, &["update-ref", "refs/remotes/origin/main", &start]).unwrap();
+        commit(r);
+        let inherited = head_sha(r).unwrap();
+        git(&w, &["merge", "--ff-only", &inherited]).unwrap();
+        git(r, &["update-ref", "refs/heads/main", &start, &inherited]).unwrap();
+        let d = delivery(&w, "worker", "main", Some(&start)).unwrap();
+        assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
     }
 
     #[test]
