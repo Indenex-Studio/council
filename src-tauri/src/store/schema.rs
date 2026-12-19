@@ -299,6 +299,37 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn upgrade_from_0_1_45_preserves_history_and_tracks_in_place_edits() {
+        const PREVIOUS: usize = 15;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..PREVIOUS] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", PREVIOUS as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at) VALUES ('p', 'Project', 1);
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'read_only', 'working', 'user');
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'approval', 'open', 'Review', 1);
+            INSERT INTO chats(id, project_id, kind, created_at) VALUES ('c', 'p', 'group', 1);
+            INSERT INTO messages(id, chat_id, speaker, text, status, created_at)
+                VALUES ('m', 'c', 'seat', 'Partial', 'running', 1);
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        let revisions = || c.query_row(
+            "SELECT t.history_rev, c.history_rev FROM threads t, chats c WHERE t.id='t' AND c.id='c'",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(revisions(), (0, 0));
+        assert_eq!(c.execute("UPDATE thread_items SET status='approved' WHERE id='a' AND status='open' AND text='Review'", []).unwrap(), 1);
+        assert_eq!(revisions(), (1, 0));
+        assert_eq!(c.execute("UPDATE messages SET status='done' WHERE id='m' AND status='running' AND text='Partial'", []).unwrap(), 1);
+        super::migrate(&c).unwrap();
+        assert_eq!(revisions(), (1, 1));
+    }
+
+    #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         super::migrate(&c).unwrap();
