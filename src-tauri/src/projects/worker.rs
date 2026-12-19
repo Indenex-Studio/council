@@ -119,6 +119,26 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
     launched.await.context("Worker startup ended unexpectedly")?
 }
 
+struct PendingSteer {
+    request: u64,
+    turn: String,
+    text: String,
+    deadline: tokio::time::Instant,
+}
+
+impl PendingSteer {
+    fn rejected(v: &Value) -> bool {
+        // Only retry an explicit refusal. Internal errors, mixed result/error
+        // frames and missing replies leave delivery uncertain.
+        if v.get("result").is_some() { return false; }
+        let err = &v["error"];
+        // JSON-RPC invalid request, method not found or invalid params.
+        // Never infer non-delivery from free-form error text alone.
+        err["message"].as_str().is_some_and(|m| !m.trim().is_empty())
+            && matches!(err["code"].as_i64(), Some(-32600 | -32601 | -32602))
+    }
+}
+
 struct Ctx {
     st: Arc<AppState>,
     sink: Sink,
@@ -142,6 +162,8 @@ struct Ctx {
     codex_start: Option<u64>,
     codex_turn: Option<String>,
     retired_turns: HashSet<String>,
+    steer: Option<PendingSteer>,
+    wait_for_completion: bool,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -293,6 +315,7 @@ impl Ctx {
                     self.add("system", "Council", "Interrupted.", None, None, None);
                 }
                 self.interrupting = false;
+                self.wait_for_completion = false;
                 self.codex_start = None;
                 if let Some(id) = self.codex_turn.take() {
                     self.retired_turns.insert(id);
@@ -346,6 +369,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             codex_start: None,
             codex_turn: None,
             retired_turns: HashSet::new(),
+            steer: None,
+            wait_for_completion: false,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -415,6 +440,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                     Some(Cmd::Interrupt) => {
                         let discarded = !ctx.queued.is_empty();
                         ctx.queued.clear();
+                        ctx.steer = None;
+                        ctx.wait_for_completion = false;
                         if codex_worker && ctx.codex_thread.is_none() {
                             ctx.stopping = true;
                             terminate(pid);
@@ -428,16 +455,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                     }
                 },
                 _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
-                    && !ctx.interrupting && !ctx.queued.is_empty() => {
-                    // recv can yield for Tokio's cooperative budget with commands pending.
-                    if !rx.is_empty() {
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    let text = ctx.queued.remove(0);
-                    send(&mut ctx, &mut stdin, text).await?;
-                }
+                // Drain ready completion frames before deciding to steer.
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -465,6 +483,22 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                     }
                     _ => break,
                 },
+                _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
+                    if ctx.steer.is_some() => {
+                    ctx.steer = None;
+                    ctx.add("error", "Codex", "No steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
+                }
+                _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
+                    && ctx.steer.is_none() && !ctx.wait_for_completion
+                    && !ctx.interrupting && !ctx.queued.is_empty() => {
+                    // recv can yield for Tokio's cooperative budget with commands pending.
+                    if !rx.is_empty() {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    let text = ctx.queued.remove(0);
+                    send(&mut ctx, &mut stdin, text).await?;
+                }
             }
         }
         drop(stdin);
@@ -508,6 +542,12 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
+                ctx.steer = Some(PendingSteer {
+                    request: ctx.rpc_next,
+                    turn: turn.clone(),
+                    text,
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                });
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
@@ -650,6 +690,16 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status(if ctx.queued.is_empty() { "idle" } else { "working" }, None);
+            } else if ctx.steer.as_ref().is_some_and(|s| s.request == id) {
+                let steer = ctx.steer.take().unwrap();
+                if PendingSteer::rejected(&v) {
+                    // Completion and rejection can arrive in either order.
+                    // Do not steer the rejected text into the same turn again.
+                    ctx.wait_for_completion = ctx.codex_turn.is_some();
+                    ctx.queued.insert(0, steer.text);
+                } else if v.get("error").is_some() || v["result"]["turnId"].as_str() != Some(&steer.turn) {
+                    ctx.add("error", "Codex", "Unconfirmed steer. Delivery is uncertain, so Council did not resend the message.", None, None, None);
+                }
             } else if ctx.codex_start == Some(id) {
                 if let Some(err) = v.get("error") {
                     ctx.codex_start = None;
@@ -802,6 +852,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_start: None,
         codex_turn: None,
         retired_turns: HashSet::new(),
+        steer: None,
+        wait_for_completion: false,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

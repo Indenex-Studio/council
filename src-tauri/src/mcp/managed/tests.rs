@@ -872,3 +872,103 @@ async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() 
         );
     }
 }
+
+async fn queued_turn(case: &str, retry: bool) {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = discovery(&format!("session-queue-{case}"));
+    let dispatch = folder.path().join("dispatch");
+    projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+        .await
+        .unwrap();
+    wait_for_file(&dispatch, "start first").await;
+    for text in ["second", "tail"] {
+        projects::command(&st, &t.id, Cmd::Send(text.into()))
+            .await
+            .unwrap();
+    }
+    std::fs::write(folder.path().join("release"), "").unwrap();
+    if case.starts_with("cancel") {
+        wait_for_file(&dispatch, "steer second").await;
+        if case == "cancel-retry" {
+            wait_for_file(&folder.path().join("barrier"), "ready").await;
+        }
+        projects::interrupt(&st, &t.id).await.unwrap();
+        projects::command(&st, &t.id, Cmd::Send("after".into()))
+            .await
+            .unwrap();
+    }
+    if case == "missing" {
+        wait_for_file(&dispatch, "steer second").await;
+        wait_for_file(&folder.path().join("withheld"), "ready").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+    }
+    let last = if case.starts_with("cancel") {
+        "after"
+    } else {
+        "tail"
+    };
+    wait_for_file(&dispatch, &format!("start {last}")).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while st.store.thread(&t.id).unwrap().status != "idle" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        projects::stop(&st, &t.id).await.unwrap();
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut expected = String::from("turn/start first\n");
+    if case != "immediate" {
+        expected.push_str("turn/steer second\n");
+    }
+    if retry || case == "immediate" {
+        expected.push_str("turn/start second\n");
+    }
+    expected.push_str(&format!("turn/start {last}\n"));
+    assert_eq!(
+        std::fs::read_to_string(dispatch).unwrap(),
+        expected,
+        "{case}"
+    );
+    let uncertain = st
+        .store
+        .items(&t.id, None)
+        .unwrap()
+        .iter()
+        .any(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"));
+    assert_eq!(
+        uncertain,
+        matches!(case, "mixed" | "internal" | "missing"),
+        "{case}"
+    );
+}
+
+#[tokio::test]
+async fn t74_consecutive_start_and_completion_preserve_queued_prompts_in_order() {
+    queued_turn("immediate", false).await;
+}
+
+#[tokio::test]
+async fn t74_rejected_steer_retries_once_before_or_after_completion() {
+    for case in ["early", "late"] {
+        queued_turn(case, true).await;
+    }
+}
+
+#[tokio::test]
+async fn t74_interrupt_cancels_pending_steer_and_queued_retry() {
+    queued_turn("cancel", false).await;
+    queued_turn("cancel-retry", false).await;
+}
+
+#[tokio::test]
+async fn t74_accepted_or_ambiguous_steer_never_replays() {
+    for case in ["accepted", "mixed", "internal", "missing"] {
+        queued_turn(case, false).await;
+    }
+}

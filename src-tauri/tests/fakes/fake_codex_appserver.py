@@ -144,6 +144,58 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
+    elif mode.startswith("session-queue-") and meth in ("turn/start", "turn/steer"):
+        import time
+        case = mode.removeprefix("session-queue-")
+        text = m["params"]["input"][0]["text"]
+        with Path("dispatch").open("a") as f:
+            print(meth, text, file=f)
+        if meth == "turn/start":
+            turn += 1
+            tid = f"turn-{turn}"
+            reply = {"id": mid, "result": {"turn": {"id": tid}}}
+            done = {"method": "turn/completed", "params": {
+                "threadId": TID, "turn": {"id": tid, "status": "completed"}}}
+            if turn == 1:
+                while not Path("release").exists():
+                    time.sleep(.005)
+                if case != "immediate":
+                    send(reply)
+                    continue
+            # One atomic pipe write. Both frames are ready at dispatch time.
+            os.write(1, (json.dumps(reply) + "\n" + json.dumps(done) + "\n").encode())
+        else:
+            assert turn == 1 and text == "second"
+            refusal = {"id": mid, "error": {"code": -32600, "message": "no active turn"}}
+            accepted = {"id": mid, "result": {"turnId": tid}}
+            if case == "cancel-retry":
+                send(refusal)
+                # A response to this unsupported request proves Council
+                # processed the rejection before the fixture interrupts.
+                send({"id": 889, "method": "fixture/barrier", "params": {}})
+                assert read()["id"] == 889
+                Path("barrier").write_text("ready")
+            if case in ("cancel", "cancel-retry"):
+                interrupt = read()
+                assert interrupt["method"] == "turn/interrupt"
+                send({"id": interrupt["id"], "result": {}})
+            if case == "early":
+                send(refusal)
+            send(done)
+            if case == "accepted":
+                send(accepted)
+            elif case == "mixed":
+                send({**accepted, **refusal})
+            elif case == "internal":
+                send({"id": mid, "error": {"code": -32603, "message": "no active turn"}})
+            elif case == "missing":
+                Path("withheld").write_text("ready")
+                continue
+            else:
+                send(refusal)
+            # Neither a duplicate nor an unrelated response may trigger replay.
+            send(refusal)
+            send({**refusal, "id": 99999})
     elif mode.startswith("session-delayed-") and meth == "turn/start":
         import time
         turn += 1
