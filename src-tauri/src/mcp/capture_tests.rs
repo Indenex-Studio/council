@@ -252,6 +252,41 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     st.store.set_thread_cloud(&producer.id,None,"unpublished","main")?;
     st.store.set_thread_session(&producer.id,Some("old-producer"))?;
     review::publication(&st,&producer,&recorded,head)?;
+    // Both entry points must stop before any GitHub lookup. Simulate a new
+    // passing review at the identical SHA while the native dialog is open.
+    {
+        let mut settings = st.settings.write().unwrap();
+        settings.github_enabled = true;
+        settings.github_confirm_writes = false;
+    }
+    let passed = st.store.items(&producer.id,None)?.into_iter().rev().find(|i|i.kind=="review").unwrap();
+    let weak = std::sync::Arc::downgrade(&st);
+    let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = prompts.clone();
+    let prior = passed.clone();
+    assert!(st.confirm_cloud_draft.set(std::sync::Arc::new(move |prompt| {
+        let mut seen = log.lock().unwrap();
+        seen.push(prompt);
+        if seen.len()==1 { return false; }
+        let host = weak.upgrade().unwrap();
+        host.store.add_item(&prior.thread_id,"review",&prior.label,&prior.text,
+            prior.data.as_ref(),Some("passed"),None).unwrap();
+        true
+    })).is_ok());
+    let denied = call(&st,&admin,"open_pr",&args).await.unwrap_err();
+    assert!(denied.to_string().contains("Owner declined"));
+    let stale = crate::projects::open_pr(&st,&st.sink(),&producer.id,"Title",false).await.unwrap_err();
+    assert!(stale.to_string().contains("approval changed"));
+    {
+        let seen = prompts.lock().unwrap();
+        assert_eq!(seen.len(),2);
+        for prompt in seen.iter() {
+            for value in ["example/fixture","unpublished","main",head,passed.id.as_str()] {
+                assert!(prompt.contains(value));
+            }
+        }
+    }
+    assert!(st.store.thread(&producer.id)?.pr_url.is_none());
     call(&st,&admin,"share_worker_artifact",&json!({"id":receipt["bundle"],"worker":reviewer.id,"allow":false})).await?;
     assert!(download("bundle").is_err());
     assert!(call(&st,&reader,"record_review",&verdict).await.is_err());

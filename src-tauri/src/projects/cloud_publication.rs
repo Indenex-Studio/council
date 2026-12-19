@@ -6,13 +6,14 @@ use anyhow::{ensure,Context,Result};
 use rusqlite::params;
 use serde_json::json;
 
-pub(crate) struct Approval {
+struct Approval {
     worker: Thread,
     repo: String,
     branch: String,
     base: String,
     commit: String,
     verdict: Item,
+    confirm_writes: bool,
     existing: Option<String>,
 }
 
@@ -20,8 +21,26 @@ fn latest(st: &AppState, t: &Thread) -> Result<Item> {
     st.store.items(&t.id,None)?.into_iter().rev().find(|i|i.kind=="review").context("Missing review")
 }
 
+/// The native dialog is the only confirmation point for every caller.
+/// Freeze the payload and verdict before showing it, including for MCP.
+pub(crate) async fn publish(st: &AppState,sink: &Sink,t: &Thread,title: &str,closes: bool) -> Result<String> {
+    let title = if title.trim().is_empty() { t.title.as_str() } else { title.trim() };
+    let summary = st.store.items(&t.id,None)?.into_iter().rev()
+        .find(|i|i.kind=="assistant").map(|i|i.text).unwrap_or_default();
+    let body = github::pr_body(&t.backend,t.issue,closes,&summary);
+    let mut approved = Approval::capture(st,t)?;
+    let prompt = approved.prompt(title,closes);
+    let confirm = st.confirm_cloud_draft.get().cloned().context("Desktop owner confirmation required")?;
+    ensure!(tokio::task::spawn_blocking(move || confirm(prompt)).await?, "Owner declined cloud publication");
+    approved.check(st)?;
+    review_gate(st,t).await?;
+    approved.resolve_existing(st).await?;
+    approved.publish(st,sink,title,&body).await
+}
+
 impl Approval {
-    pub(crate) async fn capture(st: &AppState,t: &Thread) -> Result<Self> {
+    fn capture(st: &AppState,t: &Thread) -> Result<Self> {
+        github::enabled(st)?;
         let repo = st.store.project(&t.project_id)?.github_repo.context("Missing repository")?;
         github::check_repo(&repo)?;
         ensure!(t.cloud && !t.visual && !repo.ends_with(".git")
@@ -32,37 +51,45 @@ impl Approval {
             "Only worker branches may be published");
         let verdict = latest(st,t)?;
         let commit = verdict.data.as_ref().and_then(|d|d["commit"].as_str()).context("Missing reviewed SHA")?.to_owned();
-        review_gate(st,t).await?;
-        let mut approved = Self { worker:t.clone(),repo,branch,base,commit,verdict,existing:None };
-        if let Some(url) = t.pr_url.as_deref() {
-            github::check_pr_url(&approved.repo,url)?;
-            let state = github::pr_state(st,url).await?;
-            ensure!(state.url==url && matches!(state.state.as_str(),"OPEN"|"CLOSED"|"MERGED"),"Unverified PR state");
-            if state.state=="OPEN" { approved.existing=Some(url.into()); }
-        }
+        let approved = Self { worker:t.clone(),repo,branch,base,commit,verdict,existing:None,
+            confirm_writes:st.settings().github_confirm_writes };
         approved.check(st)?;
         Ok(approved)
     }
 
-    pub(crate) fn prompt(&self) -> String {
-        let action = self.existing.as_ref().map(|url|format!("Verify draft {url}"))
-            .unwrap_or_else(||"Open a draft pull request".to_owned());
-        format!("{action} in {} from {} at {} into {}? Recheck its head before marking ready.",self.repo,self.branch,self.commit,self.base)
+    async fn resolve_existing(&mut self,st: &AppState) -> Result<()> {
+        if let Some(url) = self.worker.pr_url.as_deref() {
+            github::check_pr_url(&self.repo,url)?;
+            let state = github::pr_state(st,url).await?;
+            ensure!(state.url==url && matches!(state.state.as_str(),"OPEN"|"CLOSED"|"MERGED"),"Unverified PR state");
+            if state.state=="OPEN" { self.existing=Some(url.into()); }
+        }
+        self.check(st)
+    }
+
+    fn prompt(&self,title: &str,closes: bool) -> String {
+        let issue = self.worker.issue.map(|n|format!("{} #{n}",if closes {"Closes"} else {"Part of"})).unwrap_or_default();
+        format!("Authorize a GitHub draft for {}?\n{} → {}\nCommit {}\nPassed review {}\n\nCouncil will verify an existing draft or create one with the worker summary and lane label. Recheck its head before marking ready.\n\n{}\n{}",
+            self.repo,self.branch,self.base,self.commit,self.verdict.id,issue,title)
     }
 
     fn check(&self,st: &AppState) -> Result<()> {
+        github::enabled(st)?;
+        ensure!(st.settings().github_confirm_writes==self.confirm_writes,"GitHub authorization changed");
         let t = &self.worker;
         review::check_target(st,t,&self.repo)?;
         let current = st.store.thread(&t.id)?;
         let data = self.verdict.data.as_ref().context("Missing review data")?;
         ensure!(current.pr_url==t.pr_url && current.backend==t.backend && current.account_id==t.account_id
+            && current.issue==t.issue && current.profile==t.profile && current.title==t.title
+            && st.store.project(&t.project_id)?.github_repo.as_ref()==Some(&self.repo)
             && current.visual==t.visual && latest(st,t)?==self.verdict
             && self.verdict.status.as_deref()==Some("passed") && data["invalidated"]!=true,
             "Publication approval changed. Review again.");
         review::publication(st,t,data,&self.commit)
     }
 
-    pub(crate) async fn publish(&self,st: &AppState,sink: &Sink,title: &str,closes: bool) -> Result<String> {
+    async fn publish(&self,st: &AppState,sink: &Sink,title: &str,body: &str) -> Result<String> {
         let t = &self.worker;
         let check = || self.check(st);
         let result: Result<String> = async {
@@ -76,11 +103,7 @@ impl Approval {
                     ensure!(state.url==*old && matches!(state.state.as_str(),"MERGED"|"CLOSED"),
                         "Previous pull request state changed");
                 }
-                let summary = st.store.items(&t.id,None)?.into_iter().rev()
-                    .find(|i|i.kind=="assistant").map(|i|i.text).unwrap_or_default();
-                let body = github::pr_body(&t.backend,t.issue,closes,&summary);
-                let title = if title.trim().is_empty() { &t.title } else { title.trim() };
-                github::open_pr_for_pushed(st,&self.repo,&self.branch,&self.base,title,&body,
+                github::open_pr_for_pushed(st,&self.repo,&self.branch,&self.base,title,body,
                     &t.backend,&self.commit,&check).await?
             };
             github::require_head(github::branch_head(st,&self.repo,&self.branch).await?.as_deref(),&self.commit)?;

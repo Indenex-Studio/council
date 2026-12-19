@@ -29,6 +29,8 @@ The helper clears only the matching snapshot after Council confirms its artifact
 
 ### Cloud drafts
 
+Both the thread view and MCP `open_pr` require separate confirmation on the host desktop, even with routine GitHub confirmations disabled. The native dialog displays the repository, worker and base branches, full SHA and passing review ID. A missing dialog, cancellation, changed authorization or replacement review prevents publication. A new review needs a new confirmation even at the same commit. A cloud draft request never pushes a private branch.
+
 Council pins the review item, repository, branches and reviewed commit through confirmation. It checks the published head before label changes and immediately before opening a draft. GitHub accepts a mutable branch name and has no expected-SHA condition for creating a PR. A concurrent push can therefore leave an unverified draft on GitHub. Council verifies the returned URL, repository, draft state, branches and exact PR head, then rechecks the remote head and local approval before recording success. A mismatch invalidates the verdict and requires manual inspection before retry. Council never marks the draft ready. Recheck its head on GitHub before promotion.
 
 Council copies only the pinned base commit and its tree to the bare verifier. It imports the submitted pack separately, checks HEAD in that pack's index and checks connectivity without launcher alternates. Objects from later launcher checkouts cannot fill holes in the bundle. Earlier receipts verified with launcher-wide alternates remain stored but cannot authorize a new verdict or publication. Obtain a fresh capture before review.
@@ -56,6 +58,8 @@ After interruption Council asks the same session to resume at the first missing 
 Pending capture blocks coordinator Stop, Mark Done, thread removal and project deletion. Explicit user Stop detaches and preserves pending state. The receipt is local. Council cannot delay provider teardown, cancel external deletion, or recover bytes that never arrived after expiry. Once the receipt is committed, the verified files survive loss of the cloud workspace. There is no GitHub or Knowledge fallback.
 
 ### Task results and queued messages
+
+Council commits the exact unsent message and its timeline ID with the capture ticket. Immediately before launching the CLI it clears the unsent marker. A crash after that boundary can require manual recovery even if the process never started. Older tickets without this evidence are treated as uncertain. With restart recovery enabled, Council also resumes idle cloud threads with queued work. It restores pre-launch reservations, retries only known unsent messages and uses capture-only requests for unresolved turns with a known session. An unidentified attempted dispatch requires desktop owner recovery.
 
 The original task result and the artifact receipt are separate records. A successful capture retry preserves a failed task. If Council never observed a conclusive result, the status reports an unknown outcome. Only confirmed task success with a durable receipt triggers a completion announcement.
 

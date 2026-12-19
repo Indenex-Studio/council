@@ -628,8 +628,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let project = st.store.project(&t.project_id)?;
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
     if t.cloud {
-        let approved = cloud_publication::Approval::capture(st,&t).await?;
-        return approved.publish(st,sink,title,closes).await;
+        return cloud_publication::publish(st,sink,&t,title,closes).await;
     }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
         (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),

@@ -35,6 +35,8 @@ pub struct AppState {
     pub decision_waiters: tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
     /// Where events go (the window, or a collector in tests). Set once at start-up.
     pub sink_cell: std::sync::OnceLock<crate::chats::Sink>,
+    /// Installed by the native host only. Never controlled by Remote or MCP.
+    pub confirm_cloud_draft: std::sync::OnceLock<Arc<dyn Fn(String) -> bool + Send + Sync>>,
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Notes for each project's coordinator, held until it can take them.
@@ -66,6 +68,7 @@ impl AppState {
             mcp_helper: None,
             decision_waiters: Default::default(),
             sink_cell: Default::default(),
+            confirm_cloud_draft: Default::default(),
             status_tx: Default::default(),
             pending_notes: Default::default(),
             interrupted: Default::default(),

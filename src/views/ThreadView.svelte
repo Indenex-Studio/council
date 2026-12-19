@@ -219,9 +219,9 @@
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" onclick={openPr}>{t.cloud ? "Open draft PR" : "Push and open PR"}</button>
+          <button class="primary" onclick={openPr}>{t.cloud ? "Review draft on desktop…" : "Push and open PR"}</button>
           {#if t.cloud}
-            <span class="small muted grow">Verifies the reviewed commit on {t.branch} and opens a draft into {t.base}. Recheck the head before marking ready.</span>
+            <span class="small muted grow">Confirm the full commit and review in the desktop dialog before publishing {t.branch} into {t.base}. Recheck the draft head before marking ready.</span>
           {:else}
             <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
           {/if}

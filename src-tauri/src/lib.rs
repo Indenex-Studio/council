@@ -87,6 +87,12 @@ pub fn run() {
         .manage(state.clone())
         .setup(move |app| {
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
+            let desktop = app.handle().clone();
+            let _ = state.confirm_cloud_draft.set(Arc::new(move |prompt| {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+                desktop.dialog().message(prompt).title("Confirm cloud draft publication")
+                    .buttons(MessageDialogButtons::OkCancel).blocking_show()
+            }));
             updater::start(app.handle().clone(), state.clone());
             remote::apply(app.handle(), &state);
             voice::setup_webview(app.handle());

@@ -145,7 +145,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
+            "After a passing review, push a local worker branch and open or update its PR. For cloud workers, request separate desktop owner confirmation for a draft at the already published, exactly reviewed SHA. Never pushes cloud work. Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -563,9 +563,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, None) => bail!("`id` is required"),
             };
             if t.cloud {
-                let approved = projects::cloud_publication::Approval::capture(st,&t).await?;
-                if !confirm(st,g,&approved.prompt()).await? { bail!("The user declined"); }
-                let url = approved.publish(st,&sink,args["title"].as_str().unwrap_or(""),
+                let url = projects::cloud_publication::publish(st,&sink,&t,args["title"].as_str().unwrap_or(""),
                     args["closes"].as_bool().unwrap_or(false)).await?;
                 return Ok(format!("Verified draft {url}"));
             }
