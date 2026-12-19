@@ -20,18 +20,32 @@
   let saved = $state(false);
   let decision = $state.raw<Decision>();
   let previewProvider = $state<Provider>("claude");
+  let previewAccount = $state("");
   const provider = $derived(scope.scope !== "global" ? scope.provider : undefined);
   const backend = $derived(provider ?? policy.provider ?? previewProvider);
+  const accounts = $derived(app.accounts.filter(a => a.kind === backend && app.accountHealth(a.id) !== "signed_out"));
+  const accountId = $derived(target?.account_id ?? accounts.find(a => a.id === previewAccount)?.id);
   const models = $derived((data?.models ?? []).filter(m =>
     (!provider || m.provider === provider) && (!policy.provider || m.provider === policy.provider) &&
-    (!target || m.account_id === target.account_id) && app.accountHealth(m.account_id) !== "signed_out"));
-  const dirty = $derived(data && JSON.stringify(policy) !== JSON.stringify(data.policy));
+    (!target || m.account_id === target.account_id) && app.accounts.some(a => a.id === m.account_id &&
+      a.kind === m.provider && app.accountHealth(a.id) !== "signed_out")));
+  // Rust may serialize object keys in a different order. Preserve list order.
+  function serialize(value: Policy) {
+    return JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+  }
+  const dirty = $derived(data && serialize(policy) !== serialize(data.policy));
   // Preview's provider also qualifies the project key in T191. Submitting
   // an unqualified draft there would simulate a different override.
   const sharedProjectDraft = $derived(scope.scope === "project" && !provider && dirty);
-  const problem = $derived(provider && policy.provider && provider !== policy.provider ?
-    "The restricted provider conflicts with this scope." : policyProblem(policy, models));
-  const mismatch = $derived(decision && decisionProblem(decision, policy, models));
+  const problem = $derived.by(() => {
+    if (provider && policy.provider && provider !== policy.provider) return "The restricted provider conflicts with this scope.";
+    if (!provider && !policy.provider && policy.model && new Set(models.map(m => m.provider)).size > 1) {
+      return "Restrict this model to its provider or choose a provider-specific scope.";
+    }
+    return policyProblem(policy, models);
+  });
+  const mismatch = $derived(decision && decisionProblem(decision, policy, models.filter(m => !accountId || m.account_id === accountId)));
   const agent = $derived(target && data?.agents.find(a => a.thread_id === target.id && a.provider === target.backend &&
     a.account_id === target.account_id && (target.generation == null || target.generation === a.generation)));
 
@@ -48,10 +62,7 @@
     saved = false;
     try {
       const result = save ? await setRouting(scope, policy) : await getRouting(scope);
-      if (save && Object.keys({ ...policy, ...result.policy }).some(k => {
-        const key = k as keyof Policy;
-        return JSON.stringify(policy[key]) !== JSON.stringify(result.policy[key]);
-      })) {
+      if (save && serialize(policy) !== serialize(result.policy)) {
         throw new Error("The returned policy differs from your changes. Refresh to check the stored values.");
       }
       data = result;
@@ -68,7 +79,7 @@
     edit(policy);
     busy = "Previewing…";
     try {
-      decision = await previewRouting(scope, backend, dirty ? policy : undefined, target?.account_id ?? undefined);
+      decision = await previewRouting(scope, backend, dirty ? policy : undefined, accountId);
     } catch (e) {
       error = String(e);
     } finally {
@@ -109,6 +120,12 @@
             <option value="codex">Codex</option>
           </select>
         {/if}
+        {#if !target && accounts.length}
+          <select aria-label="Preview account" value={accountId ?? ""} onchange={e => { previewAccount = e.currentTarget.value; edit(policy); }}>
+            <option value="">Provider only</option>
+            {#each accounts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+          </select>
+        {/if}
         <button onclick={preview} disabled={!!problem || sharedProjectDraft}>Preview route</button>
         <span class="small muted">{sharedProjectDraft ? "Preview a provider-specific draft or the saved project policy." : "No launch or save"}</span>
       </div>
@@ -136,5 +153,5 @@
   fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   .row { flex-wrap: wrap; }
   .actions { border-top: 1px solid var(--border); padding-top: 12px; }
-  select { width: auto; }
+  select { width: auto; max-width: 100%; }
 </style>

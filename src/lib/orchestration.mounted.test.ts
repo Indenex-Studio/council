@@ -249,3 +249,75 @@ it("validates advertised role, review and planner controls and keeps zero retrie
   } } });
   expect(target.textContent).toContain("returned policy differs");
 });
+
+it("keeps the legacy worker input on desktop builds without orchestration commands", async () => {
+  ipc.mockRejectedValueOnce("Command orchestration_get not found");
+  openWorker();
+  await settle();
+  expect(target.querySelector("input#tm")).not.toBeNull();
+  expect(target.textContent).toContain("Routing is unavailable");
+  expect(button("Start worker").disabled).toBe(false);
+});
+
+it("checks previews against the selected account and keeps a failed save editable", async () => {
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "codex");
+  await settle();
+  change("Model", model.id);
+  change("Preview account", "second");
+  ipc.mockResolvedValueOnce({ provider: "codex", model: model.id, speed: "standard", effort: null,
+    reason: "explicit request", status: "selected" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "provider", provider: "codex", account_id: "second", policy: { model: model.id },
+  } });
+  expect(target.textContent).toContain("unverified for this account");
+  expect(button("Save routing").disabled).toBe(true);
+  change("Preview account", "first");
+  ipc.mockRejectedValueOnce("storage unavailable");
+  button("Save routing").click();
+  await settle();
+  expect(target.textContent).toContain("storage unavailable");
+  expect(select("Model").value).toBe(model.id);
+  expect(button("Save routing").disabled).toBe(false);
+});
+
+it("loads the dialog on demand and keeps the actual switch preview on the agent scope", async () => {
+  const { default: RoutingDialog } = await import("./RoutingDialog.svelte");
+  const { default: WorkerModel } = await import("./WorkerModel.svelte");
+  const dialog = HTMLDialogElement.prototype;
+  // jsdom has the element but no native top layer.
+  Object.defineProperties(dialog, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event("close")); } },
+  });
+  try {
+    component = mount(RoutingDialog, { target, props: { projectId: "project" } });
+    flushSync();
+    expect(ipc).not.toHaveBeenCalled();
+    button("Model routing").click();
+    await settle();
+    expect(target.querySelector("dialog")?.open).toBe(true);
+    expect(ipc).toHaveBeenCalledExactlyOnceWith("orchestration_get", { input: { scope: "project", project_id: "project" } });
+    button("Close").click();
+    await settle();
+    expect(target.querySelector("dialog")).toBeNull();
+  } finally {
+    Reflect.deleteProperty(dialog, "showModal");
+    Reflect.deleteProperty(dialog, "close");
+  }
+  await unmount(component);
+  component = mount(WorkerModel, { target, props: { projectId: "project", accountId: "first", threadId: "worker", model: "" } });
+  await settle();
+  expect(select("Effort")).toBeUndefined();
+  change("Model", model.id);
+  ipc.mockResolvedValueOnce({ status: "blocked", reason: "conflict with a pin" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "agent", thread_id: "worker", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id },
+  } });
+  expect(target.textContent).toContain("conflict with a pin");
+});

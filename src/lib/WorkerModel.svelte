@@ -19,6 +19,7 @@
 
   let data = $state.raw<Snapshot>();
   let error = $state("");
+  const legacy = $derived(!nativeRouting || (!data && /command.*orchestration_get.*not found/i.test(error)));
   let decision = $state.raw<Decision>();
   let previewing = $state(false);
   let reload = $state(0);
@@ -34,7 +35,9 @@
   const options = $derived<Policy>({ ...(model && { model }), ...(effort && { effort }) });
   const problem = $derived.by(() => {
     if (!usable) return "Choose an available account.";
-    if (!nativeRouting || !data) return "";
+    if (legacy) return /fable/i.test(model) ? "This model is disabled." : "";
+    if (!data) return "";
+    if (error) return "Preview failed. Retry or clear the selection.";
     if (model && (!selected || data.policy.denied?.includes(model))) return "Model unavailable or denied.";
     if (model && data.policy.pinned && data.policy.model !== model) return "This scope pins a different model.";
     if (effort && cloud) return "Cloud workers cannot override effort. Select inherited effort to continue.";
@@ -63,6 +66,7 @@
   $effect(() => {
     void model; void effort; void cloud;
     request++;
+    if (data) error = "";
     decision = undefined;
     previewing = false;
   });
@@ -85,8 +89,12 @@
   }
 </script>
 
-{#if !nativeRouting}
-  <input id="tm" type="text" placeholder="model (optional)" bind:value={model} aria-label="Model" />
+{#if legacy}
+  <div>
+    <input id="tm" type="text" placeholder="model (optional)" bind:value={model} aria-label="Model" />
+    {#if nativeRouting}<div class="small muted">Routing is unavailable in this build. Using the existing model field.</div>{/if}
+    {#if usable && problem}<div class="error-box small" role="alert">{problem}</div>{/if}
+  </div>
 {:else}
   <div class="picker">
     <div class="row">
@@ -106,7 +114,7 @@
           </select>
         </label>
       {/if}
-      <button type="button" class="small" disabled={!data || previewing || (!!problem && !decision)} onclick={preview}>Preview route</button>
+      <button type="button" class="small" disabled={!data || previewing || (!!problem && !decision && !error)} onclick={preview}>Preview route</button>
     </div>
     {#if error}
       <div class="small" role="alert">{error} <button type="button" onclick={() => reload++}>Reload models</button></div>
@@ -119,6 +127,7 @@
     {/if}
     {#if decision}
       <RoutingDecision {decision} {problem} />
+      {#if threadId}<span class="small muted">Agent previews can reflect the current account and explicit thread model. The switch checks the destination account.</span>{/if}
       <button type="button" class="ghost small" onclick={() => { model = effort = ""; decision = undefined; }}>Clear preview and use defaults</button>
     {:else if usable && problem}
       <div class="error-box small" role="alert">{problem}</div>

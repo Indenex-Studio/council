@@ -236,7 +236,9 @@
             <option value="">choose…</option>
             {#each app.accounts.filter((a) => app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}{a.id === t.account_id ? " (current)" : ""}</option>{/each}
           </select>
-          <WorkerModel projectId={t.project_id} threadId={id} accountId={switchTo} bind:model={switchModel} bind:blocked={switchBlocked} />
+          {#key JSON.stringify([t.id, t.account_id, t.generation])}
+            <WorkerModel projectId={t.project_id} threadId={id} accountId={switchTo} bind:model={switchModel} bind:blocked={switchBlocked} />
+          {/key}
           <button class="primary" disabled={!timeline.canAct || !switchTo || switchBlocked} onclick={doSwitch}>Switch</button>
           <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
         </div>

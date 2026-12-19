@@ -126,6 +126,9 @@ function strings(value: unknown): value is string[] {
 function provider(value: unknown): value is Provider {
   return value === "claude" || value === "codex";
 }
+function supportedEffort(kind: Provider, effort: string) {
+  return ["low", "medium", "high", kind === "codex" ? "xhigh" : "max"].includes(effort);
+}
 function snapshot(value: unknown): Snapshot {
   if (!record(value) || !record(value.policy) || !Array.isArray(value.models) ||
       !Array.isArray(value.usage) || !Array.isArray(value.agents)) {
@@ -134,15 +137,18 @@ function snapshot(value: unknown): Snapshot {
   const p = value.policy;
   if (["profile", "model", "effort", "speed"].some(k => k in p && typeof p[k] !== "string") ||
       ["preferred", "fallbacks", "denied"].some(k => k in p && !strings(p[k])) ||
-      ("pinned" in p && typeof p.pinned !== "boolean") || ("provider" in p && !provider(p.provider))) {
-    throw new Error("Unsupported routing policy. No changes made.");
+      ("pinned" in p && typeof p.pinned !== "boolean") || ("provider" in p && !provider(p.provider)) ||
+      ("role_defaults" in p && (!record(p.role_defaults) || Object.values(p.role_defaults).some(r => !record(r) ||
+        [r.model, r.effort].some(v => v !== undefined && typeof v !== "string"))))) {
+    throw new Error("Unsupported routing policy. Refresh to check the stored values.");
   }
   return {
     // Keep any additional fields intact. A save replaces the entire override.
     policy: p,
     supported_policy_fields: strings(value.supported_policy_fields) ? value.supported_policy_fields : [],
     models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
-      typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds)),
+      typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds))
+      .map((m: Model) => ({ ...m, efforts: m.efforts.filter(e => supportedEffort(m.provider, e)) })),
     usage: value.usage.filter(u => record(u) && provider(u.provider) && typeof u.account_id === "string"),
     agents: value.agents.filter(a => record(a) && provider(a.provider) && typeof a.thread_id === "string"),
     benchmark: record(value.benchmark) && value.benchmark.status === "ok" && Array.isArray(value.benchmark.rows)
@@ -176,7 +182,8 @@ export async function previewRouting(scope: Scope, backend: Provider, policy?: P
   const input = { ...scope, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
   const result = await invoke<Decision>("orchestration_preview", { input });
   if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
-      (result.status === "selected" && result.provider !== backend)) {
+      (result.status === "selected" && (result.provider !== backend ||
+        [result.model, result.effort, result.speed].some(v => v !== null && (typeof v !== "string" || !v.trim()))))) {
     throw new Error("Invalid routing preview. Check the selected provider.");
   }
   return result;
@@ -216,7 +223,12 @@ export function policyProblem(p: Policy, models: Model[]): string {
   for (const id of requested) {
     if (!choices.some(m => m.id === id && automatic(m))) return id + " is unavailable for automatic routing.";
   }
-  if (p.model) requested.push(p.model);
+  if (p.model) {
+    if (!p.pinned && choices.some(m => m.id === p.model) && !choices.some(m => m.id === p.model && automatic(m))) {
+      return "This model requires an explicit pin.";
+    }
+    requested.push(p.model);
+  }
   for (const id of requested) {
     if (p.denied?.includes(id)) return id + " is denied. Remove the conflict before saving.";
     if (!choices.some(m => m.id === id)) return id + " is unavailable. Choose a supported model or remove it.";

@@ -77,6 +77,9 @@
     </select>
   </label>
 </div>
+{#if !provider && p.provider}
+  <div class="small muted">This provider also becomes the default for delegated workers when the coordinator omits a provider.</div>
+{/if}
 <label class="row"><input type="checkbox" checked={!!p.pinned} disabled={!p.model && !p.pinned} onchange={e => patch({ pinned: e.currentTarget.checked || undefined })} /> Pin the requested model</label>
 <div class="small muted">
   {#if !choices.length}No supported models reported. {/if}
