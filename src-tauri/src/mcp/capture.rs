@@ -233,6 +233,7 @@ Repeat with the first chunk increased by the count until the end marker appears.
                    verify: impl FnOnce(&[u8], &[u8]) -> Result<()>) -> Result<bool> {
         let g = &self.source;
         let pinned = review::base(db,g)?;
+        let launch = review::identity(db,g)?;
         ensure!(pinned.as_ref().map_or(true, |oid| oid == &m.base), "changed base");
         let exact = m.base != m.head && pinned.is_some();
         let mut verifier = Some(verify);
@@ -264,7 +265,8 @@ Repeat with the first chunk increased by the count until the end marker appears.
             }
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if version(&tx)? != before { continue }
-            ensure!(review::base(&tx,g)? == pinned, "base changed during verification");
+            ensure!(review::base(&tx,g)? == pinned && review::identity(&tx,g)? == launch,
+                "launch changed during verification");
             for f in &m.files {
                 let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM files
                     WHERE id=? AND project=? AND author=? AND name=? AND size=? AND sha=? AND received=size AND complete=1)",
@@ -277,6 +279,9 @@ Repeat with the first chunk increased by the count until the end marker appears.
                 params![self.ticket,g.project_id,g.thread_id,raw])? == 1, "stale ticket");
             if exact {
                 let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
+                let sealed = review::seal_id(launch.as_deref().context("Missing launch binding")?,
+                    &self.ticket,&m.base,&m.head,&self.id(&m.files[0])?,&self.id(info)?)?;
+                tx.execute("INSERT INTO sealed_launches VALUES(?,?)",params![self.ticket,sealed])?;
                 tx.execute("INSERT INTO launch_reviews VALUES(?,?,?,?,?,?)",
                     params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
             }

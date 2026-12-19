@@ -276,8 +276,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "worker_review_receipt" => {
             let t = worker_of(st,g,s(args,"id")?)?;
-            let db = super::private::open(&st.paths.data)?;
-            Ok(super::review::receipt(&db,g,&t.id)?.to_string())
+            Ok(super::review::current_receipt(st,g,&t)?.to_string())
         }
         "share_worker_artifact" => {
             let target = match s(args,"worker")? {
@@ -537,8 +536,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let (commit,receipt) = if t.cloud {
-                let db = super::private::open(&st.paths.data)?;
-                let r = super::review::receipt(&db,g,&t.id)?;
+                let r = super::review::current_receipt(st,g,&t)?;
                 let head = s(args,"reviewed_commit")?;
                 if r["ticket"] != s(args,"ticket")? || r["base"] != s(args,"reviewed_base")? || r["head"] != head {
                     bail!("Review ticket, base or commit changed. Retrieve the current worker_review_receipt.");

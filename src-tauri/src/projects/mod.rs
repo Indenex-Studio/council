@@ -623,6 +623,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
         let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
         let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
         let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
+        crate::mcp::review::check_target(st,&t,&repo)?;
         let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
         st.store.set_thread_pr(thread_id, &url)?;
         note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
@@ -710,7 +711,11 @@ fn empty_dir(d: &Path) {
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
-    let head = current_head(st, t).await?;
+    let head = if t.cloud {
+        let project = st.store.project(&t.project_id)?;
+        crate::mcp::review::check_target(st,t,project.github_repo.as_deref().context("Missing cloud repository")?)?;
+        cloud::remote_head(st,&project,t).await?.context("Missing published cloud branch")?
+    } else { current_head(st,t).await? };
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
@@ -721,7 +726,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
     if t.cloud {
-        crate::mcp::review::publication(&st.paths.data,t,&d,&head)?;
+        crate::mcp::review::publication(st,t,&d,&head)?;
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
         if git::is_dirty(Path::new(wt))? {
@@ -1227,6 +1232,8 @@ mod tests {
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
+        crate::mcp::review::record_pin(&st.paths.data,&st.store.thread(&th.id).unwrap(),
+            "example/fixture",&"a".repeat(40),false).unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);

@@ -568,14 +568,14 @@ pub async fn recover_cloud_base(st: State<'_, Shared>, window: tauri::WebviewWin
     }
     let repo = st.store.project(&t.project_id).map_err(err)?.github_repo.ok_or("Missing repository")?;
     crate::github::check_repo(&repo).map_err(err)?;
-    let prompt = format!("Confirm the original launch revision of worker #{} ({}) in {repo} on {}?\n\n{oid}\n\nOnly confirm with independent records for this specific launch. Worker output and current branch tips are insufficient. This permanently pins the revision and authorizes retrieval of its tree from this repository on Resume.",t.number,t.title,t.base.as_deref().unwrap_or(""));
+    let prompt = format!("Confirm the original launch of worker #{} ({}) in {repo} on {} from {}?\n\n{oid}\n\nOnly confirm with independent records for this specific worker and session. Worker output and current branch tips are insufficient. This permanently pins the launch and authorizes retrieval of its tree from this repository on Resume.",t.number,t.title,t.branch.as_deref().unwrap_or(""),t.base.as_deref().unwrap_or(""));
     let confirmed = tokio::task::spawn_blocking(move || {
         app.dialog().message(prompt).buttons(MessageDialogButtons::OkCancel).blocking_show()
     }).await.map_err(err)?;
     if !confirmed { return Ok(()); }
     let workers = st.workers.lock().await;
     let current = st.store.thread(&id).map_err(err)?;
-    if workers.contains_key(&id) || current.project_id != t.project_id || current.base != t.base
+    if workers.contains_key(&id) || current.project_id != t.project_id || current.base != t.base || current.branch != t.branch
         || current.session_id != t.session_id
         || st.store.project(&t.project_id).map_err(err)?.github_repo.as_ref() != Some(&repo) {
         return Err("Cloud launch changed during confirmation".into());

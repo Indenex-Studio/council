@@ -93,7 +93,7 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     paths.ensure()?;
     let st = std::sync::Arc::new(AppState::new(paths,Store::in_memory()?,Default::default()));
     let p = st.store.create_project(&ProjectInput { name:"Review".into(),short:"rv".into(),instructions:String::new(),
-        repo_path:None,base_branch:None,github_repo:None,coordinator_backend:None,coordinator_account_id:None,
+        repo_path:None,base_branch:None,github_repo:Some("example/fixture".into()),coordinator_backend:None,coordinator_account_id:None,
         default_worker_accounts:vec![],worker_tools:Default::default(),coordinator_prompt:String::new(),
         coordinator_rules:String::new(),reviewer_account_id:None,both_reply:false,board:None })?;
     let producer = st.store.create_thread(&p.id,"Producer","Work","codex","a",None,"edit_in_worktree","user")?;
@@ -148,6 +148,9 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     assert!(review::record_pin(data,&producer,"example/fixture",&advanced,true).is_err());
     assert!(review::expected(data,&producer,"other/repo").is_err());
     assert_eq!(review::expected(data,&other,"example/fixture")?,Some(advanced));
+    review::bind_session(data,&other,"first-session")?;
+    assert!(review::bind_session(data,&other,"different-session").is_err());
+    assert!(review::expected(data,&other,"example/fixture").is_err());
     assert!(!crate::remote::REMOTE_COMMANDS.contains(&"recover_cloud_base"));
     let source = Grant { owner:Owner::Worker,project_id:p.id.clone(),thread_id:producer.id.clone() };
     assert_eq!(review::base(&private::open(data)?,&source)?.as_deref(),Some(original.trim()));
@@ -222,7 +225,28 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     }
     call(&st,&reader,"record_review",&verdict).await?;
     assert!(st.store.items(&producer.id,None)?.iter().any(|i| i.kind=="review" && i.data.as_ref().unwrap()["receipt"]==receipt));
-    assert!(crate::projects::review_gate(&st,&st.store.thread(&producer.id)?).await.is_err());
+    let recorded = st.store.items(&producer.id,None)?.into_iter().rev()
+        .find(|i|i.kind=="review").unwrap().data.unwrap();
+    review::publication(&st,&producer,&recorded,head)?;
+    assert!(review::publication(&st,&producer,&recorded,&"f".repeat(40)).is_err());
+    let retarget = |repo: &str| st.store.conn().execute("UPDATE projects SET github_repo=? WHERE id=?",params![repo,p.id]);
+    retarget("fork/fixture")?;
+    assert!(call(&st,&reader,"worker_review_receipt",&args).await.is_err());
+    assert!(call(&st,&reader,"record_review",&verdict).await.is_err());
+    assert!(review::publication(&st,&producer,&recorded,head).is_err());
+    assert!(crate::projects::review_gate(&st,&producer).await.is_err());
+    retarget("example/fixture")?;
+    for (branch,base,session) in [("different","main","old-producer"),
+        ("unpublished","different","old-producer"),("unpublished","main","other-session")] {
+        st.store.set_thread_cloud(&producer.id,None,branch,base)?;
+        st.store.set_thread_session(&producer.id,Some(session))?;
+        let changed = st.store.thread(&producer.id)?;
+        assert!(review::publication(&st,&changed,&recorded,head).is_err());
+        assert!(call(&st,&reader,"record_review",&verdict).await.is_err());
+    }
+    st.store.set_thread_cloud(&producer.id,None,"unpublished","main")?;
+    st.store.set_thread_session(&producer.id,Some("old-producer"))?;
+    review::publication(&st,&producer,&recorded,head)?;
     call(&st,&admin,"share_worker_artifact",&json!({"id":receipt["bundle"],"worker":reviewer.id,"allow":false})).await?;
     assert!(download("bundle").is_err());
     assert!(call(&st,&reader,"record_review",&verdict).await.is_err());
@@ -291,10 +315,18 @@ fn receipt_and_download_reject_damaged_digest_and_missing_empty_block() -> Resul
     };
     let patch = store("changes.patch",b"")?;
     let bundle = store("review.bundle",b"fixture")?;
-    db.execute("INSERT INTO launch_pins VALUES('p','w','org/repo','main','base','launch',NULL,1)",[])?;
+    db.execute("INSERT INTO worker_launches VALUES('p','w','org/repo','main','base','launch','session',1,'work')",[])?;
+    let sealed = review::seal_id(&review::identity(&db,&c.source)?.unwrap(),&c.ticket,"base","head",&patch,&bundle)?;
+    db.execute("INSERT INTO sealed_launches VALUES(?,?)",params![c.ticket,sealed])?;
     db.execute("UPDATE captures SET acknowledged=1",[])?;
     db.execute("INSERT INTO launch_reviews VALUES(?,'base','head',?,?,1)",params![c.ticket,patch,bundle])?;
     review::receipt(&db,&reader,"w")?;
+    for sql in ["UPDATE launch_reviews SET head='replacement'", "UPDATE worker_launches SET repo='fork/repo'"] {
+        let tx = db.transaction()?;
+        tx.execute(sql,[])?;
+        assert!(review::receipt(&tx,&reader,"w").is_err());
+        tx.rollback()?;
+    }
     assert_eq!(private::get(&db,&reader,&patch,0)?["data"],"");
     for (sql,id) in [("UPDATE blocks SET digest='bad' WHERE file=?",&bundle),
                      ("UPDATE blocks SET pos=1 WHERE file=?",&patch)] {
@@ -317,7 +349,8 @@ fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
         "INSERT INTO readers VALUES('unrelated','reader')",
         "UPDATE captures SET acknowledged=-1",
         "UPDATE captures SET manifest=x'00'",
-        "UPDATE launch_pins SET oid='changed'",
+        "UPDATE worker_launches SET oid='changed'",
+        "UPDATE worker_launches SET session='changed'",
         "UPDATE files SET author='other'",
         "UPDATE blocks SET bytes=x'000000'",
     ] {
@@ -331,7 +364,7 @@ fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
             "files":[{"name":"changes.patch","size":3,"sha256":sha},
                      {"name":"review.bundle","size":3,"sha256":sha}]}))?;
         let m = parse(&raw)?;
-        db.execute("INSERT INTO launch_pins VALUES('p','w','org/repo','main',?,'launch',NULL,1)",[&m.base])?;
+        db.execute("INSERT INTO worker_launches VALUES('p','w','org/repo','main',?,'launch','session',1,'work')",[&m.base])?;
         db.execute("UPDATE captures SET manifest=?",[&raw])?;
         for f in &m.files { private::put(&mut db,&c.source,f,0,"YWJj")?; }
         let mut committed = false;

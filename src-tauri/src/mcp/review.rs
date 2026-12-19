@@ -6,6 +6,8 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::io::Write;
+use sha2::{Digest,Sha256};
+use crate::{state::AppState,store::Thread};
 use super::review_limits::Budget;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,16 +16,17 @@ use std::process::{Command, Stdio};
 /// old inferred pins and the shared launcher's reflog cannot prove a launch.
 pub(crate) fn expected(data: &Path, t: &crate::store::Thread, repo: &str) -> Result<Option<String>> {
     let db = private::open(data)?;
-    let row: Option<(String,String,String,Option<String>)> = db.query_row(
-        "SELECT repo,branch,oid,session FROM launch_pins WHERE project=? AND author=?",
-        params![t.project_id,t.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    if let Some((original,branch,oid,session)) = row {
+    let row: Option<(String,String,String,Option<String>,String)> = db.query_row(
+        "SELECT repo,branch,oid,session,worker_branch FROM worker_launches WHERE project=? AND author=?",
+        params![t.project_id,t.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    if let Some((original,branch,oid,session,worker_branch)) = row {
         ensure!(original.eq_ignore_ascii_case(repo) && Some(branch.as_str()) == t.base.as_deref()
-            && (session.is_none() || session == t.session_id), "Cloud launch identity changed");
+            && Some(worker_branch.as_str()) == t.branch.as_deref() && session == t.session_id, "Cloud launch identity changed");
         ensure!(valid_oid(&oid), "Invalid launch revision");
         return Ok(Some(oid));
     }
     let prior: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
+        UNION ALL SELECT 1 FROM launch_pins WHERE project=?1 AND author=?2
         UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2)",
         params![t.project_id,t.id],|r|r.get(0))?;
     ensure!(!prior && t.session_id.is_none(),
@@ -41,13 +44,49 @@ pub(crate) fn record_pin(data: &Path, t: &crate::store::Thread, repo: &str, oid:
     let branch = t.base.as_deref().context("Missing launch branch")?;
     let provenance = if owner_confirmed { "desktop-owner" } else { "launch" };
     let db = private::open(data)?;
-    ensure!(db.execute("INSERT INTO launch_pins
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE ?6='desktop-owner' OR
+    let worker = t.branch.as_deref().context("Missing worker branch")?;
+    if owner_confirmed {
+        ensure!(t.session_id.as_deref().is_some_and(|s| !s.is_empty()), "Missing legacy session");
+        let conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM launch_pins WHERE project=?
+            AND author=? AND (repo<>? COLLATE NOCASE OR branch<>? OR oid<>? OR (session IS NOT NULL AND session<>?)))",
+            params![t.project_id,t.id,repo,branch,oid,t.session_id],|r|r.get(0))?;
+        ensure!(!conflict,"Recovery conflicts with an existing launch pin");
+    }
+    ensure!(db.execute("INSERT INTO worker_launches
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE ?6='desktop-owner' OR
         (?7 IS NULL AND NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
-            UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2))",
-        params![t.project_id,t.id,repo,branch,oid,provenance,t.session_id,crate::store::now_ms()])? == 1,
+            UNION ALL SELECT 1 FROM launch_pins WHERE project=?1 AND author=?2
+        UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2))",
+        params![t.project_id,t.id,repo,branch,oid,provenance,t.session_id,crate::store::now_ms(),worker])? == 1,
         "Cannot replace a historical launch with a new checkout");
     Ok(())
+}
+
+/// Only the first authenticated CLI start may fill in the initially unknown session.
+pub(crate) fn bind_session(data: &Path, t: &Thread, session: &str) -> Result<()> {
+    ensure!(!session.trim().is_empty() && t.session_id.as_deref().map_or(true,|s|s==session),
+        "Unexpected cloud session");
+    let db = private::open(data)?;
+    ensure!(db.execute("UPDATE worker_launches SET session=?1 WHERE project=?2 AND author=?3
+        AND branch=?4 AND worker_branch=?5 AND (session IS NULL OR session=?1)",
+        params![session,t.project_id,t.id,t.base,t.branch])? == 1, "Cloud launch or session changed");
+    Ok(())
+}
+
+/// Keep raw session identifiers out of MCP and the review timeline.
+pub(super) fn identity(db: &Connection, g: &Grant) -> Result<Option<String>> {
+    let row = db.query_row("SELECT repo,branch,worker_branch,session,oid FROM worker_launches
+        WHERE project=? AND author=?", params![g.project_id,g.thread_id], |r| Ok((
+            r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
+    let Some(fields) = row else { return Ok(None) };
+    ensure!(!fields.3.is_empty(), "Missing launch session");
+    let bytes = serde_json::to_vec(&(&g.project_id,&g.thread_id,fields))?;
+    Ok(Some(format!("{:x}",Sha256::digest(bytes))))
+}
+
+pub(super) fn seal_id(launch: &str, ticket: &str, base: &str, head: &str, patch: &str, bundle: &str) -> Result<String> {
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&(launch,ticket,base,head,patch,bundle))?)))
 }
 
 pub(crate) fn launcher(data: &Path, project: &str, author: &str) -> std::path::PathBuf {
@@ -78,7 +117,7 @@ pub(crate) fn revision(dir: &Path) -> Result<String> {
 }
 
 pub(super) fn base(db: &Connection, source: &Grant) -> Result<Option<String>> {
-    Ok(db.query_row("SELECT oid FROM launch_pins WHERE project=? AND author=?",
+    Ok(db.query_row("SELECT oid FROM worker_launches WHERE project=? AND author=?",
         params![source.project_id,source.thread_id], |r| r.get(0)).optional()?)
 }
 
@@ -151,24 +190,48 @@ pub(super) fn receipt(db: &Connection, g: &Grant, author: &str) -> Result<Value>
     let (ticket,base,head,patch,bundle,at): (String,String,String,String,String,i64) =
         db.query_row("SELECT v.ticket,v.base,v.head,v.patch,v.bundle,v.verified_at
           FROM launch_reviews v JOIN captures c ON c.ticket=v.ticket
-          JOIN launch_pins b ON b.project=c.project AND b.author=c.author AND b.oid=v.base
+          JOIN worker_launches b ON b.project=c.project AND b.author=c.author AND b.oid=v.base
           WHERE c.project=?1 AND c.author=?2 AND c.acknowledged=1
           AND c.rowid=(SELECT max(rowid) FROM captures WHERE project=?1 AND author=?2)",
           params![g.project_id,author], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))
           .optional()?.context("no current verified Git receipt")?;
+    let source = Grant { project_id:g.project_id.clone(),thread_id:author.into(),owner:Owner::Worker };
+    let sealed: String = db.query_row("SELECT identity FROM sealed_launches WHERE ticket=?",
+        [&ticket],|r|r.get(0))?;
+    let launch = identity(db,&source)?.context("Missing launch")?;
+    ensure!(seal_id(&launch,&ticket,&base,&head,&patch,&bundle)? == sealed, "Sealed launch identity changed");
     for id in [&patch,&bundle] {
         let listed = private::list(db,g,Some(id),0)?;
         ensure!(listed[0]["author"].as_str() == Some(author), "both review files must be shared with this reviewer");
         let info: private::FileInfo = serde_json::from_value(listed[0]["file"].clone())?;
         private::verify_blocks(db,id,&info,None)?;
     }
-    Ok(json!({"ticket":ticket,"base":base,"head":head,"patch":patch,"bundle":bundle,"verified_at":at}))
+    Ok(json!({"launch_id":launch,"ticket":ticket,"base":base,"head":head,"patch":patch,"bundle":bundle,"verified_at":at}))
 }
 
-pub(crate) fn publication(data: &Path, t: &crate::store::Thread, review: &Value, remote: &str) -> Result<()> {
+pub(crate) fn check_target(st: &AppState, t: &Thread, repo: &str) -> Result<()> {
+    let live = st.store.thread(&t.id)?;
+    let configured = st.store.project(&live.project_id)?.github_repo.context("Missing cloud repository")?;
+    ensure!(live.cloud && live.project_id == t.project_id && live.branch == t.branch && live.base == t.base
+        && live.session_id == t.session_id && live.session_id.as_deref().is_some_and(|s| !s.is_empty())
+        && configured.eq_ignore_ascii_case(repo)
+        && expected(&st.paths.data,&live,repo)?.is_some(), "Cloud publication target changed");
+    Ok(())
+}
+
+pub(super) fn current_receipt(st: &AppState, g: &Grant, t: &Thread) -> Result<Value> {
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+    ensure!(g.project_id == t.project_id, "Incorrect review project");
+    let value = receipt(&private::open(&st.paths.data)?,g,&t.id)?;
+    check_target(st,t,&repo)?;
+    Ok(value)
+}
+
+pub(crate) fn publication(st: &AppState, t: &Thread, review: &Value, remote: &str) -> Result<()> {
     let g = Grant { owner:Owner::Coordinator, project_id:t.project_id.clone(), thread_id:String::new() };
-    let current = receipt(&private::open(data)?,&g,&t.id)?;
-    ensure!(review["receipt"] == current && current["head"] == remote,
+    let current = current_receipt(st,&g,t)?;
+    ensure!(review["passed"] == true && review["receipt"] == current && current["head"] == remote
+        && review["commit"] == remote && review["branch"].as_str() == t.branch.as_deref(),
         "publication requires a passing review of this exact capture and matching published HEAD");
     Ok(())
 }

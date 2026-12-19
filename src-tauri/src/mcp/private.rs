@@ -70,6 +70,14 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS launch_reviews(
           ticket TEXT PRIMARY KEY, base TEXT NOT NULL, head TEXT NOT NULL,
           patch TEXT NOT NULL, bundle TEXT NOT NULL, verified_at INTEGER NOT NULL);
+        -- Pre-upgrade launch_pins lacked the worker branch and could lack a session.
+        CREATE TABLE IF NOT EXISTS worker_launches(
+          project TEXT NOT NULL, author TEXT NOT NULL, repo TEXT NOT NULL,
+          branch TEXT NOT NULL, oid TEXT NOT NULL, provenance TEXT NOT NULL,
+          session TEXT, recorded_at INTEGER NOT NULL, worker_branch TEXT NOT NULL,
+          PRIMARY KEY(project,author));
+        CREATE TABLE IF NOT EXISTS sealed_launches(
+          ticket TEXT PRIMARY KEY, identity TEXT NOT NULL);
         -- Older verified_reviews may have relied on unrelated launcher objects.
         -- Keep the old evidence intact, but only isolated checks authorize review.
         CREATE TABLE IF NOT EXISTS isolated_reviews(

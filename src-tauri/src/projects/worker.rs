@@ -872,8 +872,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
-                                    ctx.codex_thread = Some(session_id.clone());
+                                    let thread = ctx.st.store.thread(&ctx.thread_id)?;
+                                    if ctx.codex_thread.is_some() ||
+                                        crate::mcp::review::bind_session(&ctx.st.paths.data,&thread,session_id).is_err() {
+                                        terminate(pid);
+                                        let _ = child.wait().await;
+                                        bail!("Cloud session changed. Capture remains protected.");
+                                    }
                                     ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id))?;
+                                    ctx.codex_thread = Some(session_id.clone());
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
