@@ -144,7 +144,7 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
 /// Delete a project's record and its Council folder (files, scratch folders, artifacts). Refuses while
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
-pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
+pub async fn delete_project(st: &AppState, id: &str) -> Result<Vec<String>> {
     let threads = st.store.threads(Some(id))?;
     if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| (crate::devices::split(w).is_some() || Path::new(w).exists()) && t.branch.is_some()).unwrap_or(false)) {
         bail!("Remove this project's threads first (their worktrees still exist)");
@@ -152,12 +152,22 @@ pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
     if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
         bail!("Stop this project's workers first");
     }
+    // The command holds GROUP_LINK exclusively until deletion finishes.
+    // A round can be between speakers and a summary has no round engine.
+    let groups = st.store.project_group_chats(id)?;
+    let engines = st.engines.lock().await;
+    for group in &groups {
+        if engines.contains_key(&group.id) || st.store.has_running_message(&group.id)? {
+            bail!("Stop this project's running group replies first");
+        }
+    }
     st.store.delete_project(id)?;
+    drop(engines);
     let dir = st.paths.data.join("projects").join(id);
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
     }
-    Ok(())
+    Ok(groups.into_iter().map(|g| g.id).collect())
 }
 
 // ---- threads ----------------------------------------------------------------------------------
@@ -1050,6 +1060,25 @@ mod tests {
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn project_deletion_refuses_active_rounds_and_standalone_summaries() {
+        let paths = Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+        let st = AppState::new(paths, Store::in_memory().unwrap(), Settings::default());
+        let p = st.store.create_project(&ProjectInput { name: "Isolation".into(), short: "iso".into(), ..Default::default() }).unwrap();
+        let group = st.store.create_chat("group", "test").unwrap();
+        st.store.set_chat_project(&group.id, &p.id).unwrap();
+        st.engines.lock().await.insert(group.id.clone(), tokio_util::sync::CancellationToken::new());
+        assert!(delete_project(&st, &p.id).await.unwrap_err().to_string().contains("group replies"));
+        st.engines.lock().await.remove(&group.id);
+        let m = st.store.add_message(crate::store::NewMessage {
+            chat_id: &group.id, seat_id: None, speaker: "summary", label: "test",
+            text: "", status: "running", exchange: 0,
+        }).unwrap();
+        assert!(delete_project(&st, &p.id).await.unwrap_err().to_string().contains("group replies"));
+        assert_eq!(st.store.message(&m.id).unwrap().status, "running");
+        assert!(st.store.project(&p.id).is_ok());
+    }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
 

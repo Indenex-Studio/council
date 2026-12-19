@@ -450,15 +450,14 @@ pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) 
 }
 
 #[tauri::command]
-pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<()> {
+pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<Vec<String>> {
     let _link = GROUP_LINK.write().await;
-    let groups = st.store.project_group_chats(&id).map_err(err)?;
-    projects::delete_project(&st, &id).await.map_err(err)?;
-    for group in groups {
-        chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group.id}));
+    let groups = projects::delete_project(&st, &id).await.map_err(err)?;
+    for group in &groups {
+        chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group}));
     }
     chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id}));
-    Ok(())
+    Ok(groups)
 }
 
 #[tauri::command]
@@ -1001,6 +1000,7 @@ pub async fn update_install(st: State<'_, Shared>, app: AppHandle) -> R<()> {
 
 #[tauri::command]
 pub async fn project_group_start(st: State<'_, Shared>, app: AppHandle, project_id: String, account_ids: Vec<String>) -> R<String> {
+    let _link = GROUP_LINK.read().await;
     chats::project_group_start(st.inner().clone(), chats::tauri_sink(app), project_id, account_ids).await.map_err(err)
 }
 
