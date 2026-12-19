@@ -455,11 +455,11 @@ impl Store {
         let c = self.conn();
         let tx = c.unchecked_transaction()?;
         let mut ids = tx.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        super::unattended::recover(&tx, &mut ids, now_ms())?;
         tx.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
         )?;
+        super::unattended::recover(&tx, &mut ids, now_ms())?;
         tx.commit()?;
         Ok(ids)
     }
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(items[0].status.as_deref(), Some("ok"));
         assert_eq!(items[1].status.as_deref(), Some("expired"));
 
-        assert_eq!(s.mark_threads_interrupted().unwrap(), [t2.id.clone()], "expired request holds the first worker");
+        assert!(s.mark_threads_interrupted().unwrap().is_empty(), "expired request holds the whole project");
         assert_eq!(s.threads(Some(&p.id)).unwrap().len(), 2);
         s.delete_thread(&t2.id).unwrap();
         s.delete_project(&p.id).unwrap();

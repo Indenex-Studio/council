@@ -55,10 +55,6 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
             bail!("This worker is already running");
         }
         st.store.require_dispatch_clear(&thread_id)?;
-        let t = st.store.thread(&thread_id)?;
-        if t.kind == "worker" && matches!(t.status.as_str(), "starting" | "queued") {
-            st.store.require_spawn_clear(&t.project_id, &t.created_by)?;
-        }
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
@@ -712,10 +708,6 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
             bail!("This worker is already running");
         }
         st.store.require_dispatch_clear(&thread_id)?;
-        let t = st.store.thread(&thread_id)?;
-        if t.kind == "worker" && matches!(t.status.as_str(), "starting" | "queued") {
-            st.store.require_spawn_clear(&t.project_id, &t.created_by)?;
-        }
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {

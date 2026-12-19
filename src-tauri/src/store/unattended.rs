@@ -84,10 +84,39 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
 }
 
 fn paused(c: &Connection, thread: &str) -> Result<bool> {
-    Ok(c.query_row("SELECT NOT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND manual_resume=0)", [thread], |r| r.get(0))?)
+    Ok(c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND manual_resume=0)",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
+fn project_held(c: &Connection, project: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE project_id=?1 AND answer IS NULL)
+             OR EXISTS(SELECT 1 FROM threads t WHERE t.project_id=?1 AND
+                (t.status='waiting_for_you' OR EXISTS(SELECT 1 FROM thread_items i
+                 WHERE i.thread_id=t.id AND i.kind='approval' AND i.status='open')))",
+        [project],
+        |r| r.get(0),
+    )?)
 }
 
 fn pending_owner(c: &Connection, thread: &str) -> Result<bool> {
+    // Worker restarts share the queue's project gate regardless of status,
+    // creator or backend. Seats still need to handle delegated CLI requests.
+    let project = c
+        .query_row(
+            "SELECT project_id FROM threads WHERE id=?1 AND kind='worker'",
+            [thread],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(project) = project {
+        if project_held(c, &project)? {
+            return Ok(true);
+        }
+    }
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM decisions WHERE answer IS NULL
         AND (thread_id=?1 OR signoff_for=?1)) OR EXISTS(SELECT 1 FROM thread_items
@@ -103,7 +132,10 @@ impl Store {
     }
 
     pub fn set_delivery_paused(&self, thread: &str, value: bool) -> Result<()> {
-        self.conn().execute("UPDATE threads SET manual_resume=?2 WHERE id=?1", params![thread,value])?;
+        self.conn().execute(
+            "UPDATE threads SET manual_resume=?2 WHERE id=?1",
+            params![thread, value],
+        )?;
         Ok(())
     }
 
@@ -120,18 +152,11 @@ impl Store {
     }
 
     pub fn project_held(&self, project: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM decisions WHERE project_id=?1 AND answer IS NULL)
-             OR EXISTS(SELECT 1 FROM threads t WHERE t.project_id=?1 AND
-                (t.status='waiting_for_you' OR EXISTS(SELECT 1 FROM thread_items i
-                 WHERE i.thread_id=t.id AND i.kind='approval' AND i.status='open')))",
-            [project],
-            |r| r.get(0),
-        )?)
+        project_held(&self.conn(), project)
     }
 
-    pub fn require_spawn_clear(&self, project: &str, creator: &str) -> Result<()> {
-        if creator == "coordinator" && self.project_held(project)? {
+    pub fn require_spawn_clear(&self, project: &str) -> Result<()> {
+        if self.project_held(project)? {
             bail!("This project is waiting for an owner decision");
         }
         Ok(())
@@ -431,7 +456,8 @@ mod tests {
             }
             drop(s);
             let s = Store::open(&path).unwrap();
-            assert_eq!(s.mark_threads_interrupted().unwrap(), [free]);
+            assert!(s.mark_threads_interrupted().unwrap().is_empty());
+            assert!(s.require_dispatch_clear(&free).is_err());
             assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
             assert!(s.pending_owner(&ask).unwrap() && s.pending_owner(&cli).unwrap());
             let review = s

@@ -293,11 +293,10 @@ mod tests {
         let d = s
             .add_decision(&p.id, &t.id, "Worker", "Proceed?", &[], None)
             .unwrap();
-        assert!(s.require_spawn_clear(&p.id, "coordinator").is_err());
-        assert!(s.require_spawn_clear(&p.id, "user").is_ok());
+        assert!(s.require_spawn_clear(&p.id).is_err());
         assert!(next(&s).unwrap().is_none());
         s.answer_decision(&d.id, "Proceed").unwrap();
-        s.require_spawn_clear(&p.id, "coordinator").unwrap();
+        s.require_spawn_clear(&p.id).unwrap();
         assert_eq!(next(&s).unwrap().unwrap().id, t.id);
     }
 

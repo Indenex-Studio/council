@@ -418,7 +418,7 @@ pub struct NewThread {
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
-    st.store.require_spawn_clear(&n.project_id, &n.created_by)?;
+    st.store.require_spawn_clear(&n.project_id)?;
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.trim().is_empty());
@@ -851,6 +851,7 @@ async fn resume_session(st: Arc<AppState>, sink: Sink, thread_id: &str, message:
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
 pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
+    st.store.require_dispatch_clear(thread_id)?;
     let account = st.store.account(account_id)?;
     if st.store.thread(thread_id)?.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
@@ -1086,6 +1087,38 @@ mod tests {
             }
             st.store.set_delivery_paused(&t.id, false).unwrap();
             assert!(st.store.answer_batch(&t.id).unwrap()[0].text.ends_with("Red"));
+        }
+    }
+
+    #[tokio::test]
+    async fn project_hold_blocks_sibling_recovery_messages_and_answer_wakes() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let make = |name| st.store.create_thread(&p.id,name,name,"codex","a",None,"read_only","user").unwrap();
+        let owner = make("Owner");
+        let local = make("Local");
+        let cloud = make("Cloud");
+        st.store.set_thread_cloud(&cloud.id,None,"worker","main").unwrap();
+        let independent = st.store.create_project(&crate::store::ProjectInput {name:"Other".into(), short:"other".into(), ..Default::default()}).unwrap();
+        let free = st.store.create_thread(&independent.id,"Free","Free","codex","a",None,"read_only","user").unwrap();
+        st.store.add_item(&owner.id,"approval","Bash","Run?",None,Some("open"),None).unwrap();
+        for t in [&local,&cloud] {
+            let d = st.store.add_decision(&p.id,&t.id,"Worker","Which?",&[],None).unwrap();
+            st.store.answer_decision(&d.id,"Red").unwrap();
+            st.store.route_answer(&t.id,&d.id,false).unwrap();
+        }
+        assert_eq!(st.store.mark_threads_interrupted().unwrap(),[free.id]);
+        for t in [&local,&cloud] {
+            assert!(send(st.clone(),sink.clone(),&t.id,"Continue","Coordinator").await.is_err());
+            coordinator::wake_answers(&st,&sink,&t.id,true).await.unwrap();
+            assert!(st.store.require_dispatch_clear(&t.id).is_err());
+            assert_eq!(st.store.thread(&t.id).unwrap().status,"stopped");
+            assert!(!st.store.items(&t.id,None).unwrap().iter().any(|i|i.kind=="user"));
+        }
+        let review = st.store.open_decisions().unwrap().pop().unwrap();
+        st.store.answer_decision(&review.id,"Reviewed").unwrap();
+        for t in [&local,&cloud] {
+            st.store.require_dispatch_clear(&t.id).unwrap();
+            assert_eq!(st.store.answer_batch(&t.id).unwrap().len(),1);
         }
     }
 
