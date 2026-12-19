@@ -305,6 +305,18 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         route TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS delivery_ref ON thread_items(ref) WHERE kind='user' AND ref IS NOT NULL;")?;
+    // Invalidate the old launch in the settings transaction itself, even
+    // if the user switches back before the seat is next opened.
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS project_runner_changed
+    AFTER UPDATE OF coordinator_account_id, reviewer_account_id ON projects
+    WHEN OLD.coordinator_account_id IS NOT NEW.coordinator_account_id
+      OR OLD.reviewer_account_id IS NOT NEW.reviewer_account_id BEGIN
+        UPDATE threads SET generation=generation+1, session_id=NULL
+        WHERE project_id=NEW.id AND (
+            (kind='coordinator' AND OLD.coordinator_account_id IS NOT NEW.coordinator_account_id)
+            OR (kind='reviewer' AND OLD.reviewer_account_id IS NOT NEW.reviewer_account_id)
+        );
+    END;")?;
     // Keep only the project-local names necessary to reject stale mentions.
     // Triggers capture the prior name in the same transaction as the change.
     conn.execute_batch("CREATE TABLE IF NOT EXISTS former_reviewers (

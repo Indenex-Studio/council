@@ -624,7 +624,7 @@ mod tests {
             wake(&st, &st.sink(), &c).await;
             assert!(st.workers.lock().await.is_empty());
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), tx));
+            st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), c.generation, tx));
             flush_notes(&st, &st.sink(), &c).await;
             assert!(rx.try_recv().is_err());
             st.workers.lock().await.remove(&c.id);
@@ -636,7 +636,7 @@ mod tests {
             let project = s.update_project(&p.id, &input).unwrap();
             let current = seat(&st, &project, "coordinator").unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            st.workers.lock().await.insert(c.id.clone(), (account.id.clone(), tx));
+            st.workers.lock().await.insert(c.id.clone(), (account.id.clone(), current.generation, tx));
             flush_notes(&st, &st.sink(), &current).await;
             if account.id == a.id {
                 assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "private"));
@@ -659,7 +659,7 @@ mod tests {
         let c = st.store.create_thread_kind(&p.id, "C", "-", "claude", &a.id, None, "read_only", "user", "coordinator").unwrap();
         let (closed, rx) = unbounded_channel();
         drop(rx);
-        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), closed));
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), c.generation, closed));
         let token = uuid::Uuid::new_v4().to_string();
         let send = || chat_send_with_reply(st.clone(), st.sink(), &p.id, "hello", &[], None, Some(&token));
         st.pending_notes.lock().unwrap().insert(note_key(&c), vec!["older".into()]);
@@ -673,7 +673,7 @@ mod tests {
         assert!(!st.store.items(&c.id, None).unwrap().iter().any(|i| i.kind == "note"));
 
         let (tx, mut rx) = unbounded_channel();
-        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), tx));
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), c.generation, tx));
         send().await.unwrap();
         send().await.unwrap();
         flush_notes(&st, &st.sink(), &c).await;
@@ -702,10 +702,10 @@ mod tests {
         let c = s.create_thread_kind(&project.id, "C", "-", "claude", &a.id, None, "read_only", "user", "coordinator").unwrap();
         let r = s.create_thread_kind(&project.id, "R", "-", "codex", &b.id, None, "read_only", "user", "reviewer").unwrap();
         let (tx, mut first) = unbounded_channel();
-        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), tx));
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), c.generation, tx));
         let (closed, rx) = unbounded_channel();
         drop(rx);
-        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), closed));
+        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), r.generation, closed));
         let token = uuid::Uuid::new_v4().to_string();
         let send = || chat_send_with_reply(st.clone(), st.sink(), &project.id, "hello", &[], None, Some(&token));
         assert!(send().await.is_err());
@@ -718,7 +718,7 @@ mod tests {
         assert_eq!(history[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"failed"}));
 
         let (tx, mut second) = unbounded_channel();
-        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), tx));
+        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), r.generation, tx));
         settings.both_reply = false;
         s.update_project(&project.id, &settings).unwrap();
         assert!(send().await.unwrap_err().to_string().contains("Recipients changed"));
@@ -742,6 +742,11 @@ mod tests {
         assert_eq!(history[0].data.as_ref().unwrap()["delivery"]["reviewer"], "sending");
         assert!(second.try_recv().is_err());
         s.update_item(&row.id, None, None, Some("failed")).unwrap();
+        // The settings now match, but the old receiver was invalidated.
+        assert!(send().await.unwrap_err().to_string().contains("Runner changed"));
+        assert!(second.try_recv().is_err());
+        let (tx, mut second) = unbounded_channel();
+        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), s.thread(&r.id).unwrap().generation, tx));
         send().await.unwrap();
         assert!(first.try_recv().is_err() && second.try_recv().is_ok());
         let history = chat_view(&st, &project.id).await.unwrap().items;

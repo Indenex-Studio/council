@@ -743,10 +743,13 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 
 async fn command_checked(st: &AppState, thread_id: &str, cmd: Cmd, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let w = st.workers.lock().await;
-    let (owner, tx) = w.get(thread_id).context("This worker isn't running")?;
+    let (owner, generation, tx) = w.get(thread_id).context("This worker isn't running")?;
     if matches!(&cmd, Cmd::Send(_)) {
         check()?;
         crate::outgoing::authorize(&st.store, thread_id, owner)?;
+        if st.store.thread(thread_id)?.generation != *generation {
+            bail!("Runner changed. Stop the previous session before sending.");
+        }
     }
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }

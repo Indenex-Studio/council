@@ -709,6 +709,47 @@ mod tests {
     }
 
     #[test]
+    fn project_settings_invalidate_only_changed_runners_without_reopening_seats() {
+        use crate::backends::BackendKind;
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let mut config = input("Settings");
+        config.coordinator_account_id = Some(a.id.clone());
+        config.reviewer_account_id = Some(b.id.clone());
+        let p = s.create_project(&config).unwrap();
+        let launch = |kind, backend, account: &str| {
+            let t = s.create_thread_kind(&p.id, kind, "-", backend, account, None, "read_only", "user", kind).unwrap();
+            let t = s.begin_run(&t, account).unwrap();
+            assert!(s.set_run_session(&t.id, t.generation, account, "initial").unwrap());
+            t
+        };
+        let c = launch("coordinator", "claude", &a.id);
+        let r = launch("reviewer", "codex", &b.id);
+        let w = launch("worker", "claude", &a.id);
+        config.both_reply = true;
+        s.update_project(&p.id, &config).unwrap();
+        assert_eq!(s.thread(&c.id).unwrap().generation, c.generation);
+        for id in [&b.id, &a.id] {
+            config.coordinator_account_id = Some(id.clone());
+            s.update_project(&p.id, &config).unwrap();
+        }
+        let current = s.thread(&c.id).unwrap();
+        assert_eq!(current.generation, c.generation + 2);
+        assert!(current.session_id.is_none());
+        assert!(!s.set_run_session(&c.id, c.generation, &a.id, "late").unwrap());
+        assert!(s.begin_run(&c, &a.id).is_err());
+        assert!(s.set_run_session(&r.id, r.generation, &b.id, "still current").unwrap());
+        for id in [None, Some(b.id.clone())] {
+            config.reviewer_account_id = id;
+            s.update_project(&p.id, &config).unwrap();
+        }
+        assert_eq!(s.thread(&r.id).unwrap().generation, r.generation + 2);
+        assert!(!s.set_run_session(&r.id, r.generation, &b.id, "late").unwrap());
+        assert!(s.set_run_session(&w.id, w.generation, &a.id, "unaffected").unwrap());
+    }
+
+    #[test]
     fn sessions_require_original_owner_and_current_runner_even_after_switching_back() {
         use crate::backends::BackendKind;
         let s = Store::in_memory().unwrap();

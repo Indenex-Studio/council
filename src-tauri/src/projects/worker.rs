@@ -28,7 +28,7 @@ pub enum Cmd {
     Stop,
 }
 
-pub type Workers = tokio::sync::Mutex<HashMap<String, (String, mpsc::UnboundedSender<Cmd>)>>;
+pub type Workers = tokio::sync::Mutex<HashMap<String, (String, i64, mpsc::UnboundedSender<Cmd>)>>;
 
 pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
     let mut v = json!({"thread_id": thread_id, "kind": kind});
@@ -65,7 +65,7 @@ pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, expected: &Thre
         crate::outgoing::authorize(&st.store, &thread_id, &spec.account.id)?;
         let thread = st.store.begin_run(expected, &spec.account.id)?;
         st.store.set_thread_status(&thread_id, "starting", None)?;
-        w.insert(thread_id.clone(), (spec.account.id.clone(), tx));
+        w.insert(thread_id.clone(), (spec.account.id.clone(), thread.generation, tx));
         thread
     };
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
@@ -642,7 +642,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, expected: &Thread, launc
         }
         crate::outgoing::authorize(&st.store, &thread_id, &launch.account.id)?;
         let thread = st.store.begin_run(expected, &launch.account.id)?;
-        w.insert(thread_id.clone(), (launch.account.id.clone(), tx.clone()));
+        w.insert(thread_id.clone(), (launch.account.id.clone(), thread.generation, tx.clone()));
         thread
     };
     tokio::spawn(async move {
