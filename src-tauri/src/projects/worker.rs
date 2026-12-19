@@ -43,14 +43,15 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 }
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
-    spawn_checked(st, sink, thread_id, spec, first, || Ok(())).await
+pub async fn spawn(st: Arc<AppState>, sink: Sink, expected: &Thread, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    spawn_checked(st, sink, expected, spec, first, || Ok(())).await
 }
 
-pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>, check: impl FnOnce() -> Result<()>) -> Result<()> {
+pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, expected: &Thread, spec: LaunchSpec, first: Option<String>, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    let thread_id = expected.id.clone();
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let old = {
+    let thread = {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
@@ -61,15 +62,16 @@ pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, thread_id: Stri
         if let Some(m) = first {
             tx.send(Cmd::Send(m)).map_err(|_| anyhow::anyhow!("Worker queue closed"))?;
         }
-        let old = st.store.thread(&thread_id)?.status;
+        crate::outgoing::authorize(&st.store, &thread_id, &spec.account.id)?;
+        let thread = st.store.begin_run(expected, &spec.account.id)?;
         st.store.set_thread_status(&thread_id, "starting", None)?;
         w.insert(thread_id.clone(), (spec.account.id.clone(), tx));
-        old
+        thread
     };
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
-    super::status_changed(&st, &thread_id, &old, "starting");
+    super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
+        let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
         st.workers.lock().await.remove(&thread_id);
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {
@@ -92,6 +94,7 @@ struct Ctx {
     thread_id: String,
     kind: BackendKind,
     account_id: String,
+    generation: i64,
     label: String,
     status: String,
     interrupting: bool,
@@ -152,7 +155,7 @@ impl Ctx {
         match e {
             BackendEvent::Started { session_id, .. } => {
                 if self.kind == BackendKind::Claude && !session_id.is_empty() {
-                    let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
+                    let _ = self.st.store.set_run_session(&self.thread_id, self.generation, &self.account_id, &session_id);
                 }
             }
             BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text})),
@@ -295,9 +298,9 @@ impl StartupInbox {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
-    let thread: Thread = st.store.thread(&thread_id)?;
-    let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec, rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+    let thread_id = thread.id.clone();
+    let account = spec.account.clone();
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
     let mut inbox = StartupInbox { rx, waiting: vec![] };
     for _attempt in 0..8 {
@@ -308,6 +311,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             thread_id: thread_id.clone(),
             kind: account.kind,
             account_id: account.id.clone(),
+            generation: thread.generation,
             label: account.name.clone(),
             status: "starting".into(),
             interrupting: false,
@@ -323,6 +327,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             queued,
             spec: spec.clone(),
         };
+        // Resume only the session captured with this launch, never one
+        // subsequently written by a replacement runner.
+        if account.kind == BackendKind::Codex {
+            ctx.spec.resume = thread.session_id.clone();
+        }
         let plan = crate::backends::plan(&spec);
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
@@ -509,8 +518,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
                 ctx.thread_req_id = ctx.rpc_next;
-                let thread = ctx.st.store.thread(&ctx.thread_id)?;
-                match &thread.session_id {
+                match &ctx.spec.resume {
                     Some(sid) => {
                         ctx.resuming = true;
                         write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/resume", codex::thread_resume_params(&ctx.spec, sid))).await?;
@@ -531,7 +539,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
                 }
                 let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
-                ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
+                anyhow::ensure!(ctx.st.store.set_run_session(&ctx.thread_id, ctx.generation, &ctx.account_id, &tid)?, "Runner changed during initialization");
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
                 if ctx.queued.is_empty() {
@@ -624,18 +632,21 @@ impl CloudLaunch {
 
 /// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
 /// follow-up when resuming.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, expected: &Thread, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+    let thread_id = expected.id.clone();
     let (tx, rx) = mpsc::unbounded_channel();
-    {
+    let thread = {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
         crate::outgoing::authorize(&st.store, &thread_id, &launch.account.id)?;
+        let thread = st.store.begin_run(expected, &launch.account.id)?;
         w.insert(thread_id.clone(), (launch.account.id.clone(), tx.clone()));
-    }
+        thread
+    };
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
+        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
         st.workers.lock().await.remove(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -651,14 +662,15 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
-    let thread = st.store.thread(&thread_id)?;
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+    let thread_id = thread.id.clone();
     let mut ctx = Ctx {
         st: st.clone(),
         sink: sink.clone(),
         thread_id: thread_id.clone(),
         kind: BackendKind::Codex,
         account_id: launch.account.id.clone(),
+        generation: thread.generation,
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         interrupting: false,
@@ -846,7 +858,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
                                     ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+                                    let _ = ctx.st.store.set_run_session(&ctx.thread_id, ctx.generation, &ctx.account_id, session_id);
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {

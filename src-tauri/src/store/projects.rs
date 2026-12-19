@@ -123,6 +123,7 @@ pub struct Thread {
     pub cloud: bool,
     /// Codex cloud environment id (empty = the CLI's default for the repo).
     pub cloud_env: Option<String>,
+    pub generation: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -196,9 +197,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         visual: r.get(24)?,
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
+        generation: r.get(27)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -407,6 +409,33 @@ impl Store {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)
     }
+    // Reserve the exact snapshot used to prepare the launch. A newer run or
+    // account switch during asynchronous setup invalidates that snapshot.
+    pub fn begin_run(&self, expected: &Thread, account: &str) -> Result<Thread> {
+        let db = self.conn();
+        let changed = db.execute(
+            "UPDATE threads SET generation=generation+1, last_activity=NULL
+             WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id IS ?4",
+            params![expected.id, expected.generation, account, expected.session_id],
+        )?;
+        anyhow::ensure!(changed == 1, "Runner changed before launch");
+        Ok(db.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&expected.id], thread_row)?)
+    }
+
+    pub fn set_run_session(&self, id: &str, generation: i64, account: &str, session: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET session_id=?4, updated_at=?5
+             WHERE id=?1 AND generation=?2 AND account_id=?3
+             AND EXISTS (SELECT 1 FROM accounts WHERE id=?3)
+             AND (kind='worker' OR EXISTS (
+                 SELECT 1 FROM projects p WHERE p.id=threads.project_id AND
+                 ((threads.kind='coordinator' AND p.coordinator_account_id=?3) OR
+                  (threads.kind='reviewer' AND p.reviewer_account_id=?3))))",
+            params![id, generation, account, session, now_ms()],
+        )? == 1)
+    }
+
+    #[cfg(test)]
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
         self.set_thread(id, "session_id", &session)
     }
@@ -426,9 +455,12 @@ impl Store {
         self.set_thread(id, "base", &base)
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
-        self.set_thread(id, "backend", &backend)?;
-        self.set_thread(id, "account_id", &account_id)?;
-        self.set_thread(id, "model", &model)
+        self.conn().execute(
+            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=NULL,
+             generation=generation+1, updated_at=?5 WHERE id=?1",
+            params![id, backend, account_id, model, now_ms()],
+        )?;
+        Ok(())
     }
     pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
         self.set_thread(id, "issue", &issue)
@@ -674,6 +706,39 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn sessions_require_original_owner_and_current_runner_even_after_switching_back() {
+        use crate::backends::BackendKind;
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let mut config = input("Owners");
+        config.coordinator_account_id = Some(a.id.clone());
+        let p = s.create_project(&config).unwrap();
+        let c = s.create_thread_kind(&p.id, "C", "-", "claude", &a.id, None, "read_only", "user", "coordinator").unwrap();
+        let old = s.begin_run(&c, &a.id).unwrap();
+        let write = |g, owner: &str, sid: &str| s.set_run_session(&c.id, g, owner, sid).unwrap();
+        assert!(write(old.generation, &a.id, "original"));
+        config.coordinator_account_id = Some(b.id.clone());
+        s.update_project(&p.id, &config).unwrap();
+        assert!(!write(old.generation, &a.id, "late"));
+        s.set_thread_runner(&c.id, "codex", &b.id, None).unwrap();
+        let moved = s.thread(&c.id).unwrap();
+        assert!(moved.session_id.is_none());
+        assert!(!write(moved.generation, &a.id, "wrong owner"));
+        assert!(write(moved.generation, &b.id, "second"));
+        config.coordinator_account_id = Some(a.id.clone());
+        s.update_project(&p.id, &config).unwrap();
+        s.set_thread_runner(&c.id, "claude", &a.id, None).unwrap();
+        assert!(s.begin_run(&c, &a.id).is_err());
+        let fresh = s.begin_run(&s.thread(&c.id).unwrap(), &a.id).unwrap();
+        let restart = s.begin_run(&fresh, &a.id).unwrap();
+        assert!(write(restart.generation, &a.id, "current"));
+        assert!(!write(old.generation, &a.id, "old"));
+        assert!(!write(fresh.generation, &a.id, "previous"));
+        assert_eq!(s.thread(&c.id).unwrap().session_id.as_deref(), Some("current"));
     }
 
     #[tokio::test]

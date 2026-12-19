@@ -520,7 +520,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, &thread, spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -575,7 +575,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    worker::spawn_cloud(st.clone(), sink, thread, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -777,7 +777,7 @@ pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &s
             start_cloud(st.clone(), sink.clone(), &thread, Some(labelled)).await
         } else {
             let spec = worker_spec(&st, &thread).await?;
-            worker::spawn_checked(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(labelled), check).await
+            worker::spawn_checked(st.clone(), sink.clone(), &thread, spec, Some(labelled), check).await
         }
     }).await?;
     if delivered && from != "Coordinator" && from != "Council" && thread.kind == "worker" {
@@ -853,7 +853,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    worker::spawn(st.clone(), sink, &thread, spec, msg).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -867,11 +867,10 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
     st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
-    st.store.set_thread_session(thread_id, None)?;
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, &thread, spec, Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
@@ -1189,7 +1188,7 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), &th, launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();

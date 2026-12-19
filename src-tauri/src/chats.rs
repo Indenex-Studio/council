@@ -153,6 +153,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
+        let run = if matches!(mode, Mode::Ask) { Some(st.store.begin_ask_run(&seat)?) } else { None };
         let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
         if st.settings().chunked_replies {
             spec.system_append = Some(CHUNKED_REPLIES.to_string());
@@ -164,7 +165,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         }
         let mut new_claude_session = None;
         match mode {
-            Mode::Ask => match (&seat.session_id, account.kind) {
+            Mode::Ask => match (run.as_ref().and_then(|(_, sid)| sid.as_ref()), account.kind) {
                 (Some(id), _) => spec.resume = Some(id.clone()),
                 (None, BackendKind::Claude) => {
                     let id = uuid::Uuid::new_v4().to_string();
@@ -193,8 +194,8 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         // session id that can't be resumed.
         if matches!(mode, Mode::Ask) && out.status == TurnStatus::Done {
             let sid = new_claude_session.or(out.session_id.clone());
-            if sid.is_some() && seat.session_id.is_none() {
-                st.store.set_seat_session(&seat.id, sid.as_deref())?;
+            if let (Some((generation, None)), Some(sid)) = (run, sid) {
+                st.store.save_ask_session(&seat, generation, &sid)?;
             }
         }
         let limited = out.status == TurnStatus::UsageLimit;

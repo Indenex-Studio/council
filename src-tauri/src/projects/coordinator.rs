@@ -141,7 +141,6 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
             // The project setting changed: move the seat to the new account (a fresh session).
             let a = st.store.account(want.as_deref().unwrap_or(""))?;
             st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
-            st.store.set_thread_session(&t.id, None)?;
         }
         return st.store.thread(&t.id);
     }
@@ -177,7 +176,7 @@ async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, c
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
         let owner = spec.account.id.clone();
-        super::worker::spawn_checked(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string()), || {
+        super::worker::spawn_checked(st.clone(), sink.clone(), &t, spec, Some(sent.to_string()), || {
             check()?;
             crate::outgoing::authorize(&st.store, thread_id, &owner)
         }).await
@@ -383,7 +382,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
         anyhow::ensure!(spec.account.id == owner, "Coordinator account changed");
-        super::worker::spawn_checked(st.clone(), sink.clone(), t.id.clone(), spec, Some(notes.lines.join("\n")),
+        super::worker::spawn_checked(st.clone(), sink.clone(), &t, spec, Some(notes.lines.join("\n")),
             || crate::outgoing::authorize(&st.store, &t.id, owner)).await
     }.await;
     match started {
@@ -494,7 +493,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
+            super::worker::spawn(st.clone(), sink.clone(), &t, spec, Some(t.task.clone())).await
         }
         .await;
         if let Err(e) = started {

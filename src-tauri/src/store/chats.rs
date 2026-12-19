@@ -209,6 +209,24 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn begin_ask_run(&self, seat: &Seat) -> Result<(i64, Option<String>)> {
+        Ok(self.conn().query_row(
+            "UPDATE seats SET generation=generation+1 WHERE id=?1 AND account_id=?2 AND role='ask'
+             RETURNING generation, session_id",
+            params![seat.id, seat.account_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub(crate) fn save_ask_session(&self, seat: &Seat, generation: i64, session: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE seats SET session_id=?4 WHERE id=?1 AND account_id=?2 AND generation=?3 AND role='ask'
+             AND session_id IS NULL AND EXISTS (SELECT 1 FROM accounts WHERE id=?2)
+             AND EXISTS (SELECT 1 FROM chats WHERE id=seats.chat_id AND kind='ask')",
+            params![seat.id, seat.account_id, generation, session],
+        )? == 1)
+    }
+
+    #[cfg(test)]
     pub fn set_seat_session(&self, seat_id: &str, session_id: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE seats SET session_id = ?1 WHERE id = ?2", params![session_id, seat_id])?;
         Ok(())
@@ -293,6 +311,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_session_rejects_superseded_runs_and_wrong_accounts() {
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(crate::backends::BackendKind::Claude, "First", None).unwrap();
+        let chat = s.create_chat("ask", "Test").unwrap();
+        let mut seat = s.add_seat(&chat.id, &a.id, "claude", "First", "ask").unwrap();
+        let (old, _) = s.begin_ask_run(&seat).unwrap();
+        let (current, _) = s.begin_ask_run(&seat).unwrap();
+        assert!(!s.save_ask_session(&seat, old, "late").unwrap());
+        seat.account_id = "other".into();
+        assert!(!s.save_ask_session(&seat, current, "wrong").unwrap());
+        seat.account_id = a.id;
+        assert!(s.save_ask_session(&seat, current, "current").unwrap());
+        assert_eq!(s.begin_ask_run(&seat).unwrap().1.as_deref(), Some("current"));
+    }
 
     #[test]
     fn chat_seat_message_lifecycle() {

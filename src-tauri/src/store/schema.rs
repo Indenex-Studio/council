@@ -249,6 +249,42 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // Recent seat timelines, mirrored user prompts and outstanding actions.
+    r#"
+    CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
+    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(CASE WHEN json_valid(data) THEN data END, '$.chat')) WHERE kind = 'user';
+    CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
+    CREATE INDEX messages_running ON messages(chat_id) WHERE status = 'running';
+    CREATE INDEX messages_summary ON messages(chat_id) WHERE speaker = 'summary' AND status = 'done';
+    CREATE INDEX messages_answered ON messages(chat_id) WHERE speaker = 'seat' AND status = 'done';
+    CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
+    "#,
+    // Per-conversation validators. In-place changes (including answered approvals and
+    // finished replies) count even when neither the last row nor its timestamp changes.
+    r#"
+    ALTER TABLE threads ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER thread_items_rev_insert AFTER INSERT ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = new.thread_id;
+    END;
+    CREATE TRIGGER thread_items_rev_update AFTER UPDATE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id IN (old.thread_id, new.thread_id);
+    END;
+    CREATE TRIGGER thread_items_rev_delete AFTER DELETE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = old.thread_id;
+    END;
+    ALTER TABLE chats ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_rev_insert AFTER INSERT ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = new.chat_id;
+    END;
+    CREATE TRIGGER messages_rev_update AFTER UPDATE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id IN (old.chat_id, new.chat_id);
+    END;
+    CREATE TRIGGER messages_rev_delete AFTER DELETE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = old.chat_id;
+    END;
+    "#,
+    // A thread ID survives worker restarts and project seat account changes.
+    "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -269,8 +305,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         route TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS delivery_ref ON thread_items(ref) WHERE kind='user' AND ref IS NOT NULL;")?;
-    // T22 independently assigns the next schema version to timeline indexes.
+    // Keep numbered migrations identical to Studio T22 through runner generation.
     // Detect this additive field by capability so either upgrade order works.
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('seats') WHERE name='generation')", [], |r| r.get::<_, bool>(0))? {
+        conn.execute_batch("ALTER TABLE seats ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;")?;
+    }
     let has_reply: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'reply')",
         [],
