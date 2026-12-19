@@ -1,0 +1,202 @@
+//! Runs on the machine that owns the checkout. Never interpret a device path on the controller.
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+pub const WORKER_TMP: &str = ".council-tmp";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Workspace {
+    pub cwd: PathBuf,
+    pub common: PathBuf,
+    pub own: PathBuf,
+    pub branch: String,
+}
+
+pub(crate) fn target_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix('/')).context("expected an absolute path or ~/ on the device")?;
+    ensure!(!raw.chars().any(char::is_control) && rest.split('/').all(|s| {
+        !matches!(s, "" | "." | ".." | "~") && !(s.starts_with('@') && s.contains(':'))
+    }), "malformed device path");
+    let path = if raw.starts_with('/') { PathBuf::from(raw) } else { home.join(rest) };
+    ensure!(path.is_absolute(), "missing absolute device home");
+    Ok(path)
+}
+
+impl Workspace {
+    pub fn validate(&self, branch: &str) -> Result<()> {
+        for path in [&self.cwd, &self.common, &self.own] {
+            ensure!(path.is_absolute(), "relative worker path");
+            target_path(path.to_str().context("invalid worker path")?, Path::new("/"))?;
+        }
+        ensure!(self.branch == branch && !branch.is_empty(), "worker is on the wrong branch (expected {branch})");
+        ensure!(self.own.parent() == Some(self.common.join("worktrees").as_path()), "unexpected worktree metadata");
+        Ok(())
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args)
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE").stdin(std::process::Stdio::null()).output()?;
+    ensure!(out.status.success(), "checking {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8(out.stdout)?.trim_end_matches('\n').to_owned())
+}
+
+fn metadata(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let output = git(dir, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"])?;
+    let lines: Vec<_> = output.lines().map(PathBuf::from).collect();
+    ensure!(lines.len() == 3 && lines[0] == dir && lines.iter().all(|p| p.is_absolute() && p.is_dir() && p.canonicalize().as_ref().ok() == Some(p)), "invalid Git root or metadata at {}", dir.display());
+    Ok((lines[1].clone(), lines[2].clone()))
+}
+
+pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
+    ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
+    let cwd = cwd.canonicalize().context("worker folder missing")?;
+    let (common, own) = metadata(&cwd)?;
+    let (expected, _) = metadata(&repo.canonicalize()?)?;
+    ensure!(common == expected, "worker belongs to a different repository");
+    let head = git(&cwd, &["symbolic-ref", "HEAD"])?;
+    let ws = Workspace { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own };
+    ws.validate(branch)?;
+    let marker = ws.cwd.join(".git");
+    ensure!(marker.symlink_metadata()?.is_file() && Path::new(fs::read_to_string(ws.own.join("gitdir"))?.trim_end_matches('\n')) == marker, "wrong worktree backlink");
+    git(&ws.cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    ensure!(git(&ws.cwd, &["ls-files", "-z", "--", WORKER_TMP])?.is_empty(), "worker scratch path is tracked");
+    exclude(&ws.common)?;
+    scratch(&ws.cwd)?;
+    Ok(ws)
+}
+
+// Append under a lock so concurrent starts preserve existing rules.
+pub(super) fn exclude(common: &Path) -> Result<()> {
+    let info = common.join("info");
+    if !info.exists() { fs::create_dir(&info)?; }
+    ensure!(info.symlink_metadata()?.is_dir(), "unsafe Git info folder");
+    let mut file = OpenOptions::new().read(true).append(true).create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(info.join("exclude"))?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.nlink() == 1, "unsafe Git exclude file");
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    if !contents.split(|b| *b == b'\n').any(|l| l == b"/.council-tmp/") {
+        file.write_all(b"\n/.council-tmp/\n")?;
+    }
+    Ok(())
+}
+
+// Pin the directory even when mode 000 needs repair. Never chmod or empty a symlink target.
+pub(super) fn pinned(tmp: &Path) -> Result<(File, PathBuf)> {
+    let dir = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(tmp)?;
+    ensure!(dir.metadata()?.uid() == unsafe { libc::geteuid() }, "foreign worker scratch directory");
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    Ok((dir, path))
+}
+
+pub(crate) fn scratch(cwd: &Path) -> Result<PathBuf> {
+    let tmp = cwd.join(WORKER_TMP);
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&tmp) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e.into()); }
+    }
+    let (dir, path) = pinned(&tmp).context("unsafe worker scratch directory")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    let probe = path.join(format!(".probe-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&probe).context("cannot create compiler output directory")?;
+    let result = (|| -> Result<()> {
+        let mut output = File::create_new(probe.join("test.o"))?;
+        output.write_all(b"test")?;
+        output.sync_all()?;
+        fs::rename(probe.join("test.o"), probe.join("test.out"))?;
+        Ok(())
+    })();
+    fs::remove_dir_all(&probe)?;
+    result.context("cannot write worker test output")?;
+    ensure!(dir.metadata()?.ino() == tmp.symlink_metadata()?.ino(), "worker scratch changed during setup");
+    Ok(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let repo = home.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q", "-b", "main"])?;
+        git(&repo, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"])?;
+        let cwd = target_path("~/worker space", home.path())?;
+        git(&repo, &["worktree", "add", "-qb", "test/topic", cwd.to_str().unwrap()])?;
+        Ok((home, repo, cwd))
+    }
+
+    #[test]
+    fn device_paths_expand_once() -> Result<()> {
+        let home = Path::new("/device/home");
+        let path = target_path("~/worker", home)?;
+        assert_eq!(path, home.join("worker"));
+        assert_eq!(target_path(path.to_str().unwrap(), home)?, path);
+        for raw in ["@laptop:~/worker", "~/@laptop:~/worker", "~/~/worker", "/home/me/~/worker", "~//worker", "~/../worker", "relative", "/foo//bar", "/"] {
+            assert!(target_path(raw, home).is_err(), "{raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn device_restart_repairs_scratch_and_preserves_identity() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let ws = prepare(&cwd, &repo, "test/topic")?;
+        let tmp = cwd.join(WORKER_TMP);
+        assert_eq!(ws.common, repo.join(".git"));
+        assert_eq!(ws.cwd, cwd);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0))?;
+        prepare(&cwd, &repo, "test/topic")?;
+        assert_eq!(tmp.metadata()?.mode() & 0o777, 0o700);
+        fs::remove_dir(&tmp)?;
+        prepare(&cwd, &repo, "test/topic")?;
+        fs::write(tmp.join("output"), b"test")?;
+        assert_eq!(git(&cwd, &["status", "--porcelain"])?, "");
+        assert_eq!(fs::read_to_string(ws.common.join("info/exclude"))?.matches("/.council-tmp/").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_identity_or_root_fails_before_scratch() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let (_other, other, _) = fixture()?;
+        fs::create_dir(cwd.join("nested"))?;
+        assert!(prepare(&cwd.join("nested"), &repo, "test/topic").is_err());
+        assert!(prepare(&cwd, &other, "test/topic").is_err());
+        assert!(prepare(&cwd, &repo, "main").is_err());
+        assert!(prepare(&repo, &repo, "main").is_err());
+        assert!(!cwd.join(WORKER_TMP).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_refuses_links_files_and_tracked_entries() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let tmp = cwd.join(WORKER_TMP);
+        symlink(&repo, &tmp)?;
+        assert!(prepare(&cwd, &repo, "test/topic").is_err());
+        assert!(pinned(&tmp).is_err());
+        fs::remove_file(&tmp)?;
+        fs::write(&tmp, b"keep")?;
+        assert!(scratch(&cwd).is_err());
+        assert_eq!(fs::read(&tmp)?, b"keep");
+        fs::remove_file(&tmp)?;
+        fs::create_dir(&tmp)?;
+        fs::write(tmp.join("tracked"), b"keep")?;
+        git(&cwd, &["add", "-f", WORKER_TMP])?;
+        assert!(prepare(&cwd, &repo, "test/topic").is_err());
+        Ok(())
+    }
+}

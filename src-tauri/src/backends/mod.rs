@@ -254,7 +254,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         "op": "run",
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        "cwd": r.cwd,
+        "cwd": spec.cwd,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -265,8 +265,6 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
-    /// The working folder there.
-    pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
 }

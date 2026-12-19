@@ -24,6 +24,7 @@ const MAX_READ: u64 = 500 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Hello,
+    PrepareWorker { cwd: String, repo: String, branch: String },
     Run {
         program: String,
         #[serde(default)]
@@ -92,6 +93,13 @@ fn serve() -> Result<()> {
     std::mem::forget(fd0); // stdin stays open for the program
     let req: Request = serde_json::from_slice(&raw).context("not a request")?;
     match req {
+        Request::PrepareWorker { cwd, repo, branch } => {
+            use crate::projects::workspace::{prepare, target_path};
+            let home = dirs::home_dir().context("device home unavailable")?;
+            let ws = prepare(&target_path(&cwd, &home)?, &target_path(&repo, &home)?, &branch)?;
+            println!("{}", serde_json::to_string(&ws)?);
+            Ok(())
+        }
         Request::Hello => {
             let progs: serde_json::Map<String, serde_json::Value> = PROGRAMS.iter().map(|p| (p.to_string(), serde_json::json!(find(p).map(|x| x.to_string_lossy().into_owned())))).collect();
             let name = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
@@ -137,7 +145,7 @@ fn serve() -> Result<()> {
             }
             if let Some(d) = cwd {
                 let d = expand(&d);
-                std::fs::create_dir_all(&d).ok();
+                anyhow::ensure!(d.is_absolute() && d.is_dir(), "missing or invalid working directory");
                 c.current_dir(d);
             }
             for k in &env_remove {
