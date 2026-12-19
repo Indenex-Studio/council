@@ -1008,3 +1008,105 @@ async fn t74_accepted_or_ambiguous_steer_never_replays() {
         queued_turn(case, false).await;
     }
 }
+
+async fn queue_boundary(case: &str) {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = discovery(&format!("session-queue-{case}"));
+    let dir = folder.path();
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+        .await
+        .unwrap();
+    wait_for_file(&dir.join("dispatch"), "start first").await;
+    let scratch = dir.join(projects::WORKER_TMP).join("still-needed");
+    std::fs::write(&scratch, "fixture").unwrap();
+    projects::command(&st, &t.id, Cmd::Send("second".into()))
+        .await
+        .unwrap();
+    if case == "eof-steer" {
+        projects::command(&st, &t.id, Cmd::Send("third".into()))
+            .await
+            .unwrap();
+    }
+    std::fs::write(dir.join("release"), "").unwrap();
+    if case == "eof" {
+        // This test runs on a single-thread runtime. Keep the worker parked
+        // until completion and EOF are both readable before dispatch.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("closed").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let eof = case.starts_with("eof");
+    if !eof {
+        wait_for_file(&dir.join("barrier"), "ready").await;
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "working");
+        assert!(scratch.exists(), "premature scratch cleanup");
+        while let Ok(change) = changes.try_recv() {
+            assert!(
+                matches!(change.new.as_str(), "starting" | "working"),
+                "premature supervisor notification: {change:?}"
+            );
+        }
+        std::fs::write(dir.join("finish"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("missing final completion or scratch cleanup");
+        projects::stop(&st, &t.id).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut idle = 0;
+    while let Ok(change) = changes.try_recv() {
+        if change.new == "idle" {
+            idle += 1;
+        }
+    }
+    assert_eq!(idle, if eof { 0 } else { 1 });
+    if eof {
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "failed");
+        let items = st.store.items(&t.id, None).unwrap();
+        let warning = items
+            .iter()
+            .find(|i| i.kind == "error" && i.text.contains("One queued message was not sent"))
+            .expect("visible queue warning");
+        assert_eq!(
+            warning.text.contains("may have been delivered"),
+            case == "eof-steer"
+        );
+        assert!(warning.text.contains("did not replay"));
+        assert_eq!(std::fs::read_to_string(dir.join("after-eof")).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dispatch")).unwrap(),
+            if case == "eof" {
+                "turn/start first\n"
+            } else {
+                "turn/start first\nturn/steer second\n"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn t74_completion_then_eof_reports_unsent_and_uncertain_without_replay() {
+    queue_boundary("eof").await;
+    queue_boundary("eof-steer").await;
+}
+
+#[tokio::test]
+async fn t74_idle_scratch_and_supervisor_wait_for_queue_and_steer_reply() {
+    queue_boundary("hold-next").await;
+    queue_boundary("hold-steer").await;
+}

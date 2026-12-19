@@ -164,18 +164,33 @@ struct Ctx {
     retired_turns: HashSet<String>,
     steer: Option<PendingSteer>,
     wait_for_completion: bool,
+    completion: Option<&'static str>,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
 
 impl Ctx {
+    fn pending_turn(&self) -> bool {
+        self.codex_start.is_some() || self.codex_turn.is_some() || self.steer.is_some()
+    }
+
+    // An idle transition cleans scratch and tells the supervisor to release
+    // this slot. A single turn completing is insufficient evidence for that.
+    fn publish_completion(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) {
+        if rx.is_empty() && self.queued.is_empty() && !self.pending_turn() {
+            if let Some(status) = self.completion.take() {
+                self.set_status(status, None);
+            }
+        }
+    }
+
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
-        super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        super::status_changed(&self.st, &self.thread_id, &old, s);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }
 
@@ -202,8 +217,11 @@ impl Ctx {
 
     fn apply(&mut self, e: BackendEvent) {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
-            // An approval answer, not a later event, moves us out of "waiting for you".
-            if !(self.status == "waiting_for_you" && s == "working") {
+            if self.kind == BackendKind::Codex && matches!(e, BackendEvent::TurnDone { .. })
+                && matches!(s, "idle" | "failed") {
+                self.completion = Some(s);
+            } else if !(self.status == "waiting_for_you" && s == "working") {
+                // Only an approval answer moves us out of "waiting for you".
                 self.set_status(s, None);
             }
         }
@@ -362,6 +380,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             retired_turns: HashSet::new(),
             steer: None,
             wait_for_completion: false,
+            completion: None,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -425,6 +444,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.set_status("idle", None);
             }
             loop {
+                ctx.publish_completion(&rx);
                 tokio::select! {
                     // A ready verification reply must never outrun a pending cancellation.
                     // Return here between prompts, including those queued before startup.
@@ -447,7 +467,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                                 break;
                             }
                             if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
-                                if discarded { ctx.set_status("idle", None); }
+                                if discarded { ctx.completion = Some("idle"); }
                             } else if !codex_worker || !ctx.interrupting {
                                 interrupt(&mut ctx, &mut stdin).await?;
                             }
@@ -495,12 +515,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             continue;
                         }
                         let text = ctx.queued.remove(0);
-                        send(&mut ctx, &mut stdin, text).await?;
+                        send(&mut ctx, &mut stdin, text).await
+                            .context("Codex message delivery is uncertain. Council did not replay the message. Check the thread before resending.")?;
                     }
                 }
             }
             Ok(())
         }.await;
+        rx.close();
         // No early return between spawning and teardown, including failed
         // initialization, refused overrides and inventory verification errors.
         drop(stdin);
@@ -524,6 +546,23 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
             if !initialized {
                 bail!("Codex exited before initialization. Worker isolation could not be verified.");
+            }
+            // The receiver was closed at EOF. Include commands accepted just
+            // before closure, and never retry a potentially delivered request.
+            let mut unsent = ctx.queued.len();
+            while let Ok(cmd) = rx.try_recv() {
+                if matches!(cmd, Cmd::Send(_)) { unsent += 1; }
+            }
+            if unsent > 0 || ctx.pending_turn() {
+                let queued = match unsent {
+                    0 => String::new(),
+                    1 => " One queued message was not sent.".into(),
+                    n => format!(" {n} queued messages were not sent."),
+                };
+                let uncertain = if ctx.pending_turn() {
+                    " An in-flight request may have been delivered."
+                } else { "" };
+                bail!("Codex output ended unexpectedly.{queued}{uncertain} Council did not replay any messages. Check the thread before resending.");
             }
         }
 
@@ -559,6 +598,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.completion = None;
                 ctx.codex_start = Some(ctx.rpc_next);
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
             }
@@ -697,7 +737,11 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                 }
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
-                ctx.set_status(if ctx.queued.is_empty() { "idle" } else { "working" }, None);
+                if ctx.queued.is_empty() {
+                    ctx.completion = Some("idle");
+                } else {
+                    ctx.set_status("working", None);
+                }
             } else if ctx.steer.as_ref().is_some_and(|s| s.request == id) {
                 let steer = ctx.steer.take().unwrap();
                 if PendingSteer::rejected(&v) {
@@ -713,7 +757,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                     ctx.codex_start = None;
                     ctx.interrupting = false;
                     ctx.add("error", "Codex", err["message"].as_str().unwrap_or("turn start failed"), None, None, None);
-                    ctx.set_status("idle", None);
+                    ctx.completion = Some("idle");
                 } else {
                     let turn = v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty())
                         .context("Missing Codex turn ID")?;
@@ -862,6 +906,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         retired_turns: HashSet::new(),
         steer: None,
         wait_for_completion: false,
+        completion: None,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
@@ -874,6 +919,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         ctx.set_status("idle", None);
     }
     loop {
+        if ctx.completion.is_some() && ctx.queued.is_empty() && rx.is_empty() {
+            ctx.publish_completion(&rx);
+            report_branch(&ctx).await;
+        }
         let msg = if !ctx.queued.is_empty() {
             ctx.queued.remove(0)
         } else if detached {
@@ -893,16 +942,13 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
+        ctx.completion = None;
         ctx.set_status("working", None);
         match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
                 warned = false;
-                if ctx.status == "working" {
-                    ctx.set_status("idle", None);
-                }
-                report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
                 if !is_check_in {

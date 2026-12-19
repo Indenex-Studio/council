@@ -121,6 +121,22 @@ if drain_on_stop:
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def note(m, p): send({"jsonrpc": "2.0", "method": m, "params": p})
+
+def close_output():
+    os.close(1)
+    Path("closed").touch()
+    # Keep stdin open to detect any replay after EOF.
+    Path("after-eof").write_text(sys.stdin.read())
+    os._exit(0)
+
+def hold_completion():
+    import time
+    send({"id": 890, "method": "fixture/barrier", "params": {}})
+    assert read()["id"] == 890
+    Path("barrier").write_text("ready")
+    while not Path("finish").exists():
+        time.sleep(.005)
+
 TID = "thread-fake-1"
 turn = 0
 
@@ -176,11 +192,18 @@ while True:
             if turn == 1:
                 while not Path("release").exists():
                     time.sleep(.005)
-                if case != "immediate":
+                if case not in ("immediate", "eof", "hold-next"):
                     send(reply)
                     continue
+            if case == "hold-next" and turn == 2:
+                send(reply)
+                hold_completion()
+                send(done)
+                continue
             # One atomic pipe write. Both frames are ready at dispatch time.
             os.write(1, (json.dumps(reply) + "\n" + json.dumps(done) + "\n").encode())
+            if case == "eof":
+                close_output()
         else:
             assert turn == 1 and text == "second"
             refusal = {"id": mid, "error": {"code": -32600, "message": "no active turn"}}
@@ -199,6 +222,12 @@ while True:
             if case == "early":
                 send(refusal)
             send(done)
+            if case == "eof-steer":
+                close_output()
+            if case == "hold-steer":
+                hold_completion()
+                send(accepted)
+                continue
             if case == "accepted":
                 send(accepted)
             elif case == "mixed":
