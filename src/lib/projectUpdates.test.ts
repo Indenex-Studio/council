@@ -11,7 +11,7 @@ vi.mock("./api.svelte", () => ({
   },
   api: {
     projectsList: async () => [], decisionsOpen: async () => [],
-    threadGet: vi.fn(), projectChat: vi.fn(), projectGroupChats: vi.fn(), workersList: vi.fn(async () => []),
+    threadGet: vi.fn(), threadRunning: vi.fn(), projectChat: vi.fn(), projectGroupChats: vi.fn(), workersList: vi.fn(async () => []),
   },
 }));
 
@@ -198,25 +198,85 @@ it.each(["event first", "snapshot first"])("deduplicates worker completions and 
   await projects.openThread(null);
 });
 
+function workerSnapshot(id: string, running: boolean): ThreadView {
+  return { thread: { id, status: "working" } as Thread, items: [], running, dirty: null, delivery: null, decisions: [], has_older: false, revision: "", unchanged: false };
+}
+
 it.each([
-  ["failed", true], ["failed", false], ["usage_limit", true], ["usage_limit", false],
-] as const)("preserves backend process liveness during %s (running=%s)", async (status, running) => {
+  ["failed", true, false], ["failed", true, true], ["failed", false, true], ["failed", false, false],
+  ["usage_limit", true, false], ["usage_limit", true, true], ["usage_limit", false, true], ["usage_limit", false, false],
+] as const)("reconciles %s after opening (snapshot=%s, registered=%s)", async (status, running, registered) => {
   await projects.init();
   vi.useFakeTimers();
   try {
     const id = "liveness";
     const snapshot = deferred<ThreadView>();
-    vi.mocked(api.threadGet).mockReturnValueOnce(snapshot.promise);
+    const check = deferred<boolean>();
+    const get = vi.mocked(api.threadGet).mockClear().mockReturnValueOnce(snapshot.promise);
+    const probe = vi.mocked(api.threadRunning).mockClear().mockReturnValueOnce(check.promise);
     const opening = projects.openThread(id);
     emit({ kind: "status", thread_id: id, status, error: "turn ended" });
-    snapshot.resolve({
-      thread: { id, status: "working" } as Thread, items: [], running, dirty: null, delivery: null,
-      decisions: [], has_older: false, revision: "", unchanged: false,
-    });
+    snapshot.resolve(workerSnapshot(id, running));
     await opening;
     expect(projects.view?.thread.status).toBe(status);
     expect(projects.view?.thread.error).toBe("turn ended");
     expect(projects.view?.running).toBe(running);
+    expect(probe).toHaveBeenCalledExactlyOnceWith(id);
+    check.resolve(registered);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.running).toBe(registered);
+    expect(projects.view?.thread.status).toBe(status);
+    expect(get).toHaveBeenCalledTimes(1);
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["reopen", "status"])("discards obsolete liveness replies after %s", async change => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const check = deferred<boolean>();
+    const probe = vi.mocked(api.threadRunning).mockClear().mockReturnValueOnce(check.promise);
+    vi.mocked(api.threadGet).mockImplementation(async id => workerSnapshot(id, true));
+    const opening = projects.openThread("A");
+    emit({ kind: "status", thread_id: "A", status: "failed" });
+    await opening;
+    if (change === "reopen") {
+      await projects.openThread("B");
+      await projects.openThread("A");
+    } else {
+      emit({ kind: "status", thread_id: "A", status: "working" });
+    }
+    check.resolve(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).toHaveBeenCalledExactlyOnceWith("A");
+    expect(projects.view?.thread.status).toBe("working");
+    expect(projects.view?.running).toBe(true);
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it("skips liveness checks for cached failures and superseded transitions", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const probe = vi.mocked(api.threadRunning).mockClear();
+    const snapshot = workerSnapshot("A", true);
+    snapshot.thread.status = "failed";
+    vi.mocked(api.threadGet).mockResolvedValueOnce(snapshot).mockResolvedValueOnce(workerSnapshot("B", true));
+    await projects.openThread("A");
+    const opening = projects.openThread("B");
+    emit({ kind: "status", thread_id: "B", status: "usage_limit" });
+    emit({ kind: "status", thread_id: "B", status: "stopped" });
+    await opening;
+    expect(projects.view?.running).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
   } finally {
     await projects.openThread(null);
     await vi.advanceTimersByTimeAsync(300);

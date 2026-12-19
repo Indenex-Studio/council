@@ -175,6 +175,7 @@ pub fn run() {
             commands::thread_rerun_denied,
             commands::thread_remove,
             commands::thread_changes,
+            commands::thread_running,
             commands::workers_list,
             commands::repo_check,
             commands::mcp_import_candidates,

@@ -215,10 +215,23 @@ class ProjectStore {
       this.itemPositions = opening.merge(view);
       this.view = view;
       this.live = streamText(id) ?? "";
+      if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
     } catch (e) {
       if (this.opening === opening) this.error = String(e);
     } finally {
       if (this.opening === opening) this.opening = null;
+    }
+  }
+
+  private async refreshLiveness(view: ThreadView) {
+    // The view identity protects A-B-A navigation. A later status refresh
+    // on the same view also supersedes this read.
+    const request = ++this.headerRequest;
+    try {
+      const running = await api.threadRunning(view.thread.id);
+      if (this.view === view && request === this.headerRequest) view.running = running;
+    } catch (e) {
+      if (this.view === view && request === this.headerRequest) this.error = String(e);
     }
   }
 

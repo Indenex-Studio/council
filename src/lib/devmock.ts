@@ -317,6 +317,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "github_issue_update": case "from_issue": case "open_github": case "thread_release": return null;
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
+      case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
