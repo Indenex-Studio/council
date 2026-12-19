@@ -344,13 +344,14 @@
 </div>
 
 <style>
-  .chat { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
-  header { padding-right: 36px; gap: 8px; }
+  .chat { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  @media (max-width: 760px) { .chat { padding: 8px; gap: 4px; } }
+  header { flex-wrap: wrap; padding-right: 36px; gap: 8px; }
   .title { font-size: 18px; margin: 0; }
   .wrap { flex-wrap: wrap; }
   .seats { gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--border); }
-  .head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-  .head .title { margin: 0; }
+  .head { flex: 1 1 210px; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .head .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub { white-space: nowrap; }
   .menu-wrap { position: relative; }
   .more { font-size: 18px; padding: 2px 10px; line-height: 1; }
@@ -358,21 +359,22 @@
   .menu button { text-align: left; padding: 6px 10px; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
-  .seat { gap: 6px; }
-  .seat select { width: auto; padding: 3px 6px; }
+  .seat { gap: 6px; max-width: 100%; }
+  .seat select { width: auto; min-width: 0; padding: 3px 6px; }
   .seat button { padding: 2px 8px; }
-  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
+  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
   .empty { padding: 30px 10px; text-align: center; }
   .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
-  .who { margin-bottom: 2px; gap: 6px; }
-  .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
+  .who { flex-wrap: wrap; margin-bottom: 2px; gap: 6px; }
+  .assistant { --reply-width: none; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
+  .who .grow { flex-basis: 65px; overflow-wrap: anywhere; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
   .assistant:hover .save, .save:focus-visible, .save:disabled { opacity: 1; }
   @media (hover: none) { .save { opacity: 0.7; } }
   .live { opacity: 0.85; }
   .note { border-left: 3px solid var(--border); padding: 2px 10px; }
-  .tool { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; text-align: left; max-width: 900px; }
+  .tool { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; text-align: left; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .io { margin: 0; background: var(--code-bg); padding: 8px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 300px; overflow: auto; border-radius: 6px; }
   .appr { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }

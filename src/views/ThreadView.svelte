@@ -347,7 +347,8 @@
   .warn-text { color: var(--warn, #c98a1b); }
   .instr { margin-top: 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; }
   .instr pre { white-space: pre-wrap; margin: 6px 0 10px; }
-  .thread { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  .thread { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  @media (max-width: 760px) { .thread { padding: 8px; gap: 4px; } }
   header { display: flex; flex-direction: column; gap: 4px; padding-right: 36px; }
   .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .status { gap: 6px; }
@@ -360,13 +361,13 @@
   .plan li { display: flex; gap: 6px; }
   .plan li.completed { color: var(--muted); text-decoration: line-through; }
   .box { width: 14px; }
-  .tabs { border-bottom: 1px solid var(--border); gap: 0; }
+  .tabs { flex-wrap: wrap; border-bottom: 1px solid var(--border); gap: 0; }
   .tab { border-radius: 6px 6px 0 0; border-bottom: 2px solid transparent; }
   .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
-  .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; }
-  .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
+  .assistant { --reply-width: none; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .live { opacity: 0.85; }
   .tool { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
   .tool.err { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }

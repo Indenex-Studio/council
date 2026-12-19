@@ -149,6 +149,8 @@
   .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); height: 100%; width: 100%; overflow: hidden; }
   .shell > :global(*) { min-height: 0; }
   .centre { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  /* Give chat the remaining height below update, sync and error banners. */
+  .centre:has(> :global(:is(.chat, .thread, .ask, .group))) { display: flex; flex-direction: column; }
   .banner { margin: 8px 12px 0; }
   .show-right { position: absolute; right: 8px; top: 8px; z-index: 3; }
   .unpaired { max-width: 30rem; margin: 15vh auto; padding: 0 16px; line-height: 1.5; }

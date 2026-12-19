@@ -50,7 +50,7 @@
   .spin { border: 2px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: s 0.9s linear infinite; }
   @keyframes s { to { transform: rotate(360deg); } }
   .what { font-weight: 600; flex: none; }
-  .sum { flex: none; }
+  .sum { min-width: 0; overflow-wrap: anywhere; }
   .now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chev { margin-left: auto; flex: none; }
   .steps { list-style: none; margin: 2px 0 6px 22px; padding: 0 0 0 10px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 1px; }
