@@ -674,6 +674,7 @@ export const api = {
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
+  chatInfo: (id: string) => invoke<Chat>("chat_info", { id }),
   chatGet: (id: string, limit?: number, known?: string) => invoke<ChatView>("chat_get", { id, limit, known }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string, expectedProject: string | null) => invoke<void>("chat_delete", { id, expectedProject }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),

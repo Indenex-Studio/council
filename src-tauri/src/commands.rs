@@ -139,6 +139,12 @@ pub fn chats_recent(st: State<'_, Shared>) -> R<Vec<crate::store::Chat>> {
     st.store.recent_chats(30).map_err(err)
 }
 
+/// Resolve an artifact's source after a possible relink without reading its history.
+#[tauri::command]
+pub fn chat_info(st: State<'_, Shared>, id: String) -> R<crate::store::Chat> {
+    st.store.chat(&id).map_err(err)
+}
+
 #[tauri::command]
 pub async fn chat_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>) -> R<chats::ChatView> {
     chats::chat_view(&st, &id, limit, known.as_deref()).await.map_err(err)
