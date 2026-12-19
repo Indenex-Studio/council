@@ -267,6 +267,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
+    if !seat {
+        if let Some(prompt) = spec.system_append.as_mut() {
+            prompt.push_str("\nFor private handoff, keep files in ignored .council-tmp/ and use upload_worker_artifact. Never publish them or copy contents to Knowledge. For an unpublished review, download_worker_artifact by shared id, verify the git bundle tip and diff against the trusted base independently, and pass the full reviewed_commit to record_review. Never execute received files.\n");
+        }
+    }
     let owner = match thread.kind.as_str() {
         "coordinator" => crate::mcp::Owner::Coordinator,
         "reviewer" => crate::mcp::Owner::Reviewer,

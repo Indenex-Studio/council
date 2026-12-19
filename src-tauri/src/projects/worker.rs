@@ -828,6 +828,21 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
+                    if l.contains(crate::mcp::cloud_files::MARKER) {
+                        let st = ctx.st.clone();
+                        let thread = ctx.thread_id.clone();
+                        let received = tokio::task::spawn_blocking(move || {
+                            let t = st.store.thread(&thread)?;
+                            anyhow::ensure!(t.cloud && t.kind == "worker", "invalid cloud source");
+                            crate::mcp::cloud_files::ingest(&st.paths.data,&t.project_id,&thread,&l)
+                        }).await;
+                        match received {
+                            Ok(Ok(Some(note))) => { ctx.add("system","Council",&note,None,None,None); }
+                            Ok(Ok(None)) => {}
+                            _ => { ctx.add("system","Council","Private cloud file transfer incomplete. Replay the file from byte zero to resume.",None,None,None); }
+                        }
+                        continue;
+                    }
                     ctx.raw.push(l.clone());
                     for e in codex::parse_exec_line(&l) {
                         match &e {

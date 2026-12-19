@@ -7,7 +7,8 @@
 //! tools exist for it and which project it can touch. Unknown tokens get nothing.
 
 pub mod helper;
-pub(crate) mod private;
+mod private;
+pub(crate) mod cloud_files;
 mod transfer;
 pub mod tools;
 pub mod setup;
