@@ -1,6 +1,5 @@
 //! Stage only in a pinned checkout root. No existing pathname is opened for
 //! writing. All bytes are written to an anonymous inode before publication.
-mod landlock;
 use super::{Action, Identity, VerifiedOperation};
 use anyhow::{ensure, Context, Result};
 use std::ffi::{CStr, CString};
@@ -154,17 +153,16 @@ fn check(file: &File, expected: &Identity) -> Result<u32> {
     Ok(m.mode() & 0o777)
 }
 
-/// Once a staging name is visible, it can refer to a different file at
-/// any instant. Never delete by name, including after a failed transfer.
+/// A failed non-replacing link never needs pathname cleanup.
 #[derive(Debug)]
-pub(crate) struct StagingFailure;
+pub(crate) struct PublicationFailure;
 
-impl std::fmt::Display for StagingFailure {
+impl std::fmt::Display for PublicationFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Publication failed. Automatic cleanup was unsafe. Check the target and any .council-patch-* entry at the checkout root before retrying.")
+        f.write_str("Council could not create the reviewed file without replacement. Inspect the target before retrying.")
     }
 }
-impl std::error::Error for StagingFailure {}
+impl std::error::Error for PublicationFailure {}
 
 struct Parent {
     relative: CString,
@@ -186,7 +184,7 @@ impl VerifiedOperation {
         // leave a visible original that cannot safely be discarded.
         self.eligible()
             && self.changes[0].action == Action::Create
-            && (self.changes[0].path.parent() == Some(&self.root) || landlock::available())
+            && self.changes[0].path.parent() == Some(&self.root)
     }
 
     fn eligible(&self) -> bool {
@@ -240,16 +238,10 @@ impl VerifiedOperation {
 
     pub(crate) fn prepare(&self) -> Result<Prepared> {
         ensure!(self.supported(), "unsupported target");
-        let patch = self.read_patch()?;
-        if patch.parent.is_some() {
-            // A VERSION response alone does not prove restriction is allowed.
-            landlock::run(&patch.dir, || Ok(()))?;
-        }
-        Ok(patch)
+        self.read_patch()
     }
 
-    // Read and validate the exact preimage independently of the publication
-    // capability. Every nested transfer still installs a fresh kernel rule.
+    // Previewing a change does not imply that it can be published.
     fn read_patch(&self) -> Result<Prepared> {
         ensure!(self.eligible(), "unsupported target");
         let change = &self.changes[0];
@@ -318,25 +310,24 @@ impl VerifiedOperation {
 }
 
 impl Prepared {
-    fn link(&self, temp: &File, name: &CStr) -> Result<()> {
+    fn link(&self, temp: &File) -> Result<()> {
         // SAFETY: a direct child, no replace, no traversal. Never use /proc paths.
         let rc = unsafe {
             libc::linkat(
                 temp.as_raw_fd(),
                 c"".as_ptr(),
                 self.dir.as_raw_fd(),
-                name.as_ptr(),
+                self.name.as_ptr(),
                 libc::AT_EMPTY_PATH,
             )
         };
-        ensure!(rc == 0, "cannot publish");
+        if rc != 0 {
+            return Err(PublicationFailure.into());
+        }
         Ok(())
     }
 
-    fn target(&self) -> &File {
-        self.parent.as_ref().map_or(&self.dir, |p| &p.pinned)
-    }
-
+    #[cfg(test)]
     fn current_parent(&self) -> Result<()> {
         if let Some(p) = &self.parent {
             let live =
@@ -350,32 +341,14 @@ impl Prepared {
         Ok(())
     }
 
-    // The only operation consuming a staging name is the non-replacing
-    // publication itself, under the cross-directory rename lock.
-    fn transfer(&self, stage: &CStr) -> Result<()> {
-        landlock::run(&self.dir, || {
-            self.current_parent()?;
-            // SAFETY: both names are single components, both fds held live.
-            let rc = unsafe {
-                libc::renameat2(
-                    self.dir.as_raw_fd(),
-                    stage.as_ptr(),
-                    self.target().as_raw_fd(),
-                    self.name.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            ensure!(rc == 0, "publication refused");
-            Ok(())
-        })
-    }
-
     fn anonymous(&self) -> Result<File> {
         ensure!(
             self.is_create,
             "Managed edits are disabled because safe cleanup is unavailable."
         );
-        self.current_parent()?;
+        // Never flatten a nested preview to its basename. Publication must
+        // bind the anonymous inode directly to a pinned checkout root.
+        ensure!(self.parent.is_none(), "Nested publication is disabled.");
         // SAFETY: O_TMPFILE creates an unnamed regular file in this filesystem.
         let mut temp = fd(unsafe {
             libc::openat(
@@ -391,40 +364,17 @@ impl Prepared {
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        let temp = self.anonymous()?;
-        if self.parent.is_none() {
-            return self.link(&temp, &self.name);
-        }
-        self.publish_staged(&temp, |stage| self.transfer(stage))
+        self.publish_before_link(|_| {})
     }
 
-    fn publish_staged(
-        &self,
-        temp: &File,
-        transfer: impl FnOnce(&CStr) -> Result<()>,
-    ) -> Result<()> {
-        let expected = temp.metadata()?;
-        let same = |parent: &File, name: &CStr| {
-            leaf(parent, name)
-                .and_then(|file| Ok(file.metadata()?))
-                .is_ok_and(|actual| {
-                    actual.dev() == expected.dev()
-                        && actual.ino() == expected.ino()
-                        && actual.nlink() == 1
-                })
-        };
-        let stage = CString::new(format!(".council-patch-{}", uuid::Uuid::new_v4()))?;
-        self.link(temp, &stage)?;
-        // No cleanup guard or retry after this point. A failed rename can
-        // leave our inode, an unrelated replacement, or no name at all.
-        if !same(&self.dir, &stage)
-            || transfer(&stage).is_err()
-            || self.current_parent().is_err()
-            || !same(self.target(), &self.name)
-        {
-            return Err(StagingFailure.into());
-        }
-        Ok(())
+    fn publish_before_link(self, before_link: impl FnOnce(&std::fs::Metadata)) -> Result<()> {
+        let temp = self.anonymous()?;
+        let inode = temp.metadata()?;
+        ensure!(inode.nlink() == 0, "unexpected named file");
+        before_link(&inode);
+        // One non-replacing operation consumes the exact open descriptor.
+        // No named source, rollback, unlink or alternate transfer exists.
+        self.link(&temp)
     }
 }
 
@@ -474,38 +424,27 @@ mod tests {
     }
 
     #[test]
-    fn managed_atomic_save_after_transfer_never_rolls_back_visible_target() {
-        // Inject at the boundary between transfer and final target validation.
-        // The root-only fixture exercises the post-check without assuming
-        // Landlock support or enabling an edit exchange.
+    fn managed_atomic_save_after_link_never_rolls_back_visible_target() {
         for saved in ["editor saved\n", "reviewed\n"] {
             let d = tempfile::tempdir().unwrap();
             let root = d.path();
             let target = root.join("notes.md");
             let scratch = root.join("editor.tmp");
-            let patch = op(root, "notes.md", "reviewed\n", "add").prepare().unwrap();
-            let temp = patch.anonymous().unwrap();
+            let stage = root.join(".council-patch-unrelated");
+            fs::write(&stage, "unrelated\n").unwrap();
+            let prior = File::open(&stage).unwrap();
             fs::write(&scratch, saved).unwrap();
             let editor = File::open(&scratch).unwrap();
-            let mut retained = None;
-            let failure = patch
-                .publish_staged(&temp, |name| {
-                    let stage = root.join(name.to_str().unwrap());
-                    fs::rename(&stage, &target)?;
-                    assert_eq!(fs::metadata(&target)?.ino(), temp.metadata()?.ino());
-                    // Another writer now owns the former staging name. A stale
-                    // rollback would swap that file with the editor's fresh inode.
-                    fs::write(&stage, "unrelated\n")?;
-                    let prior = File::open(&stage)?;
-                    retained = Some((stage, prior));
-                    std::thread::scope(|s| {
-                        s.spawn(|| fs::rename(&scratch, &target)).join().unwrap()
-                    })?;
-                    Ok(())
-                })
-                .unwrap_err();
-            assert!(failure.is::<StagingFailure>());
-            let (stage, prior) = retained.unwrap();
+            let patch = op(root, "notes.md", "reviewed\n", "add").prepare().unwrap();
+            let temp = patch.anonymous().unwrap();
+            patch.link(&temp).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().ino(),
+                temp.metadata().unwrap().ino()
+            );
+            fs::rename(&scratch, &target).unwrap();
+            drop(temp);
+            drop(patch);
             assert_eq!(
                 fs::metadata(&target).unwrap().ino(),
                 editor.metadata().unwrap().ino()
@@ -516,7 +455,6 @@ mod tests {
                 prior.metadata().unwrap().ino()
             );
             assert_eq!(fs::read_to_string(stage).unwrap(), "unrelated\n");
-            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
         }
     }
 
@@ -557,67 +495,104 @@ mod tests {
     }
 
     #[test]
-    fn managed_failed_transfer_preserves_stage_and_reports_cleanup() {
-        // Run the real staging code. Inject a failed syscall and race its
-        // return, precisely where the former cleanup would unlink by name.
-        for attack in ["none", "replace", "symlink", "moved"] {
+    fn managed_failed_link_preserves_existing_target_and_reports_failure() {
+        for symlink_target in [false, true] {
             let d = tempfile::tempdir().unwrap();
             let root = d.path();
-            fs::create_dir(root.join("docs")).unwrap();
-            let patch = op(root, "docs/new.md", "reviewed\n", "add")
-                .read_patch()
-                .unwrap();
-            let temp = patch.anonymous().unwrap();
+            let target = root.join("notes.md");
             let unrelated = root.join("unrelated");
-            let moved = root.join("moved");
-            fs::write(&unrelated, "preserve me").unwrap();
-            let prior = fs::metadata(&unrelated).unwrap().ino();
-            let mut stage = None;
+            fs::write(&unrelated, "keep me").unwrap();
+            let patch = op(root, "notes.md", "reviewed\n", "add").prepare().unwrap();
             let err = patch
-                .publish_staged(&temp, |name| {
-                    let path = root.join(name.to_str().unwrap());
-                    assert_eq!(
-                        fs::metadata(&path).unwrap().ino(),
-                        temp.metadata().unwrap().ino()
-                    );
-                    std::thread::scope(|s| {
-                        s.spawn(|| {
-                            if attack != "none" {
-                                fs::rename(&path, &moved).unwrap();
-                            }
-                            if attack == "replace" {
-                                fs::rename(&unrelated, &path).unwrap();
-                            } else if attack == "symlink" {
-                                symlink(&unrelated, &path).unwrap();
-                            }
-                        })
-                        .join()
-                        .unwrap()
-                    });
-                    stage = Some(path);
-                    Err(std::io::Error::from_raw_os_error(libc::EACCES).into())
+                .publish_before_link(|_| {
+                    if symlink_target {
+                        symlink(&unrelated, &target).unwrap();
+                    } else {
+                        fs::write(&target, "other writer").unwrap();
+                    }
                 })
                 .unwrap_err();
-            assert!(err.is::<StagingFailure>());
-            assert!(err.to_string().contains("Automatic cleanup was unsafe"));
-            let stage = stage.unwrap();
-            let retained = if attack == "none" { &stage } else { &moved };
-            assert_eq!(fs::read_to_string(retained).unwrap(), "reviewed\n");
-            let survivor = if attack == "replace" {
-                &stage
-            } else {
-                &unrelated
-            };
-            assert_eq!(fs::metadata(survivor).unwrap().ino(), prior);
-            assert_eq!(fs::read_to_string(survivor).unwrap(), "preserve me");
-            if attack == "symlink" {
-                assert!(stage.is_symlink());
-            }
-            if attack == "moved" {
-                assert!(!stage.exists());
-            }
-            assert!(!root.join("docs/new.md").exists());
+            assert!(err.is::<PublicationFailure>());
+            assert_eq!(target.is_symlink(), symlink_target);
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                if symlink_target {
+                    "keep me"
+                } else {
+                    "other writer"
+                }
+            );
+            assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep me");
+            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
         }
+    }
+
+    fn exercise_staging_race(replace: bool) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir(root.join("docs")).unwrap();
+        let stage = root.join(".council-patch-synthetic");
+        let target = root.join("docs/new.md");
+        let nested = op(root, "docs/new.md", "reviewed\n", "add");
+        let preview = nested.read_patch().unwrap();
+        assert!(!nested.supported());
+        assert!(nested.prepare().is_err());
+        assert!(nested.policy_request().is_none());
+
+        // Model the formerly verified staging entry. Both mutations occur
+        // after inspection and before the working descriptor-only create.
+        fs::write(&stage, "reviewed\n").unwrap();
+        let inspected = File::open(&stage).unwrap();
+        let direct = op(root, "direct.md", "reviewed\n", "add")
+            .prepare()
+            .unwrap();
+        let mut published = None;
+        direct
+            .publish_before_link(|inode| {
+                assert_eq!(inode.nlink(), 0);
+                published = Some((inode.dev(), inode.ino()));
+                if replace {
+                    let other = root.join("other");
+                    fs::write(&other, "tampered\n").unwrap();
+                    fs::rename(other, &stage).unwrap();
+                } else {
+                    // Same inode and same length, different bytes.
+                    use std::os::unix::fs::FileExt;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&stage)
+                        .unwrap()
+                        .write_all_at(b"tampered\n", 0)
+                        .unwrap();
+                }
+                assert_eq!(
+                    fs::metadata(&stage).unwrap().ino() != inspected.metadata().unwrap().ino(),
+                    replace
+                );
+                assert!(preview.publish().is_err());
+            })
+            .unwrap();
+
+        let direct = root.join("direct.md");
+        let actual = fs::metadata(&direct).unwrap();
+        assert_eq!(published, Some((actual.dev(), actual.ino())));
+        assert_eq!(fs::read_to_string(direct).unwrap(), "reviewed\n");
+        assert_eq!(fs::read_to_string(&stage).unwrap(), "tampered\n");
+        assert!(!target.exists() && !root.join("new.md").exists());
+        // Positive control: the old path-based transfer would have succeeded.
+        let control = root.join("docs/control");
+        fs::rename(stage, &control).unwrap();
+        assert_eq!(fs::read_to_string(control).unwrap(), "tampered\n");
+    }
+
+    #[test]
+    fn managed_staging_substitution_cannot_publish_unrelated_inode() {
+        exercise_staging_race(true);
+    }
+
+    #[test]
+    fn managed_staging_in_place_modification_cannot_publish_changed_bytes() {
+        exercise_staging_race(false);
     }
 
     #[test]
@@ -691,10 +666,8 @@ mod tests {
             "@@ -1 +1 @@\n-old\n+new\n",
             "update",
         );
-        if !landlock::available() {
-            assert!(!edit.supported());
-            assert!(edit.prepare().is_err());
-        }
+        assert!(!edit.supported());
+        assert!(edit.prepare().is_err());
         let outside = d.path().join("moved");
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -723,85 +696,29 @@ mod tests {
     }
 
     #[test]
-    fn managed_nested_landlock_publication_and_parent_move() {
-        if !landlock::available() {
-            eprintln!("SKIP nested publication and final rename race: Landlock ABI 2 unavailable");
-            return;
-        }
+    fn managed_nested_create_denied_at_every_publication_boundary() {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("work");
         for name in [
             "docs/api/intro.md",
             "src/lib/code.rs",
             "tests/fixtures/items.json",
         ] {
+            let root = d.path();
             let target = root.join(name);
             fs::create_dir_all(target.parent().unwrap()).unwrap();
-            let create = op(&root, name, "1\n", "add");
-            create.prepare().unwrap().publish().unwrap();
-            assert!(create.prepare().unwrap().publish().is_err());
-            let edit = op(&root, name, "@@ -1 +1 @@\n-1\n+2\n", "update");
-            assert!(edit.prepare().is_err());
-            assert_eq!(fs::read_to_string(target).unwrap(), "1\n");
+            let create = op(root, name, "1\n", "add");
+            assert!(!create.supported());
+            assert!(create.prepare().is_err());
+            assert!(create.policy_request().is_none());
+            assert!(create.read_patch().unwrap().publish().is_err());
+            assert!(!target.exists());
+            assert!(!root.join(target.file_name().unwrap()).exists());
+            assert!(!fs::read_dir(root).unwrap().any(|p| p
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".council-patch-")));
         }
-        let outside = d.path().join("outside");
-        let ready = op(&root, "docs/api/new.md", "new\n", "add")
-            .prepare()
-            .unwrap();
-        let pinned = ready.target().try_clone().unwrap();
-        let temp = ready.anonymous().unwrap();
-        let err = ready
-            .publish_staged(&temp, |stage| {
-                std::thread::scope(|s| {
-                    s.spawn(|| {
-                        fs::rename(root.join("docs"), &outside).unwrap();
-                        fs::create_dir_all(root.join("docs/api")).unwrap();
-                        fs::write(root.join("docs/api/intro.md"), "replacement\n").unwrap();
-                    })
-                    .join()
-                    .unwrap()
-                });
-                ready.transfer(stage)
-            })
-            .unwrap_err();
-        assert!(err.is::<StagingFailure>());
-        assert!(!outside.join("api/new.md").exists());
-        // Exercise the kernel boundary independently of all userspace checks:
-        // even with a valid stale parent fd the final syscall must be denied.
-        let checkout = File::open(&root).unwrap();
-        fs::write(root.join("stage"), "3\n").unwrap();
-        landlock::run(&checkout, || {
-            for (name, flags) in [
-                (c"intro.md", libc::RENAME_EXCHANGE),
-                (c"create.md", libc::RENAME_NOREPLACE),
-            ] {
-                let rc = unsafe {
-                    libc::renameat2(
-                        checkout.as_raw_fd(),
-                        c"stage".as_ptr(),
-                        pinned.as_raw_fd(),
-                        name.as_ptr(),
-                        flags,
-                    )
-                };
-                assert_eq!(rc, -1);
-                assert!(matches!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EACCES | libc::EXDEV)
-                ));
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("docs/api/intro.md")).unwrap(),
-            "replacement\n"
-        );
-        assert_eq!(
-            fs::read_to_string(outside.join("api/intro.md")).unwrap(),
-            "1\n"
-        );
-        assert!(!outside.join("api/create.md").exists());
     }
 
     #[test]

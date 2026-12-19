@@ -889,10 +889,10 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &m
     if file && allow {
         if let Err(err) = publish_review(ctx, item_id, delegated, lease) {
             ctx.expire(item_id);
-            if let Some(retained) = err.downcast_ref::<super::file_approval::StagingFailure>() {
+            if let Some(failure) = err.downcast_ref::<super::file_approval::PublicationFailure>() {
                 // Only this fixed message is safe for history and MCP. Never
                 // expose a filesystem path, patch or raw OS diagnostic.
-                let message = retained.to_string();
+                let message = failure.to_string();
                 ctx.add("error", "Council", &message, None, None, None);
                 ctx.resume_after_expiry(&message);
                 bail!("{message}");

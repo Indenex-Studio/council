@@ -2306,9 +2306,9 @@ mod tests {
                     workspace: th.worktree_path.clone().unwrap(),
                 };
                 let error = session.guard(&st, &th.id, Some(&intent), ||
-                    Err(super::file_approval::StagingFailure.into())).unwrap_err();
-                assert!(error.is::<super::file_approval::StagingFailure>());
-                assert!(error.to_string().contains("Automatic cleanup was unsafe"));
+                    Err(super::file_approval::PublicationFailure.into())).unwrap_err();
+                assert!(error.is::<super::file_approval::PublicationFailure>());
+                assert!(error.to_string().contains("without replacement"));
             }
             if mode == "revoke-at-publication" {
                 // Permit the answer preflight but refuse the guard after the
