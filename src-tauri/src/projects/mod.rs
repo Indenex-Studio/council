@@ -1077,6 +1077,9 @@ fn probe_approval(st: &AppState, thread: &str, row: &Item, web: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(council_t12, council_t15_fixture, target_os = "linux"))]
+    mod ordinary;
+
     use super::*;
     use crate::paths::Paths;
     use crate::settings::Settings;
