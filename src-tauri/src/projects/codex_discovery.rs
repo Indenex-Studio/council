@@ -98,22 +98,25 @@ async fn native(spec: &LaunchSpec, verify: bool) -> Result<Vec<String>> {
     Ok(names)
 }
 
+// Codex prints NAME STAGE BOOL. Never guess the state from the last
+// column of a malformed row, even if the trailing word is "false".
+fn feature_row(line: &str) -> Result<(&str, bool)> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    let (name, value) = match fields.as_slice() {
+        [name, "stable" | "experimental" | "deprecated" | "removed", value]
+        | [name, "under", "development", value] => (*name, *value),
+        _ => anyhow::bail!("Malformed Codex feature row"),
+    };
+    ensure!(valid_name(name), "Malformed Codex feature name");
+    Ok((name, value.parse().context("Invalid Codex feature state")?))
+}
+
 async fn features(spec: &LaunchSpec, verify: bool) -> Result<HashMap<String, bool>> {
     let bytes = probe(probe_plan(spec, &["features", "list"], verify)).await?;
     let text = std::str::from_utf8(&bytes).context("Invalid Codex feature list")?;
     let mut features = HashMap::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
-        let mut words = line.split_whitespace();
-        let name = words.next().context("Missing Codex feature")?;
-        // The stage between the name and boolean may contain multiple words.
-        ensure!(
-            valid_name(name) && words.next().is_some(),
-            "Malformed Codex feature list"
-        );
-        let enabled = words
-            .last()
-            .and_then(|value| value.parse::<bool>().ok())
-            .context("Missing Codex feature state")?;
+        let (name, enabled) = feature_row(line)?;
         ensure!(
             features.insert(name.to_owned(), enabled).is_none(),
             "Duplicate Codex feature"
@@ -224,6 +227,39 @@ pub(super) async fn verify_session(
 mod tests {
     use super::*;
     use crate::backends::{Account, BackendKind, RemoteTarget};
+
+    #[test]
+    fn t74_feature_rows_have_exactly_one_unambiguous_state() {
+        for stage in [
+            "stable",
+            "experimental",
+            "deprecated",
+            "removed",
+            "under development",
+        ] {
+            for state in [true, false] {
+                let line = format!("apps  {stage}\t{state}");
+                assert_eq!(feature_row(&line).unwrap(), ("apps", state));
+            }
+        }
+        for line in [
+            "apps stable true false",
+            "apps stable false true",
+            "apps stable false false",
+            "apps under development true false",
+            "apps stable true extra",
+            "apps stable ? false",
+            "apps unknown false",
+            "apps true false",
+            "apps stable",
+            "apps false",
+            "apps stable FALSE",
+            "bad.name stable true",
+            "",
+        ] {
+            assert!(feature_row(line).is_err(), "{line}");
+        }
+    }
 
     #[tokio::test]
     async fn t74_verified_session_accepts_known_servers_and_rejects_disabled_or_reserved() {

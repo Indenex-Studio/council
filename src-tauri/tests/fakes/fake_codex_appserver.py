@@ -26,7 +26,9 @@ if sys.argv[1:3] == ["features", "list"]:
     if checking and mode == "feature-ignored":
         disabled.discard("apps")
     print("shell_tool stable true")
-    if not checking or mode != "feature-missing":
+    if checking and mode == "feature-contradictory":
+        print("apps stable true false")
+    elif not checking or mode != "feature-missing":
         print("apps stable", "false" if "apps" in disabled else "true")
     if account == "second":
         print("hooks under development", "false" if "hooks" in disabled else "true")

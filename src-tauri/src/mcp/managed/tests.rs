@@ -569,6 +569,7 @@ async fn t74_effective_feature_disables_require_explicit_false() {
     assert_eq!(spec.disable_features, ["apps"]);
     for mode in [
         "feature-ignored",
+        "feature-contradictory",
         "feature-verify-error",
         "feature-missing",
         "feature-duplicate",
