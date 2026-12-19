@@ -124,14 +124,7 @@ fn decompose<'a>(rows: &'a [Value], retries: u64) -> Result<(Tasks<'a>, Option<&
                 }
                 groups.get_mut(group).unwrap().push(id);
             }
-            let mut task = Task::parse(raw, retries).map_err(|e| format!("{id}: {e}"))?;
-            task.parent = parent;
-            task.deps.extend(
-                list(&parent["dependencies"])?
-                    .iter()
-                    .map(name)
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            let task = Task::parse(raw, parent, retries).map_err(|e| format!("{id}: {e}"))?;
             if raw["task_kind"] == "integration" && integration.replace(id).is_some() {
                 return Err("multiple integration owners".into());
             }
@@ -162,9 +155,74 @@ fn decompose<'a>(rows: &'a [Value], retries: u64) -> Result<(Tasks<'a>, Option<&
             .copied()
             .filter(|&id| id != owner)
             .collect::<Vec<_>>();
-        tasks.get_mut(owner).unwrap().deps.extend(deps);
+        let highest = tasks.values().map(|t| t.risk).max().unwrap();
+        let visual = tasks.values().any(|t| t.visual);
+        let owner = tasks.get_mut(owner).unwrap();
+        owner.deps.extend(deps);
+        owner.risk = highest;
+        owner.visual = visual;
     }
     Ok((tasks, integration))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Risk {
+    Routine,
+    Standard,
+    High,
+    Critical,
+}
+
+fn policy(raw: &Value, parent: &Value) -> Result<(Risk, bool), String> {
+    let mut risk = if raw["risk"].is_null() && parent["risk"].is_null() {
+        Risk::Standard
+    } else {
+        Risk::Routine
+    };
+    let mut visual = false;
+    for source in [raw, parent] {
+        if !source["risk"].is_null() {
+            risk = risk.max(match name(&source["risk"])? {
+                "routine" | "low" => Risk::Routine,
+                "standard" | "medium" | "normal" => Risk::Standard,
+                "high" | "important" => Risk::High,
+                "critical" => Risk::Critical,
+                _ => return Err("unknown risk".into()),
+            });
+        }
+        if !source["visual"].is_null() {
+            visual |= source["visual"]
+                .as_bool()
+                .ok_or("expected visual boolean")?;
+        }
+        match source["task_kind"].as_str() {
+            Some("security" | "destructive") => risk = Risk::Critical,
+            Some("architecture" | "design" | "migration" | "integration") => {
+                risk = risk.max(Risk::High)
+            }
+            Some(
+                "visual" | "graphics" | "graphical" | "blender" | "godot" | "animation" | "model"
+                | "texture" | "level" | "ui_art",
+            ) => visual = true,
+            _ => {}
+        }
+    }
+    if visual {
+        risk = risk.max(Risk::High);
+    }
+    Ok((risk, visual))
+}
+
+fn visual_recipe(references: Vec<&str>) -> Value {
+    json!({
+        "references":references,
+        "concept":"Share concept art with share_media and wait for user approval via request_visual_signoff before building.",
+        "baseline":"Record references, scene, fixed cameras, lighting, resolution, seed, frame and engine version. Capture real before renders.",
+        "progress":"Share milestone images. Compare actual Blender or Godot after renders to the matched before views and approved references.",
+        "interaction":"When supported, run the scene, replay real inputs and capture motion, transitions and collisions. Inspect clipping and intersections throughout movement.",
+        "performance":"Compare measured frame times or render times under the same workload and hardware. Supply captures and measurements.",
+        "finish":"Share final visuals, obtain current-commit review, then request user visual sign-off for the same branch and commit."
+    })
 }
 
 struct Task<'a> {
@@ -179,12 +237,17 @@ struct Task<'a> {
     estimate: u64,
     attempts: u64,
     retries: u64,
+    stalled_corrections: u64,
+    risk: Risk,
+    visual: bool,
+    gaps: Vec<&'a str>,
 }
 
 impl<'a> Task<'a> {
-    fn parse(raw: &'a Value, retries: u64) -> Result<Self, String> {
+    fn parse(raw: &'a Value, parent: &'a Value, retries: u64) -> Result<Self, String> {
         let deps = list(&raw["dependencies"])?
             .iter()
+            .chain(list(&parent["dependencies"])?)
             .map(name)
             .collect::<Result<_, _>>()?;
         let files = list(&raw["files"])?
@@ -205,9 +268,26 @@ impl<'a> Task<'a> {
             Value::Null => 0,
             n => n.as_i64().ok_or("priority must be an integer")?,
         };
+        let (risk, visual) = policy(raw, parent)?;
+        let mut gaps = text(&parent["unavailable_checks"])?;
+        gaps.extend(text(&raw["unavailable_checks"])?);
+        for source in [raw, parent] {
+            if !source["interaction_supported"].is_null()
+                && !source["interaction_supported"]
+                    .as_bool()
+                    .ok_or("expected interaction_supported boolean")?
+            {
+                gaps.push("Interaction unsupported on the selected device");
+                break;
+            }
+        }
+        let retry = matches!(status, "failed" | "changes_requested");
         Ok(Self {
             raw,
-            parent: &Value::Null,
+            parent,
+            risk,
+            visual,
+            gaps,
             deps,
             files,
             provider,
@@ -215,20 +295,14 @@ impl<'a> Task<'a> {
             priority,
             resources: counts(&raw["resources"])?,
             estimate: number(&raw["estimate"], 1)?.max(1),
-            attempts: number(&raw["attempts"], 0)?,
+            attempts: number(&raw["attempts"], 0)?.max(u64::from(retry)),
             retries: number(&raw["max_retries"], retries)?.min(retries),
+            stalled_corrections: number(&raw["stalled_corrections"], 0)?,
         })
     }
 
     fn done(&self) -> bool {
-        matches!(self.status, "done" | "completed" | "succeeded") && !self.has_gaps()
-    }
-
-    fn has_gaps(&self) -> bool {
-        [self.raw, self.parent].iter().any(|v| {
-            let gaps = &v["unavailable_checks"];
-            !gaps.is_null() && !gaps.as_array().is_some_and(Vec::is_empty)
-        }) || self.raw["interaction_supported"] == false
+        matches!(self.status, "done" | "completed" | "succeeded") && self.gaps.is_empty()
     }
 
     fn context(&self, key: &str) -> Result<Vec<&'a str>, String> {
@@ -272,14 +346,75 @@ impl<'a> Task<'a> {
         if checks.is_empty() {
             checks.push("Check each acceptance criterion against the actual result and run applicable project checks.");
         }
-        Ok(json!({
+        let mut brief = json!({
             "id":id, "group":self.parent["id"], "objective":objective,
             "inputs":inputs, "boundaries":boundaries, "files":self.files,
             "expected_outputs":outputs, "acceptance":acceptance, "checks":checks,
             "dependencies":self.deps, "resources":self.resources,
             "integration_owner":owner.unwrap_or("integrator"),
-            "fresh_context":true, "max_retries":self.retries
-        }))
+            "fresh_context":true, "max_retries":self.retries,
+            "task_kind":self.raw.get("task_kind").unwrap_or(&self.parent["task_kind"]),
+            "visual":self.visual, "unavailable_checks":self.gaps,
+            "attempts":self.attempts,"findings":self.context("findings")?
+        });
+        if self.visual {
+            brief["cloud"] = json!(false);
+            brief["visual_workflow"] = visual_recipe(self.context("references")?);
+        }
+        if self.attempts > 0 {
+            brief["correction"] = json!("Reproduce findings on the last commit, change the failed approach, rerun affected checks and request fresh review.");
+        }
+        Ok(brief)
+    }
+
+    // These are requirements, never a verdict or a substitute for review_gate.
+    fn review(&self, id: &str, profile: &str) -> Value {
+        let (risk, scope) = match self.risk {
+            Risk::Routine => ("routine", "Self-check the diff and acceptance criteria."),
+            Risk::Standard => ("standard", "Check the diff, interfaces, failure cases and regression tests."),
+            Risk::High => ("high", "Independently reproduce the result and probe regressions, failure recovery and integration."),
+            Risk::Critical => ("critical", "Obtain a second independent assessment of failure modes, safety and rollback. Resolve disagreements with the operator."),
+        };
+        let design = self.risk >= Risk::High || profile == "quality";
+        let mut evidence = vec![
+            "Branch, base and exact commit or input revision, changed paths and remaining risks",
+            "Acceptance criteria mapped to actual observations, commands, exit codes, timings and artifacts",
+            "Mark unavailable checks with reasons and next steps. Never simulate a pass.",
+        ];
+        if design {
+            evidence.push("Design decision, alternatives, interface constraints and rollback plan");
+        }
+        if self.risk >= Risk::High {
+            evidence.push("Independent reproduction and negative test results");
+        }
+        if self.risk == Risk::Critical {
+            evidence.push("Two independent reports and resolution of disagreements");
+        }
+        if self.visual {
+            evidence.push("Reference set, real before/after renders, interaction captures and performance measurements");
+        }
+        json!({
+            "id":id,"risk":risk,"scope":scope,
+            "design_check":design.then_some("Before implementation, independently check assumptions, interfaces, constraints, failure modes and verification plan."),
+            "independent_reviews":if self.risk == Risk::Critical { 2 } else { 1 },
+            "fresh_context":true, "permission_profile":"read_only", "cloud":false,
+            "prefer_cross_provider":self.risk >= Risk::High,
+            "evidence":evidence, "unavailable_checks":self.gaps,
+            "pr_gate":{"current_branch_and_commit_review":true, "clean_worktree":true,
+                "user_concept_approval":self.visual, "user_visual_signoff":self.visual}
+        })
+    }
+
+    fn escalation(&self, id: &str) -> Option<Value> {
+        let reason = self.hold()?;
+        let action = match reason {
+            "verify_worker" => "Verify the existing worker and its last commit before any retry. Keep its reservations.",
+            "stalled_correction" => "Stop repeating the fix. Request an independent diagnosis with the failing evidence and a revised design.",
+            "retries_exhausted" => "Stop automatic attempts. Send findings and alternatives to the operator.",
+            "unavailable_checks" => "Keep results unverified. Arrange actual checks on a supported device.",
+            _ => return None,
+        };
+        Some(json!({"id":id,"reason":reason,"action":action,"fresh_context":true}))
     }
 
     fn live(&self) -> bool {
@@ -291,12 +426,14 @@ impl<'a> Task<'a> {
 
     fn hold(&self) -> Option<&'static str> {
         match self.status {
-            "done" | "completed" | "succeeded" if self.has_gaps() => Some("unavailable_checks"),
+            "done" | "completed" | "succeeded" if !self.gaps.is_empty() => {
+                Some("unavailable_checks")
+            }
             "stalled" | "uncertain" => Some("verify_worker"),
+            _ if self.stalled_corrections > 0 => Some("stalled_correction"),
             _ if self.live() => Some("active"),
             "pending" | "queued" | "ready" | "failed" | "changes_requested" => {
-                let retry = matches!(self.status, "failed" | "changes_requested");
-                if self.attempts.max(u64::from(retry)) > self.retries {
+                if self.attempts > self.retries {
                     Some("retries_exhausted")
                 } else {
                     None
@@ -510,7 +647,7 @@ fn schedule(input: &Value) -> Result<Value, String> {
         if tasks.contains_key(id) || active.contains_key(id) {
             return Err(format!("duplicate reservation {id}"));
         }
-        let mut task = Task::parse(reservation, 0)?;
+        let mut task = Task::parse(reservation, &Value::Null, 0)?;
         task.status = "active";
         active.insert(id, task);
     }
@@ -526,6 +663,8 @@ fn schedule(input: &Value) -> Result<Value, String> {
 
     let graph = graph(&tasks);
     let mut briefs = BTreeMap::new();
+    let mut reviews = Vec::new();
+    let mut escalations = Vec::new();
     let mut blocked = Vec::new();
     let mut candidates = Vec::new();
     for (&id, task) in &tasks {
@@ -536,6 +675,10 @@ fn schedule(input: &Value) -> Result<Value, String> {
         );
         if task.done() {
             continue;
+        }
+        reviews.push(task.review(id, profile));
+        if let Some(action) = task.escalation(id) {
+            escalations.push(action);
         }
         let waiting: Vec<_> = task
             .deps
@@ -592,7 +735,8 @@ fn schedule(input: &Value) -> Result<Value, String> {
         limit
     );
     Ok(json!({
-        "ready":ready, "blocked":blocked, "reviews":[], "reason":reason, "briefs":briefs,
+        "ready":ready, "blocked":blocked, "reviews":reviews, "reason":reason, "briefs":briefs,
+        "escalations":escalations, "integration_task":integration,
         "profile":profile, "max_parallel":limit, "max_retries":retries,
         "assignments":assignments, "cross_provider":opportunities,
         "cycles":graph.cycles, "critical_path":graph.critical_path,
@@ -611,6 +755,106 @@ mod tests {
             .iter()
             .find(|b| b["id"] == id)
             .unwrap()["reason"]
+    }
+
+    #[test]
+    fn profiles_change_budgets_without_weakening_review() {
+        for (profile, slots, retries) in [
+            ("balanced", 3, 1),
+            ("quality", 2, 2),
+            ("performance", 3, 1),
+            ("conservation", 1, 0),
+            ("custom", 3, 1),
+        ] {
+            let p = plan(&json!({"profile":profile,"tasks":[
+                {"id":"a","risk":"routine"},{"id":"b","risk":"standard"},
+                {"id":"c","risk":"high"},{"id":"d","risk":"critical"}
+            ]}));
+            assert_eq!(p["max_parallel"], slots);
+            assert_eq!(p["max_retries"], retries);
+            assert_eq!(
+                p["reviews"][0]["design_check"].is_string(),
+                profile == "quality"
+            );
+            for (i, r) in p["reviews"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(r["risk"], ["routine", "standard", "high", "critical"][i]);
+                assert_eq!(r["pr_gate"]["current_branch_and_commit_review"], true);
+                assert_eq!(r["fresh_context"], true);
+                assert_eq!(r["permission_profile"], "read_only");
+                assert_eq!(r["cloud"], false);
+                assert_eq!(r["independent_reviews"], if i == 3 { 2 } else { 1 });
+                assert!(r["evidence"].as_array().unwrap().len() >= 3);
+                assert!(r.get("passed").is_none());
+                if i >= 2 {
+                    assert!(r["design_check"].is_string());
+                }
+            }
+        }
+        let p = plan(&json!({"profile":"custom","max_parallel":200,"max_retries":8,"tasks":[]}));
+        assert_eq!(p["max_parallel"], 64);
+        assert_eq!(p["max_retries"], 8);
+    }
+
+    #[test]
+    fn graphical_work_is_local_and_requires_real_evidence_and_user_decisions() {
+        for engine in ["blender", "godot"] {
+            let p = plan(&json!({"tasks":[
+                {"id":"art","task_kind":engine,"risk":"critical","references":["concept.png"],
+                  "units":[{"id":"asset","files":["art/"],"visual":false,"risk":"routine",
+                      "interaction_supported":false,"unavailable_checks":["Render device absent"]}]},
+                {"id":"ship","task_kind":"integration","files":["scene"]}
+            ]}));
+            let b = &p["briefs"]["asset"];
+            assert_eq!(b["visual_workflow"]["references"][0], "concept.png");
+            assert_eq!(b["unavailable_checks"].as_array().unwrap().len(), 2);
+            assert_eq!(b["cloud"], false);
+            assert_eq!(p["briefs"]["ship"]["visual"], true);
+            for r in p["reviews"].as_array().unwrap() {
+                assert_eq!(r["risk"], "critical");
+                assert_eq!(r["pr_gate"]["user_concept_approval"], true);
+                assert_eq!(r["pr_gate"]["user_visual_signoff"], true);
+                assert!(r.get("approved").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn corrections_start_fresh_and_stalls_escalate_even_with_budget_left() {
+        let p = plan(&json!({"max_retries":4, "max_parallel":4, "tasks":[
+            {"id":"a","status":"changes_requested","attempts":1,"findings":["Missing edge case"]},
+            {"id":"b","status":"failed","attempts":2,"stalled_corrections":1},
+            {"id":"c","status":"stalled","files":["src"]},
+            {"id":"d","files":["src/lib.rs"]},
+            {"id":"e","status":"failed","attempts":5}
+        ]}));
+        assert_eq!(p["ready"], json!(["a"]));
+        assert_eq!(p["briefs"]["a"]["fresh_context"], true);
+        assert_eq!(p["briefs"]["a"]["findings"][0], "Missing edge case");
+        assert!(p["briefs"]["a"]["correction"].is_string());
+        assert_eq!(p["escalations"][0]["reason"], "stalled_correction");
+        assert_eq!(p["escalations"][1]["reason"], "verify_worker");
+        assert_eq!(p["escalations"][2]["reason"], "retries_exhausted");
+        assert_eq!(reason(&p, "d"), "file_conflict");
+    }
+
+    #[test]
+    fn deep_graph_has_a_deterministic_critical_path() {
+        let mut tasks = Vec::new();
+        for i in 0..512 {
+            let mut row = json!({"id":i.to_string(),"files":[format!("src/{i}")]});
+            if i > 0 {
+                row["dependencies"] = json!([(i - 1).to_string()]);
+            }
+            tasks.push(row);
+        }
+        let input = json!({"tasks":tasks});
+        let start = std::time::Instant::now();
+        let p = plan(&input);
+        eprintln!("512-task chain, plan only: {:?}", start.elapsed());
+        assert_eq!(p["ready"], json!(["0"]));
+        assert_eq!(p["critical_path"].as_array().unwrap().len(), 512);
+        assert_eq!(p["remaining"]["0"], 512);
+        assert_eq!(p, plan(&input));
     }
 
     #[test]
