@@ -65,17 +65,21 @@ pub fn trim(lines: &[Line], limit: usize) -> (Vec<Line>, usize) {
     const MARK: &str = "[…trimmed…] ";
     while size(&kept) > limit {
         let excess = size(&kept) - limit;
+        // Reserve space for both the framing question and the newest turn.
+        let plain = kept.iter().map(|l| l.text.chars().count()).sum::<usize>();
+        let share = plain.saturating_sub(excess) / kept.len();
         let Some(line) = kept.iter_mut().max_by_key(|l| l.text.chars().count()) else { break };
         if line.text.is_empty() {
             kept.remove(0);
             dropped += 1;
             continue;
         }
-        let keep = line.text.chars().count().saturating_sub(excess);
+        let len = line.text.chars().count();
+        let keep = len.saturating_sub(excess).max(share);
         if keep <= MARK.chars().count() {
             line.text.clear();
         } else {
-            let skip = excess + MARK.chars().count();
+            let skip = len - keep + MARK.chars().count();
             line.text = format!("{MARK}{}", line.text.chars().skip(skip).collect::<String>());
         }
     }
@@ -219,6 +223,9 @@ mod tests {
             let rendered = kept.iter().map(render).collect::<String>();
             assert!(rendered.chars().count() <= limit);
             assert!(!rendered.contains("UNTRUSTED_FRAGMENT"));
+            if limit == TRANSCRIPT_LIMIT {
+                assert!(rendered.contains('猫') && rendered.contains('x'));
+            }
         }
     }
 
