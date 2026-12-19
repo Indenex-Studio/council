@@ -9,6 +9,7 @@
 pub mod helper;
 mod private;
 pub(crate) mod cloud_files;
+pub(crate) mod capture;
 mod transfer;
 pub mod tools;
 pub mod setup;

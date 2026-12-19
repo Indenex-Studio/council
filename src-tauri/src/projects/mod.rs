@@ -152,6 +152,9 @@ pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
     if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
         bail!("Stop this project's workers first");
     }
+    for thread in &threads {
+        require_cloud_receipt(st,thread)?;
+    }
     st.store.delete_project(id)?;
     let dir = st.paths.data.join("projects").join(id);
     if dir.exists() {
@@ -895,8 +898,27 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     Ok(s)
 }
 
-pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+fn require_cloud_receipt(st: &AppState, t: &Thread) -> Result<()> {
+    if t.cloud && (status::RUNNING.contains(&t.status.as_str())
+        || crate::mcp::capture::pending(&st.paths.data,&t.project_id,&t.id)?.is_some()) {
+        bail!("Cloud capture is pending. Wait for the verified receipt or Resume to recover before closing this worker.");
+    }
+    Ok(())
+}
+
+async fn stop_for_close(st: &AppState, thread_id: &str) -> Result<()> {
+    let t = st.store.thread(thread_id)?;
+    require_cloud_receipt(st,&t)?;
     stop_and_wait(st, thread_id).await;
+    if t.cloud {
+        if is_running(st,thread_id).await { bail!("Cloud worker is still running"); }
+        require_cloud_receipt(st,&st.store.thread(thread_id)?)?;
+    }
+    Ok(())
+}
+
+pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+    stop_for_close(st, thread_id).await?;
     let old = st.store.thread(thread_id)?.status;
     st.store.set_thread_status(thread_id, "done", None)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
@@ -936,7 +958,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    stop_for_close(st, thread_id).await?;
     let thread = st.store.thread(thread_id)?;
     let project = st.store.project(&thread.project_id)?;
     // A worker on another computer: remove its worktree there.
@@ -1182,7 +1204,7 @@ mod tests {
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
-            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) {
+            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) && st.store.thread(&th.id).unwrap().status == "idle" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1202,11 +1224,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests"));
+        // A clean exit and turn.completed with a partial manifest must not release
+        // the thread. The fake only seals it on the automatic resume.
+        command(&st, &th.id, Cmd::Send("truncate-me".into())).await.unwrap();
+        for _ in 0..100 {
+            let items = st.store.items(&th.id,None).unwrap();
+            if items.iter().filter(|i| i.text.starts_with("Private capture verified")).count() == 3
+                && st.store.thread(&th.id).unwrap().status == "idle" { break }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let items = st.store.items(&th.id,None).unwrap();
+        assert!(items.iter().any(|i| i.text.contains("No verified receipt")));
+        assert_eq!(items.iter().filter(|i| i.text.starts_with("Private capture verified")).count(),3);
+        assert!(!items.iter().any(|i| i.text.contains("COUNCIL_FILE_")));
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
         stop(&st, &th.id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
+        crate::mcp::capture::begin(&st.paths.data,&proj.id,&th.id).unwrap();
+        assert!(mark_done(&st,&sink,&th.id).await.is_err());
+        assert!(remove_thread(&st,&th.id,false,true).await.is_err());
+        assert!(delete_project(&st,&proj.id).await.is_err());
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 

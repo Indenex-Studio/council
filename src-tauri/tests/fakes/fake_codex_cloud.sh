@@ -16,5 +16,19 @@ echo '{"type":"turn.started"}'
 case "$msg" in *drop-me*)
   echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2; exit 1;;
 esac
+python3 - "$msg" <<'PY'
+import base64, hashlib, json, re, sys
+msg = sys.argv[1]
+ticket = re.search(r"Council private capture ticket ([a-f0-9]{32})", msg).group(1)
+sha = lambda b: hashlib.sha256(b).hexdigest()
+manifest = json.dumps(dict(base="a"*40, head="a"*40, files=[
+    dict(name="changes.patch", size=0, sha256=sha(b""))])).encode()
+prefix = "COUNCIL_FILE_V2 " + ticket
+out = prefix + " manifest " + base64.b64encode(manifest).decode() + " COUNCIL_FILE_V2\n"
+if "truncate-me" not in msg:
+    out += prefix + " end " + sha(manifest) + " COUNCIL_FILE_V2\n"
+print(json.dumps({"type":"item.completed","item":{"type":"command_execution",
+    "status":"completed","exit_code":0,"aggregated_output":out}}))
+PY
 echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Cloud says: '"$(printf '%s' "$first" | tr -d '"\\')"'"}}'
 echo '{"type":"turn.completed","usage":{}}'

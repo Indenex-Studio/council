@@ -8,6 +8,7 @@
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
 use super::status;
+use crate::mcp::capture;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -662,19 +663,26 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
-    // When the live stream ended mid-turn: check back later.
-    let mut detached = false;
+    anyhow::ensure!(thread.cloud && thread.kind == "worker", "invalid cloud source");
+    let mut active = capture::pending(&st.paths.data,&thread.project_id,&thread_id)?;
+    if active.is_some() && ctx.codex_thread.is_some() && ctx.queued.first().is_some_and(|s| s == CLOUD_CHECK_IN) {
+        ctx.queued.remove(0);
+    }
+    let mut retries = 0;
+    let mut busy = None;
     // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
     let mut quiet_since: Option<std::time::Instant> = None;
     let mut warned = false;
-    if ctx.queued.is_empty() {
+    if ctx.queued.is_empty() && active.is_none() {
         ctx.set_status("idle", None);
     }
     loop {
-        let msg = if !ctx.queued.is_empty() {
+        let msg = if let Some(previous) = busy.take() {
+            previous
+        } else if active.is_some() && ctx.codex_thread.is_some() {
+            format!("Council check-in: {}",capture::RETRY)
+        } else if !ctx.queued.is_empty() {
             ctx.queued.remove(0)
-        } else if detached {
-            CLOUD_CHECK_IN.to_string()
         } else {
             match rx.recv().await {
                 Some(Cmd::Send(m)) => {
@@ -689,11 +697,36 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 Some(Cmd::Answer { .. }) => continue,
             }
         };
-        let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        if active.is_none() {
+            active = Some(capture::begin(&st.paths.data,&thread.project_id,&thread_id)?);
+        }
+        let ticket = active.as_ref().context("missing capture")?;
+        let request = format!("{}\n{}",msg,ticket.prompt(thread.base.as_deref().unwrap_or("main"))?);
+        let turn = cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket).await?;
+        let acknowledged = ticket.acknowledged()?;
+        if !acknowledged && matches!(&turn, CloudTurn::Done | CloudTurn::Dropped | CloudTurn::Failed(_)) {
+            if ctx.codex_thread.is_none() {
+                bail!("Capture pending. The stream ended without a cloud session id.");
+            }
+            if retries >= 3 {
+                bail!("Private cloud capture remains incomplete after three retries. Resume to retry while the workspace exists.");
+            }
+            retries += 1;
+            let why = match &turn {
+                CloudTurn::Dropped => "The live stream from the cloud ended.",
+                CloudTurn::Failed(reason) => reason.as_str(),
+                _ => "No verified receipt for the complete cloud snapshot.",
+            };
+            ctx.add("system","Council",&format!("{why} Private capture pending. Retrying ({retries}/3)."),None,None,None);
+            cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Waiting for private cloud capture").await;
+            if !wait_or_cmd(&mut ctx, &mut rx).await { break }
+            continue;
+        }
+        match turn {
             CloudTurn::Done => {
-                detached = false;
+                active = None;
+                retries = 0;
                 quiet_since = None;
                 warned = false;
                 if ctx.status == "working" {
@@ -702,38 +735,30 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                if !is_check_in {
-                    ctx.queued.insert(0, msg);
-                }
+                busy = Some(msg);
                 cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
                 if !wait_or_cmd(&mut ctx, &mut rx).await {
                     break;
                 }
             }
             CloudTurn::Dropped => {
-                if ctx.codex_thread.is_none() {
-                    bail!("The cloud task's stream ended before it started; try again");
-                }
-                if !detached {
-                    ctx.add("system", "Council", "The live stream from the cloud ended, but the task keeps running there. Council checks back every couple of minutes and shows the result here.", None, None, None);
-                }
-                detached = true;
-                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Working in the cloud (no live view)").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
-                    break;
-                }
+                bail!("Cloud stream ended after durable capture. The turn outcome is unknown.");
             }
             CloudTurn::Stopped => break,
             CloudTurn::Failed(m) => {
                 ctx.add("error", &ctx.label.clone(), &m, None, None, None);
                 ctx.set_status("failed", Some(&m));
-                detached = false;
+                active = None;
+                retries = 0;
                 quiet_since = None;
                 warned = false;
             }
         }
     }
     ctx.flush_raw();
+    if capture::pending(&st.paths.data,&thread.project_id,&thread_id)?.is_some() {
+        ctx.add("system","Council","Private capture is still pending. Resume before the cloud workspace expires.",None,None,None);
+    }
     if ctx.status != "failed" {
         ctx.set_status("stopped", None);
         ctx.add("system", "Council", "Council stopped following this cloud task. If a turn was still running, it may finish in the cloud (see chatgpt.com/codex); Resume reconnects.", None, None, None);
@@ -797,7 +822,7 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, ticket: &capture::Capture) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -828,18 +853,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    if l.contains(crate::mcp::cloud_files::MARKER) {
-                        let st = ctx.st.clone();
-                        let thread = ctx.thread_id.clone();
-                        let received = tokio::task::spawn_blocking(move || {
-                            let t = st.store.thread(&thread)?;
-                            anyhow::ensure!(t.cloud && t.kind == "worker", "invalid cloud source");
-                            crate::mcp::cloud_files::ingest(&st.paths.data,&t.project_id,&thread,&l)
-                        }).await;
+                    if capture::marked(&l) {
+                        let capture = ticket.clone();
+                        let received = tokio::task::spawn_blocking(move || capture.event(&l)).await;
                         match received {
                             Ok(Ok(Some(note))) => { ctx.add("system","Council",&note,None,None,None); }
                             Ok(Ok(None)) => {}
-                            _ => { ctx.add("system","Council","Private cloud file transfer incomplete. Replay the file from byte zero to resume.",None,None,None); }
+                            _ => { ctx.add("system","Council","Invalid or incomplete private capture output.",None,None,None); }
                         }
                         continue;
                     }
@@ -849,7 +869,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
                                     ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+                                    ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id))?;
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
@@ -857,7 +877,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             }
                             _ => {}
                         }
-                        if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
+                        if !matches!(e, BackendEvent::TurnDone { .. }) {
                             ctx.apply(e);
                         }
                     }
@@ -879,12 +899,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
+    let exit = child.wait().await?;
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();
     let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if done {
+    if done && exit.success() && failed.is_none() {
         return Ok(CloudTurn::Done);
     }
     if let Some(m) = failed {

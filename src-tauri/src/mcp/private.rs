@@ -49,6 +49,11 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(15))?;
     db.execute_batch("
+        PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS captures(
+          project TEXT NOT NULL, author TEXT NOT NULL, ticket TEXT PRIMARY KEY,
+          manifest BLOB, acknowledged INTEGER NOT NULL DEFAULT 0);
+        CREATE UNIQUE INDEX IF NOT EXISTS pending_capture ON captures(project,author) WHERE acknowledged=0;
         CREATE TABLE IF NOT EXISTS files(
           id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
           name TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL,
@@ -61,7 +66,7 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn identity(project: &str, author: &str, info: &FileInfo) -> Result<String> {
+pub(super) fn identity(project: &str, author: &str, info: &FileInfo) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(project, author, info))?)))
 }
 

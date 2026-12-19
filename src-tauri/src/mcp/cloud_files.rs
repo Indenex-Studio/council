@@ -6,11 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 
 pub(crate) const MARKER: &str = "COUNCIL_FILE_V1";
-pub(crate) const GUIDE: &str = "
-- Never commit, push or paste private artifacts into chat, Knowledge or issues. Only if explicitly asked to transfer one, the existing cloud CLI stream can carry small files (4 MiB maximum). It has no Council MCP or direct file access. Use a local script to print one line per successful command invocation, with space-separated fields:
-COUNCIL_FILE_V1 BASENAME TOTAL_BYTES LOWERCASE_SHA256 BYTE_OFFSET STANDARD_BASE64 COUNCIL_FILE_V1
-Use a simple ASCII basename (letters, digits, dot, underscore, dash, starting alphanumeric). Split the file into consecutive 3072-byte chunks starting at 0, last chunk may be shorter. Repeat the full file size and SHA-256 for every chunk. No wrapping or other output. Never put bytes in command arguments. Report the name, size and digest only. Delivery requires intact streamed command output. If unavailable or impractical, report the limitation. Do not publish a fallback.
-";
+pub(crate) const GUIDE: &str = "\n- Never publish private artifacts or paste their contents into chat or Knowledge. Follow Council's private capture instructions before ending the turn.\n";
 
 /// Marker-bearing events are consumed before event persistence, including bad frames.
 /// Do not accept text from assistant messages, tool input or a failed command.

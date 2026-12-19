@@ -1,0 +1,175 @@
+//! Each cloud work turn owns a durable ticket. Only the local host can acknowledge
+//! a sealed manifest after verifying every referenced object in the private store.
+use super::{cloud_files, private, Grant, Owner};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+const MARK: &str = "COUNCIL_FILE_V2";
+const SENDER: &str = include_str!("cloud_sender.py");
+pub(crate) const RETRY: &str = "Council capture retry. Only resend the previous snapshot. Do not change the checkout, commit, push or redo the task.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    base: String,
+    head: String,
+    files: Vec<private::FileInfo>,
+}
+
+fn parse(raw: &[u8]) -> Result<Manifest> {
+    let m: Manifest = serde_json::from_slice(raw)?;
+    let hex = |s: &str| s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    for oid in [&m.base, &m.head] {
+        ensure!(matches!(oid.len(), 40 | 64) && hex(oid), "invalid commit");
+    }
+    ensure!((1..=8).contains(&m.files.len()) && m.files[0].name == "changes.patch", "missing Git patch");
+    for (i,f) in m.files.iter().enumerate() {
+        ensure!(private::valid_name(&f.name) && !m.files[..i].iter().any(|x| x.name == f.name)
+            && f.size <= 4*1024*1024 && f.sha256.len() == 64 && hex(&f.sha256), "invalid cloud file");
+        if f.size == 0 {
+            ensure!(f.sha256 == format!("{:x}", Sha256::digest(b"")), "invalid empty file");
+        }
+    }
+    Ok(m)
+}
+
+#[derive(Clone)]
+pub(crate) struct Capture {
+    data: PathBuf,
+    source: Grant,
+    ticket: String,
+}
+
+pub(crate) fn pending(data: &Path, project: &str, thread: &str) -> Result<Option<Capture>> {
+    let db = private::open(data)?;
+    let ticket: Option<String> = db.query_row(
+        "SELECT ticket FROM captures WHERE project=? AND author=? AND acknowledged=0",
+        params![project,thread], |r| r.get(0)).optional()?;
+    Ok(ticket.map(|ticket| Capture {
+        data: data.into(), ticket,
+        source: Grant { owner: Owner::Worker, project_id: project.into(), thread_id: thread.into() },
+    }))
+}
+
+pub(crate) fn begin(data: &Path, project: &str, thread: &str) -> Result<Capture> {
+    let ticket = uuid::Uuid::new_v4().simple().to_string();
+    private::open(data)?.execute("INSERT INTO captures(project,author,ticket) VALUES(?,?,?)",
+        params![project,thread,ticket])?;
+    pending(data,project,thread)?.context("missing capture ticket")
+}
+
+pub(crate) fn marked(line: &str) -> bool {
+    line.contains(MARK) || line.contains(cloud_files::MARKER)
+}
+
+impl Capture {
+    pub(crate) fn acknowledged(&self) -> Result<bool> {
+        Ok(private::open(&self.data)?.query_row(
+            "SELECT acknowledged FROM captures WHERE ticket=? AND project=? AND author=?",
+            params![self.ticket,self.source.project_id,self.source.thread_id], |r| r.get(0))?)
+    }
+
+    fn raw(&self, db: &Connection) -> Result<Option<Vec<u8>>> {
+        Ok(db.query_row("SELECT manifest FROM captures WHERE ticket=? AND project=? AND author=?",
+            params![self.ticket,self.source.project_id,self.source.thread_id], |r| r.get(0))?)
+    }
+
+    fn id(&self, f: &private::FileInfo) -> Result<String> {
+        private::identity(&self.source.project_id,&self.source.thread_id,f)
+    }
+
+    pub(crate) fn prompt(&self, base: &str) -> Result<String> {
+        let db = private::open(&self.data)?;
+        let mut start = 0;
+        let mut revision = base.to_string();
+        let mut extra = "Append the basenames of all requested private deliverables from ignored .council-tmp/ in stable order. Never include secrets.".to_string();
+        if let Some(raw) = self.raw(&db)? {
+            let m = parse(&raw)?;
+            revision = m.base;
+            extra = format!("Require HEAD {} and append exactly these extra basenames in order: {:?}.",
+                m.head, m.files.iter().skip(1).map(|f| &f.name).collect::<Vec<_>>());
+            for f in &m.files {
+                let n: u64 = db.query_row("SELECT received FROM files WHERE id=?", [self.id(f)?], |r| r.get(0))
+                    .optional()?.unwrap_or(0);
+                start += n.div_ceil(3072);
+                if n < f.size { break }
+            }
+        }
+        Ok(format!(r#"
+Council private capture ticket {}
+Before your final answer, after all commits, run the Python 3 sender below from the repository root. Save the script outside tracked files. Use argv, no shell. Arguments after the script are ticket, Git base revision, first chunk, chunk count, then optional extra filenames.
+Use {} {:?} {} 4 for the first invocation. {extra}
+Repeat with the first chunk increased by the count until the end marker appears. If output is abbreviated, use count 1 and repeat the affected range. Keep all files unchanged until acknowledged. Never paste payloads into messages or publish them. Report limitations honestly. Only Council can confirm receipt.
+{}
+"#,self.ticket,self.ticket,revision,start,SENDER))
+    }
+
+    /// Consume only completed, successful command output. A malformed trailing
+    /// line preserves preceding chunks, but cannot seal the snapshot.
+    pub(crate) fn event(&self, line: &str) -> Result<Option<String>> {
+        let v: Value = serde_json::from_str(line)?;
+        let item = &v["item"];
+        if v["type"] != "item.completed" || !matches!(item["type"].as_str(),Some("commandExecution"|"command_execution")) {
+            return Ok(None);
+        }
+        let output = item["aggregated_output"].as_str().or_else(|| item["aggregatedOutput"].as_str()).unwrap_or("");
+        if !marked(output) { return Ok(None) }
+        ensure!(item["status"] == "completed" && item["exit_code"].as_i64().or_else(|| item["exitCode"].as_i64()) == Some(0), "sender failed");
+        ensure!(output.len() <= 65536, "oversized capture event");
+        let mut db = private::open(&self.data)?;
+        let mut lines = output.lines();
+        let header = lines.next().context("missing manifest")?;
+        let prefix = format!("{MARK} {} ",self.ticket);
+        let raw = STANDARD.decode(header.strip_prefix(&format!("{prefix}manifest "))
+            .and_then(|s| s.strip_suffix(" COUNCIL_FILE_V2")).context("wrong capture ticket")?)?;
+        let m = parse(&raw)?;
+        ensure!(db.execute("UPDATE captures SET manifest=?1 WHERE ticket=?2 AND acknowledged=0 AND (manifest IS NULL OR manifest=?1)",
+            params![raw,self.ticket])? == 1, "snapshot changed");
+        for f in m.files.iter().filter(|f| f.size == 0) {
+            private::put(&mut db,&self.source,f,0,"")?;
+        }
+        let end = format!("{prefix}end {:x} {MARK}",Sha256::digest(&raw));
+        while let Some(frame) = lines.next() {
+            if frame == end {
+                ensure!(lines.next().is_none(), "trailing output");
+                self.acknowledge(&mut db,&m)?;
+                return Ok(Some(format!("Private capture verified and saved for {}..{} ({} files, ticket {}).",
+                    m.base,m.head,m.files.len(),self.ticket)));
+            }
+            let fields: Vec<_> = frame.split_ascii_whitespace().collect();
+            ensure!(fields.len() == 7 && fields[0] == cloud_files::MARKER && m.files.iter().any(|f|
+                f.name == fields[1] && f.size.to_string() == fields[2] && f.sha256 == fields[3]), "unexpected frame");
+            let single = json!({"type":"item.completed","item":{"type":"command_execution",
+                "status":"completed","exit_code":0,"aggregated_output":frame}});
+            cloud_files::ingest(&self.data,&self.source.project_id,&self.source.thread_id,&single.to_string())?;
+        }
+        Ok(None)
+    }
+
+    fn acknowledge(&self, db: &mut Connection, m: &Manifest) -> Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for f in &m.files {
+            let id = self.id(f)?;
+            ensure!(!private::list(&tx,&self.source,Some(&id),0)?[0].is_null(), "file incomplete");
+            let mut stmt = tx.prepare("SELECT pos,bytes,digest FROM blocks WHERE file=? ORDER BY pos")?;
+            let mut rows = stmt.query([id])?;
+            let mut hash = Sha256::new();
+            let mut pos = 0u64;
+            while let Some(row) = rows.next()? {
+                let bytes = row.get_ref(1)?.as_blob()?;
+                ensure!(row.get::<_,u64>(0)? == pos && row.get::<_,String>(2)? == format!("{:x}",Sha256::digest(bytes)), "damaged block");
+                pos += bytes.len() as u64;
+                hash.update(bytes);
+            }
+            ensure!(pos == f.size && format!("{:x}",hash.finalize()) == f.sha256, "incomplete snapshot");
+        }
+        ensure!(tx.execute("UPDATE captures SET acknowledged=1 WHERE ticket=? AND acknowledged=0", [&self.ticket])? == 1, "stale ticket");
+        tx.commit()?;
+        Ok(())
+    }
+}
