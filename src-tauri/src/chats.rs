@@ -329,7 +329,7 @@ pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, pro
     ask_send_reply(st, app, chat_id, prompt, account_ids, None).await
 }
 
-pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, reply_to: Option<&str>) -> Result<AskSent> {
+pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, reply_to: Option<&crate::replies::Target>) -> Result<AskSent> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(chat_id.as_deref().unwrap_or_default()), reply_to)?;
     validate_prompt(&prompt)?;
     if account_ids.is_empty() {
@@ -436,7 +436,7 @@ pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: Str
     group_post_reply(st, app, chat_id, text, None).await
 }
 
-pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, text: String, reply_to: Option<&str>) -> Result<()> {
+pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, text: String, reply_to: Option<&crate::replies::Target>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(&chat_id), reply_to)?;
     validate_prompt(&text)?;
     let chat = st.store.chat(&chat_id)?;

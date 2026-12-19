@@ -1,11 +1,11 @@
 import { isSend } from "./enter";
-import { snapshot, type Quote, type Source } from "./inlineReply";
+import { type Preview, type ReplyTarget, type Source } from "./inlineReply";
 
 // Window-local, like the other composer state. Async work holds the originating
 // draft even if a switch remounts the view before delivery completes.
 class Draft {
   text = $state("");
-  reply = $state<Quote | null>(null);
+  reply = $state<Preview | null>(null);
   sending = $state(false);
   pending = $state<{ id: string; url: string }[]>([]);
   adding = $state(0);
@@ -22,13 +22,13 @@ class Draft {
     }
   }
 
-  async submit(send: (text: string, replyTo: string | null, images: string[]) => Promise<boolean>) {
+  async submit(send: (text: string, replyTo: ReplyTarget | null, images: string[]) => Promise<boolean>) {
     if (this.sending || this.adding || (!this.text.trim() && !this.pending.length)) return false;
     const { text, reply } = this;
     const images = this.pending.map(p => p.id);
     this.sending = true;
     try {
-      if (!await send(text, reply?.id ?? null, images)) return false;
+      if (!await send(text, reply ? { id: reply.id, revision: reply.revision } : null, images)) return false;
       if (this.text === text) this.text = "";
       if (this.reply === reply) this.reply = null;
       this.pending = this.pending.filter(p => !images.includes(p.id));
@@ -47,6 +47,7 @@ export function draftFor(key: string) {
 }
 
 export function chooseReply(draft: Draft, message: Source | null, field?: HTMLTextAreaElement) {
-  draft.reply = message && snapshot(message);
+  if (message && !message.reply_source) return;
+  draft.reply = message?.reply_source ? { ...message.reply_source } : null;
   field?.focus();
 }

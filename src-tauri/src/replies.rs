@@ -1,21 +1,37 @@
-//! Clients send only a source ID. Snapshot the stored text, never nested quotes,
+//! Clients return the source ID and revision displayed at selection. Snapshot the stored text, never nested quotes,
 //! tool calls or decisions. Keep the snapshot even if the source later disappears.
 use crate::store::Store;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Target {
+    pub id: String,
+    pub revision: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quote {
+    #[serde(default)]
+    pub revision: String,
     pub id: String,
     pub label: String,
     pub excerpt: String,
 }
 
-fn snapshot(id: &str, label: &str, text: &str) -> Quote {
+pub fn snapshot(id: &str, label: &str, text: &str) -> Quote {
+    // Hash the entire source, including changes beyond the preview boundary.
+    let mut hash = Sha256::new();
+    for field in [id, label, text] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
     Quote {
+        revision: format!("{:x}", hash.finalize()),
         id: id.into(),
         label: label.trim().chars().take(80).collect(),
-        excerpt: text.trim().chars().take(320).collect(),
+        excerpt: if text.trim().is_empty() { "[Image]".into() } else { text.trim().chars().take(320).collect() },
     }
 }
 
@@ -25,8 +41,9 @@ pub enum Conversation<'a> {
     Thread(&'a str),
 }
 
-pub fn resolve(store: &Store, scope: Conversation<'_>, source: Option<&str>) -> Result<Option<Quote>> {
-    let Some(id) = source else { return Ok(None) };
+pub fn resolve(store: &Store, scope: Conversation<'_>, source: Option<&Target>) -> Result<Option<Quote>> {
+    let Some(target) = source else { return Ok(None) };
+    let id = &target.id;
     let missing = "Original message unavailable in this conversation";
     ensure!(id.len() <= 128, "{missing}");
     let quote = match scope {
@@ -48,9 +65,10 @@ pub fn resolve(store: &Store, scope: Conversation<'_>, source: Option<&str>) -> 
                 }
                 Conversation::Chat(_) => unreachable!(),
             }
-            snapshot(id, &i.label, if i.text.trim().is_empty() { "[Image]" } else { &i.text })
+            snapshot(id, &i.label, &i.text)
         }
     };
+    ensure!(target.revision == quote.revision, "Original message changed. Select Reply again to confirm the new quote.");
     Ok(Some(quote))
 }
 
@@ -68,6 +86,24 @@ mod tests {
     use crate::store::NewMessage;
 
     #[test]
+    fn remote_target_rejects_retried_answer_even_with_identical_prefix() {
+        let s = Store::in_memory().unwrap();
+        let chat = s.create_chat("ask", "A").unwrap();
+        let original = "x".repeat(320);
+        let m = s.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "seat", label: "Seat", text: &original, status: "done", exchange: 0 }).unwrap();
+        let preview = m.reply_source.unwrap();
+        let wire = serde_json::json!({"id": m.id, "revision": preview.revision});
+        let target: Target = serde_json::from_value(wire).unwrap();
+        let resolve_current = || resolve(&s, Conversation::Chat(&chat.id), Some(&target));
+        assert_eq!(resolve_current().unwrap(), Some(preview));
+        s.restart_message(&m.id).unwrap();
+        assert!(resolve_current().is_err());
+        s.finish_message(&m.id, &format!("{original}private"), "done", None, None).unwrap();
+        assert!(resolve_current().unwrap_err().to_string().contains("Select Reply again"));
+        assert!(serde_json::from_value::<Target>(serde_json::json!({"id": m.id})).is_err());
+    }
+
+    #[test]
     fn chat_snapshot_is_scoped_bounded_and_survives_source_changes() {
         let s = Store::in_memory().unwrap();
         let a = s.create_chat("ask", "A").unwrap();
@@ -75,11 +111,13 @@ mod tests {
         let msg = |text| NewMessage { chat_id: &a.id, seat_id: None, speaker: "user", label: "Me", text, status: "done", exchange: 0 };
         let body = format!("Approve\n[[council-image:/private]]\n{}", "🐈".repeat(400));
         let m = s.add_message(msg(&body)).unwrap();
-        assert!(resolve(&s, Conversation::Chat(&b.id), Some(&m.id)).is_err());
-        let q = resolve(&s, Conversation::Chat(&a.id), Some(&m.id)).unwrap().unwrap();
+        let target = Target { id: m.id.clone(), revision: m.reply_source.as_ref().unwrap().revision.clone() };
+        assert!(resolve(&s, Conversation::Chat(&b.id), Some(&target)).is_err());
+        let q = resolve(&s, Conversation::Chat(&a.id), Some(&target)).unwrap().unwrap();
         assert_eq!(q.excerpt.chars().count(), 320);
         let sent = s.add_quoted_message(msg("why?"), Some(&q)).unwrap();
         s.finish_message(&m.id, "changed", "done", None, None).unwrap();
+        assert!(resolve(&s, Conversation::Chat(&a.id), Some(&target)).is_err());
         let read = s.message(&sent.id).unwrap();
         assert_eq!(read.text, "why?");
         assert_eq!(read.reply.as_ref(), Some(&q));

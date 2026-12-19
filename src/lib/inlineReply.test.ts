@@ -7,7 +7,9 @@ import { mockInvoke } from "./devmock";
 import type { ChatView, ProjectChat, ThreadView } from "./api.svelte";
 import QuotedMessage from "./QuotedMessage.svelte";
 
-const source = { id: "old", label: "Claude", text: "🐈".repeat(400) };
+const raw = { id: "old", label: "Claude", text: "🐈".repeat(400) };
+
+const source = { ...raw, reply_source: { ...snapshot(raw), revision: "rev" } };
 
 test("switching conversations and failing a send preserve only the originating draft", async () => {
   const a = draftFor("ProjectChat:a");
@@ -26,7 +28,7 @@ test("switching conversations and failing a send preserve only the originating d
   expect(a.reply?.id).toBe("old");
   expect(a.text).toBe("follow up");
   const sent = a.submit(async (text, reply, ids) => {
-    expect([text, reply, ids]).toEqual(["follow up", "old", ["pic"]]);
+    expect([text, reply, ids]).toEqual(["follow up", { id: "old", revision: "rev" }, ["pic"]]);
     return true;
   });
   b.text = "different";
@@ -78,29 +80,55 @@ test("a late history response cannot jump in the next conversation", async () =>
 
 test("devmock persists project and worker replies and rejects foreign IDs", async () => {
   const text = "follow up";
-  await mockInvoke("project_chat_send", { projectId: "p1", text, replyTo: "c3" });
+  const c3 = (await mockInvoke<ProjectChat>("project_chat", { projectId: "p1" })).items.find(i => i.id === "c3")!.reply_source!;
+  const i2 = (await mockInvoke<ThreadView>("thread_get", { id: "t1" })).items.find(i => i.id === "i2")!.reply_source!;
+  await mockInvoke("project_chat_send", { projectId: "p1", text, replyTo: c3 });
   const project = await mockInvoke<ProjectChat>("project_chat", { projectId: "p1" });
   expect(project.items.at(-1)?.data.reply.id).toBe("c3");
-  await expect(mockInvoke("project_chat_send", { projectId: "p2", text, replyTo: "c3" })).rejects.toThrow("unavailable");
-  await mockInvoke("thread_send", { id: "t1", text, replyTo: "i2" });
+  await expect(mockInvoke("project_chat_send", { projectId: "p2", text, replyTo: c3 })).rejects.toThrow("unavailable");
+  await mockInvoke("thread_send", { id: "t1", text, replyTo: i2 });
   const thread = await mockInvoke<ThreadView>("thread_get", { id: "t1" });
   expect(thread.items.at(-1)?.data.reply.id).toBe("i2");
-  await expect(mockInvoke("thread_send", { id: "t2", text, replyTo: "i2" })).rejects.toThrow("unavailable");
+  await expect(mockInvoke("thread_send", { id: "t2", text, replyTo: i2 })).rejects.toThrow("unavailable");
+});
+
+test("retry replacing a source under the same ID requires reselection", async () => {
+  const id = await mockInvoke<string>("project_group_start", { projectId: "p1" });
+  const read = () => mockInvoke<ChatView>("chat_get", { id });
+  const old = (await read()).messages[1];
+  const draft = draftFor("GroupChat:" + id);
+  chooseReply(draft, old);
+  draft.text = "question";
+  await mockInvoke("reply_retry", { messageId: old.id });
+  await vi.waitFor(async () => expect((await read()).messages[1].text).not.toBe(""));
+  await mockInvoke("reply_stop", { messageId: old.id });
+  const post = () => draft.submit(async (text, replyTo) => {
+    await mockInvoke("group_post", { chatId: id, text, replyTo });
+    return true;
+  });
+  await expect(post()).rejects.toThrow("Select Reply again");
+  expect(draft.reply).toEqual(old.reply_source);
+  expect(draft.text).toBe("question");
+  const updated = await read();
+  expect(updated.messages).toHaveLength(3);
+  chooseReply(draft, updated.messages[1]);
+  expect(await post()).toBe(true);
+  expect((await read()).messages.at(-1)?.reply).toEqual(updated.messages[1].reply_source);
 });
 
 test("Ask quotes survive reload and conversion to a group without nesting", async () => {
   const { chat_id: id } = await mockInvoke<{ chat_id: string }>("ask_send", { prompt: "first", accountIds: [] });
   const read = () => mockInvoke<ChatView>("chat_get", { id });
   const first = (await read()).messages[0];
-  await mockInvoke("ask_send", { chatId: id, prompt: "second", accountIds: [], replyTo: first.id });
+  await mockInvoke("ask_send", { chatId: id, prompt: "second", accountIds: [], replyTo: first.reply_source });
   const second = (await read()).messages[1];
-  expect(second.reply).toEqual(snapshot(first));
+  expect(second.reply).toEqual(first.reply_source);
   await mockInvoke("group_start", { chatId: id });
-  await mockInvoke("group_post", { chatId: id, text: "third", replyTo: second.id });
-  expect((await read()).messages.at(-1)?.reply).toEqual(snapshot(second));
+  await mockInvoke("group_post", { chatId: id, text: "third", replyTo: second.reply_source });
+  expect((await read()).messages.at(-1)?.reply).toEqual(second.reply_source);
 });
 
-test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends only the ID", async () => {
+test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends only the ID and revision", async () => {
   const { default: ProjectChatView } = await import("../views/ProjectChat.svelte");
   const { api } = await import("./api.svelte");
   const [project] = await api.projectsList();
@@ -132,7 +160,7 @@ test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends o
     expect(cancel()).toBeTruthy();
     key("Enter");
     await vi.waitFor(() => expect(field.value).toBe(""));
-    expect(send).toHaveBeenLastCalledWith(project.id, "what next?", [], "c3");
+    expect(send).toHaveBeenLastCalledWith(project.id, "what next?", [], { id: "c3", revision: expect.any(String) });
     expect(cancel()).toBeNull();
     await vi.waitFor(() => {
       const latest = [...target.querySelectorAll(".user")].at(-1);

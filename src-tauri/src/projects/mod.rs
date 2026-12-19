@@ -748,7 +748,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     send_reply(st, sink, thread_id, text, from, None).await
 }
 
-pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, reply_to: Option<&str>) -> Result<()> {
+pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, reply_to: Option<&crate::replies::Target>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Thread(thread_id), reply_to)?;
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;

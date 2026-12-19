@@ -1,7 +1,9 @@
 import { tick } from "svelte";
 
 export interface Quote { id: string; label: string; excerpt: string }
-export interface Source { id: string; label: string; text: string }
+export interface ReplyTarget { id: string; revision: string }
+export type Preview = Quote & ReplyTarget;
+export interface Source { id: string; label: string; text: string; reply_source?: Preview | null }
 
 export function snapshot(m: Source): Quote {
   return {

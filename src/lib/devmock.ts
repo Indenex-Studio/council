@@ -31,14 +31,27 @@ function projectItems(id: string) {
   return projectMessages.get(id)!;
 }
 
+const revisions = new WeakMap<Message | Item, { label: string; text: string; revision: string }>();
+function withPreview<T extends Message | Item>(row: T) {
+  let version = revisions.get(row);
+  if (!version || version.text !== row.text || version.label !== row.label) {
+    version = { text: row.text, label: row.label, revision: crypto.randomUUID() };
+    revisions.set(row, version);
+  }
+  return { ...row, reply_source: { ...snapshot(row), revision: version.revision } };
+}
+
 function mockQuote(source: unknown, rows: (Message | Item)[]) {
   if (source == null) return null;
-  const m = rows.find(row => row.id === source);
+  const target = source as { id: string; revision: string };
+  const m = rows.find(row => row.id === target.id);
   if (!m || ("kind" in m ? !["user", "assistant"].includes(m.kind)
     : m.status === "running" || m.speaker === "system" || !m.text.trim())) {
     throw new Error("Original message unavailable in this conversation");
   }
-  return snapshot(m);
+  const quote = withPreview(m).reply_source;
+  if (target.revision !== quote.revision) throw new Error("Original message changed. Select Reply again to confirm the new quote.");
+  return quote;
 }
 
 const mockItems: Item[] = [
@@ -214,7 +227,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_get": {
         const chat = chats.find((c) => c.id === args.id);
         if (!chat) throw new Error("no chat");
-        return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
+        return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map(withPreview), running_group: engines.has(chat.id) };
       }
       case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
       case "voice_arm": case "voice_download": return null;
@@ -303,7 +316,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
-        items: [...projectItems(String(args.projectId))],
+        items: projectItems(String(args.projectId)).map(withPreview),
         decisions: mockDecisions,
       };
       case "chat_image_add": return crypto.randomUUID();
@@ -318,7 +331,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (project) rows.push(m);
         else {
           mockItems.push(m);
-          fire("thread-event", { thread_id: m.thread_id, kind: "item", item: m });
+          fire("thread-event", { thread_id: m.thread_id, kind: "item", item: withPreview(m) });
         }
         return null;
       }
@@ -333,7 +346,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
-      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
+      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id).map(withPreview), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];

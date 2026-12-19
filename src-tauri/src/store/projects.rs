@@ -127,6 +127,7 @@ pub struct Thread {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Item {
+    pub reply_source: Option<crate::replies::Quote>,
     pub id: String,
     pub thread_id: String,
     pub kind: String,
@@ -201,7 +202,8 @@ const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
-    Ok(Item {
+    let mut row = Item {
+        reply_source: None,
         id: r.get(0)?,
         thread_id: r.get(1)?,
         kind: r.get(2)?,
@@ -211,7 +213,11 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
         status: r.get(6)?,
         ref_: r.get(7)?,
         created_at: r.get(8)?,
-    })
+    };
+    if matches!(row.kind.as_str(), "user" | "assistant") {
+        row.reply_source = Some(crate::replies::snapshot(&row.id, &row.label, &row.text));
+    }
+    Ok(row)
 }
 const ITEM_COLS: &str = "id, thread_id, kind, label, text, data, status, ref, created_at";
 
@@ -662,7 +668,8 @@ mod tests {
         let c = s.create_thread_kind(&p.id, "C", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap();
         let w = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "read_only", "user").unwrap();
         let i = s.add_item(&c.id, "assistant", "C", "hello", None, None, None).unwrap();
-        let source = Some(i.id.as_str());
+        let target = crate::replies::Target { id: i.id.clone(), revision: i.reply_source.unwrap().revision };
+        let source = Some(&target);
         assert!(resolve(&s, Conversation::Project("another"), source).is_err());
         assert!(resolve(&s, Conversation::Thread(&w.id), source).is_err());
         let q = resolve(&s, Conversation::Project(&p.id), source).unwrap().unwrap();
@@ -670,7 +677,7 @@ mod tests {
         let sent = s.add_item(&c.id, "user", "Me", "why", Some(&data), None, None).unwrap();
         assert_eq!(s.item(&sent.id).unwrap().data, Some(data));
         let tool = s.add_item(&w.id, "approval", "tool", "allow?", None, None, None).unwrap();
-        assert!(resolve(&s, Conversation::Thread(&w.id), Some(&tool.id)).is_err());
+        assert!(resolve(&s, Conversation::Thread(&w.id), Some(&crate::replies::Target { id: tool.id, revision: String::new() })).is_err());
     }
 
     #[test]

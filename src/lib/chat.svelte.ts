@@ -1,3 +1,4 @@
+import type { ReplyTarget } from "./inlineReply";
 // The open chat (Ask or group) and live updates from the Rust side.
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
 import { Flash } from "./flash.svelte";
@@ -90,7 +91,7 @@ class ChatStore {
     }
   }
 
-  async send(prompt: string, accountIds: string[], replyTo: string | null = null) {
+  async send(prompt: string, accountIds: string[], replyTo: ReplyTarget | null = null) {
     const version = this.navigation;
     const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
     const r = await this.run(() => api.askSend(chatId, prompt, accountIds, replyTo));

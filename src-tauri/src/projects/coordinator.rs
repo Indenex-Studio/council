@@ -191,7 +191,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     chat_send_with_reply(st, sink, project_id, text, images, None).await
 }
 
-pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], reply_to: Option<&str>) -> Result<()> {
+pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], reply_to: Option<&crate::replies::Target>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Project(project_id), reply_to)?;
     let files: Vec<std::path::PathBuf> = images.iter().map(|id| crate::visuals::chat_image(&st.paths.data, id).map(|(p, _)| p).context("A pasted image went missing; paste it again")).collect::<Result<_>>()?;
     if images.len() > 10 {

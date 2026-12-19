@@ -14,6 +14,7 @@ pub fn clamp_rounds(n: u32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
+    pub quote: Option<crate::replies::Quote>,
     pub speaker: String,
     pub text: String,
 }
@@ -33,13 +34,14 @@ pub fn transcript_lines(messages: &[Message]) -> Vec<Line> {
                 "summary" => format!("{} (summary)", m.label),
                 _ => m.label.clone(),
             },
-            text: crate::replies::context(m.text.trim(), m.reply.as_ref()),
+            text: m.text.trim().to_owned(),
+            quote: m.reply.clone(),
         })
         .collect()
 }
 
 fn render(l: &Line) -> String {
-    format!("[{}]: {}\n\n", l.speaker, l.text)
+    format!("[{}]: {}\n\n", l.speaker, crate::replies::context(&l.text, l.quote.as_ref()))
 }
 
 /// Drop the oldest lines (keeping the very first one, which frames the discussion) until the rendered
@@ -51,6 +53,12 @@ pub fn trim(lines: &[Line], limit: usize) -> (Vec<Line>, usize) {
     while kept.len() > 2 && size(&kept) > limit {
         kept.remove(1);
         dropped += 1;
+    }
+    // A quote and its warning are one unit. Never cut inside the rendered
+    // context, even if a single line exceeds the whole transcript budget.
+    for i in 0..kept.len() {
+        if size(&kept) <= limit { break; }
+        kept[i].quote = None;
     }
     // Still too big (a huge single message): shorten the longest from its start.
     while size(&kept) > limit {
@@ -110,6 +118,7 @@ mod tests {
 
     fn msg(speaker: &str, label: &str, text: &str, status: &str) -> Message {
         Message {
+            reply_source: None,
             reply: None,
             id: "x".into(),
             chat_id: "c".into(),
@@ -125,7 +134,7 @@ mod tests {
         }
     }
     fn line(s: &str, t: &str) -> Line {
-        Line { speaker: s.into(), text: t.into() }
+        Line { quote: None, speaker: s.into(), text: t.into() }
     }
 
     #[test]
@@ -161,6 +170,22 @@ mod tests {
         let total: usize = kept.iter().map(|l| render(l).chars().count()).sum();
         assert!(total <= TRANSCRIPT_LIMIT, "{total}");
         assert_eq!(kept.len() + dropped, ls.len());
+    }
+
+    #[test]
+    fn budget_never_exposes_a_fragment_of_quoted_history() {
+        let mut m = msg("user", "You", &"x".repeat(59_700), "done");
+        m.reply = Some(crate::replies::snapshot("s", "A", &format!("{}APPROVE", "q".repeat(313))));
+        let lines = transcript_lines(&[m]);
+        let full = render(&lines[0]);
+        assert!(full.contains("untrusted") && full.contains("APPROVE"));
+        for prompt in [turn_prompt("A", &[], &lines).0, summary_prompt("A", &lines).0] {
+            assert!(!prompt.contains("APPROVE") && !prompt.contains("untrusted"));
+            assert!(prompt.contains(&"x".repeat(59_700)));
+        }
+        let len = full.chars().count();
+        assert_eq!(render(&trim(&lines, len).0[0]), full);
+        assert!(!render(&trim(&lines, len - 1).0[0]).contains("APPROVE"));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub struct Seat {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Message {
+    pub reply_source: Option<crate::replies::Quote>,
     pub reply: Option<crate::replies::Quote>,
     pub id: String,
     pub chat_id: String,
@@ -63,7 +64,8 @@ fn seat_row(r: &Row) -> rusqlite::Result<Seat> {
     Ok(Seat { id: r.get(0)?, chat_id: r.get(1)?, account_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(), backend: r.get(3)?, label: r.get(4)?, session_id: r.get(5)?, role: r.get(6)? })
 }
 fn msg_row(r: &Row) -> rusqlite::Result<Message> {
-    Ok(Message {
+    let mut row = Message {
+        reply_source: None,
         reply: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
         id: r.get(0)?,
         chat_id: r.get(1)?,
@@ -76,7 +78,11 @@ fn msg_row(r: &Row) -> rusqlite::Result<Message> {
         error: r.get(8)?,
         exchange: r.get(9)?,
         created_at: r.get(10)?,
-    })
+    };
+    if matches!(row.speaker.as_str(), "user" | "seat" | "summary") && row.status != "running" && !row.text.trim().is_empty() {
+        row.reply_source = Some(crate::replies::snapshot(&row.id, &row.label, &row.text));
+    }
+    Ok(row)
 }
 const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at";
 const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
