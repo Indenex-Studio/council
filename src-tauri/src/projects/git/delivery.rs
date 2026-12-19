@@ -47,20 +47,29 @@ fn delivery_with_refs(
     let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
     let published = format!("refs/remotes/origin/{branch}");
+    // Requesting objecttype makes Git resolve every listed object. A
+    // missing object fails enumeration. Blobs, trees and tags cannot serve
+    // as commit boundaries even if rev-list would silently tolerate them.
     let Ok(refs) = read_refs(&[
-        "for-each-ref", "--include-root-refs", "--sort=-refname", "--format=%(refname) %(objectname)",
+        "for-each-ref", "--include-root-refs", "--sort=-refname", "--format=%(refname) %(objectname) %(objecttype)",
         "HEAD", &local, &upstream, &published,
     ]) else {
         return Ok(result);
     };
-    let Some(refs) = refs.strip_suffix(&format!("HEAD {head}\n")) else { return Ok(result) };
+    let Some(refs) = refs.strip_suffix(&format!("HEAD {head} commit\n")) else { return Ok(result) };
     if !refs.is_empty() && !refs.ends_with('\n') {
         return Ok(result);
     }
-    if refs.lines().any(|line| !matches!(line.split_once(' '), Some((name, sha)) if name.starts_with("refs/") && valid_sha(sha))) {
-        return Ok(result);
+    let mut commits = std::collections::HashMap::new();
+    for line in refs.lines() {
+        let Some((name, sha)) = line.strip_suffix(" commit").and_then(|s| s.split_once(' ')) else {
+            return Ok(result);
+        };
+        if !name.starts_with("refs/") || !valid_sha(sha) || commits.insert(name, sha).is_some() {
+            return Ok(result);
+        }
     }
-    let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
+    let lookup = |name: &str| commits.get(name).copied();
     for name in [&published, &upstream, &local] {
         if lookup(name).is_none() && confirm_missing(wt, name).is_err() {
             return Ok(result);
@@ -248,7 +257,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["worker", "main"] {
             let path = dir.join(name);
-            for contents in ["broken\n", "ref: refs/heads/missing\n"] {
+            let blob = git(r, &["rev-parse", "HEAD:a.txt"]).unwrap();
+            let tree = git(r, &["rev-parse", "HEAD^{tree}"]).unwrap();
+            let missing = format!("{}\n", "1".repeat(start.len()));
+            for contents in ["broken\n", "ref: refs/heads/missing\n", &blob, &tree, &missing] {
                 std::fs::write(&path, contents).unwrap();
                 let d = delivery(r, "worker", "main", Some(&start)).unwrap();
                 assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
@@ -265,22 +277,22 @@ mod tests {
         let start = head_sha(r).unwrap();
         std::fs::write(r.join("dirty"), "work").unwrap();
         let check = |refs: Result<String>| delivery_with_refs(r, "main", "main", Some(&start), |_| refs).unwrap();
-        let prefix = format!("refs/heads/main {start}\n");
+        let prefix = format!("refs/heads/main {start} commit\n");
         for failed in [
             Err(anyhow::anyhow!("device offline")),
             Ok(String::new()),
             Ok(prefix.clone()),
-            Ok(format!("{prefix}HEAD {start}")),
-            Ok(format!("{prefix}HEAD {}\n", "1".repeat(start.len()))),
-            Ok(format!("refs/remotes/origin/main truncated\nHEAD {start}\n")),
+            Ok(format!("{prefix}HEAD {start} commit")),
+            Ok(format!("{prefix}HEAD {} commit\n", "1".repeat(start.len()))),
+            Ok(format!("refs/remotes/origin/main truncated\nHEAD {start} commit\n")),
         ] {
             let d = check(failed);
             assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
             assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
             assert_eq!(serde_json::to_value(&d).unwrap().get("pushed"), Some(&serde_json::Value::Null));
         }
-        assert_eq!(check(Ok(format!("{prefix}HEAD {start}\n"))).pushed, Some(false));
-        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start}\n{prefix}HEAD {start}\n"))).pushed, Some(true));
+        assert_eq!(check(Ok(format!("{prefix}HEAD {start} commit\n"))).pushed, Some(false));
+        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start} commit\n{prefix}HEAD {start} commit\n"))).pushed, Some(true));
     }
 
     #[test]

@@ -11,8 +11,11 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     if let Some((device, path)) = dir.to_str().and_then(crate::devices::split) {
         return crate::devices::git(device, path, args);
     }
-    let out = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    if args.first() == Some(&"for-each-ref") {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    let out = command.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
