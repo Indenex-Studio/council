@@ -25,9 +25,12 @@ fn confirm_missing(wt: &Path, name: &str) -> Result<()> {
     if let Some((device, path)) = wt.to_str().and_then(crate::devices::split) {
         return crate::devices::confirm_missing_ref(device, path, name);
     }
-    let out = std::process::Command::new("git").arg("-C").arg(wt)
-        .args(["show-ref", "--exists", name]).env("LC_ALL", "C").output()?;
-    crate::devices::require_missing_ref(out.status.code(), &out.stdout, &String::from_utf8_lossy(&out.stderr))
+    for args in crate::devices::missing_ref_probes(name) {
+        let out = std::process::Command::new("git").arg("-C").arg(wt)
+            .args(args).env("GIT_NO_LAZY_FETCH", "1").output()?;
+        crate::devices::require_missing_ref(out.status.code(), &out.stdout, &String::from_utf8_lossy(&out.stderr))?;
+    }
+    Ok(())
 }
 
 fn delivery_with_refs(
@@ -41,8 +44,12 @@ fn delivery_with_refs(
     let uncommitted = status.lines().any(|s| !s.starts_with("# "));
     let mut result = Delivery { uncommitted, commits: None, unpushed: None, pushed: None };
 
-    // Reverse refname order puts HEAD after every refs/... record. Require
-    // that final record and its newline even when the transport reports EOF.
+    // Sort the checked-out branch (*) after all other refs (space).
+    // This gives a terminal record even on Git without --include-root-refs.
+    if base.is_empty() || field("# branch.head ") != Some(branch) {
+        return Ok(result);
+    }
+    let current = format!("refs/heads/{branch}");
     let Some(head) = field("# branch.oid ").filter(|s| valid_sha(s)) else { return Ok(result) };
     let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
@@ -51,18 +58,19 @@ fn delivery_with_refs(
     // missing object fails enumeration. Blobs, trees and tags cannot serve
     // as commit boundaries even if rev-list would silently tolerate them.
     let Ok(refs) = read_refs(&[
-        "for-each-ref", "--include-root-refs", "--sort=-refname", "--format=%(refname) %(objectname) %(objecttype)",
-        "HEAD", &local, &upstream, &published,
+        "for-each-ref", "--sort=HEAD", "--format=%(HEAD)%(refname) %(objectname) %(objecttype)",
+        &current, &local, &upstream, &published,
     ]) else {
         return Ok(result);
     };
-    let Some(refs) = refs.strip_suffix(&format!("HEAD {head} commit\n")) else { return Ok(result) };
+    let Some(refs) = refs.strip_suffix(&format!("*{current} {head} commit\n")) else { return Ok(result) };
     if !refs.is_empty() && !refs.ends_with('\n') {
         return Ok(result);
     }
     let mut commits = std::collections::HashMap::new();
+    commits.insert(current.as_str(), head);
     for line in refs.lines() {
-        let Some((name, sha)) = line.strip_suffix(" commit").and_then(|s| s.split_once(' ')) else {
+        let Some((name, sha)) = line.strip_prefix(' ').and_then(|s| s.strip_suffix(" commit")).and_then(|s| s.split_once(' ')) else {
             return Ok(result);
         };
         if !name.starts_with("refs/") || !valid_sha(sha) || commits.insert(name, sha).is_some() {
@@ -77,9 +85,6 @@ fn delivery_with_refs(
     }
     let pushed = lookup(&published);
     result.pushed = Some(pushed.is_some());
-    if base.is_empty() || field("# branch.head ") != Some(branch) {
-        return Ok(result);
-    }
     if let Some(start) = start.filter(|s| valid_sha(s)) {
         let count = |published| count_work(wt, branch, base, head, start, lookup(&local), lookup(&upstream), published).ok();
         result.commits = count(None);
@@ -277,22 +282,46 @@ mod tests {
         let start = head_sha(r).unwrap();
         std::fs::write(r.join("dirty"), "work").unwrap();
         let check = |refs: Result<String>| delivery_with_refs(r, "main", "main", Some(&start), |_| refs).unwrap();
-        let prefix = format!("refs/heads/main {start} commit\n");
+        let prefix = format!(" refs/remotes/origin/main {start} commit\n");
         for failed in [
             Err(anyhow::anyhow!("device offline")),
             Ok(String::new()),
             Ok(prefix.clone()),
-            Ok(format!("{prefix}HEAD {start} commit")),
-            Ok(format!("{prefix}HEAD {} commit\n", "1".repeat(start.len()))),
-            Ok(format!("refs/remotes/origin/main truncated\nHEAD {start} commit\n")),
+            Ok(format!("{prefix}*refs/heads/main {start} commit")),
+            Ok(format!("{prefix}*refs/heads/main {} commit\n", "1".repeat(start.len()))),
+            Ok(format!("refs/remotes/origin/main truncated\n*refs/heads/main {start} commit\n")),
         ] {
             let d = check(failed);
             assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
             assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
             assert_eq!(serde_json::to_value(&d).unwrap().get("pushed"), Some(&serde_json::Value::Null));
         }
-        assert_eq!(check(Ok(format!("{prefix}HEAD {start} commit\n"))).pushed, Some(false));
-        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start} commit\n{prefix}HEAD {start} commit\n"))).pushed, Some(true));
+        assert_eq!(check(Ok(format!("*refs/heads/main {start} commit\n"))).pushed, Some(false));
+        assert_eq!(check(Ok(format!("{prefix}*refs/heads/main {start} commit\n"))).pushed, Some(true));
+    }
+
+    #[test]
+    fn portable_listing_counts_work_without_root_refs_or_exists() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        git(r, &["checkout", "-qb", "worker"]).unwrap();
+        commit(r);
+        let check = || delivery_with_refs(r, "worker", "main", Some(&start), |args| {
+            assert!(!args.contains(&"--include-root-refs"));
+            assert!(args.contains(&"--sort=HEAD"));
+            git(r, args)
+        }).unwrap();
+        for args in crate::devices::missing_ref_probes("refs/remotes/origin/worker") {
+            assert!(!args.contains(&"--exists"));
+        }
+        let d = check();
+        assert_eq!((d.pushed, d.commits, d.unpushed), (Some(false), Some(1), Some(1)));
+        assert!(d.summary().is_some());
+        git(r, &["update-ref", "refs/remotes/origin/worker", "HEAD"]).unwrap();
+        let d = check();
+        assert_eq!((d.pushed, d.commits, d.unpushed), (Some(true), Some(1), Some(0)));
+        assert!(d.summary().is_none());
     }
 
     #[test]

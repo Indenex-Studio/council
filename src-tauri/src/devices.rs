@@ -146,18 +146,27 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
 enum OutputCheck { Normal, RefListing, MissingRef }
 
 pub(crate) fn require_missing_ref(code: Option<i32>, stdout: &[u8], stderr: &str) -> Result<()> {
-    // show-ref --exists reserves 2 for absence. Other errors (including
-    // transport failures) cannot establish that the ref is missing.
-    if code != Some(2) || !stdout.is_empty() || stderr.trim() != "error: reference does not exist" {
+    // Both quiet probes must return the documented negative result.
+    // Treat diagnostics, transport errors and unexpected output as unknown.
+    if code != Some(1) || !stdout.is_empty() || !stderr.is_empty() {
         bail!("Could not confirm that the ref is absent");
     }
     Ok(())
 }
 
+// Older Git lacks show-ref --exists. A dangling symbolic ref looks
+// absent to show-ref --verify but is visible to symbolic-ref.
+pub(crate) fn missing_ref_probes(name: &str) -> [[&str; 4]; 2] {
+    [["symbolic-ref", "--quiet", "--no-recurse", name], ["show-ref", "--verify", "--quiet", name]]
+}
+
 pub(crate) fn confirm_missing_ref(device: &str, cwd: &str, name: &str) -> Result<()> {
-    let request = json!({"op": "run", "program": "git", "args": ["show-ref", "--exists", name],
-        "cwd": cwd, "env_set": [["LC_ALL", "C"], ["GIT_TERMINAL_PROMPT", "0"]]});
-    run_checked(&get(device)?, &request, Duration::from_secs(120), OutputCheck::MissingRef)?;
+    let d = get(device)?;
+    for args in missing_ref_probes(name) {
+        let request = json!({"op": "run", "program": "git", "args": args,
+            "cwd": cwd, "env_set": [["GIT_NO_LAZY_FETCH", "1"], ["GIT_TERMINAL_PROMPT", "0"]]});
+        run_checked(&d, &request, Duration::from_secs(120), OutputCheck::MissingRef)?;
+    }
     Ok(())
 }
 
@@ -284,10 +293,10 @@ mod tests {
 
     #[test]
     fn only_an_explicit_absence_is_evidence() {
-        let missing = "error: reference does not exist\n";
-        assert!(require_missing_ref(Some(2), b"", missing).is_ok());
-        assert!(require_missing_ref(Some(2), b"", "").is_err());
-        assert!(require_missing_ref(Some(255), b"", missing).is_err());
+        assert!(require_missing_ref(Some(1), b"", "").is_ok());
+        assert!(require_missing_ref(Some(1), b"", "warning").is_err());
+        assert!(require_missing_ref(Some(1), b"unexpected", "").is_err());
+        assert!(require_missing_ref(Some(255), b"", "").is_err());
         assert!(require_missing_ref(Some(0), b"", "").is_err());
     }
 
