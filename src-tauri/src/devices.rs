@@ -126,6 +126,18 @@ pub fn node_plan(d: &DeviceConfig, request: &Value, forwards: &[(String, PathBuf
     }
 }
 
+// A prefix ending at a record boundary can look like complete Git output.
+fn read_stream(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn finish_stream(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    reader.join().map_err(|_| anyhow::anyhow!("Device stream reader panicked"))?
+        .context("Incomplete device response")
+}
+
 /// Run one request to completion (blocking, with a time limit) and return its stdout.
 pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Result<Vec<u8>> {
     let plan = node_plan(d, request, &[]);
@@ -135,18 +147,10 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
     if let (Some(mut i), Some(p)) = (child.stdin.take(), plan.preamble.as_ref()) {
         i.write_all(p.as_bytes())?;
     }
-    let mut out = child.stdout.take().context("no stdout")?;
-    let mut err = child.stderr.take().context("no stderr")?;
-    let reader = std::thread::spawn(move || {
-        let mut b = vec![];
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let ereader = std::thread::spawn(move || {
-        let mut b = String::new();
-        let _ = err.read_to_string(&mut b);
-        b
-    });
+    let out = child.stdout.take().context("no stdout")?;
+    let err = child.stderr.take().context("no stderr")?;
+    let reader = std::thread::spawn(move || read_stream(out));
+    let ereader = std::thread::spawn(move || read_stream(err));
     let until = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -155,7 +159,7 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
         if std::time::Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            let err = ereader.join().unwrap_or_default();
+            let err = String::from_utf8_lossy(&finish_stream(ereader)?).into_owned();
             if let Some(m) = tailscale_check(&err) {
                 bail!("{m}");
             }
@@ -163,8 +167,9 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = reader.join().unwrap_or_default();
-    let stderr = ereader.join().unwrap_or_default();
+    let stdout = finish_stream(reader)?;
+    let stderr = finish_stream(ereader)?;
+    let stderr = String::from_utf8_lossy(&stderr);
     if !status.success() {
         let msg = stderr.trim();
         if let Some(m) = tailscale_check(msg) {
@@ -242,6 +247,22 @@ pub(crate) fn remove_worktree(d: &DeviceConfig, project_id: &str, dir: &str, for
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_device_stream_fails_after_a_complete_record() {
+        struct Disconnect;
+        impl Read for Disconnect {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let reader = std::thread::spawn(|| {
+            let prefix = format!("refs/heads/main {}\n", "1".repeat(40));
+            read_stream(prefix.as_bytes().chain(Disconnect))
+        });
+        assert!(finish_stream(reader).is_err());
+        assert_eq!(read_stream(&b"ok"[..]).unwrap(), b"ok");
+    }
 
     #[test]
     fn paths_and_validation() {

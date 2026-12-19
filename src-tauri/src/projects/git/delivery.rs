@@ -30,13 +30,22 @@ fn delivery_with_refs(
     let uncommitted = status.lines().any(|s| !s.starts_with("# "));
     let mut result = Delivery { uncommitted, commits: None, unpushed: None, pushed: None };
 
-    // One successful enumeration distinguishes absent refs from an unreachable device.
+    // Reverse refname order puts HEAD after every refs/... record. Require
+    // that final record and its newline even when the transport reports EOF.
+    let Some(head) = field("# branch.oid ").filter(|s| valid_sha(s)) else { return Ok(result) };
     let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
     let published = format!("refs/remotes/origin/{branch}");
-    let Ok(refs) = read_refs(&["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published]) else {
+    let Ok(refs) = read_refs(&[
+        "for-each-ref", "--include-root-refs", "--sort=-refname", "--format=%(refname) %(objectname)",
+        "HEAD", &local, &upstream, &published,
+    ]) else {
         return Ok(result);
     };
+    let Some(refs) = refs.strip_suffix(&format!("HEAD {head}\n")) else { return Ok(result) };
+    if !refs.is_empty() && !refs.ends_with('\n') {
+        return Ok(result);
+    }
     if refs.lines().any(|line| !matches!(line.split_once(' '), Some((name, sha)) if name.starts_with("refs/") && valid_sha(sha))) {
         return Ok(result);
     }
@@ -46,8 +55,7 @@ fn delivery_with_refs(
     if base.is_empty() || field("# branch.head ") != Some(branch) {
         return Ok(result);
     }
-    let head = field("# branch.oid ").filter(|s| valid_sha(s));
-    if let (Some(head), Some(start)) = (head, start.filter(|s| valid_sha(s))) {
+    if let Some(start) = start.filter(|s| valid_sha(s)) {
         let count = |published| count_work(wt, branch, base, head, start, lookup(&local), lookup(&upstream), published).ok();
         result.commits = count(None);
         // A published import can be ambiguous for the total but irrelevant to a
@@ -219,14 +227,22 @@ mod tests {
         let start = head_sha(r).unwrap();
         std::fs::write(r.join("dirty"), "work").unwrap();
         let check = |refs: Result<String>| delivery_with_refs(r, "main", "main", Some(&start), |_| refs).unwrap();
-        for failed in [Err(anyhow::anyhow!("device offline")), Ok("refs/remotes/origin/main truncated".into())] {
+        let prefix = format!("refs/heads/main {start}\n");
+        for failed in [
+            Err(anyhow::anyhow!("device offline")),
+            Ok(String::new()),
+            Ok(prefix.clone()),
+            Ok(format!("{prefix}HEAD {start}")),
+            Ok(format!("{prefix}HEAD {}\n", "1".repeat(start.len()))),
+            Ok(format!("refs/remotes/origin/main truncated\nHEAD {start}\n")),
+        ] {
             let d = check(failed);
             assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
             assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
             assert_eq!(serde_json::to_value(&d).unwrap().get("pushed"), Some(&serde_json::Value::Null));
         }
-        assert_eq!(check(Ok(String::new())).pushed, Some(false));
-        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start}\n"))).pushed, Some(true));
+        assert_eq!(check(Ok(format!("{prefix}HEAD {start}\n"))).pushed, Some(false));
+        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start}\n{prefix}HEAD {start}\n"))).pushed, Some(true));
     }
 
     #[test]
