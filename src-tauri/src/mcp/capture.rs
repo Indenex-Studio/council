@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 mod tests;
 
 const MARK: &str = "COUNCIL_FILE_V2";
+const MAX_SEALS: i64 = 4;
 const SENDER: &str = include_str!("cloud_sender.py");
 pub(crate) const RETRY: &str = "Council capture retry. Only resend the previous snapshot. Do not change the checkout, commit, push or redo the task.";
 
@@ -68,6 +69,8 @@ pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> 
             "SELECT EXISTS(SELECT 1 FROM captures WHERE project=? AND author=?)",
             params![t.project_id,t.id],|r|r.get(0))?;
         ensure!(!prior, "Cloud dispatch already attempted without a session ID. Recover the original session on the desktop or start a separate worker after resolving the capture.");
+    } else if let Some(c) = pending(data,&t.project_id,&t.id)? {
+        c.check_budget(&private::open(data)?)?;
     }
     Ok(())
 }
@@ -127,6 +130,13 @@ pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Ca
 }
 
 impl Capture {
+    fn check_budget(&self, db: &Connection) -> Result<()> {
+        let used = db.query_row("SELECT attempts FROM seal_attempts WHERE ticket=?",
+            [&self.ticket],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);
+        ensure!(used < MAX_SEALS, "Verification attempt limit reached. Capture remains protected for desktop recovery.");
+        Ok(())
+    }
+
     pub(crate) fn ticket(&self) -> &str { &self.ticket }
     pub(crate) fn is_legacy(&self) -> bool { self.ticket.starts_with("legacy-") }
 
@@ -179,6 +189,7 @@ impl Capture {
 
     pub(crate) fn prompt(&self, base: &str) -> Result<String> {
         let db = private::open(&self.data)?;
+        self.check_budget(&db)?;
         let mut start = 0u64;
         let mut revision = review::base(&db,&self.source)?.unwrap_or_else(|| base.to_string());
         let mut extra = "Append the basenames of all requested private deliverables from ignored .council-tmp/ in stable order. Never include secrets.".to_string();
@@ -258,17 +269,24 @@ Repeat with the first chunk increased by the count until the end marker appears.
         ensure!(pinned.as_ref().map_or(true, |oid| oid == &m.base), "changed base");
         let exact = m.base != m.head && pinned.is_some();
         let mut verifier = Some(verify);
+        // Reject incomplete submissions cheaply. Charge the ticket in a
+        // separate durable statement before scanning bytes or running Git.
+        for f in &m.files {
+            let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND complete=1)",
+                [self.id(f)?],|r|r.get(0))?;
+            ensure!(ready, "incomplete capture");
+        }
+        ensure!(db.execute("INSERT INTO seal_attempts(ticket,attempts)
+            SELECT ticket,1 FROM captures WHERE ticket=?1 AND project=?2 AND author=?3
+                AND manifest=?4 AND acknowledged=0
+            ON CONFLICT(ticket) DO UPDATE SET attempts=attempts+1 WHERE attempts<?5",
+            params![self.ticket,g.project_id,g.thread_id,raw,MAX_SEALS])? == 1,
+            "Stale capture or verification attempt limit reached");
         let version = |conn: &Connection| conn.query_row("PRAGMA data_version",[],|r|r.get::<_,i64>(0));
         // This connection makes no writes until the seal. Another connection's
         // commit invalidates the byte scan, even if metadata stayed unchanged.
         for _ in 0..3 {
             let before = version(db)?;
-            // A premature seal must not repeatedly scan a large completed prefix.
-            for f in &m.files {
-                let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND complete=1)",
-                    [self.id(f)?],|r|r.get(0))?;
-                ensure!(ready, "incomplete capture");
-            }
             let mut patch = Vec::new();
             let mut bundle = Vec::new();
             for f in &m.files {

@@ -262,6 +262,44 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
 }
 
 #[test]
+fn repeated_failed_seals_are_bounded_across_restarts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let c = begin(root.path(),"p","w")?;
+    let raw = serde_json::to_vec(&json!({"base":"a".repeat(40),"head":"b".repeat(40),
+        "files":[{"name":"changes.patch","size":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))},
+                 {"name":"review.bundle","size":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))}]}))?;
+    let m = parse(&raw)?;
+    let mut db = private::open(root.path())?;
+    db.execute("INSERT INTO worker_launches VALUES('p','w','org/repo','main',?,'launch','s',1,'b')",[&m.base])?;
+    db.execute("UPDATE captures SET manifest=?",[&raw])?;
+    for _ in 0..10 {
+        assert!(c.acknowledge(&mut db,&raw,&m,|_,_|unreachable!()).is_err());
+    }
+    for f in &m.files { private::put(&mut db,&c.source,f,0,"YWJj")?; }
+    drop(db);
+    let mut runs = 0;
+    private::VERIFIED_BYTES.with(|n| n.set(0));
+    for _ in 0..32 {
+        let resumed = pending(root.path(),"p","w")?.unwrap();
+        let mut reopened = private::open(root.path())?;
+        assert!(resumed.acknowledge(&mut reopened,&raw,&m,|_,_| {
+            runs += 1;
+            anyhow::bail!("invalid Git pack")
+        }).is_err());
+    }
+    assert_eq!(runs,MAX_SEALS);
+    assert_eq!(private::VERIFIED_BYTES.with(|n| n.get()),6*MAX_SEALS as usize);
+    let seal = event(&format!("{MARK} {} manifest {} {MARK}\n{MARK} {} end {:x} {MARK}",
+        c.ticket,STANDARD.encode(&raw),c.ticket,Sha256::digest(&raw)));
+    assert!(c.event(&seal).is_err());
+    assert_eq!(private::VERIFIED_BYTES.with(|n| n.get()),6*MAX_SEALS as usize);
+    assert!(c.prompt("main").is_err());
+    assert!(!c.acknowledged()? && !can_close(root.path(),"p","w",true)?);
+    assert!(begin(root.path(),"p","other")?.prompt("main").is_ok());
+    Ok(())
+}
+
+#[test]
 fn replay_of_four_mib_checks_one_block_per_chunk_and_one_full_seal() -> Result<()> {
     let host = tempfile::tempdir()?;
     let c = begin(host.path(),"p","w")?;
