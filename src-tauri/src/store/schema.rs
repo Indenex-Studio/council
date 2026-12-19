@@ -293,6 +293,7 @@ const MIGRATIONS: &[&str] = &[
         UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
     END;
     "#,
+    "ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

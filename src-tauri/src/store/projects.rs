@@ -89,8 +89,25 @@ pub struct ProjectInput {
     pub board: Option<String>,
 }
 
+/// Only timestamps and Council-defined labels. Never store CLI diagnostics here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CloudMonitor {
+    pub state: String,
+    pub since: i64,
+    pub last_event: Option<i64>,
+    pub last_activity: Option<i64>,
+    pub activity: Option<String>,
+    pub last_busy: Option<i64>,
+    pub last_check: Option<i64>,
+    pub transport_error: Option<i64>,
+    pub warned: bool,
+    pub disconnected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
+    pub cloud_monitor: Option<CloudMonitor>,
     pub id: String,
     pub project_id: String,
     pub number: i64,
@@ -197,9 +214,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
         generation: r.get(27)?,
+        cloud_monitor: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -468,6 +486,17 @@ impl Store {
              WHERE id=?1 AND generation=?2",
             params![id, generation, status, error, now_ms()],
         )? == 1)
+    }
+
+    // A local observation must not advance the worker's progress timestamp.
+    pub fn save_cloud_monitor(&self, id: &str, generation: i64, monitor: &CloudMonitor) -> Result<()> {
+        if self.conn().execute(
+            "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1",
+            params![id, generation, serde_json::to_string(monitor)?],
+        )? != 1 {
+            bail!("Cloud worker changed during monitoring");
+        }
+        Ok(())
     }
 
     pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
