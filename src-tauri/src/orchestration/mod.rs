@@ -1,0 +1,324 @@
+//! Explicit launch settings. Automatic planning stays disconnected until sibling integration.
+use crate::{backends::BackendKind, settings::Settings, store::Store};
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+
+pub mod policy {
+    pub fn route(_: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"Automatic routing unavailable"})
+    }
+}
+pub mod planner {
+    pub fn plan(_: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"ready":[],"blocked":[],"reviews":[],"reason":"Planner unavailable"})
+    }
+}
+
+pub fn init(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
+ CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
+ CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
+    Ok(())
+}
+
+fn key(input: &Value) -> Result<String> {
+    let p = input["provider"].as_str().unwrap_or("");
+    if !input["provider"].is_null() {
+        BackendKind::parse(p)?;
+    }
+    let (scope, id, provider) = match input["scope"].as_str() {
+        Some("global") => ("global", "", ""),
+        Some("provider") => {
+            ensure!(!p.is_empty(), "Missing provider");
+            ("provider", "", p)
+        }
+        Some("project") => (
+            "project",
+            input["project_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing project_id")?,
+            p,
+        ),
+        Some("agent") => (
+            "agent",
+            input["thread_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing thread_id")?,
+            p,
+        ),
+        _ => bail!("Invalid scope"),
+    };
+    Ok(json!([scope, id, provider]).to_string())
+}
+
+fn read(c: &rusqlite::Connection, k: &str) -> Result<Value> {
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body FROM orchestration_policy WHERE scope=?",
+            [k],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
+}
+
+pub fn model_id(m: &str) -> Result<()> {
+    ensure!(
+        m.len() <= 160
+            && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)),
+        "Model name {m:?} has unexpected characters"
+    );
+    ensure!(
+        !m.to_ascii_lowercase().contains("fable") && !m.eq_ignore_ascii_case("auto"),
+        "Model is disabled"
+    );
+    Ok(())
+}
+
+fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
+    for (k, x) in v.as_object().context("Expected a policy object")? {
+        match k.as_str() {
+            "model" => model_id(x.as_str().context("Expected a model ID")?)?,
+            "provider" => {
+                BackendKind::parse(x.as_str().context("Expected provider")?)?;
+                ensure!(
+                    provider.is_none() || provider == x.as_str(),
+                    "Provider conflicts with account"
+                )
+            }
+            "profile" => ensure!(
+                matches!(
+                    x.as_str(),
+                    Some("balanced" | "quality" | "performance" | "conservation" | "custom")
+                ),
+                "Unknown profile"
+            ),
+            "speed" => ensure!(x == "standard", "Only standard speed is supported"),
+            "effort" => ensure!(
+                matches!(x.as_str(), Some("low" | "medium" | "high"))
+                    || (provider != Some("claude") && x == "xhigh")
+                    || (provider != Some("codex") && x == "max"),
+                "Unsupported effort"
+            ),
+            "pinned" => ensure!(
+                x.is_boolean() && (x == false || v["model"].is_string()),
+                "A pin requires a model"
+            ),
+            "preferred" | "fallbacks" | "denied" => {
+                for id in x.as_array().context("Expected model list")? {
+                    ensure!(id.is_string(), "Expected model ID")
+                }
+            }
+            _ => bail!("Unknown policy field {k}"),
+        }
+    }
+    Ok(())
+}
+
+pub fn save(store: &Store, input: &Value) -> Result<()> {
+    let k = key(input)?;
+    let v = &input["policy"];
+    validate(v, input["provider"].as_str().or(v["provider"].as_str()))?;
+    store.conn().execute(
+        "INSERT OR REPLACE INTO orchestration_policy VALUES (?,?)",
+        params![k, v.to_string()],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+pub fn resolve(
+    store: &Store,
+    s: &Settings,
+    kind: BackendKind,
+    project: Option<&str>,
+    agent: Option<&str>,
+    explicit: Option<&str>,
+    preview: Option<&Value>,
+) -> Result<Choice> {
+    let provider = kind.as_str();
+    let legacy = match kind {
+        BackendKind::Claude => &s.claude_model,
+        BackendKind::Codex => &s.codex_model,
+    };
+    let mut model = (!legacy.is_empty()).then(|| legacy.clone());
+    let mut effort = None;
+    let mut pin = None;
+    let mut denied = vec![];
+    let c = store.conn();
+    let replacement = preview
+        .filter(|x| x.get("policy").is_some())
+        .map(key)
+        .transpose()?;
+    for (scope, id, p) in [
+        ("global", Some(""), ""),
+        ("provider", Some(""), provider),
+        ("project", project, ""),
+        ("project", project, provider),
+        ("agent", agent, ""),
+        ("agent", agent, provider),
+    ] {
+        let Some(id) = id else { continue };
+        let k = json!([scope, id, p]).to_string();
+        let v = if replacement.as_ref() == Some(&k) {
+            preview.unwrap()["policy"].clone()
+        } else {
+            read(&c, &k)?
+        };
+        if v["provider"].as_str().is_some_and(|x| x != provider) {
+            continue;
+        }
+        validate(&v, Some(provider))?;
+        if let Some(m) = v["model"].as_str() {
+            model = Some(m.into());
+            if v["pinned"] == true {
+                pin = model.clone()
+            }
+        }
+        if let Some(e) = v["effort"].as_str() {
+            effort = Some(e.to_owned())
+        }
+        if let Some(ids) = v["denied"].as_array() {
+            denied.extend(ids.iter().cloned())
+        }
+    }
+    if let Some(m) = explicit.filter(|m| !m.is_empty()) {
+        model = Some(m.to_owned())
+    }
+    if let Some(m) = &model {
+        model_id(m)?;
+        ensure!(
+            !denied.iter().any(|id| id.as_str() == Some(m.as_str())),
+            "Model denied"
+        );
+        ensure!(
+            pin.as_ref().map_or(true, |wanted| wanted == m),
+            "Explicit model conflicts with a pin"
+        );
+    }
+    Ok(Choice { model, effort })
+}
+
+pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
+    key(input)?;
+    let kind = BackendKind::parse(
+        input["provider"]
+            .as_str()
+            .context("Preview requires provider")?,
+    )?;
+    let id = input["thread_id"].as_str();
+    let t = id.and_then(|id| store.thread(id).ok());
+    let project = t
+        .as_ref()
+        .map(|t| t.project_id.as_str())
+        .or(input["project_id"].as_str());
+    let explicit = t
+        .as_ref()
+        .filter(|t| t.backend == kind.as_str())
+        .and_then(|t| t.model.as_deref());
+    match resolve(store, s, kind, project, id, explicit, Some(input)) {
+        Ok(c) if c.model.is_some() => Ok(
+            json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":"Explicit model"}),
+        ),
+        Ok(_) => Ok(policy::route(input)),
+        Err(e) => Ok(
+            json!({"status":"blocked","provider":kind.as_str(),"model":null,"effort":null,"speed":"standard","reason":e.to_string()}),
+        ),
+    }
+}
+
+pub fn get(store: &Store, input: &Value) -> Result<Value> {
+    let c = store.conn();
+    let policy = read(&c, &key(input)?)?;
+    let rows = |sql: &str| -> Result<Vec<Value>> {
+        let mut q = c.prepare(sql)?;
+        let mut out = Vec::new();
+        for r in q.query_map([], |r| r.get::<_, String>(0))? {
+            let v: Value = serde_json::from_str(&r?)?;
+            if input["provider"].is_string() && input["provider"] != v["provider"] {
+                continue;
+            }
+            out.push(v);
+        }
+        Ok(out)
+    };
+    let mut agents = rows("SELECT body FROM orchestration_runs")?;
+    agents.retain(|v| {
+        (!input["thread_id"].is_string() || input["thread_id"] == v["thread_id"])
+            && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
+    });
+    Ok(
+        json!({"policy":policy,"agents":agents,"models":rows("SELECT body FROM orchestration_models ORDER BY account,model")?,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_settings_and_explicit_precedence() {
+        let st = Store::in_memory().unwrap();
+        let s: Settings = toml::from_str("codex_model='old'").unwrap();
+        let pick = |m| resolve(&st, &s, BackendKind::Codex, Some("p"), Some("t"), m, None);
+        assert_eq!(pick(None).unwrap().model.as_deref(), Some("old"));
+        save(&st,&json!({"scope":"provider","provider":"codex","policy":{"model":"base","effort":"medium"}})).unwrap();
+        save(&st,&json!({"scope":"project","project_id":"p","provider":"codex","policy":{"model":"project"}})).unwrap();
+        assert_eq!(pick(None).unwrap().model.as_deref(), Some("project"));
+        assert_eq!(
+            pick(Some("worker")).unwrap().model.as_deref(),
+            Some("worker")
+        );
+        save(&st,&json!({"scope":"agent","thread_id":"t","provider":"codex","policy":{"model":"pin","pinned":true}})).unwrap();
+        assert!(pick(Some("worker")).is_err());
+        assert_eq!(pick(None).unwrap().effort.as_deref(), Some("medium"));
+        assert!(resolve(
+            &st,
+            &s,
+            BackendKind::Claude,
+            Some("p"),
+            Some("t"),
+            None,
+            None
+        )
+        .unwrap()
+        .model
+        .is_none());
+    }
+    #[test]
+    fn reject_unsupported_and_never_invent_auto() {
+        let st = Store::in_memory().unwrap();
+        for policy in [
+            json!({"speed":"fast"}),
+            json!({"model":"--bad"}),
+            json!({"pinned":true}),
+            json!({"effort":"xhigh"}),
+            json!({"model":"Fable"}),
+        ] {
+            assert!(save(
+                &st,
+                &json!({"scope":"provider","provider":"claude","policy":policy})
+            )
+            .is_err());
+        }
+        assert_eq!(
+            preview(
+                &st,
+                &Settings::default(),
+                &json!({"scope":"global","provider":"codex"})
+            )
+            .unwrap()["status"],
+            "blocked"
+        );
+    }
+}

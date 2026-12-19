@@ -669,7 +669,45 @@ export interface DeviceHello { ok: boolean; version: string; host: string; home:
 export interface RunnerUnit { unit: string; state: string; user: boolean }
 export interface ComputerRunners { device: string; label: string; runners: RunnerUnit[]; error: string | null }
 
+export type Provider = "claude" | "codex";
+export interface OrchestrationPolicy {
+  profile?: "balanced" | "quality" | "performance" | "conservation" | "custom";
+  provider?: Provider;
+  model?: string;
+  effort?: string;
+  speed?: "standard";
+  pinned?: boolean;
+  preferred?: string[];
+  fallbacks?: string[];
+  denied?: string[];
+}
+export interface OrchestrationInput {
+  scope: "global" | "provider" | "project" | "agent";
+  provider?: Provider;
+  project_id?: string;
+  thread_id?: string;
+  policy?: OrchestrationPolicy;
+}
+interface Runner { provider: Provider; account_id: string }
+export interface OrchestrationState {
+  policy: OrchestrationPolicy;
+  models: (Runner & { id: string; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
+  usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
+  agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; effort: string | null; speed: string; reason: string })[];
+}
+export interface OrchestrationPreview {
+  status: "selected" | "blocked";
+  provider: Provider | null;
+  model: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string;
+}
+
 export const api = {
+  orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
+  orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),
+  orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
   settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),

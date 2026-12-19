@@ -3,6 +3,7 @@
 
 pub mod artifacts;
 pub mod backends;
+pub mod orchestration;
 pub mod chats;
 mod commands;
 pub mod github;
@@ -117,6 +118,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
+            commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview,
             commands::settings_set,
             commands::accounts_list,
             commands::account_add,

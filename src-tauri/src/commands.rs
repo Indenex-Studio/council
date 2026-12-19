@@ -1685,3 +1685,19 @@ pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
     Ok(())
 }
+
+#[tauri::command]
+pub fn orchestration_get(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::get(&st.store, &input).map_err(err)
+}
+
+#[tauri::command]
+pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::save(&st.store, &input).map_err(err)?;
+    crate::orchestration::get(&st.store, &input).map_err(err)
+}
+
+#[tauri::command]
+pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::preview(&st.store, &st.settings(), &input).map_err(err)
+}

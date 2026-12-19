@@ -74,6 +74,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
+        crate::orchestration::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
