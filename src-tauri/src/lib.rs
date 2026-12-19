@@ -9,6 +9,7 @@ pub mod github;
 pub mod groupchat;
 pub mod knowledge;
 pub mod mcp;
+mod outgoing;
 pub mod projects;
 pub mod remote;
 mod replies;

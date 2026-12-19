@@ -54,9 +54,9 @@
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
     const only = named?.id ?? (draft.recipient || null);
-    const ok = await draft.submit(async (text, reply) =>
+    const ok = await draft.submit(async (text, reply, _, sendId) =>
       !!await chat.run(async () => {
-        await api.groupPost(id, text, reply);
+        await api.groupPost(id, text, reply, sendId);
         return true;
       }));
     if (ok && idle) await chat.run(() => api.groupRun(id, 1, only));

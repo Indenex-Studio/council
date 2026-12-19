@@ -167,6 +167,10 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
+    enqueue(st, sink, thread_id, sent).await
+}
+
+async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str) -> Result<()> {
     if super::is_running(st, thread_id).await {
         super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
     } else {
@@ -188,10 +192,10 @@ pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &s
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
 pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String]) -> Result<()> {
-    chat_send_with_reply(st, sink, project_id, text, images, None).await
+    chat_send_with_reply(st, sink, project_id, text, images, None, None).await
 }
 
-pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], reply_to: Option<&crate::replies::Target>) -> Result<()> {
+pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], reply_to: Option<&crate::replies::Target>, send_id: Option<&str>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Project(project_id), reply_to)?;
     let files: Vec<std::path::PathBuf> = images.iter().map(|id| crate::visuals::chat_image(&st.paths.data, id).map(|(p, _)| p).context("A pasted image went missing; paste it again")).collect::<Result<_>>()?;
     if images.len() > 10 {
@@ -205,7 +209,11 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
-    let mut chat = if images.is_empty() { json!({"chat": uuid::Uuid::new_v4().to_string()}) } else { json!({"chat": uuid::Uuid::new_v4().to_string(), "images": images}) };
+    let attempt = crate::outgoing::Attempt::begin(send_id, ("project", project_id, text, images, reply_to))?;
+    let mut chat = json!({"chat": attempt.id});
+    if !images.is_empty() {
+        chat["images"] = json!(images);
+    }
     let me = st.settings().user_name;
     let body = crate::replies::context(text, reply.as_ref());
     if let Some(q) = reply {
@@ -213,13 +221,15 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     }
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
-        let notes = take_notes(&st, project_id);
-        let sent = if notes.is_empty() { format!("{body}{marks}") } else { format!("{}\n\n{body}{marks}", notes.join("\n")) };
-        for n in &notes {
-            let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
-            emit_item(&sink, &it);
-        }
-        deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await?;
+        attempt.deliver(&st.store, &sink, &c.id, &me, text, Some(&chat), async {
+            let notes = take_notes(&st, project_id);
+            let sent = if notes.is_empty() { format!("{body}{marks}") } else { format!("{}\n\n{body}{marks}", notes.join("\n")) };
+            for n in &notes {
+                let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
+                emit_item(&sink, &it);
+            }
+            enqueue(&st, &sink, &c.id, &sent).await
+        }).await?;
     }
     if to_reviewer {
         let r = seat(&st, &project, "reviewer")?;
@@ -232,7 +242,7 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
             }
         }
         let sent = format!("{context}[{me}]: {body}{marks}");
-        deliver(&st, &sink, &r.id, "user", &me, text, &sent, Some(chat)).await?;
+        attempt.deliver(&st.store, &sink, &r.id, &me, text, Some(&chat), enqueue(&st, &sink, &r.id, &sent)).await?;
     }
     Ok(())
 }

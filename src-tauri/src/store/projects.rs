@@ -660,6 +660,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn retry_failed_worker_and_partial_project_without_duplicate_history_or_delivery() {
+        use crate::outgoing::Attempt;
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let seat = |kind| s.create_thread_kind(&p.id, "seat", "-", "claude", "a1", None, "read_only", "user", kind).unwrap();
+        let (c, r, w) = (seat("coordinator"), seat("reviewer"), seat("worker"));
+        let sink: crate::chats::Sink = std::sync::Arc::new(|_, _| {});
+        let token = uuid::Uuid::new_v4().to_string();
+        let retry = || Attempt::begin(Some(&token), ("project", &p.id, "hello")).unwrap();
+        let mut calls = [0; 3];
+        for pass in 0..3 {
+            let send = retry();
+            for (index, thread) in [&c, &r, &w].into_iter().enumerate() {
+                let result = send.deliver(&s, &sink, &thread.id, "Me", "hello", None, async {
+                    calls[index] += 1;
+                    if pass == 0 && index != 0 { anyhow::bail!("offline"); }
+                    Ok(())
+                }).await;
+                assert_eq!(result.is_err(), pass == 0 && index != 0);
+                let rows = s.items(&thread.id, None).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].status.as_deref(), Some(if result.is_err() { "failed" } else { "sent" }));
+            }
+        }
+        assert_eq!(calls, [1, 2, 2]);
+    }
+
     #[test]
     fn replies_stay_in_their_project_and_thread() {
         use crate::replies::{resolve, Conversation};

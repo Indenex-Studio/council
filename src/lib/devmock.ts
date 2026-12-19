@@ -191,8 +191,11 @@ const indexMock: IndexTopic[] = [
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const delivered = new Map<string, unknown>();
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
+  const key = args.sendId ? JSON.stringify([cmd, args]) : null;
+  if (key && delivered.has(key)) return delivered.get(key) as T;
   const r = ((): unknown => {
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
@@ -404,5 +407,6 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();
+  if (key) delivered.set(key, r);
   return r as T;
 }

@@ -136,9 +136,9 @@
   }
   async function send() {
     const pid = project.id;
-    const ok = await draft.submit(async (text, reply, images) =>
+    const ok = await draft.submit(async (text, reply, images, sendId) =>
       !!await projects.run(async () => {
-        await api.projectChatSend(pid, text, images, reply);
+        await api.projectChatSend(pid, text, images, reply, sendId);
         return true;
       }));
     if (ok && projects.chatProject === pid) await projects.openChat(pid);

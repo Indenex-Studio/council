@@ -195,21 +195,27 @@ impl Store {
     }
 
     pub fn add_quoted_message(&self, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {
+        self.insert_message(&uuid::Uuid::new_v4().to_string(), m, reply)
+    }
+
+    pub(crate) fn insert_message(&self, id: &str, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {
         let reply = reply.map(serde_json::to_string).transpose()?;
-        let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
             "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms(), reply],
         )?;
         self.touch_chat(m.chat_id)?;
-        self.message(&id)
+        self.message(id)
     }
 
     pub fn message(&self, id: &str) -> Result<Message> {
-        self.conn()
+        self.find_message(id)?.with_context(|| format!("no message with id {id}"))
+    }
+
+    pub(crate) fn find_message(&self, id: &str) -> Result<Option<Message>> {
+        Ok(self.conn()
             .query_row(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"), params![id], msg_row)
-            .optional()?
-            .with_context(|| format!("no message with id {id}"))
+            .optional()?)
     }
 
     pub fn finish_message(&self, id: &str, text: &str, status: &str, elapsed_ms: Option<i64>, error: Option<&str>) -> Result<()> {

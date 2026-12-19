@@ -53,7 +53,7 @@
   async function send() {
     if (!chosen.length) return;
     const origin = draft;
-    const ok = await origin.submit((text, reply) => chat.send(text, chosen, reply));
+    const ok = await origin.submit((text, reply, _, sendId) => chat.send(text, chosen, reply, sendId));
     if (ok && origin === draft) {
       const root = scroller;
       // Your question near the top, its answers growing below it.

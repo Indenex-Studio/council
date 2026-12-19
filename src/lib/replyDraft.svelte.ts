@@ -10,6 +10,7 @@ class Draft {
   pending = $state<{ id: string; url: string }[]>([]);
   adding = $state(0);
   recipient = $state("");
+  private attempt?: { payload: string; id: string };
 
   onKey(e: KeyboardEvent, send: () => Promise<void>) {
     if (e.key === "Escape" && !e.isComposing && this.reply) {
@@ -22,13 +23,21 @@ class Draft {
     }
   }
 
-  async submit(send: (text: string, replyTo: ReplyTarget | null, images: string[]) => Promise<boolean>) {
+  async submit(send: (text: string, replyTo: ReplyTarget | null, images: string[], sendId: string) => Promise<boolean>) {
     if (this.sending || this.adding || (!this.text.trim() && !this.pending.length)) return false;
     const { text, reply } = this;
     const images = this.pending.map(p => p.id);
+    const target = reply ? { id: reply.id, revision: reply.revision } : null;
+    const payload = JSON.stringify([text, target, images, this.recipient]);
+    if (this.attempt?.payload !== payload) {
+      // getRandomValues also works on Remote pages without randomUUID.
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+      this.attempt = { payload, id };
+    }
     this.sending = true;
     try {
-      if (!await send(text, reply ? { id: reply.id, revision: reply.revision } : null, images)) return false;
+      if (!await send(text, target, images, this.attempt.id)) return false;
+      this.attempt = undefined;
       if (this.text === text) this.text = "";
       if (this.reply === reply) this.reply = null;
       this.pending = this.pending.filter(p => !images.includes(p.id));

@@ -665,12 +665,12 @@ export const api = {
   chatGet: (id: string) => invoke<ChatView>("chat_get", { id }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
-  askSend: (chatId: string | null, prompt: string, accountIds: string[], replyTo: ReplyTarget | null = null) =>
-    invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds, replyTo }),
+  askSend: (chatId: string | null, prompt: string, accountIds: string[], replyTo: ReplyTarget | null = null, sendId?: string) =>
+    invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds, replyTo, sendId }),
   replyStop: (messageId: string) => invoke<void>("reply_stop", { messageId }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
-  groupPost: (chatId: string, text: string, replyTo: ReplyTarget | null = null) => invoke<void>("group_post", { chatId, text, replyTo }),
+  groupPost: (chatId: string, text: string, replyTo: ReplyTarget | null = null, sendId?: string) => invoke<void>("group_post", { chatId, text, replyTo, sendId }),
   groupRun: (chatId: string, rounds: number, only: string | null = null) => invoke<void>("group_run", { chatId, rounds, only }),
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
@@ -718,7 +718,7 @@ export const api = {
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string) => invoke<ProjectChat>("project_chat", { projectId }),
-  projectChatSend: (projectId: string, text: string, images: string[] = [], replyTo: ReplyTarget | null = null) => invoke<void>("project_chat_send", { projectId, text, images, replyTo }),
+  projectChatSend: (projectId: string, text: string, images: string[] = [], replyTo: ReplyTarget | null = null, sendId?: string) => invoke<void>("project_chat_send", { projectId, text, images, replyTo, sendId }),
   /** Save a pasted image (a data: URL); returns its id for the message. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
@@ -763,7 +763,7 @@ export const api = {
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),
-  threadSend: (id: string, text: string, replyTo: ReplyTarget | null = null) => invoke<void>("thread_send", { id, text, replyTo }),
+  threadSend: (id: string, text: string, replyTo: ReplyTarget | null = null, sendId?: string) => invoke<void>("thread_send", { id, text, replyTo, sendId }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),

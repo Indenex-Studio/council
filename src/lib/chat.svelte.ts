@@ -91,10 +91,10 @@ class ChatStore {
     }
   }
 
-  async send(prompt: string, accountIds: string[], replyTo: ReplyTarget | null = null) {
+  async send(prompt: string, accountIds: string[], replyTo: ReplyTarget | null = null, sendId?: string) {
     const version = this.navigation;
     const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
-    const r = await this.run(() => api.askSend(chatId, prompt, accountIds, replyTo));
+    const r = await this.run(() => api.askSend(chatId, prompt, accountIds, replyTo, sendId));
     if (r && version === this.navigation) await this.run(() => this.open(r.chat_id));
     return !!r;
   }

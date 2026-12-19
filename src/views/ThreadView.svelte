@@ -110,9 +110,9 @@
   async function send() {
     if (v?.thread.status === "done") return;
     const thread = id;
-    await draft.submit(async (text, reply) =>
+    await draft.submit(async (text, reply, _, sendId) =>
       !!await projects.run(async () => {
-        await api.threadSend(thread, text, reply);
+        await api.threadSend(thread, text, reply, sendId);
         return true;
       }));
   }

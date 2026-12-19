@@ -160,7 +160,8 @@ test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends o
     expect(cancel()).toBeTruthy();
     key("Enter");
     await vi.waitFor(() => expect(field.value).toBe(""));
-    expect(send).toHaveBeenLastCalledWith(project.id, "what next?", [], { id: "c3", revision: expect.any(String) });
+    expect(send).toHaveBeenLastCalledWith(project.id, "what next?", [], { id: "c3", revision: expect.any(String) }, expect.any(String));
+    expect(send.mock.calls[0][4]).toEqual(send.mock.calls[1][4]);
     expect(cancel()).toBeNull();
     await vi.waitFor(() => {
       const latest = [...target.querySelectorAll(".user")].at(-1);
@@ -173,4 +174,35 @@ test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends o
     HTMLElement.prototype.scrollTo = scroll;
     target.remove();
   }
+});
+
+test("a lost response retries the same send, then identical new messages get distinct IDs", async () => {
+  const draft = draftFor("ProjectChat:lost");
+  const ids: string[] = [];
+  const post = () => draft.submit(async (text, replyTo, images, sendId) => {
+    ids.push(sendId);
+    await mockInvoke("project_chat_send", { projectId: "lost", text, replyTo, images, sendId });
+    return ids.length !== 1;
+  });
+  draft.text = "hello";
+  expect(await post()).toBe(false);
+  expect(await post()).toBe(true);
+  draft.text = "hello";
+  expect(await post()).toBe(true);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).not.toBe(ids[1]);
+  expect((await mockInvoke<ProjectChat>("project_chat", { projectId: "lost" })).items).toHaveLength(2);
+});
+
+test("edits after a failure start a new attempt", async () => {
+  const draft = draftFor("ThreadView:edited");
+  const ids = new Set<string>();
+  const fail = () => draft.submit(async (_, __, ___, id) => { ids.add(id); return false; });
+  draft.text = "first";
+  await fail();
+  draft.text = "second";
+  await fail();
+  chooseReply(draft, source);
+  await fail();
+  expect(ids.size).toBe(3);
 });
