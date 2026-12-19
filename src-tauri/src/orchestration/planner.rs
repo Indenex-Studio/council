@@ -159,13 +159,35 @@ fn decompose<'a>(rows: &'a [Value], retries: u64) -> Result<(Tasks<'a>, Option<&
         }
     }
     if let Some(owner) = integration {
-        let deps = tasks
-            .keys()
-            .copied()
-            .filter(|&id| id != owner)
-            .collect::<Vec<_>>();
-        let highest = tasks.values().map(|t| t.risk).max().unwrap();
-        let visual = tasks.values().any(|t| t.visual);
+        // Final-head checks consume the integration output. Adding their
+        // reverse edges to the implicit join would manufacture a cycle.
+        let mut checks = BTreeMap::<_, Vec<_>>::new();
+        for (&id, task) in &tasks {
+            if task.read_only() {
+                for &dep in &task.deps {
+                    checks.entry(dep).or_default().push(id);
+                }
+            }
+        }
+        let mut downstream = BTreeSet::new();
+        let mut stack = vec![owner];
+        while let Some(id) = stack.pop() {
+            if downstream.insert(id) {
+                if let Some(next) = checks.get(id) {
+                    stack.extend(next);
+                }
+            }
+        }
+        let mut deps = Vec::new();
+        let mut highest = tasks[owner].risk;
+        let mut visual = tasks[owner].visual;
+        for (&id, task) in &tasks {
+            if !downstream.contains(id) {
+                deps.push(id);
+                highest = highest.max(task.risk);
+                visual |= task.visual;
+            }
+        }
         let owner = tasks.get_mut(owner).unwrap();
         owner.deps.extend(deps);
         owner.risk = highest;
@@ -319,6 +341,13 @@ impl<'a> Task<'a> {
         Ok(fields)
     }
 
+    fn read_only(&self) -> bool {
+        self.files.is_empty()
+            || [self.raw, self.parent]
+                .iter()
+                .any(|v| matches!(v["task_kind"].as_str(), Some("review" | "design_review")))
+    }
+
     fn brief(&self, id: &str, owner: Option<&str>) -> Result<Value, String> {
         let objective = if self.raw["objective"].is_null() {
             id
@@ -330,10 +359,7 @@ impl<'a> Task<'a> {
             inputs.push(name(&self.parent["objective"])?);
         }
         let mut boundaries = self.context("boundaries")?;
-        let read_only = self.files.is_empty()
-            || [self.raw, self.parent]
-                .iter()
-                .any(|v| matches!(v["task_kind"].as_str(), Some("review" | "design_review")));
+        let read_only = self.read_only();
         boundaries.push(if read_only {
             "Read only. No writes."
         } else {
@@ -1006,6 +1032,27 @@ mod tests {
             assert_eq!(p["ready"], json!([]));
             assert_eq!(p["blocked"][0]["reason"], "invalid_input");
         }
+    }
+
+    #[test]
+    fn final_checks_consume_the_join_without_hiding_real_cycles() {
+        let mut input = json!({"tasks":[
+            {"id":"work","files":["src"]},
+            {"id":"join","task_kind":"integration","files":["src"]},
+            {"id":"exercise","dependencies":["join"]},
+            {"id":"review","task_kind":"review","dependencies":["exercise"]}
+        ]});
+        let p = plan(&input);
+        assert_eq!(
+            p["critical_path"],
+            json!(["work", "join", "exercise", "review"])
+        );
+        assert_eq!(p["briefs"]["join"]["dependencies"], json!(["work"]));
+        input["tasks"][1]["dependencies"] = json!(["review"]);
+        assert_eq!(reason(&plan(&input), "join"), "cycle");
+        input["tasks"][1]["dependencies"] = json!([]);
+        input["tasks"][2]["files"] = json!(["src"]);
+        assert_eq!(reason(&plan(&input), "join"), "cycle");
     }
 
     #[test]
