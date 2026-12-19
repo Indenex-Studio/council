@@ -631,3 +631,38 @@ it("keeps a pending post and its round scoped to A when switching to another cha
   expect(draft.text).toBe("next");
   expect(chat.view?.chat.id).toBe("other");
 });
+
+it.each(["active", "away", "snapshot"])("cancels a pending round on a confirmed relink (%s)", async mode => {
+  vi.useFakeTimers();
+  try {
+    await chat.init();
+    const posted = deferred<void>();
+    vi.mocked(api.groupPost).mockReturnValueOnce(posted.promise);
+    const get = vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A"));
+    await chat.open("G", "A");
+    const draft = groupDraft("G", "A");
+    draft.text = "post";
+    const sending = chat.postGroup("G", "seat-A", false);
+    draft.text = "newer draft";
+    if (mode === "snapshot") {
+      get.mockResolvedValueOnce(linkedView("B"));
+      await chat.reload();
+    } else {
+      if (mode === "away") await chat.open(null);
+      const moved = listeners.get("chat-relinked")!;
+      moved({ chat_id: "G", project_id: "B" });
+      moved({ chat_id: "G", project_id: "A" });
+    }
+    expect(chat.contextReady).toBe(false);
+    expect(chat.view).toBeNull();
+    expect(historyCache.get("chat", "G", "A")).toBeUndefined();
+    posted.resolve();
+    await sending;
+    expect(api.groupRun).not.toHaveBeenCalled();
+    expect(draft.text).toBe("newer draft");
+    expect(draft.posting).toBe(false);
+    expect(draft.postError).toContain("changed projects");
+  } finally {
+    vi.useRealTimers();
+  }
+});
