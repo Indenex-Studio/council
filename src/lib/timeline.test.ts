@@ -7,7 +7,7 @@ import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
-  api: { groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn(), threadRunning: vi.fn() },
+  api: { replyRetry: vi.fn(), chatsRecent: async () => [], accountLimits: async () => [], groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn(), threadRunning: vi.fn() },
   onEvent: async (name: string, cb: (e: unknown) => void) => {
     listeners.set(name, cb);
     return () => listeners.delete(name);
@@ -471,4 +471,35 @@ it("rolls back the project page size after a failed full-history jump", async ()
   await t.older();
   expect(get).toHaveBeenLastCalledWith("P", PAGE * 2);
   expect(t.error).toBe("");
+});
+
+it("clears finished out-of-window retries immediately and keeps a newer stream during a delayed read", async () => {
+  vi.useFakeTimers();
+  try {
+    await chat.init();
+    const emit = listeners.get("chat-event")!;
+    const view = groupView("A");
+    const pending = deferred<typeof view>();
+    vi.mocked(api.chatGet).mockResolvedValueOnce(view).mockReturnValueOnce(pending.promise);
+    await chat.open("A");
+    const event = { chat_id: "A", message_id: "older" };
+    emit({ ...event, kind: "delta", text: "previous" });
+    emit({ ...event, kind: "activity", text: "previous step" });
+    emit({ ...event, kind: "finished" });
+    expect(chat.live.older).toBeUndefined();
+    expect(chat.activity.older).toBeUndefined();
+    await chat.retry("older");
+    emit({ ...event, kind: "delta", text: "retry" });
+    emit({ ...event, kind: "activity", text: "new step" });
+    pending.resolve(view);
+    await vi.waitFor(() => expect(chat.loading).toBe(false));
+    expect(chat.live.older).toBe("retry");
+    expect(chat.activity.older).toBe("new step");
+    await chat.open(null);
+    emit({ ...event, kind: "finished" });
+    expect(chat.live.older).toBeUndefined();
+    expect(chat.activity.older).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });

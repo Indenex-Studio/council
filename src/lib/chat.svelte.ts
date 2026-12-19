@@ -31,6 +31,7 @@ class ChatStore {
   private request = 0;
   private limit: number | undefined = PAGE;
   private finished = new Set<string>();
+  private streamsDuringRead = new Set<string>();
   private expansion?: { limit: number | undefined; scroller?: HTMLElement };
   loading = $state(false);
 
@@ -96,6 +97,7 @@ class ChatStore {
 
   private async read(id: string, cached?: ChatView) {
     const request = ++this.request;
+    this.streamsDuringRead.clear();
     const expansion = this.expansion;
     const limit = expansion ? expansion.limit : this.limit;
     this.loading = true;
@@ -115,9 +117,8 @@ class ChatStore {
       this.limit = limit;
       this.expansion = undefined;
       this.view = v;
-      for (const m of v.messages) if (m.status !== "running") {
-        delete this.live[m.id];
-        delete this.activity[m.id];
+      for (const m of v.messages) {
+        if (m.status !== "running" && !this.streamsDuringRead.has(m.id)) this.clearStream(m.id);
       }
       for (const message of this.finished) this.onFinished?.(message);
       this.finished.clear();
@@ -144,15 +145,27 @@ class ChatStore {
     await this.loadRecent();
   }
 
+  private clearStream(id: string) {
+    delete this.live[id];
+    delete this.activity[id];
+  }
+
+  retry(id: string) {
+    this.clearStream(id);
+    return this.run(() => api.replyRetry(id));
+  }
+
   private onChatEvent(e: ChatEvent) {
+    // Running retries may be older than the window and vanish from the next
+    // snapshot. Finish them by ID, before any delayed reload can race a retry.
+    if (e.kind === "finished") this.clearStream(e.message_id);
+    if (this.loading && e.chat_id === this.target && (e.kind === "delta" || e.kind === "activity")) {
+      this.streamsDuringRead.add(e.message_id);
+    }
     if (e.kind === "delta") this.live[e.message_id] = (this.live[e.message_id] ?? "") + e.text;
     else if (e.kind === "activity") this.activity[e.message_id] = e.text;
     if (e.kind === "changed" || e.kind === "finished") historyCache.drop("chat", e.chat_id);
     if (this.target !== e.chat_id) {
-      if (e.kind === "finished") {
-        delete this.live[e.message_id];
-        delete this.activity[e.message_id];
-      }
       if (e.kind === "changed") void this.loadRecent();
       return;
     }
