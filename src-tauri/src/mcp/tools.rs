@@ -562,6 +562,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
+            if t.cloud {
+                let approved = projects::cloud_publication::Approval::capture(st,&t).await?;
+                if !confirm(st,g,&approved.prompt()).await? { bail!("The user declined"); }
+                let url = approved.publish(st,&sink,args["title"].as_str().unwrap_or(""),
+                    args["closes"].as_bool().unwrap_or(false)).await?;
+                return Ok(format!("Verified draft {url}"));
+            }
             // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
             // merged or closed one gets a new PR.
             if let Some(url) = t.pr_url.clone() {

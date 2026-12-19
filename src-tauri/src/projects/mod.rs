@@ -2,6 +2,7 @@
 
 pub mod cloud;
 mod cloud_delivery;
+pub(crate) mod cloud_publication;
 pub mod coordinator;
 pub mod files;
 pub mod git;
@@ -618,17 +619,8 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let project = st.store.project(&t.project_id)?;
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
     if t.cloud {
-        review_gate(st,&t).await?;
-        let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
-        let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
-        let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
-        let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-        crate::mcp::review::check_target(st,&t,&repo)?;
-        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
-        st.store.set_thread_pr(thread_id, &url)?;
-        note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-        emit(sink, thread_id, "status", json!({"status": t.status}));
-        return Ok(url);
+        let approved = cloud_publication::Approval::capture(st,&t).await?;
+        return approved.publish(st,sink,title,closes).await;
     }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
         (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),
@@ -651,9 +643,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
 pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
     if t.cloud {
-        // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
-        note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
-        return Ok(());
+        bail!("Cloud drafts require an explicit pinned publication approval");
     }
     let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
     if crate::devices::split(wt).is_some() {
@@ -719,6 +709,9 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
+    if t.cloud && (d["invalidated"] == true || r.status.as_deref() != Some("passed")) {
+        bail!("Cloud review is stale or failed. Review the current capture again.");
+    }
     if d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }

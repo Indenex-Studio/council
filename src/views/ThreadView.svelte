@@ -210,7 +210,7 @@
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
         {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
-        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>{t.cloud ? "Open draft PR" : "Push and open PR"}</button>{/if}
         {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
         <button class="ghost danger" onclick={remove}>Remove</button>
@@ -219,8 +219,12 @@
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" onclick={openPr}>Push and open PR</button>
-          <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+          <button class="primary" onclick={openPr}>{t.cloud ? "Open draft PR" : "Push and open PR"}</button>
+          {#if t.cloud}
+            <span class="small muted grow">Verifies the reviewed commit on {t.branch} and opens a draft into {t.base}. Recheck the head before marking ready.</span>
+          {:else}
+            <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+          {/if}
         </div>
       {/if}
       {#if shown}

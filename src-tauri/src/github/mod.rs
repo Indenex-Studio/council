@@ -148,11 +148,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str, &(dyn Fn() -> Result<()> + Sync))>) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
+            if let Some((branch, commit, check)) = publication {
+                if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
+                    bail!("Remote branch changed during label lookup");
+                }
+                check()?;
+            }
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -206,7 +212,7 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels).await?;
+        ensure_labels(st, repo, &ch.add_labels,None).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -274,15 +280,58 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
+/// Keep the PR a draft even after verification. Council never marks it ready.
+pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    require_head(branch_head(st,repo,branch).await?.as_deref(),reviewed)?;
+    check()?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed, &check))).await?;
+    check()?;
+    // The local receipt check hashes the stored bytes. Refresh the remote
+    // afterwards so that no expensive verification follows this last read.
+    require_head(branch_head(st,repo,branch).await?.as_deref(),reviewed)?;
+    let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    let url = out.lines().last().unwrap_or("").trim();
+    verify_pr(st, repo, branch, base, url, Some(reviewed), true).await
+        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
+    Ok(url.into())
+}
+
+pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {
+    check_repo(repo)?;
+    let prefix = format!("https://github.com/{repo}/pull/");
+    if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].bytes().all(|c| c.is_ascii_digit())
+        || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
+        bail!("Unexpected GitHub pull request URL");
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: Option<&str>, draft: bool) -> Result<()> {
+    enabled(st)?;
+    check_pr_url(repo, url)?;
+    let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
+    check_draft(&v,branch,base,url,reviewed,draft)
+}
+
+fn check_draft(v: &Value, branch: &str, base: &str, url: &str, reviewed: Option<&str>, draft: bool) -> Result<()> {
+    if v["url"] != url || v["state"] != "OPEN" || (draft && v["isDraft"] != true) || v["isCrossRepository"] != false
+        || v["headRefName"] != branch || v["baseRefName"] != base || reviewed.is_some_and(|sha| v["headRefOid"] != sha) {
+        bail!("PR {url} does not match the expected publication target or reviewed commit. Inspect it manually.");
+    }
+    Ok(())
+}
+
+pub(crate) fn require_head(current: Option<&str>, reviewed: &str) -> Result<()> {
+    if !crate::mcp::review::valid_oid(reviewed) || current != Some(reviewed) {
+        bail!("Remote branch differs from the reviewed commit");
+    }
+    Ok(())
 }
 
 /// The latest commit of a branch on GitHub, if it exists.
@@ -304,7 +353,7 @@ pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, b
     check_repo(repo)?;
     push_branch(st, worktree, branch).await?;
     let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane),None).await?;
     let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     Ok(url.lines().last().unwrap_or("").trim().to_string())
 }
@@ -474,6 +523,30 @@ pub async fn pr_state(st: &AppState, url: &str) -> Result<PrState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_draft_must_match_approved_branch_and_sha_at_each_checkpoint() -> Result<()> {
+        let sha = "a".repeat(40);
+        let other = "b".repeat(40);
+        let url = "https://github.com/example/repo/pull/7";
+        check_pr_url("example/repo",url)?;
+        assert!(check_pr_url("fork/repo",url).is_err());
+        let draft = json!({"url":url,"state":"OPEN","isDraft":true,"isCrossRepository":false,
+            "headRefName":"work","baseRefName":"main","headRefOid":sha});
+        let verify = |v:&Value| check_draft(v,"work","main",url,Some(&sha),true);
+        require_head(Some(&sha),&sha)?;
+        assert!(require_head(Some(&other),&sha).is_err()); // moved during label lookup
+        verify(&draft)?;
+        for (field,value) in [("headRefOid",json!(other)),("isDraft",json!(false)),
+            ("isCrossRepository",json!(true)),("state",json!("CLOSED")),
+            ("headRefName",json!("elsewhere")),("baseRefName",json!("other")),("url",json!("other"))] {
+            let mut changed = draft.clone();
+            changed[field] = value;
+            assert!(verify(&changed).is_err(),"{field}");
+        }
+        assert!(require_head(None,&sha).is_err());
+        Ok(())
+    }
 
     #[test]
     fn never_merge_never_cleared() {
