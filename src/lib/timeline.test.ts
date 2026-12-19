@@ -146,6 +146,33 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("keeps the newest seat registration and stream across a delayed page and late exit", async () => {
+  const read = deferred<ProjectChat>();
+  vi.mocked(api.projectChat).mockReturnValueOnce(read.promise);
+  const timeline = new Timeline<ProjectChat>("P", false, () => undefined);
+  const stop = timeline.start();
+  try {
+    const emit = listeners.get("thread-event")!;
+    const process = (generation: number, running: boolean) =>
+      emit({ kind: "process", thread_id: "seat", generation, running });
+    process(1, false);
+    process(2, true);
+    emit({ kind: "delta", thread_id: "seat", text: "new" });
+    process(1, false);
+    read.resolve({ ...project("seat", "P"), coordinator_running: false });
+    await vi.waitFor(() => expect(timeline.verified).toBe(true));
+    expect(timeline.view?.coordinator_running).toBe(true);
+    expect(timeline.live.seat).toBe("new");
+    process(2, false);
+    process(2, true);
+    expect(timeline.view?.coordinator_running).toBe(false);
+    expect(timeline.live.seat).toBeUndefined();
+    expect(api.projectChat).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+  }
+});
+
 it("checks process registration after a mid-read failure without reloading history", async () => {
   const worker = { thread: { id: "W" }, items: [], running: true } as unknown as ThreadView;
   const get = vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);
