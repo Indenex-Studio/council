@@ -165,6 +165,7 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+    if st.store.thread(thread_id)?.kind == "worker" { bail!("Use worker messaging for a worker"); }
     if item_kind == "user" {
         st.store.require_owner_clear(thread_id)?;
         st.store.set_delivery_paused(thread_id, false)?;
@@ -249,7 +250,7 @@ pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: Strin
 /// with them if it isn't running, provided the user has used it before (it has a session), the
 /// heartbeat is on, and it isn't at a usage limit.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
-    if st.store.require_dispatch_clear(&c.id).is_err() { return; }
+    if c.kind != "coordinator" || st.store.require_dispatch_clear(&c.id).is_err() { return; }
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
             if t.status == "idle" {
@@ -337,7 +338,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
         return;
     }
     if ch.new == "idle" && st.store.answer_batch(&t.id).is_ok_and(|batch| !batch.is_empty()) {
-        let _ = super::command(st, &t.id, super::worker::Cmd::PendingAnswers).await;
+        let _ = wake_answers(st, sink, &t.id, false).await;
         return;
     }
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
@@ -404,7 +405,35 @@ pub fn approval_routine(i: &crate::store::Item) -> Option<String> {
 /// Workers using a slot under the cap (not counting `except`, the one being started).
 pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     // Cloud workers don't use this computer, so they don't count toward the limit.
-    st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
+    st.store.threads(None).map_or(usize::MAX, |threads| threads.iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Entry { Queue, Resume, Direct }
+
+/// Called under queue_lock until the start is visible in SQLite. Only the
+/// scheduler may consume a queued task, with its original first message.
+pub(super) fn admit(st: &AppState, t: &Thread, entry: Entry) -> Result<bool> {
+    if t.status == "queued" {
+        if entry != Entry::Queue { bail!("This worker must start through the queue"); }
+        if !super::unattended::next(&st.store)?.is_some_and(|next| next.id == t.id) {
+            return Ok(false);
+        }
+    } else if entry == Entry::Queue {
+        return Ok(false);
+    }
+    if entry == Entry::Resume {
+        st.store.require_owner_clear(&t.id)?;
+    } else {
+        st.store.require_dispatch_clear(&t.id)?;
+    }
+    Ok(t.kind != "worker" || t.cloud ||
+        running_workers(st, Some(&t.id)) < st.settings().max_workers as usize)
+}
+
+pub(super) fn require_slot(st: &AppState, t: &Thread, entry: Entry) -> Result<()> {
+    if !admit(st, t, entry)? { bail!("Worker limit reached. Wait for a slot to open."); }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -430,17 +459,21 @@ async fn launch_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, first: Option
 
 /// Start queued workers while there is room under the cap.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    let _guard = st.queue_lock.lock().await;
-    loop {
-        if running_workers(st, None) >= st.settings().max_workers as usize {
-            return;
-        }
-        let Ok(Some(t)) = super::unattended::next(&st.store) else { return };
+    let mut deferred = st.queue_lock.lock().await;
+    while let Ok(Some(t)) = super::unattended::next(&st.store) {
+        if !matches!(admit(st, &t, Entry::Queue), Ok(true)) { break; }
         let started = launch_local(st, sink, &t, Some(t.task.clone())).await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
             let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
             emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+        }
+    }
+    let retry = std::mem::take(&mut *deferred);
+    drop(deferred);
+    for id in retry {
+        if let Err(e) = wake_answers(st, sink, &id, true).await {
+            eprintln!("Council could not retry pending answers: {e:#}");
         }
     }
 }
@@ -540,11 +573,18 @@ pub(super) async fn wake_project_answers(st: &Arc<AppState>, sink: &Sink, projec
 }
 
 pub async fn wake_answers(st: &Arc<AppState>, sink: &Sink, id: &str, allow_start: bool) -> Result<()> {
+    let mut deferred = st.queue_lock.lock().await;
     if st.store.answer_batch(id)?.is_empty() { return Ok(()); }
-    if !super::is_running(st, id).await {
-        if !allow_start { return Ok(()); }
-        let t = st.store.thread(id)?;
-        if matches!(t.status.as_str(), "done" | "queued" | "usage_limit") { return Ok(()); }
+    let running = super::is_running(st, id).await;
+    if !running && !allow_start { return Ok(()); }
+    let t = st.store.thread(id)?;
+    if matches!(t.status.as_str(), "done" | "queued" | "usage_limit") { return Ok(()); }
+    if !admit(st, &t, Entry::Direct)? {
+        if allow_start { deferred.insert(id.into()); }
+        return Ok(());
+    }
+    deferred.remove(id);
+    if !running {
         if t.cloud {
             super::start_cloud(st.clone(), sink.clone(), &t, None).await?;
         } else {

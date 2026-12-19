@@ -60,6 +60,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
             continue;
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
+        let _guard = st.queue_lock.lock().await;
         let what = match resume_session(st.clone(), sink.clone(), &id, msg).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
@@ -520,7 +521,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     emit_item(&sink, &it);
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
-    if coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
+    if !coordinator::admit(&st, &thread, coordinator::Entry::Direct)? {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         note(&st, &sink, &thread.id, &format!("Queued: {} workers are already running (the limit in Settings).", st.settings().max_workers));
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
@@ -576,6 +577,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    coordinator::require_slot(&st, thread, coordinator::Entry::Direct)?;
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -748,12 +750,10 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
+    let _guard = st.queue_lock.lock().await;
     let thread = st.store.thread(thread_id)?;
     // A running process is not permission to bypass a project or manual hold.
-    st.store.require_dispatch_clear(thread_id)?;
-    if thread.status == "queued" {
-        bail!("This worker must start through the queue");
-    }
+    coordinator::require_slot(&st, &thread, coordinator::Entry::Direct)?;
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -765,7 +765,11 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
     if is_running(&st, thread_id).await {
-        command(&st, thread_id, Cmd::Send(labelled)).await
+        let reserve = thread.kind == "worker" && !thread.cloud && thread.status == "idle";
+        if reserve { st.store.set_thread_status(thread_id, "starting", None)?; }
+        let sent = command(&st, thread_id, Cmd::Send(labelled)).await;
+        if reserve && sent.is_err() { st.store.set_thread_status(thread_id, "idle", None)?; }
+        sent
     } else if thread.cloud {
         start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
@@ -796,7 +800,7 @@ pub async fn stop(st: &AppState, thread_id: &str) -> Result<()> {
 }
 
 async fn stop_and_wait(st: &AppState, thread_id: &str) {
-    if command(st, thread_id, Cmd::Stop).await.is_ok() {
+    if stop(st, thread_id).await.is_ok() {
         for _ in 0..100 {
             if !is_running(st, thread_id).await {
                 break;
@@ -808,7 +812,8 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
-    st.store.require_owner_clear(thread_id)?;
+    let _guard = st.queue_lock.lock().await;
+    coordinator::require_slot(&st, &st.store.thread(thread_id)?, coordinator::Entry::Resume)?;
     if is_running(&st, thread_id).await {
         if !st.store.delivery_paused(thread_id)? || st.store.thread(thread_id)?.status != "idle" || message.is_some() {
             bail!("This worker is already running");
@@ -818,11 +823,11 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return command(&st, thread_id, Cmd::PendingAnswers).await;
     }
     st.store.set_delivery_paused(thread_id, false)?;
-    resume_session(st, sink, thread_id, message).await
+    resume_session(st.clone(), sink, thread_id, message).await
 }
 
 async fn resume_session(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
-    st.store.require_dispatch_clear(thread_id)?;
+    coordinator::require_slot(&st, &st.store.thread(thread_id)?, coordinator::Entry::Direct)?;
     // One resume at a time per worker (the restart, the coordinator and the user can ask at once).
     static RESUMING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     struct Guard(String);
@@ -862,13 +867,16 @@ async fn resume_session(st: Arc<AppState>, sink: Sink, thread_id: &str, message:
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
 pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
-    st.store.require_dispatch_clear(thread_id)?;
+    coordinator::require_slot(&st, &st.store.thread(thread_id)?, coordinator::Entry::Direct)?;
     let account = st.store.account(account_id)?;
     if st.store.thread(thread_id)?.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }
+    // The exiting worker can itself be waiting for the scheduler lock.
     stop_and_wait(&st, thread_id).await;
+    let _guard = st.queue_lock.lock().await;
     let thread = st.store.thread(thread_id)?;
+    coordinator::require_slot(&st, &thread, coordinator::Entry::Direct)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
     st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
@@ -939,6 +947,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
     if thread.backend != "claude" {
         bail!("Only Claude workers deny actions without asking");
     }
+    coordinator::require_slot(&st, &thread, coordinator::Entry::Direct)?;
     if !thread.extra_allow.contains(&rule) {
         thread.extra_allow.push(rule.clone());
         st.store.set_thread_extra_allow(thread_id, &thread.extra_allow)?;
@@ -1259,6 +1268,69 @@ mod tests {
             assert_eq!(st.store.answer_recipients().unwrap(),[held.id.clone()]);
             assert!(st.store.delivery_paused(&held.id).unwrap());
             assert_eq!(st.store.thread(&held.id).unwrap().status,"stopped");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn queued_resume_rejected_even_with_free_slot_and_no_hold() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Queued","Original","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_kind_status_queued(&t.id).unwrap();
+        assert!(!st.store.project_held(&p.id).unwrap());
+        assert_eq!(coordinator::running_workers(&st,None),0);
+        assert!(resume(st.clone(),sink.clone(),&t.id,None).await.is_err());
+        assert!(send(st.clone(),sink.clone(),&t.id,"Replace","Owner").await.is_err());
+        assert!(st.store.items(&t.id,None).unwrap().is_empty());
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(tx,coordinator::start_queued(&st,&sink)).await;
+        let (id, first, _) = starts.try_recv().unwrap();
+        assert_eq!(id,t.id);
+        assert_eq!(first.as_deref(),Some("Original"));
+    }
+
+    #[tokio::test]
+    async fn single_slot_preserves_queued_task_then_delivers_sibling_once() {
+        let (_dir, st, sink, _, p) = setup(false);
+        st.settings.write().unwrap().max_workers = 1;
+        let make = |name| st.store.create_thread(&p.id,name,name,"claude","a",None,"read_only","user").unwrap();
+        let held = make("Interrupted");
+        let sibling = make("Sibling");
+        let queued = make("Original task");
+        st.store.set_thread_kind_status_queued(&queued.id).unwrap();
+        st.store.add_item(&held.id,"approval","Bash","Run?",None,Some("open"),None).unwrap();
+        let q = st.store.add_decision(&p.id,&sibling.id,"Worker","Which?",&[],None).unwrap();
+        st.store.answer_decision(&q.id,"Blue").unwrap();
+        st.store.route_answer(&sibling.id,&q.id,false).unwrap();
+        st.store.mark_threads_interrupted().unwrap();
+        let review = st.store.open_decisions().unwrap().pop().unwrap();
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(tx, async {
+            for msg in [None, Some("Replace".into())] {
+                let err = resume(st.clone(),sink.clone(),&queued.id,msg).await.unwrap_err();
+                assert!(err.to_string().contains("queue"));
+            }
+            assert_eq!(st.store.thread(&queued.id).unwrap().status,"queued");
+            assert!(st.store.items(&queued.id,None).unwrap().is_empty());
+            coordinator::answer_decision(st.clone(),sink.clone(),&review.id,"Reviewed").await.unwrap();
+            let (first, task, _rx) = starts.try_recv().unwrap();
+            assert_eq!(first,queued.id);
+            assert_eq!(task.as_deref(),Some("Original task"));
+            assert!(resume(st.clone(),sink.clone(),&sibling.id,None).await.is_err());
+            coordinator::wake_project_answers(&st,&sink,&p.id,None).await;
+            assert!(starts.try_recv().is_err());
+            assert_eq!(coordinator::running_workers(&st,None),1);
+            st.store.set_delivery_paused(&first,true).unwrap();
+            st.store.set_thread_status(&first,"idle",None).unwrap();
+            let change = StatusChange{thread_id:first,old:"working".into(),new:"idle".into()};
+            coordinator::on_status(&st,&sink,&change).await;
+            coordinator::start_queued(&st,&sink).await;
+            let (id, task, rx) = starts.try_recv().unwrap();
+            assert_eq!(id,sibling.id);
+            assert!(task.is_none() && starts.try_recv().is_err());
+            assert_eq!(coordinator::running_workers(&st,None),1);
+            let wire = worker::capture_answer_turn(&st,&sink,&id,rx).await;
+            assert_eq!(String::from_utf8(wire).unwrap().matches("Blue").count(),1);
+            assert!(st.store.answer_recipients().unwrap().is_empty());
         }).await;
     }
 

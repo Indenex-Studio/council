@@ -82,7 +82,7 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     // even if the original thread was removed. Keep other projects eligible.
     let mut cleared = Vec::new();
     for t in queue {
-        if !store.project_held(&t.project_id)? {
+        if !store.project_held(&t.project_id)? && !store.delivery_paused(&t.id)? {
             cleared.push(t);
         }
     }
