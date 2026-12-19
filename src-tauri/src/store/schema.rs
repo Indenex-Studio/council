@@ -285,6 +285,14 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // A thread ID survives worker restarts and project seat account changes.
     "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    // A chat can move away and back while the client is awaiting a post.
+    r#"
+    ALTER TABLE chats ADD COLUMN association_generation INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER chat_association_changed AFTER UPDATE OF project_id ON chats
+    WHEN old.project_id IS NOT new.project_id BEGIN
+        UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

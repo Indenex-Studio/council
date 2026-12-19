@@ -153,9 +153,9 @@
         <span class="grow"></span>
         <button class="primary" onclick={() => chat.run(() => api.groupStop(id, association))}>Stop</button>
       {:else}
-        <button onclick={() => chat.run(() => api.groupRun(id, 1, null, association))} title="Each model replies once">Round</button>
+        <button onclick={() => chat.run(() => api.groupRun(id, 1, null, association, v.chat.association_generation))} title="Each model replies once">Round</button>
         <span class="row small">
-          <button onclick={() => chat.run(() => api.groupRun(id, rounds, null, association))}>Auto rounds</button>
+          <button onclick={() => chat.run(() => api.groupRun(id, rounds, null, association, v.chat.association_generation))}>Auto rounds</button>
           <select bind:value={rounds} aria-label="Number of rounds" class="n">
             {#each [1, 2, 3, 4, 5] as n (n)}<option value={n}>{n}</option>{/each}
           </select>

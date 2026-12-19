@@ -179,10 +179,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     if (["group_stop", "group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
       const chat = chats.find(c => c.id === args.chatId);
       if (!chat || chat.kind !== "group" || chat.project_id !== args.expectedProject) throw new Error("Group project changed");
+      if ((cmd === "group_post" || cmd === "group_run") && args.expectedGeneration !== chat.association_generation) {
+        throw new Error("The group chat changed projects");
+      }
       if (cmd === "chat_set_project") {
         if (engines.has(chat.id)) throw new Error("Wait for the group chat to finish");
+        if (chat.project_id !== args.projectId) chat.association_generation++;
         chat.project_id = args.projectId as string | null;
-        fire("chat-relinked", { chat_id: chat.id, project_id: chat.project_id });
+        fire("chat-relinked", { chat_id: chat.id, project_id: chat.project_id, association_generation: chat.association_generation });
         return null;
       }
     }
@@ -278,7 +282,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {
         const id = crypto.randomUUID();
-        chats.push({ id, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
+        chats.push({ id, association_generation: 1, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
         seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: "a1", backend: "claude", label: "Claude", session_id: null, role: "group" } as never, { id: crypto.randomUUID(), chat_id: id, account_id: "a3", backend: "codex", label: "ChatGPT", session_id: null, role: "group" } as never);
         messages.push({ id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "user", label: "You", text: "Plan the bridge level", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "seat", label: "Coordinator", text: "Two workers: terrain and props.", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "system", label: "", text: "Group chat opened from the project chat, with its last 2 messages. Everyone sees the project's instructions and files.", status: "done", exchange: 0, created_at: Date.now() } as never);
         return id;
@@ -356,7 +360,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
-          chat = { id: crypto.randomUUID(), project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
+          chat = { id: crypto.randomUUID(), association_generation: 0, project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
           chats.push(chat);
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
@@ -409,7 +413,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     const view = r as Record<string, unknown>;
     const rows = cmd === "chat_get" ? "messages" : "items";
     // Mock project rows are generated with a fresh timestamp on every call.
-    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, view[rows]],
+    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, (view.chat as Chat | undefined)?.association_generation, view[rows]],
       (key, value) => cmd === "project_chat" && key === "created_at" ? undefined : value);
     const unchanged = args.known === revision;
     return { ...view, revision, unchanged, [rows]: unchanged ? [] : view[rows] } as T;

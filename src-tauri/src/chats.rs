@@ -683,7 +683,7 @@ pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Optio
     let chat = st.store.chat(id)?;
     let seats = st.store.seats(id)?;
     let sessions: Vec<_> = seats.iter().map(|s| (&s.id, &s.session_id)).collect();
-    let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, sessions, limit, st.store.chat_revision(id)?))?;
+    let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, chat.association_generation, sessions, limit, st.store.chat_revision(id)?))?;
     let unchanged = known == Some(revision.as_str());
     let (messages, has_older) = match limit {
         _ if unchanged => (Vec::new(), false),

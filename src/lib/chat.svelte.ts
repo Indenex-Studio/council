@@ -29,13 +29,13 @@ class ChatStore {
   private target: string | null = null;
   private expectedProject: string | null = null;
   private relinking = new Set<string>();
-  private pendingPosts = new Set<{ id: string; project: string | null; moved: boolean }>();
+  private pendingPosts = new Set<{ id: string; project: string | null; generation: number; moved: boolean }>();
 
   // Navigation alone must not cancel a send. A confirmed change of association
   // invalidates the pending round even if the chat later moves back.
-  private observeProject(id: string, project: string | null) {
+  private observeProject(id: string, project: string | null, generation?: number) {
     for (const post of this.pendingPosts) {
-      if (post.id === id && post.project !== project) post.moved = true;
+      if (post.id === id && (generation === undefined ? post.project !== project : generation > post.generation)) post.moved = true;
     }
   }
 
@@ -72,10 +72,16 @@ class ChatStore {
     if (this.started) return;
     this.started = true;
     await onEvent<Removal>("history-removed", forgetHistory);
-    await onEvent<{ chat_id: string; project_id: string | null }>("chat-relinked", e => {
-      this.observeProject(e.chat_id, e.project_id);
+    await onEvent<{ chat_id: string; project_id: string | null; association_generation?: number }>("chat-relinked", e => {
+      const generation = e.association_generation;
+      this.observeProject(e.chat_id, e.project_id, generation);
+      if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation >= generation) return;
       historyCache.drop("chat", e.chat_id);
-      if (this.target !== e.chat_id || this.expectedProject === e.project_id || this.relinking.has(e.chat_id)) return;
+      if (this.target !== e.chat_id || this.relinking.has(e.chat_id)) return;
+      if (this.expectedProject === e.project_id) {
+        if (generation !== undefined) void this.open(e.chat_id, e.project_id);
+        return;
+      }
       this.request++;
       this.view = null;
       this.contextReady = false;
@@ -171,7 +177,7 @@ class ChatStore {
     try {
       const response = cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
-      if (response.chat.id === id) this.observeProject(id, response.chat.project_id ?? null);
+      if (response.chat.id === id) this.observeProject(id, response.chat.project_id ?? null, response.chat.association_generation);
       if (response.chat.id !== id || (response.chat.project_id ?? null) !== this.expectedProject || response.messages.some(m => m.chat_id !== id) ||
           (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
       const v = response.unchanged && cached
@@ -287,7 +293,8 @@ class ChatStore {
     const project = this.expectedProject;
     const draft = groupDraft(id, project);
     if (draft.posting || !draft.text.trim()) return;
-    const post = { id, project, moved: false };
+    const generation = this.view.chat.association_generation;
+    const post = { id, project, generation, moved: false };
     this.pendingPosts.add(post);
     const revision = draft.revision;
     let removed = false;
@@ -298,7 +305,7 @@ class ChatStore {
     draft.posting = true;
     draft.postError = "";
     try {
-      await api.groupPost(id, draft.text, project);
+      await api.groupPost(id, draft.text, project, generation);
       if (removed) return;
       if (post.moved) {
         draft.postError = "Message posted, but the chat changed projects. No new round was started.";
@@ -306,7 +313,7 @@ class ChatStore {
       }
       if (draft.revision === revision) draft.text = "";
       // An active round already picks up the posted message.
-      if (!running) await api.groupRun(id, 1, only, project);
+      if (!running) await api.groupRun(id, 1, only, project, generation);
     } catch (e) {
       if (!removed) draft.postError = String(e);
     } finally {

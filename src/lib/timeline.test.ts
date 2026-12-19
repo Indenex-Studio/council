@@ -301,7 +301,7 @@ it("discards a rejected cached read, including its unverified controls", async (
 
 function groupView(id: string, running = false) {
   return {
-    chat: { id, kind: "group", project_id: null }, seats: [], messages: [], running_group: running, has_older: true,
+    chat: { id, kind: "group", project_id: null, association_generation: 0 }, seats: [], messages: [], running_group: running, has_older: true,
   } as unknown as import("./api.svelte").ChatView;
 }
 
@@ -322,8 +322,8 @@ it("finishes one idle group post in A after A-B-A-B without touching newer draft
   await chat.open("B");
   pending.resolve();
   await first;
-  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original", null);
-  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A", null);
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original", null, 0);
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A", null, 0);
   expect(a.text).toBe("new draft");
   expect(b.text).toBe("B draft");
   expect(chat.view?.chat.id).toBe("B");
@@ -547,6 +547,7 @@ it("clears finished out-of-window retries immediately and keeps a newer stream d
 function linkedView(project: string | null) {
   const v = groupView("G");
   v.chat.project_id = project;
+  v.chat.association_generation = project === "A" ? 1 : 2;
   v.revision = "revision-" + project;
   return v;
 }
@@ -566,8 +567,8 @@ it("does not expose a previous project's warm group or send until association is
   check.resolve(linkedView("B"));
   await opening;
   await chat.postGroup("G", "seat-B", false);
-  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("G", "post to B", "B");
-  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, "seat-B", "B");
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("G", "post to B", "B", 2);
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, "seat-B", "B", 2);
   expect(groupDraft("G", "A").text).toBe("private to A");
 });
 
@@ -627,7 +628,7 @@ it("keeps a pending post and its round scoped to A when switching to another cha
   draft.text = "next";
   posted.resolve();
   await send;
-  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, null, "A");
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, null, "A", 1);
   expect(draft.text).toBe("next");
   expect(chat.view?.chat.id).toBe("other");
 });
