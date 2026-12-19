@@ -11,7 +11,9 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq)]
+mod managed;
+
+#[derive(Clone, Debug, PartialEq)]
 struct Identity(u64, u64, i64, i64);
 
 // Walk from / with pinned directory descriptors. Never follow even an
@@ -372,6 +374,7 @@ impl Pending {
         }
         if let Some(op) = self.verified(req, p) {
             card["verified"] = json!(true);
+            card["managed"] = json!(op.supported());
             card["root"] = json!(op.root);
             card["changes"] = self.items[key].as_ref().unwrap().changes.clone();
         } else if let Some(Some(e)) = self.items.get_mut(key) {
