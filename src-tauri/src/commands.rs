@@ -150,8 +150,10 @@ pub fn chat_rename(st: State<'_, Shared>, id: String, title: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn chat_delete(st: State<'_, Shared>, id: String) -> R<()> {
-    let running = st.store.messages(&id).map_err(err)?.iter().any(|m| m.status == "running") || chats::running_groups(&st).await.contains(&id);
+pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.write().await;
+    st.store.check_chat_project(&id, expected_project.as_deref()).map_err(err)?;
+    let running = st.store.has_running_message(&id).map_err(err)? || chats::running_groups(&st).await.contains(&id);
     if running {
         return Err("Stop the running replies first".into());
     }
@@ -166,7 +168,9 @@ pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<Str
 }
 
 #[tauri::command]
-pub async fn reply_stop(st: State<'_, Shared>, message_id: String) -> R<()> {
+pub async fn reply_stop(st: State<'_, Shared>, message_id: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_project(&st.store.message(&message_id).map_err(err)?.chat_id, expected_project.as_deref()).map_err(err)?;
     chats::stop_reply(&st, &message_id).await.map_err(err)
 }
 
@@ -200,7 +204,9 @@ pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, r
 }
 
 #[tauri::command]
-pub async fn group_stop(st: State<'_, Shared>, chat_id: String) -> R<()> {
+pub async fn group_stop(st: State<'_, Shared>, chat_id: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
     chats::group_stop(&st, &chat_id).await.map_err(err)
 }
 
@@ -445,7 +451,12 @@ pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) 
 
 #[tauri::command]
 pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<()> {
+    let _link = GROUP_LINK.write().await;
+    let groups = st.store.project_group_chats(&id).map_err(err)?;
     projects::delete_project(&st, &id).await.map_err(err)?;
+    for group in groups {
+        chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group.id}));
+    }
     chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id}));
     Ok(())
 }
@@ -1123,10 +1134,12 @@ pub struct NewKnowledge {
 
 /// A note, decision or design choice the user writes, or a chat message / summary they save.
 #[tauri::command]
-pub fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::store::Entry> {
+pub async fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::store::Entry> {
     if !["decision", "design", "note", "summary"].contains(&entry.kind.as_str()) {
         return Err("kind must be decision, design, note or summary".into());
     }
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_source(entry.source_kind.as_deref(), entry.source_id.as_deref(), &entry.project_id).map_err(err)?;
     let by = st.settings().user_name;
     let auto = entry.auto_title || entry.title.trim().is_empty();
     let placeholder;
@@ -1379,7 +1392,9 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 
 /// Park something by hand (a card, or "Park this" on a message).
 #[tauri::command]
-pub fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>) -> R<Option<crate::store::Parked>> {
+pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>) -> R<Option<crate::store::Parked>> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id).map_err(err)?;
     let by = st.settings().user_name;
     let p = st
         .store

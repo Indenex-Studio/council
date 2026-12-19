@@ -22,6 +22,7 @@
   // callbacks must still point at the same draft after the component unmounts.
   const id = untrack(() => v.chat.id);
   const association = untrack(() => v.chat.project_id);
+  const ready = $derived(chat.contextReady && v.chat.id === id && v.chat.project_id === association);
   const draft = groupDraft(id, association);
   let summarizer = $state<string>("");
   let scroller: HTMLElement | undefined = $state();
@@ -48,6 +49,7 @@
   /** Who answers the next message: "" = everyone, else a seat id. */
   let to = $state("");
   function post() {
+    if (!ready) return;
     const t = draft.text;
     // "@Claude …" (a seat's name, or its first word) is for that model only.
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
@@ -62,9 +64,9 @@
     }
   }
   async function remove() {
-    if (!confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
+    if (!ready || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
-    if ((await chat.run(() => api.chatDelete(id))) !== undefined) {
+    if ((await chat.run(() => api.chatDelete(id, association))) !== undefined) {
       await chat.loadRecent();
     }
   }
@@ -87,13 +89,13 @@
   async function saveSummary() {
     const pid = v.chat.project_id;
     const last = v.latest_summary;
-    if (!pid || !last) return;
+    if (!ready || !pid || !last) return;
     const ok = await chat.run(() => saveMessage(pid, last, "summary", "chat", v.chat.id));
     if (ok !== undefined) summarySaved = true;
   }
   async function toCoordinator() {
     const pid = v.chat.project_id;
-    if (!pid) return;
+    if (!ready || !pid) return;
     const id = v.chat.id;
     const ok = await chat.run(() => api.projectGroupToCoordinator(id, pid));
     if (ok !== undefined && chat.view?.chat.id === id) app.view = { kind: "project", id: pid, section: "chat" };
@@ -107,7 +109,7 @@
       <div class="small muted">Group chat · {seats.map((s) => s.label).join(", ")} and you</div>
       <label class="small muted proj">
         Project
-        <select value={v.chat.project_id ?? ""} disabled={!chat.contextReady || running || draft.posting} onchange={(e) => link((e.currentTarget as HTMLSelectElement).value)}>
+        <select value={v.chat.project_id ?? ""} disabled={!ready || running || draft.posting} onchange={(e) => link((e.currentTarget as HTMLSelectElement).value)}>
           <option value="">None (no files, no repo)</option>
           {#each projects.list as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
@@ -115,7 +117,7 @@
       </label>
     </div>
     <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
-    <button class="ghost danger" onclick={remove} disabled={running}>Delete</button>
+    <button class="ghost danger" onclick={remove} disabled={!ready || running}>Delete</button>
   </div>
 
   <div class="scroll" bind:this={scroller}>
@@ -128,7 +130,7 @@
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
-        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
+        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} {ready} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
     <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={"chat:" + v.chat.id} mine=".user" />
@@ -143,13 +145,13 @@
 
   <div class="controls card">
     <div class="row wrap">
-      {#if !chat.contextReady}<span class="small muted">Checking chat…</span>
+      {#if !ready}<span class="small muted">Checking chat…</span>
       {:else if running}
         <span class="small">
           {#if chat.group?.speaker}Round {chat.group.round} of {chat.group.rounds} · {chat.group.speaker} is replying{:else}Working…{/if}
         </span>
         <span class="grow"></span>
-        <button class="primary" onclick={() => chat.run(() => api.groupStop(v.chat.id))}>Stop</button>
+        <button class="primary" onclick={() => chat.run(() => api.groupStop(id, association))}>Stop</button>
       {:else}
         <button onclick={() => chat.run(() => api.groupRun(id, 1, null, association))} title="Each model replies once">Round</button>
         <span class="row small">
@@ -179,7 +181,7 @@
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
       </select>
-      <button class="primary" onclick={post} disabled={!chat.contextReady || draft.posting || !draft.text.trim()}>Send</button>
+      <button class="primary" onclick={post} disabled={!ready || draft.posting || !draft.text.trim()}>Send</button>
     </div>
   </div>
 </div>

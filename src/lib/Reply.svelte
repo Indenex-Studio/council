@@ -8,11 +8,11 @@
   import { artifacts } from "./artifacts.svelte";
   import { parkMessage, saveMessage } from "./knowledge";
 
-  let { m, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
+  let { m, kind, account, compact = false, retry = true, ready = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; ready?: boolean; projectId?: string | null; chatId?: string | null } = $props();
   let saved = $state(false);
   let parked = $state(false);
   async function park() {
-    if (!projectId || !chatId) return;
+    if (!ready || !projectId || !chatId) return;
     try {
       await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id });
       parked = true;
@@ -21,7 +21,7 @@
     }
   }
   async function save() {
-    if (!projectId) return;
+    if (!ready || !projectId) return;
     try {
       await saveMessage(projectId, text, m.speaker === "summary" ? "summary" : "note", "chat", chatId);
       saved = true;
@@ -101,13 +101,13 @@
 
   <footer class="row small">
     {#if running}
-      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id))}>Stop</button>
+      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id, projectId))} disabled={!ready}>Stop</button>
     {:else}
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
-      {#if retry}<button class="ghost" onclick={() => chat.retry(m.id)}>Retry</button>{/if}
-      {#if projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}
-      {#if projectId && chatId && text}<button class="ghost" onclick={park} disabled={parked} title="Put this on the project's parking lot">{parked ? "Parked" : "Park"}</button>{/if}
-      {#if text}
+      {#if ready && retry}<button class="ghost" onclick={() => chat.retry(m.id)}>Retry</button>{/if}
+      {#if ready && projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}
+      {#if ready && projectId && chatId && text}<button class="ghost" onclick={park} disabled={parked} title="Put this on the project's parking lot">{parked ? "Parked" : "Park"}</button>{/if}
+      {#if ready && text}
         <span class="menu-wrap">
           <button class="ghost" onclick={() => (blocks.length ? (menu = !menu) : openAs(null))} aria-expanded={menu}>Open as artifact{blocks.length ? " ▾" : ""}</button>
           {#if menu}

@@ -103,6 +103,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn check_chat_project(&self, id: &str, expected: Option<&str>) -> Result<()> {
+        if self.chat(id)?.project_id.as_deref() != expected {
+            bail!("The chat's project changed. Reopen it before continuing.");
+        }
+        Ok(())
+    }
+
+    pub fn check_chat_source(&self, kind: Option<&str>, id: Option<&str>, project: &str) -> Result<()> {
+        if kind == Some("chat") {
+            self.check_group_project(id.context("Missing source chat")?, Some(project))?;
+        }
+        Ok(())
+    }
+
     pub fn check_group_project(&self, id: &str, expected: Option<&str>) -> Result<()> {
         let chat = self.chat(id)?;
         if chat.kind != "group" || chat.project_id.as_deref() != expected {
@@ -321,6 +335,15 @@ mod tests {
         assert!(s.check_group_project(&id, None).is_err());
         assert!(s.check_group_project(&id, Some("B")).is_err());
         s.check_group_project(&id, Some("A")).unwrap();
+        s.check_chat_project(&id, Some("A")).unwrap();
+        s.check_chat_source(Some("chat"), Some(&id), "A").unwrap();
+        assert!(s.check_chat_source(Some("chat"), None, "A").is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "B").is_err());
+        assert!(s.check_chat_project(&id, None).is_err());
+        s.set_chat_project_opt(&id, None).unwrap();
+        assert!(s.check_chat_project(&id, Some("A")).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A").is_err());
+        s.check_chat_project(&s.create_chat("ask", "Ask").unwrap().id, None).unwrap();
         assert!(!s.has_running_message(&id).unwrap());
         s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "summary", label: "", text: "", status: "running", exchange: 0 }).unwrap();
         assert!(s.has_running_message(&id).unwrap());
