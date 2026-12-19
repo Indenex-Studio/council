@@ -219,9 +219,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn has_newer_ask_turn(&self, seat: &Seat, exchange: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=?1 AND seat_id=?2
+             AND speaker='seat' AND exchange>?3)",
+            params![seat.chat_id, seat.id, exchange], |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn begin_ask_run(&self, seat: &Seat) -> Result<(i64, Option<String>)> {
         Ok(self.conn().query_row(
             "UPDATE seats SET generation=generation+1 WHERE id=?1 AND account_id=?2 AND role='ask'
+             AND EXISTS (SELECT 1 FROM chats WHERE id=seats.chat_id AND kind='ask')
              RETURNING generation, session_id",
             params![seat.id, seat.account_id], |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
@@ -250,26 +259,62 @@ impl Store {
         self.insert_message(&uuid::Uuid::new_v4().to_string(), m, reply)
     }
 
-    // Allocate and persist together, even when two windows post to the
-    // same Ask chat. Gaps or legacy duplicate exchanges cannot cause reuse.
-    pub(crate) fn insert_ask_prompt(
+    // A committed exchange always includes every seat receipt. Only the
+    // transaction creating the prompt may dispatch it. After a crash,
+    // mark_interrupted stops running receipts, even if launch was uncertain.
+    pub(crate) fn reserve_ask_exchange(
         &self, id: &str, chat: &str, label: &str, prompt: &str, reply: Option<&crate::replies::Quote>,
-    ) -> Result<i64> {
+        seats: &[Seat],
+    ) -> Result<(i64, bool)> {
         let reply = reply.map(serde_json::to_string).transpose()?;
         let mut db = self.conn();
         let tx = db.transaction()?;
         let now = now_ms();
-        let exchange = tx.query_row(
-            "INSERT INTO messages(id, chat_id, speaker, label, text, status, exchange, created_at, reply)
-             SELECT ?1, ?2, 'user', ?3, ?4, 'done', COALESCE(MAX(exchange)+1, 0), ?5, ?6
-             FROM messages WHERE chat_id=?2 RETURNING exchange",
-            params![id, chat, label, prompt, now, reply], |r| r.get(0),
-        )?;
-        if tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1 AND kind='ask'", params![chat, now])? != 1 {
-            bail!("This conversation is no longer an Ask chat");
+        let previous: Option<i64> = tx.query_row(
+            "SELECT exchange FROM messages WHERE id=?1 AND chat_id=?2 AND speaker='user'",
+            params![id, chat], |r| r.get(0),
+        ).optional()?;
+        let exchange = match previous {
+            Some(exchange) => exchange,
+            None => {
+                if tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1 AND kind='ask'", params![chat, now])? != 1 {
+                    bail!("This conversation is no longer an Ask chat");
+                }
+                tx.query_row(
+                    "INSERT INTO messages(id, chat_id, speaker, label, text, status, exchange, created_at, reply)
+                     SELECT ?1, ?2, 'user', ?3, ?4, 'done', COALESCE(MAX(exchange)+1, 0), ?5, ?6
+                     FROM messages WHERE chat_id=?2 RETURNING exchange",
+                    params![id, chat, label, prompt, now, reply], |r| r.get(0),
+                )?
+            }
+        };
+        for seat in seats {
+            let receipt = format!("{id}-{}", seat.id);
+            // Older builds could persist a prompt with only some receipts.
+            // Surface any gap without injecting an old turn into a newer session.
+            if previous.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1)", [&receipt], |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            let (status, error) = if previous.is_some() {
+                ("stopped", Some("Submission interrupted. Check the conversation before sending again."))
+            } else {
+                ("running", None)
+            };
+            let count = tx.execute(
+                "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at, error)
+                 SELECT ?1, ?2, s.id, 'seat', s.label, '', ?3, ?4, ?5, ?6
+                 FROM seats s JOIN accounts a ON a.id=s.account_id
+                 WHERE s.id=?7 AND s.chat_id=?2 AND s.role='ask' AND s.account_id=?8",
+                params![receipt, chat, status, exchange, now, error, seat.id, seat.account_id],
+            )?;
+            if count != 1 {
+                bail!("An Ask seat changed. Check the recipients before sending.");
+            }
         }
         tx.commit()?;
-        Ok(exchange)
+        Ok((exchange, previous.is_none()))
     }
 
     pub(crate) fn insert_message(&self, id: &str, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {

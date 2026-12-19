@@ -349,18 +349,25 @@ fn prepare_ask(
     if existing.is_some() {
         attempt.bind_chat(&st.store, &chat.id, &recipients)?;
     }
-    let mut seats = st.store.seats(&chat.id)?;
+    let seats = st.store.seats(&chat.id)?;
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for a in accounts {
-        if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
-            seats.push(st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?);
+        if !seen.insert(&a.id) {
+            continue;
         }
+        selected.push(match seats.iter().find(|s| s.role == "ask" && s.account_id == a.id) {
+            Some(seat) => seat.clone(),
+            None => st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?,
+        });
     }
-    let exchange = if let Some(user) = previous {
-        user.exchange
-    } else {
-        st.store.insert_ask_prompt(&attempt.id, &chat.id, &st.settings().user_name, prompt, reply)?
-    };
-    Ok((chat, seats, exchange))
+    let (exchange, created) = st.store.reserve_ask_exchange(
+        &attempt.id, &chat.id, &st.settings().user_name, prompt, reply, &selected,
+    )?;
+    if !created {
+        selected.clear();
+    }
+    Ok((chat, selected, exchange))
 }
 
 pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
@@ -379,21 +386,15 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
     }
     let attempt = crate::outgoing::Attempt::begin(send_id, ("ask", &chat_id, &prompt, reply_to))?;
     let accounts: Vec<Account> = account_ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
-    let (chat, seats, exchange) = prepare_ask(&st, &attempt, chat_id, &prompt, &accounts, reply.as_ref())?;
-    let prompt = crate::replies::context(&prompt, reply.as_ref());
-    // No suspension between inserting a running receipt and registering
-    // its cancellation handle and queue position.
+    // Acquire both locks before committing. There is no cancellation
+    // point between the durable reservation and registering every turn.
     let mut replies = st.replies.lock().await;
-    for a in &accounts {
-        let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
+    let (chat, seats, _) = prepare_ask(&st, &attempt, chat_id, &prompt, &accounts, reply.as_ref())?;
+    let prompt = crate::replies::context(&prompt, reply.as_ref());
+    for seat in seats {
         let receipt = format!("{}-{}", attempt.id, seat.id);
-        if st.store.find_message(&receipt)?.is_some() {
-            continue;
-        }
-        st.store.account(&a.id)?;
-        let m = st.store.insert_message(&receipt, NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange }, None)?;
-        let owner = claim_reply(&st, &mut replies, &m.id, CancellationToken::new(), false)?;
-        spawn_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, owner);
+        let owner = claim_reply(&st, &mut replies, &receipt, CancellationToken::new(), false)?;
+        spawn_reply(st.clone(), app.clone(), seat, receipt, prompt.clone(), Mode::Ask, owner);
     }
     drop(replies);
     drop(submission);
@@ -520,12 +521,16 @@ fn ask_retry_prompt(store: &crate::store::Store, reply: &Message) -> Result<Stri
 
 /// Run the same prompt again for one Ask reply.
 pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Result<()> {
+    let _submission = st.ask_turns.submission.lock().await;
     let m = st.store.message(&message_id)?;
     let chat = st.store.chat(&m.chat_id)?;
     if chat.kind != "ask" || m.speaker != "seat" {
         bail!("Only Ask replies can be retried");
     }
     let seat = st.store.seat(m.seat_id.as_deref().context("reply has no seat")?)?;
+    if st.store.has_newer_ask_turn(&seat, m.exchange)? {
+        bail!("This seat has a newer exchange. Send the prompt as a new message instead.");
+    }
     let prompt = ask_retry_prompt(&st.store, &m)?;
     start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, true).await?;
     emit(&app, ChatEvent::Changed { chat_id: chat.id });
@@ -537,6 +542,7 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
 /// Turn an Ask chat into a group chat. Its prompts and answers carry over as the shared timeline.
 /// Each participant gets a fresh seat: from now on the transcript is its only context.
 pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Result<()> {
+    let _submission = st.ask_turns.submission.lock().await;
     let chat = st.store.chat(&chat_id)?;
     if chat.kind == "group" {
         return Ok(());
@@ -864,26 +870,24 @@ mod tests {
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
 
-    #[tokio::test]
-    async fn interleaved_ask_registration_preserves_exchange_order_and_session_after_failure() {
-        use futures_util::FutureExt;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::{UnixListener, UnixStream};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
 
-        async fn turn(gate: &UnixListener, prompt: &str, flag: &str) -> (UnixStream, String) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let (socket, _) = gate.accept().await.unwrap();
-                let mut reader = BufReader::new(socket);
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["prompt"], prompt);
-                let args = request["args"].as_array().unwrap();
-                let pair = args.windows(2).find(|pair| pair[0] == flag).expect("expected session flag");
-                (reader.into_inner(), pair[1].as_str().unwrap().to_owned())
-            }).await.expect("fake CLI did not start")
-        }
+    async fn fake_turn(gate: &UnixListener, prompt: &str, flag: &str) -> (UnixStream, String) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (socket, _) = gate.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["prompt"], prompt);
+            let args = request["args"].as_array().unwrap();
+            let pair = args.windows(2).find(|pair| pair[0] == flag).expect("expected session flag");
+            (reader.into_inner(), pair[1].as_str().unwrap().to_owned())
+        }).await.expect("fake CLI did not start")
+    }
 
+    fn gated_ask() -> (tempfile::TempDir, Arc<AppState>, UnixListener) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         paths.ensure().unwrap();
@@ -893,13 +897,20 @@ mod tests {
         settings.parking_auto = false;
         settings.claude_path = format!("{}/../scripts/fixtures/ask-context.py", env!("CARGO_MANIFEST_DIR"));
         let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), settings));
+        (dir, st, gate)
+    }
+
+    #[tokio::test]
+    async fn interleaved_ask_registration_preserves_exchange_order_and_session_after_failure() {
+        use futures_util::FutureExt;
+        let (_dir, st, gate) = gated_ask();
         let a = st.store.add_account(BackendKind::Claude, "Fixture", None).unwrap();
         let chat = st.store.create_chat("ask", "Session continuity").unwrap();
         let (sink, _) = collector();
         let send = |text: &str| ask_send(st.clone(), sink.clone(), Some(chat.id.clone()), text.to_owned(), vec![a.id.clone()]);
 
-        // Freeze registration immediately after the first exchange is
-        // persisted. Poll the competing real send first on both sides of
+        // Freeze the first submission at the last await before
+        // persistence. Poll the competing real send first on both sides of
         // the barrier. Neither a timer nor CLI scheduling decides the order.
         let registry = st.replies.lock().await;
         let mut older = Box::pin(send("first"));
@@ -907,33 +918,116 @@ mod tests {
         let prompts = || st.store.messages(&chat.id).unwrap().into_iter()
             .filter(|m| m.speaker == "user").map(|m| (m.exchange, m.text)).collect::<Vec<_>>();
         assert!(older.as_mut().now_or_never().is_none());
-        assert_eq!(prompts(), [(0, "first".to_owned())]);
+        assert!(prompts().is_empty());
         assert!(newer.as_mut().now_or_never().is_none());
-        assert_eq!(prompts(), [(0, "first".to_owned())]);
+        assert!(prompts().is_empty());
         drop(registry);
         assert!(newer.as_mut().now_or_never().is_none());
         older.await.unwrap();
         newer.await.unwrap();
         assert_eq!(prompts(), [(0, "first".to_owned()), (1, "second".to_owned())]);
 
-        let (mut first, session) = turn(&gate, "first", "--session-id").await;
+        let (mut first, session) = fake_turn(&gate, "first", "--session-id").await;
         let seat = st.store.seats(&chat.id).unwrap().remove(0);
         assert!(seat.session_id.is_none());
         assert_eq!(st.replies.lock().await.len(), 2);
         first.write_all(b"1").await.unwrap();
-        let (mut second, resumed) = turn(&gate, "second", "--resume").await;
+        let (mut second, resumed) = fake_turn(&gate, "second", "--resume").await;
         assert_eq!(resumed, session);
         second.write_all(b"0").await.unwrap();
         settle(&st, &chat.id).await;
         assert_eq!(st.store.seat(&seat.id).unwrap().session_id.as_ref(), Some(&session));
         send("third").await.unwrap();
-        let (mut third, resumed) = turn(&gate, "third", "--resume").await;
+        let (mut third, resumed) = fake_turn(&gate, "third", "--resume").await;
         assert_eq!(resumed, session);
         third.write_all(b"1").await.unwrap();
         settle(&st, &chat.id).await;
         let statuses: Vec<_> = st.store.messages(&chat.id).unwrap().into_iter()
             .filter(|m| m.speaker == "seat").map(|m| m.status).collect();
         assert_eq!(statuses, ["done", "failed", "done"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_send_after_newer_success_never_replays_old_turn() {
+        let (_dir, st, gate) = gated_ask();
+        let db = &st.store;
+        let a = db.add_account(BackendKind::Claude, "Fixture", None).unwrap();
+        let chat = db.create_chat("ask", "Recovery").unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let original = Some(chat.id.clone());
+        let target: Option<&crate::replies::Target> = None;
+        let (sink, _) = collector();
+        let retry = || ask_send_reply(st.clone(), sink.clone(), original.clone(),
+            "first".into(), vec![a.id.clone()], target, Some(&token));
+
+        // Simulate exit after commit but before the cancellation owner or
+        // CLI exists. Restart cleanup must see the whole exchange.
+        let receipt = {
+            let attempt = crate::outgoing::Attempt::begin(Some(&token), ("ask", &original, "first", target)).unwrap();
+            let (_, seats, _) = prepare_ask(&st, &attempt, original.clone(), "first", &[a.clone()], None).unwrap();
+            format!("{}-{}", attempt.id, seats[0].id)
+        };
+        assert_eq!(db.mark_interrupted().unwrap(), 1);
+        ask_send(st.clone(), sink.clone(), original.clone(), "second".into(), vec![a.id.clone()]).await.unwrap();
+        let (mut cli, session) = fake_turn(&gate, "second", "--session-id").await;
+        cli.write_all(b"1").await.unwrap();
+        settle(&st, &chat.id).await;
+        let before = db.messages(&chat.id).unwrap();
+        assert_eq!(before[3].status, "done");
+        assert_eq!(before[3].exchange, 1);
+        assert_eq!(retry().await.unwrap().chat_id, chat.id);
+        assert_eq!(db.messages(&chat.id).unwrap(), before);
+        assert!(retry_reply(st.clone(), sink.clone(), receipt.clone()).await.is_err());
+        assert!(st.replies.lock().await.is_empty());
+
+        // Recreate the gap left by older versions. A retry repairs history
+        // with a stopped receipt and leaves the successful session alone.
+        db.conn().execute("DELETE FROM messages WHERE id=?1", [&receipt]).unwrap();
+        retry().await.unwrap();
+        let repaired = db.message(&receipt).unwrap();
+        assert_eq!(repaired.status, "stopped");
+        assert_eq!(repaired.exchange, 0);
+        assert_eq!(db.seats(&chat.id).unwrap()[0].session_id.as_ref(), Some(&session));
+        assert!(st.replies.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn conversion_and_submission_cannot_cross_the_reservation_boundary() {
+        use futures_util::FutureExt;
+        let (_dir, st, gate) = gated_ask();
+        let db = &st.store;
+        let chat = db.create_chat("ask", "Conversion").unwrap();
+        let a = db.add_account(BackendKind::Claude, "One", None).unwrap();
+        let b = db.add_account(BackendKind::Claude, "Two", None).unwrap();
+        let seat = db.add_seat(&chat.id, &a.id, "claude", &a.name, "ask").unwrap();
+        db.add_seat(&chat.id, &b.id, "claude", &b.name, "ask").unwrap();
+        let (sink, _) = collector();
+        let convert = || group_start(st.clone(), sink.clone(), chat.id.clone());
+        let send = || ask_send(st.clone(), sink.clone(), Some(chat.id.clone()), "question".into(), vec![a.id.clone()]);
+
+        let registry = st.replies.lock().await;
+        let mut first = Box::pin(send());
+        let mut conversion = Box::pin(convert());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(conversion.as_mut().now_or_never().is_none());
+        drop(registry);
+        first.await.unwrap();
+        assert!(conversion.await.unwrap_err().to_string().contains("Wait for the answers"));
+        let (mut cli, _) = fake_turn(&gate, "question", "--session-id").await;
+        cli.write_all(b"1").await.unwrap();
+        settle(&st, &chat.id).await;
+
+        let barrier = st.ask_turns.submission.lock().await;
+        let mut conversion = Box::pin(convert());
+        let mut late = Box::pin(send());
+        assert!(conversion.as_mut().now_or_never().is_none());
+        assert!(late.as_mut().now_or_never().is_none());
+        drop(barrier);
+        conversion.await.unwrap();
+        assert!(late.await.is_err());
+        assert!(db.begin_ask_run(&seat).is_err());
+        assert_eq!(db.messages(&chat.id).unwrap().iter().filter(|m| m.speaker == "user").count(), 1);
+        assert!(st.replies.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -967,12 +1061,8 @@ mod tests {
         let a = db.add_account(BackendKind::Claude, "Fake", None).unwrap();
         let chat = db.create_chat("ask", "Retry").unwrap();
         let seat = db.add_seat(&chat.id, &a.id, "claude", "Fake", "ask").unwrap();
-        let exchange = db.insert_ask_prompt("send-fixture", &chat.id, "You", "original", None).unwrap();
+        db.reserve_ask_exchange("send-fixture", &chat.id, "You", "original", None, &[seat.clone()]).unwrap();
         let id = format!("send-fixture-{}", seat.id);
-        db.insert_message(&id, NewMessage {
-            chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: "Fake",
-            text: "", status: "running", exchange,
-        }, None).unwrap();
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let sink: Sink = Arc::new(move |_, v| { let _ = tx.send(v); });
         let retry = || retry_reply(st.clone(), sink.clone(), id.clone());
@@ -981,8 +1071,7 @@ mod tests {
         assert!(st.replies.lock().await.is_empty());
         db.finish_message(&id, "old", "done", None, None).unwrap();
 
-        // Queue both real retry futures on the lock before either may claim
-        // the row. With separate check/insert locks both checks used to pass.
+        // Start both real retry futures before either may claim the row.
         let gate = st.replies.lock().await;
         let (one, two, ()) = tokio::join!(biased; retry(), retry(), async move { drop(gate) });
         assert_ne!(one.is_ok(), two.is_ok());
@@ -1026,7 +1115,7 @@ mod tests {
             let text = ["alpha", "beta"][i];
             let attempt = crate::outgoing::Attempt::begin(Some(&tokens[i]), (&chat.id, text)).unwrap();
             let (_, seats, exchange) = prepare_ask(&st, &attempt, Some(chat.id.clone()), text, &accounts, None).unwrap();
-            (attempt.id.clone(), seats[0].id.clone(), exchange)
+            (attempt.id.clone(), seats.first().map(|s| s.id.clone()), exchange)
         };
         let gate = std::sync::Barrier::new(2);
         let post = |i| { gate.wait(); send(i) };
@@ -1038,17 +1127,16 @@ mod tests {
         assert_eq!(db.seats(&chat.id).unwrap().len(), 1);
         assert_ne!(rows[0].2, rows[1].2);
         for (i, (id, seat, exchange)) in rows.iter().enumerate() {
-            assert_eq!(send(i), rows[i]);
-            let answer = db.insert_message(&format!("{id}-{seat}"), NewMessage {
-                chat_id: &chat.id, seat_id: Some(seat), speaker: "seat", label: "First",
-                text: "answer", status: "done", exchange: *exchange,
-            }, None).unwrap();
+            assert_eq!(send(i), (id.clone(), None, *exchange));
+            let seat = seat.as_ref().unwrap();
+            let answer = db.message(&format!("{id}-{seat}")).unwrap();
             assert_eq!(ask_retry_prompt(db, &answer).unwrap(), ["alpha", "beta"][i]);
         }
         assert_eq!(db.messages(&chat.id).unwrap().len(), 4);
         // Existing ambiguous exchanges still use their own receipt.
         db.conn().execute("UPDATE messages SET exchange=0 WHERE chat_id=?1", [&chat.id]).unwrap();
         for (i, (id, seat, _)) in rows.iter().enumerate() {
+            let seat = seat.as_ref().unwrap();
             let mut answer = db.message(&format!("{id}-{seat}")).unwrap();
             assert_eq!(ask_retry_prompt(db, &answer).unwrap(), ["alpha", "beta"][i]);
             answer.id = "legacy".into();
@@ -1087,13 +1175,18 @@ mod tests {
         assert_eq!(db.seats(&id).unwrap().len(), 2);
         assert!(db.messages(&id).unwrap().is_empty());
         db.conn().execute_batch("DROP TRIGGER fail_prompt").unwrap();
-        for _ in 0..2 {
+        db.conn().execute_batch("CREATE TEMP TRIGGER fail_last BEFORE INSERT ON messages
+            WHEN NEW.speaker='seat' AND NEW.label='Two' BEGIN SELECT RAISE(ABORT, 'receipt'); END;").unwrap();
+        assert!(prepare(&accounts).is_err());
+        assert!(db.messages(&id).unwrap().is_empty());
+        db.conn().execute_batch("DROP TRIGGER fail_last").unwrap();
+        for count in [2, 0] {
             let (chat, seats, exchange) = prepare(&accounts).unwrap();
             assert_eq!(chat.id, id);
-            assert_eq!((seats.len(), exchange), (2, 0));
+            assert_eq!((seats.len(), exchange), (count, 0));
         }
         assert_eq!(db.recent_chats(10).unwrap().len(), 1);
-        assert_eq!(db.messages(&id).unwrap().len(), 1);
+        assert_eq!(db.messages(&id).unwrap().len(), 3);
     }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
