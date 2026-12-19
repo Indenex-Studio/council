@@ -121,6 +121,34 @@ async fn worker_runs_on_another_computer() {
     assert_eq!(status, "idle");
     assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains("Finished: allowed")));
 
+    // A restart must rebuild scratch on the target and keep the session in the same worktree.
+    projects::stop(&st, &th.id).await.unwrap();
+    for _ in 0..200 {
+        if !projects::is_running(&st, &th.id).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let tmp = on_disk.join(projects::WORKER_TMP);
+    std::fs::remove_dir(&tmp).unwrap();
+    let mut malformed = st.store.thread(&th.id).unwrap();
+    malformed.worktree_path = Some(format!("@laptop:{wt}"));
+    assert!(projects::worker_spec(&st, &malformed).await.is_err());
+    assert!(!tmp.exists());
+    projects::resume(st.clone(), sink.clone(), &th.id, Some("Continue".into())).await.unwrap();
+    for _ in 0..200 {
+        status = st.store.thread(&th.id).unwrap().status;
+        if status == "waiting_for_you" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(status, "waiting_for_you");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(tmp.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(st.store.thread(&th.id).unwrap().worktree_path.as_deref(), Some(wt.as_str()));
+    assert!(projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap().is_empty());
+
     // git for that folder runs on the laptop (Changes view, delivery, reviews).
     std::fs::write(on_disk.join("b.txt"), "b\n").unwrap();
     let status_out = projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap();

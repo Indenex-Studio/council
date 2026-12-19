@@ -229,10 +229,14 @@ impl CommandPlan {
 }
 
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
-    let p = match spec.account.kind {
+    let mut p = match spec.account.kind {
         BackendKind::Claude => claude::plan(spec),
         BackendKind::Codex => codex::plan(spec),
     };
+    // Child Git commands must use the same worktree and index as the launch checks.
+    if spec.role == Role::Worker {
+        p.env_remove.extend(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"].map(String::from));
+    }
     match &spec.remote {
         Some(r) => remote_plan(spec, p, r),
         None => p,

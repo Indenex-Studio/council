@@ -17,12 +17,17 @@ pub(crate) struct Workspace {
     pub branch: String,
 }
 
-pub(crate) fn target_path(raw: &str, home: &Path) -> Result<PathBuf> {
+pub(crate) fn check_path(raw: &str) -> Result<()> {
     let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix('/')).context("expected an absolute path or ~/ on the device")?;
     ensure!(!raw.chars().any(char::is_control) && rest.split('/').all(|s| {
         !matches!(s, "" | "." | ".." | "~") && !(s.starts_with('@') && s.contains(':'))
     }), "malformed device path");
-    let path = if raw.starts_with('/') { PathBuf::from(raw) } else { home.join(rest) };
+    Ok(())
+}
+
+pub(crate) fn target_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    check_path(raw)?;
+    let path = if raw.starts_with('/') { PathBuf::from(raw) } else { home.join(&raw[2..]) };
     ensure!(path.is_absolute(), "missing absolute device home");
     Ok(path)
 }
@@ -31,7 +36,7 @@ impl Workspace {
     pub fn validate(&self, branch: &str) -> Result<()> {
         for path in [&self.cwd, &self.common, &self.own] {
             ensure!(path.is_absolute(), "relative worker path");
-            target_path(path.to_str().context("invalid worker path")?, Path::new("/"))?;
+            check_path(path.to_str().context("invalid worker path")?)?;
         }
         ensure!(self.branch == branch && !branch.is_empty(), "worker is on the wrong branch (expected {branch})");
         ensure!(self.own.parent() == Some(self.common.join("worktrees").as_path()), "unexpected worktree metadata");
@@ -56,7 +61,8 @@ fn metadata(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
-    let cwd = cwd.canonicalize().context("worker folder missing")?;
+    ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
+    let cwd = cwd.canonicalize()?;
     let (common, own) = metadata(&cwd)?;
     let (expected, _) = metadata(&repo.canonicalize()?)?;
     ensure!(common == expected, "worker belongs to a different repository");
@@ -75,8 +81,10 @@ pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace
 // Append under a lock so concurrent starts preserve existing rules.
 pub(super) fn exclude(common: &Path) -> Result<()> {
     let info = common.join("info");
-    if !info.exists() { fs::create_dir(&info)?; }
-    ensure!(info.symlink_metadata()?.is_dir(), "unsafe Git info folder");
+    if let Err(e) = fs::create_dir(&info) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e.into()); }
+    }
+    let (_info_dir, info) = pinned(&info).context("unsafe Git info folder")?;
     let mut file = OpenOptions::new().read(true).append(true).create(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(info.join("exclude"))?;
     let meta = file.metadata()?;
@@ -95,7 +103,7 @@ pub(super) fn exclude(common: &Path) -> Result<()> {
 // Pin the directory even when mode 000 needs repair. Never chmod or empty a symlink target.
 pub(super) fn pinned(tmp: &Path) -> Result<(File, PathBuf)> {
     let dir = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(tmp)?;
-    ensure!(dir.metadata()?.uid() == unsafe { libc::geteuid() }, "foreign worker scratch directory");
+    ensure!(dir.metadata()?.uid() == unsafe { libc::geteuid() }, "directory belongs to a different user");
     let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     Ok((dir, path))
 }
@@ -118,7 +126,10 @@ pub(crate) fn scratch(cwd: &Path) -> Result<PathBuf> {
     })();
     fs::remove_dir_all(&probe)?;
     result.context("cannot write worker test output")?;
-    ensure!(dir.metadata()?.ino() == tmp.symlink_metadata()?.ino(), "worker scratch changed during setup");
+    let original = dir.metadata()?;
+    let current = tmp.symlink_metadata()?;
+    ensure!(current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino()
+        && current.mode() & 0o7777 == 0o700, "worker scratch changed during setup");
     Ok(tmp)
 }
 

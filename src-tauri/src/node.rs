@@ -3,6 +3,7 @@
 //! The SSH command is always the fixed `council node`; the request comes as one JSON line on stdin,
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
+//! * `prepare_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
 //! * `{"op": "run", "program": "claude", "args": [...], "cwd": "~/…", "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);

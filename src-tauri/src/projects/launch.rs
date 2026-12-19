@@ -17,6 +17,7 @@ pub(super) async fn prepare(
     let mut remote = None;
     if let Some(branch) = &spec.branch {
         let ws = if let Some((name, path)) = devices::split(raw) {
+            workspace::check_path(path)?;
             let d = devices::get(name)?;
             devices::validate(&d)?;
             let repo = devices::repo_on(&d, project)?;
@@ -92,6 +93,7 @@ mod tests {
                 assert_eq!(s.profile, profile);
                 let request: Value = serde_json::from_str(&backends::plan(&s).preamble.unwrap())?;
                 assert_eq!(request["cwd"], json!(cwd));
+                assert!(request["env_remove"].as_array().unwrap().contains(&json!("GIT_DIR")));
                 assert!(!request.to_string().contains("@laptop:"));
                 for key in ["TMPDIR", "TMP", "TEMP"] {
                     assert!(request["env_set"].as_array().unwrap().contains(&json!([key,cwd.join(WORKER_TMP)])));
