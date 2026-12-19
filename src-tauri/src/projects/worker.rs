@@ -7,7 +7,7 @@
 //!
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
-use super::{owned_group::OwnedGroup, status};
+use super::{owned_group::{GroupInput, OwnedGroup}, status};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -389,7 +389,7 @@ async fn drain_stderr(mut reader: tokio::task::JoinHandle<()>) {
     }
 }
 
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
+async fn write_line(stdin: &mut GroupInput<'_>, line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
@@ -439,7 +439,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
             child = plan.spawn_pipes() => OwnedGroup::new(child.with_context(|| format!("could not start {}", plan.program.display()))?),
         };
-        let mut stdin = child.stdin.take().expect("piped");
+        let input = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
         let err_buf = Arc::new(StdMutex::new(String::new()));
@@ -466,6 +466,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
         });
 
+        let mut stdin = child.input(input);
         let mut initialized = account.kind == BackendKind::Claude;
         let session = child.supervise(async {
             if let Some(preamble) = &plan.preamble {
@@ -558,6 +559,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             tokio::task::yield_now().await;
                             continue;
                         }
+                        if !child.can_dispatch()? { continue; }
                         let text = ctx.queued.remove(0);
                         send(&mut ctx, &mut stdin, text).await?;
                     }
@@ -579,6 +581,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         rx.close();
         // No early return between spawning and teardown, including failed
         // initialization, refused overrides and inventory verification errors.
+        let no_bytes = ctx.writing_prompt && !stdin.wrote_bytes();
         drop(stdin);
         if ctx.stopping {
             let _ = child.signal(libc::SIGTERM);
@@ -594,8 +597,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         let _ = st.store.close_open_approvals(&thread_id);
         // Account for the sealed queue on every exit, including failures
         // inside initialize and verify_session. Preserve the original cause.
-        let unsent = ctx.queued.len() + seal_queue(rx).await;
-        let uncertain = ctx.writing_prompt || ctx.pending_turn();
+        let unsent = ctx.queued.len() + seal_queue(rx).await + usize::from(no_bytes);
+        let uncertain = (ctx.writing_prompt && !no_bytes) || ctx.pending_turn();
         let report = ctx.writing_prompt || (!ctx.stopping && (unsent > 0 || uncertain));
         let warning = if report { delivery_warning(unsent, uncertain) } else { String::new() };
         let outcome = cleanup.context("Reaping worker process group").and(session);
@@ -661,9 +664,9 @@ fn delivery_warning(unsent: usize, uncertain: bool) -> String {
     warning
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
-    // A write may have reached the CLI even if cancellation or an I/O error
-    // prevents write_all from returning. The prompt is no longer unsent.
+async fn send(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, text: String) -> Result<()> {
+    // Only a positive write can make this prompt's delivery uncertain.
+    stdin.begin_prompt();
     ctx.writing_prompt = true;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
@@ -682,8 +685,8 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             (Some(t), None) => {
                 ctx.rpc_next += 1;
                 ctx.completion = None;
-                ctx.codex_start = Some(ctx.rpc_next);
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
+                ctx.codex_start = Some(ctx.rpc_next);
             }
         },
     }
@@ -694,7 +697,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
     Ok(())
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+async fn answer(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, item_id: &str, allow: bool, remember: bool) -> Result<()> {
     let Some((req, input)) = ctx.approvals.remove(item_id) else {
         bail!("That request isn't open any more");
     };
@@ -730,7 +733,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     Ok(())
 }
 
-async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+async fn interrupt(ctx: &mut Ctx, stdin: &mut GroupInput<'_>) -> Result<()> {
     ctx.interrupting = true;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
@@ -744,7 +747,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
     Ok(())
 }
 
-async fn bind_turn(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &str) -> Result<()> {
+async fn bind_turn(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, id: &str) -> Result<()> {
     if ctx.codex_start.is_none() || ctx.retired_turns.contains(id) {
         return Ok(());
     }
@@ -757,7 +760,7 @@ async fn bind_turn(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &s
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, rx: &mut mpsc::UnboundedReceiver<Cmd>, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, rx: &mut mpsc::UnboundedReceiver<Cmd>, v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {

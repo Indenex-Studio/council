@@ -46,9 +46,10 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
             .spawn()
             .context("Cannot run Codex discovery")?,
     );
-    let mut stdin = group.stdin.take();
+    let input = group.stdin.take();
     let stdout = group.stdout.take();
     let leader = &group;
+    let mut stdin = input.map(|pipe| group.input(pipe));
     let read = async move {
         if let Some(request) = plan.preamble {
             stdin

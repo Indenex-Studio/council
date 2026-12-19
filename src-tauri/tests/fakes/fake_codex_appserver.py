@@ -24,6 +24,8 @@ def fork_descendant(close_pipes):
             for fd in (0, 1, 2):
                 os.close(fd)
         Path("tree").write_text(f"{leader} {os.getpid()} {os.getpgrp()} ready")
+        if mode.startswith("session-exit-queued-") and os.read(0, 1):
+            Path("unexpected-write").touch()
         signal.pause()
         os._exit(1)
     while not Path("tree").exists():
@@ -213,6 +215,20 @@ while True:
     elif mode == "session-block-steer" and meth == "turn/start":
         send({"id": mid, "result": {"turn": {"id": "busy"}}})
         block_input()
+    elif mode.startswith("session-exit-queued-") and meth == "turn/start":
+        import time
+        fork_descendant(False)
+        while not Path("release").exists():
+            time.sleep(.001)
+        frames = [{"id": mid, "result": {"turn": {"id": "first"}}},
+                  {"method": "item/agentMessage/delta", "params": {"delta": "exit barrier"}}]
+        if mode == "session-exit-queued-start":
+            frames.append({"method": "turn/completed", "params": {
+                "threadId": TID, "turn": {"id": "first", "status": "completed"}}})
+        os.write(1, "".join(json.dumps(v) + "\n" for v in frames).encode())
+        while not Path("exit-now").exists():
+            time.sleep(.001)
+        os._exit(0)
     elif mode == "session-held-output" and meth == "turn/start":
         fork_descendant(False)
         send({"id": mid, "result": {"turn": {"id": "final"}}})

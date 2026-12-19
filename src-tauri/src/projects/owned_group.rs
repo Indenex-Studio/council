@@ -1,6 +1,13 @@
 //! Lifecycle of a private process group created by CommandPlan::to_command.
 //! Only this guard may reap its leader. Never signal a cached numeric PID.
-use std::{io, process::ExitStatus, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    process::ExitStatus,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::AsyncWrite;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +68,24 @@ impl OwnedGroup {
         self.draining.is_cancelled()
     }
 
+    // The background exit watcher is for cleanup only. A queued command or
+    // writable pipe can wake before its next tick, so consult waitid directly.
+    pub fn can_dispatch(&self) -> io::Result<bool> {
+        if self.draining() || self.has_exited()? {
+            self.draining.cancel();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn input(&self, pipe: ChildStdin) -> GroupInput<'_> {
+        GroupInput {
+            group: self,
+            pipe,
+            wrote: false,
+        }
+    }
+
     // Watch the launcher even inside protocol reads and writes. A descendant
     // can inherit either end of the stream. Stop the group while its leader
     // remains unreaped, then consume buffered frames without starting work.
@@ -110,5 +135,51 @@ impl Drop for OwnedGroup {
         // Task abort backstop. After wait(), Child::id is None. Otherwise
         // Tokio retains responsibility for reaping the dropped leader.
         let _ = self.signal(libc::SIGKILL);
+    }
+}
+
+/// The launcher may exit between constructing a request and writing it,
+/// or while a full pipe sleeps. Check every write attempt, including retries.
+pub(super) struct GroupInput<'a> {
+    group: &'a OwnedGroup,
+    pipe: ChildStdin,
+    wrote: bool,
+}
+
+impl GroupInput<'_> {
+    pub fn begin_prompt(&mut self) {
+        self.wrote = false;
+    }
+
+    pub fn wrote_bytes(&self) -> bool {
+        self.wrote
+    }
+}
+
+impl AsyncWrite for GroupInput<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.group.can_dispatch()? {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Worker launcher exited before write",
+            )));
+        }
+        let result = Pin::new(&mut self.pipe).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.wrote = true;
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
     }
 }

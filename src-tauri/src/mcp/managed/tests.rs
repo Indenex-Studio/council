@@ -1392,3 +1392,65 @@ async fn t74_startup_failures_count_accepted_followups_exactly_once() {
 async fn t74_continuously_ready_stdout_cannot_replay_overdue_steer() {
     queued_turn("overdue", false).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_exited_launcher_blocks_queued_start_and_steer_before_next_poll() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    if !in_subreaper() {
+        return;
+    }
+    for kind in ["start", "steer"] {
+        let (folder, st, t) = discovery(&format!("session-exit-queued-{kind}"));
+        let dir = folder.path().to_path_buf();
+        let sink: crate::chats::Sink = Arc::new(move |_, event| {
+            if event["kind"] != "delta" || event["text"] != "exit barrier" {
+                return;
+            }
+            // Stay in the current poll of the session, while the supervisor
+            // is suspended. Only release the callback once the unreaped
+            // fixture leader has exited. The descendant still owns both pipes.
+            let tree = std::fs::read_to_string(dir.join("tree")).unwrap();
+            let pid: u32 = tree.split_whitespace().next().unwrap().parse().unwrap();
+            std::fs::write(dir.join("exit-now"), "").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                if stat.contains(") Z ") {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("first".into()))
+            .await
+            .unwrap();
+        let tree = folder.path().join("tree");
+        wait_for_file(&tree, "ready").await;
+        projects::command(&st, &t.id, Cmd::Send("must stay queued".into()))
+            .await
+            .unwrap();
+        std::fs::write(folder.path().join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_tree_gone(&tree).await;
+        assert!(folder.path().join("exit-now").exists());
+        assert!(!folder.path().join("unexpected-write").exists());
+        let thread = st.store.thread(&t.id).unwrap();
+        assert_eq!(thread.status, "failed");
+        let warning = thread.error.unwrap();
+        assert!(
+            warning.contains("One queued message was not sent"),
+            "{warning}"
+        );
+        assert_eq!(warning.contains("uncertain"), kind == "steer", "{warning}");
+        assert!(warning.contains("did not replay"));
+    }
+}
