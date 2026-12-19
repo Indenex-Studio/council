@@ -629,7 +629,9 @@ pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::Webview
     }
     let capture = crate::mcp::capture::owner_recovery(&st.paths.data,&t).map_err(err)?;
     drop(workers);
-    let prompt = if capture.is_legacy() {
+    let prompt = if capture.is_legacy() && t.session_id.is_none() {
+        format!("Resolve unknown cloud delivery for worker #{}?\n\nCouncil has neither a session ID nor a capture record. The task may still be running. Check the provider independently before abandoning recovery. This records your reason and allows removal. It cannot cancel the task or recover its files.",t.number)
+    } else if capture.is_legacy() {
         format!("Abandon recovery for legacy cloud worker #{}?\n\nCouncil has no capture record for this session. If it has expired, unsaved work may be unrecoverable. Confirm only if recovery is impossible. This records abandonment and allows removal. It deletes no files and records no success or review.",t.number)
     } else {
         format!("Abandon capture {} for worker #{}?\n\nOnly continue if recovery is impossible. This permanently discards partial files and allows removal. Verified files are kept. No success or review will be recorded.", capture.ticket(),t.number)

@@ -112,15 +112,12 @@ pub(crate) fn marked(line: &str) -> bool {
     line.contains(MARK) || line.contains(cloud_files::MARKER)
 }
 
-pub(crate) fn can_close(data: &Path, project: &str, thread: &str, has_session: bool) -> Result<bool> {
+pub(crate) fn can_close(data: &Path, project: &str, thread: &str, _has_session: bool) -> Result<bool> {
     let latest: Option<i64> = private::open(data)?.query_row(
         "SELECT acknowledged FROM captures WHERE project=? AND author=? ORDER BY rowid DESC LIMIT 1",
         params![project,thread], |r| r.get(0)).optional()?;
-    Ok(match latest {
-        Some(1 | -1) => true,
-        None => !has_session,
-        _ => false,
-    })
+    // A missing session ID does not prove that a legacy dispatch was unsent.
+    Ok(matches!(latest, Some(1 | -1)))
 }
 
 pub(crate) fn abandoned(data: &Path, project: &str, thread: &str) -> Result<bool> {
@@ -150,7 +147,7 @@ pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Ca
         c.confirmation_revision = confirmation_revision;
         return Ok(c);
     }
-    ensure!(t.session_id.is_some() && !can_close(data,&t.project_id,&t.id,true)?,
+    ensure!(!can_close(data,&t.project_id,&t.id,t.session_id.is_some())?,
         "No pending or missing cloud capture");
     Ok(Capture {
         data:data.into(),

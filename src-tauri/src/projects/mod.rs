@@ -1264,7 +1264,7 @@ mod tests {
         let (_dir,st,sink,_ev,project) = setup(false);
         let t = st.store.create_thread(&project.id,"Legacy","Earlier work","codex","a",None,"edit_in_worktree","user")?;
         st.store.set_thread_cloud(&t.id,None,"legacy","main")?;
-        assert!(capture::owner_recovery(&st.paths.data,&st.store.thread(&t.id)?).is_err());
+        assert!(capture::owner_recovery(&st.paths.data,&st.store.thread(&t.id)?)?.is_legacy());
         st.store.set_thread_session(&t.id,Some("expired"))?;
         st.store.set_thread_status(&t.id,"done",None)?;
         let t = st.store.thread(&t.id)?;
@@ -1341,6 +1341,37 @@ mod tests {
             assert_eq!(replies,vec![if crash=="idle" {"Cloud says: queued work"} else {"Cloud says: saved request"}]);
             assert!(capture::successful(&st.paths.data,&p.id,&t.id)?);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrated_unknown_delivery_protects_every_closure_path() -> Result<()> {
+        use crate::mcp::capture;
+        let (root,st,sink,_,p) = setup_disk(false,true);
+        let t = st.store.create_thread(&p.id,"Legacy","Already submitted","codex","a",None,"edit_in_worktree","user")?;
+        st.store.set_thread_cloud(&t.id,None,"work","main")?;
+        st.store.set_thread_status(&t.id,"working",None)?;
+        let settings = st.settings();
+        drop(st);
+        let store = Store::open(&root.path().join("fixture.db"))?;
+        assert_eq!(store.mark_threads_interrupted()?,vec![t.id.clone()]);
+        let st = AppState::new(Paths::under(root.path()),store,settings);
+        let t = st.store.thread(&t.id)?;
+        assert!(t.session_id.is_none() && t.status=="stopped");
+        assert!(!capture::can_close(&st.paths.data,&p.id,&t.id,false)?);
+        assert!(require_cloud_receipt(&st,&t).is_err());
+        assert!(mark_done(&st,&sink,&t.id).await.is_err());
+        assert!(remove_thread(&st,&t.id,false,true).await.is_err());
+        assert!(delete_project(&st,&p.id).await.is_err());
+        let proposal = capture::owner_recovery(&st.paths.data,&t)?;
+        assert!(proposal.is_legacy() && proposal.abandon(" ").is_err());
+        assert!(require_cloud_receipt(&st,&t).is_err());
+        assert_eq!(proposal.abandon("Owner verified workspace expiry")?,0);
+        assert!(capture::abandoned(&st.paths.data,&p.id,&t.id)?);
+        assert!(!capture::successful(&st.paths.data,&p.id,&t.id)?);
+        assert!(mark_done(&st,&sink,&t.id).await.is_err());
+        require_cloud_receipt(&st,&t)?;
+        assert!(proposal.abandon("repeat").is_err());
         Ok(())
     }
 
