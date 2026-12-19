@@ -7,7 +7,7 @@ import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
-  api: { chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
+  api: { groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
   onEvent: async (name: string, cb: (e: unknown) => void) => {
     listeners.set(name, cb);
     return () => listeners.delete(name);
@@ -326,4 +326,60 @@ it("discards a rejected cached read, including its unverified controls", async (
   expect(t.view).toBeNull();
   expect(t.verified).toBe(false);
   expect(historyCache.get("project", "lost")).toBeUndefined();
+});
+
+function groupView(id: string, running = false) {
+  return {
+    chat: { id, kind: "group" }, seats: [], messages: [], running_group: running, has_older: true,
+  } as unknown as import("./api.svelte").ChatView;
+}
+
+it("finishes one idle group post in A after A-B-A-B without touching newer drafts", async () => {
+  vi.mocked(api.chatGet).mockImplementation(async id => groupView(id, id === "B"));
+  const pending = deferred<void>();
+  vi.mocked(api.groupPost).mockReturnValueOnce(pending.promise);
+  await chat.open("A");
+  const a = draftFor("group:A");
+  a.text = "original";
+  const first = chat.postGroup("A", "seat-A", false);
+  await chat.open("B");
+  const b = draftFor("group:B");
+  b.text = "B draft";
+  await chat.open("A");
+  await chat.postGroup("A", "seat-A", false);
+  a.text = "new draft";
+  await chat.open("B");
+  pending.resolve();
+  await first;
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original");
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A");
+  expect(a.text).toBe("new draft");
+  expect(b.text).toBe("B draft");
+  expect(chat.view?.chat.id).toBe("B");
+  expect(a.posting).toBe(false);
+});
+
+it("does not start a second round for a running group or clear a retyped draft", async () => {
+  const draft = draftFor("group:A");
+  draft.text = "same";
+  const post = chat.postGroup("A", null, true);
+  draft.text = "";
+  draft.text = "same";
+  await post;
+  expect(draft.text).toBe("same");
+  expect(api.groupRun).not.toHaveBeenCalled();
+});
+
+it("keeps failed posts retryable and never runs a deleted group's pending round", async () => {
+  const draft = draftFor("group:A");
+  draft.text = "retry";
+  vi.mocked(api.groupPost).mockRejectedValueOnce("busy");
+  await chat.postGroup("A", null, false);
+  expect(draft.text).toBe("retry");
+  expect(draft.postError).toBe("busy");
+  const retry = chat.postGroup("A", null, false);
+  forgetHistory({ kind: "chat", id: "A" });
+  await retry;
+  expect(api.groupPost).toHaveBeenCalledTimes(2);
+  expect(api.groupRun).not.toHaveBeenCalled();
 });

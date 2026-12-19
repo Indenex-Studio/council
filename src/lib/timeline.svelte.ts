@@ -7,7 +7,15 @@ export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
 class Draft {
-  text = $state("");
+  private value = $state("");
+  revision = 0;
+  posting = $state(false);
+  postError = $state("");
+  get text() { return this.value; }
+  set text(value: string) {
+    if (this.value !== value) this.revision++;
+    this.value = value;
+  }
   pending = $state<{ id: string; url: string }[]>([]);
   adding = $state(0);
 }
