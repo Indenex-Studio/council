@@ -9,11 +9,11 @@
 //! already has an active turn" while it isn't); the stream can end while the cloud workspace boots
 //! ("Cloud stream ended") with the task still running.
 
+use super::launcher::{allocate, Launcher};
 use super::{Project, Thread};
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 fn gh_helper(st: &AppState) -> Result<String> {
@@ -31,15 +31,6 @@ pub(super) const GIT_ROUTING_ENV: &[&str] = &[
     "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
 ];
 
-// Each launch owns one exclusive directory for its entire lifetime. Never scan,
-// reuse, move or clean up another attempt: its Git child may outlive Council.
-fn allocate_attempt(project_dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(project_dir)?;
-    let dir = project_dir.join(format!("cloud-launcher-{}", uuid::Uuid::new_v4()));
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
-}
-
 struct LauncherGit<'a> {
     dir: PathBuf,
     helper: &'a str,
@@ -50,7 +41,7 @@ struct LauncherGit<'a> {
 impl<'a> LauncherGit<'a> {
     fn new(project_dir: &Path, helper: &'a str) -> Result<Self> {
         Ok(Self {
-            dir: allocate_attempt(project_dir)?,
+            dir: allocate(project_dir)?,
             helper,
             #[cfg(test)]
             isolated_home: None,
@@ -82,7 +73,7 @@ impl<'a> LauncherGit<'a> {
         let out = cmd.current_dir(&self.dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
-            .args(["-c", "credential.helper=", "-c", self.helper])
+            .args(["-c", "gc.auto=0", "-c", "credential.helper=", "-c", self.helper])
             .args(args)
             .output()
             .await?;
@@ -106,6 +97,12 @@ impl<'a> LauncherGit<'a> {
 
     async fn initialize(&self, repo: &str, base: &str) -> Result<()> {
         self.run(&["init", "--quiet", "--template=", "--initial-branch", base]).await?;
+        // Diagnostic only. A marker on disk never authorizes cleanup.
+        let record = fs::File::create_new(self.dir.join(".git/council-launcher.json"))?;
+        serde_json::to_writer(record, &serde_json::json!({
+            "attempt": uuid::Uuid::new_v4().to_string(), "pid": std::process::id(),
+            "repo": repo, "base": base, "created_ms": crate::store::now_ms()
+        }))?;
         self.run(&["remote", "add", "-t", base, "origin", &format!("https://github.com/{repo}.git")]).await?;
         self.run(&["sparse-checkout", "set", "--cone"]).await?;
         self.run(&["config", "--local", &format!("branch.{base}.remote"), "origin"]).await?;
@@ -141,7 +138,7 @@ impl<'a> LauncherGit<'a> {
             || self.run(&["symbolic-ref", "HEAD"]).await?.trim() != branch
             || self.run(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await? != head
             || self.run(&["rev-parse", "--verify", tracking]).await? != head
-            || !self.run(&["status", "--porcelain"]).await?.is_empty()
+            || !self.run(&["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).await?.is_empty()
         {
             bail!("Incomplete cloud launcher checkout for {repo}");
         }
@@ -162,7 +159,7 @@ fn matches_destination(urls: &str, repo: &str) -> bool {
 }
 
 /// The caller receives a working directory only after a verified checkout.
-pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+pub(super) async fn prepare_launcher(st: &AppState, project: &Project) -> Result<Launcher> {
     let repo = project.github_repo.as_deref().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     crate::github::check_repo(repo)?;
     if repo.split('/').any(|part| matches!(part, "." | "..")) {
@@ -171,7 +168,8 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let base = project.base_branch.as_deref().unwrap_or("main");
     let parent = st.paths.data.join("projects").join(&project.id);
     let helper = gh_helper(st)?;
-    LauncherGit::new(&parent, &helper)?.prepare(repo, base).await
+    let dir = LauncherGit::new(&parent, &helper)?.prepare(repo, base).await?;
+    Ok(Launcher::verified(dir))
 }
 
 /// What a cloud worker is told (its first message, before the task).
@@ -287,6 +285,13 @@ mod tests {
         if let Some(home) = std::env::var_os("COUNCIL_TEST_LAUNCHER_HOME") {
             let home = PathBuf::from(home);
             let dir = attempt(&home).prepare(REPO, "main").await.unwrap();
+            if std::env::var_os("COUNCIL_TEST_RETIRE").is_some() {
+                let lease = Launcher::verified(dir.clone());
+                lease.retire().unwrap();
+                assert!(!dir.exists());
+                println!("RETIRED {}", dir.display());
+                return;
+            }
             println!("READY {}", dir.display());
             return;
         }

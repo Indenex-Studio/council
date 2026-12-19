@@ -94,6 +94,17 @@ def exercise(home, command, kill_parent):
             assert git(path, "symbolic-ref", "HEAD") == "refs/heads/main"
             assert (path / "test.txt").read_text() == "complete\n"
             assert not (path / ".git/index.lock").exists()
+        # Stopping a separate verified launcher must free only its own
+        # slot, even while another process still owns a locked checkout.
+        retired = set()
+        for _ in range(2):
+            result = subprocess.check_output(command, cwd=home, env={**env, "COUNCIL_TEST_RETIRE": "1"},
+                                             text=True, timeout=20)
+            path = Path(result.split("RETIRED ", 1)[1].splitlines()[0])
+            assert path.parent == home and path not in paths and not path.exists()
+            retired.add(path)
+        assert len(retired) == 1
+        assert all((path / ".git/council-launcher.json").is_file() for path in paths)
         assert lock.stat().st_ino == inode
     finally:
         (home / "release").touch()

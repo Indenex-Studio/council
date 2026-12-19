@@ -561,11 +561,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
 // ---- Cloud workers (Codex cloud tasks) ---------------------------------------------------------
 
 /// How a cloud worker is started: `codex exec --cloud` from the project's launcher clone.
-#[derive(Clone)]
 pub struct CloudLaunch {
     pub program: std::path::PathBuf,
     pub account: crate::backends::Account,
-    pub cwd: std::path::PathBuf,
+    pub(super) cwd: super::launcher::Launcher,
     pub env: Option<String>,
     pub model: Option<String>,
 }
@@ -598,7 +597,7 @@ impl CloudLaunch {
             args: self.args(remote, msg).into_iter().map(Into::into).collect(),
             env_set,
             env_remove,
-            cwd: self.cwd.clone(),
+            cwd: self.cwd.path().to_owned(),
             preamble: None,
         }
     }
@@ -632,6 +631,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
+            drop(w);
+            let _ = tokio::task::spawn_blocking(move || launch.cwd.retire()).await;
             bail!("This worker is already running");
         }
         w.insert(thread_id.clone(), tx.clone());
@@ -653,7 +654,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, mut launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
     let mut ctx = Ctx {
         st: st.clone(),
@@ -674,7 +675,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: first.into_iter().collect(),
-        spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
+        spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.path().to_owned()),
     };
     // When the live stream ended mid-turn: check back later.
     let mut detached = false;
@@ -705,7 +706,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        match cloud_turn(&mut ctx, &mut launch, &msg, &mut rx).await? {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
@@ -752,6 +753,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         ctx.set_status("stopped", None);
         ctx.add("system", "Council", "Council stopped following this cloud task. If a turn was still running, it may finish in the cloud (see chatgpt.com/codex); Resume reconnects.", None, None, None);
     }
+    let _ = tokio::task::spawn_blocking(move || launch.cwd.retire()).await;
     Ok(())
 }
 
@@ -811,7 +813,7 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &mut CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let plan = launch.plan(ctx.codex_thread.as_deref(), msg);
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
@@ -866,7 +868,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Send(m)) => ctx.queued.push(m),
                 Some(Cmd::Stop) | None => {
                     terminate(pid);
-                    let _ = child.wait().await;
+                    child.wait().await?;
+                    launch.cwd.reaped(pid);
                     ctx.flush_raw();
                     return Ok(CloudTurn::Stopped);
                 }
@@ -877,7 +880,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
+    child.wait().await?;
+    launch.cwd.reaped(pid);
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();
@@ -912,6 +916,10 @@ mod cloud_tests {
             let tmp = tempfile::tempdir().unwrap();
             let mut test = std::process::Command::new(std::env::current_exe().unwrap());
             test.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env("HOME", tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ALLOW_PROTOCOL", "")
                 .env("COUNCIL_TEST_CLOUD_CWD", tmp.path());
             for key in super::super::cloud::GIT_ROUTING_ENV {
                 test.env(key, "foreign");
@@ -925,7 +933,7 @@ mod cloud_tests {
             account: crate::backends::Account {
                 id: "test".into(), name: "test".into(), kind: BackendKind::Codex, folder: Some(cwd.join("account")),
             },
-            cwd, env: None, model: None,
+            cwd: super::super::launcher::Launcher::unmanaged(cwd), env: None, model: None,
         };
         for remote in [None, Some("cloud-thread-1")] {
             let plan = launch.plan(remote, "check");
