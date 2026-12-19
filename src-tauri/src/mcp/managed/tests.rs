@@ -202,7 +202,7 @@ macro_rules! changed_child {
 changed_child!(
     t74_same_pid_process_replacement,
     "replace",
-    "security context changed"
+    "process image expired"
 );
 changed_child!(
     t74_process_exit,

@@ -70,8 +70,10 @@ two and returns the new process's first result.
 | `expiry_requires_new_approval`, `explicit_and_policy_revocation` | Two prompts and two Allows per case, one before expiry or revocation and one on the next read. The expiry test advances Tokio time by 15 minutes. |
 | `raw_terminal_input_never_authorized`, `terminal_input_never_inherits_routine_or_read_permissions` | Malformed reads create zero prompts or grants. After a valid read they revoke the grant. Terminal writes cannot inherit a grant, routine approval or a remembered answer. A user can still approve an individual CLI request. |
 
-The Linux image check supplements PID, start time, executable identity and argv
-with the initial stack location from procfs. It requires readable process
-metadata. Detection of an otherwise identical same-PID re-exec via the stack
-location depends on address randomization. The checks observe snapshots and
-cannot prove that state never changed between them.
+On Linux Council opens the child's procfs maps handle once before the first
+RPC. The handle refers to the original address space. Council rewinds and
+checks the handle before and after each RPC. If the address space disappears
+on exit or exec, the old handle stops yielding data. A missing or unreadable
+handle blocks the request. Council never reopens it to renew a grant. This
+requires a trusted, standalone Linux bridge with its own address space and
+readable procfs. No stack address or address randomization is involved.

@@ -90,9 +90,6 @@ impl Launch {
 struct Process {
     pid: u32,
     start: u64,
-    // exec preserves pid and start time. Also compare the initial stack location
-    // of the current image on Linux, without logging process addresses.
-    image_stack: u64,
     security: Vec<String>,
 }
 impl Process {
@@ -102,15 +99,13 @@ impl Process {
         let pid = child.id().context("No Firefox bridge")?;
         let dir = PathBuf::from(format!("/proc/{pid}"));
         let stat = fs::read_to_string(dir.join("stat"))?;
-        // Fields 22 and 28, counting from field 3 after the parenthesized comm.
+        // Field 22, counting from field 3 after the parenthesized comm.
         let mut fields = stat
             .rsplit_once(')')
             .context("Missing process state")?
             .1
             .split_whitespace();
         let start = fields.nth(19).context("Missing process start")?.parse()?;
-        let image_stack = fields.nth(5).context("Missing process image")?.parse()?;
-        ensure!(image_stack != 0, "Cannot verify process image");
         ensure!(
             identity(&dir.join("exe"))? == launch.files[0].1
                 && fs::read_link(dir.join("cwd"))? == Path::new("/"),
@@ -155,13 +150,35 @@ impl Process {
         Ok(Self {
             pid,
             start,
-            image_stack,
             security,
         })
     }
 }
 
+/// Linux proc_maps_open pins the original mm_struct, not just a numeric pid.
+/// Rewind on every check so seq_file cannot return bytes buffered before exec.
+/// Once the address space is gone the old handle returns EOF, even for an
+/// identical re-exec. Never reopen it or retain/log any mappings.
+struct Image(fs::File);
+impl Image {
+    fn pin(pid: u32) -> Result<Self> {
+        let file = fs::File::open(format!("/proc/{pid}/maps"))?;
+        Ok(Self(file))
+    }
+
+    fn verify(&mut self) -> Result<()> {
+        use std::io::{Read, Seek};
+        self.0
+            .rewind()
+            .context("Cannot verify Firefox process image")?;
+        self.0
+            .read_exact(&mut [0u8; 1])
+            .context("Firefox process image expired")
+    }
+}
+
 pub(super) struct Bridge {
+    image: Image,
     child: Child,
     process: Process,
     launch: Launch,
@@ -194,8 +211,10 @@ impl Bridge {
             ensure!(child.try_wait()?.is_none(), "Bridge exited during startup");
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
+        let image = Image::pin(pid)?;
         let process = Process::inspect(&mut child, &launch)?;
         let mut b = Self {
+            image,
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
@@ -248,7 +267,7 @@ impl Bridge {
             Process::inspect(&mut self.child, &self.launch)? == self.process,
             "Bridge security context changed"
         );
-        Ok(())
+        self.image.verify()
     }
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.verify()?;
