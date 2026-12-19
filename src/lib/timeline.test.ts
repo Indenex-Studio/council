@@ -7,7 +7,7 @@ import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
-  api: { groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
+  api: { groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn(), threadRunning: vi.fn() },
   onEvent: async (name: string, cb: (e: unknown) => void) => {
     listeners.set(name, cb);
     return () => listeners.delete(name);
@@ -145,6 +145,19 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+it("checks process registration after a mid-read failure without reloading history", async () => {
+  const worker = { thread: { id: "W" }, items: [], running: true } as unknown as ThreadView;
+  const get = vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);
+  vi.mocked(api.threadRunning).mockResolvedValueOnce(false);
+  const timeline = new Timeline<ThreadView>("W", true, () => undefined);
+  const loading = timeline.refresh();
+  timeline.event({ kind: "status", thread_id: "W", status: "failed" });
+  await loading;
+  await vi.waitFor(() => expect(timeline.view?.running).toBe(false));
+  expect(api.threadRunning).toHaveBeenCalledExactlyOnceWith("W");
+  expect(get.mock.calls).toEqual([["W", PAGE], ["W", 0]]);
+});
 
 it("merges a worker completion during cached validation without reviving the stream", async () => {
   const worker = {

@@ -195,13 +195,16 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       return;
     }
     if (ended(e)) delete this.live[id];
-    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval" && !this.worker) {
+    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval") {
       this.verified = false;
+      this.cached = undefined;
+      if (this.loading) this.invalidate();
+      this.schedule();
+      return;
     }
     // Worker events merge into the pending page. Approval changes always
     // require a fresh read before exposing controls.
-    if (this.loading && (e.kind === "item" || e.kind === "item_updated") &&
-        ((!this.worker && v) || e.item.kind === "approval")) this.invalidate();
+    if (this.loading && !this.worker && v && (e.kind === "item" || e.kind === "item_updated")) this.invalidate();
     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
       if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
@@ -209,7 +212,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     // Keep the first visible row when new items arrive while reading older history.
     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
         (this.limit > PAGE || this.worker)) this.limit++;
-    if (this.worker && e.kind === "status") void this.metadata();
+    if (this.worker && e.kind === "status") {
+      void this.metadata();
+      if (this.opening) return;
+    }
     if (e.kind === "item" || e.kind === "item_updated") this.cached = undefined;
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const items = v.items.slice();
@@ -218,10 +224,20 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (index >= 0) items[index] = e.item;
       else if (e.kind === "item") items.push(e.item);
       this.view = { ...v, items };
-      if (e.item.kind !== "approval") return;
+      return;
     }
-    if (this.opening && e.kind !== "status") return;
+    if (this.opening) return;
     this.schedule();
+  }
+
+  private async checkRunning(request: number, statusRequest: number) {
+    const current = () => this.active && this.request === request && this.gitRequest === statusRequest;
+    try {
+      const running = await api.threadRunning(this.id);
+      if (current() && this.view) this.view = { ...this.view, running };
+    } catch (e) {
+      if (current()) this.error = String(e);
+    }
   }
 
   private async metadata() {
@@ -289,6 +305,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       }
       this.view = { ...v, ...this.git } as T;
       if (this.worker && !this.gitRequest) void this.metadata();
+      if (opening?.needsLivenessCheck) void this.checkRunning(request, this.gitRequest);
       if (restore) {
         await tick();
         restore();
