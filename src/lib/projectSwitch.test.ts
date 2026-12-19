@@ -289,11 +289,146 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       expect(document.querySelectorAll('[data-item="saved"]')).toHaveLength(1);
       expect(document.querySelector('[data-item="saved"]')?.textContent).toContain("persisted reply");
       expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "new message" ? "newer" : "");
-      const reads: unknown[][] = worker ? [[id]] : [];
+      const reads: unknown[][] = worker ? [[id], [id, 0]] : [];
       if (order !== "normal") reads.push([id, 0, "saved"]);
       else if (worker) reads.push([id, 0]);
       expect(get.mock.calls).toEqual(reads);
       expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
+    } finally {
+      release();
+      await unmount(shell);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["match", "already saved", "next before lookup", "next during lookup", "terminal then next",
+    "leave before lookup", "leave during lookup"].map(order => ({ role, order }))))(
+  "binds delayed $role recovery to the visit and requested message ($order)", async ({ role, order }) => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+    vi.spyOn(app, "load").mockResolvedValue();
+    await projects.init();
+    vi.useFakeTimers();
+    const worker = role === "worker";
+    const id = role + order;
+    const projectId = "opening";
+    projects.list = [{ id: projectId, name: "Test", coordinator_account_id: "mock" } as Project];
+    const thread = { id, project_id: projectId, kind: role, backend: "claude", title: id, status: "working" } as Thread;
+    const item = { id: "A", thread_id: id, kind: "assistant", text: "answer A", label: "Assistant" } as Item;
+    const items = order === "already saved" ? [item] : [];
+    let open!: () => void, finish!: () => void;
+    const opening = new Promise<void>(resolve => { open = resolve; });
+    const recovery = new Promise<void>(resolve => { finish = resolve; });
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit) => {
+      if (limit === 0) {
+        await recovery;
+        return { thread: { ...thread, status: "idle" }, items: [item], running: false, dirty: null, delivery: null };
+      }
+      await opening;
+      return { thread, items, running: true, dirty: null, delivery: null };
+    });
+    const chat = vi.mocked(api.projectChat).mockReset().mockImplementation(async () => {
+      await opening;
+      return { coordinator: role === "coordinator" ? thread : null, reviewer: role === "reviewer" ? thread : null,
+        coordinator_running: true, reviewer_running: true, items, decisions: [] };
+    });
+    app.view = worker ? { kind: "thread", id, projectId } : { kind: "project", section: "chat", id: projectId };
+    const shell = mount(App, { target: document.body });
+    const next = () => emit({ kind: "delta", thread_id: id, turn_id: "next", message_id: "B", text: "reply B" });
+    const leave = () => flushSync(() => { app.view = { kind: "project_new" }; });
+    try {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      emit({ kind: "delta", thread_id: id, turn_id: "first", message_id: "A", text: "partial A" });
+      if (order === "terminal then next") {
+        emit({ kind: "status", thread_id: id, turn_id: "first", status: "idle" });
+        emit({ kind: "status", thread_id: id, turn_id: "next", status: "working" });
+        next();
+      } else {
+        reconnect();
+        reconnect();
+      }
+      if (order === "next before lookup") next();
+      if (order === "leave before lookup") leave();
+      open();
+      await vi.advanceTimersByTimeAsync(0);
+      if (order === "next during lookup") next();
+      if (order === "leave during lookup") leave();
+      finish();
+      await vi.advanceTimersByTimeAsync(750);
+      const reads: unknown[][] = worker ? [[id]] : [];
+      if (order !== "already saved" && order !== "leave before lookup") reads.push([id, 0, "A"]);
+      expect(get.mock.calls).toEqual(reads);
+      expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
+      const left = order.startsWith("leave");
+      expect(document.querySelectorAll('[data-item="A"]')).toHaveLength(left ? 0 : 1);
+      const newer = order.includes("next");
+      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(newer ? "reply B" : "");
+      if (newer) {
+        const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
+        expect((worker ? projects.view?.thread : seat)?.status).toBe("working");
+        expect(worker ? projects.view?.running : role === "coordinator" ?
+          projects.chat?.coordinator_running : projects.chat?.reviewer_running).toBe(true);
+      }
+    } finally {
+      open();
+      finish();
+      await unmount(shell);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each(["opening", "mounted", "superseded"])(
+  "refreshes only worker delivery after a PR event (%s)", async phase => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+    vi.spyOn(app, "load").mockResolvedValue();
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "pr-" + phase;
+    const thread = { id, project_id: "project", status: "working", title: id, branch: "topic" } as Thread;
+    const delivery = { commits: 2, uncommitted: false, unpushed: 2, pushed: false };
+    const initial = { thread, items: [], running: true, dirty: false, delivery };
+    const pushed = { ...delivery, unpushed: 0, pushed: true };
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit) => {
+      if (limit !== 0) {
+        if (phase === "opening") await delayed;
+        return initial;
+      }
+      if (phase === "superseded" && get.mock.calls.length === 2) {
+        await delayed;
+        return initial;
+      }
+      return { ...initial, thread: { ...thread, status: "failed", pr_url: null }, running: false, delivery: pushed };
+    });
+    app.view = { kind: "thread", id, projectId: "project" };
+    const shell = mount(App, { target: document.body });
+    try {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      emit({ kind: "delta", thread_id: id, turn_id: "t", message_id: "active", text: "still working" });
+      if (phase === "superseded") emit({ kind: "pr", thread_id: id, url: "https://example.invalid/old" });
+      emit({ kind: "pr", thread_id: id, url: "https://example.invalid/current" });
+      await vi.advanceTimersByTimeAsync(0);
+      release();
+      await vi.advanceTimersByTimeAsync(750);
+      expect(get.mock.calls).toEqual(phase === "superseded" ? [[id], [id, 0], [id, 0]] : [[id], [id, 0]]);
+      expect(projects.view).toMatchObject({
+        thread: { status: "working", pr_url: "https://example.invalid/current" }, running: true, delivery: pushed,
+      });
+      expect(document.querySelector(".assistant.live")?.textContent).toContain("still working");
+      expect(document.body.textContent).toContain("all on GitHub");
     } finally {
       release();
       await unmount(shell);

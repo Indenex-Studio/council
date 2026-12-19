@@ -13,6 +13,7 @@ export class OpeningThread {
   private running?: boolean;
   needsWorktreeCheck = false;
   missingMessage?: string;
+  reconnectMessage?: string;
   private patch: Partial<Thread> = {};
   private added = new Map<string, Item>();
   private updates = new Map<string, Item>();
@@ -59,6 +60,7 @@ export class OpeningThread {
 
   merge(view: ThreadView) {
     Object.assign(view.thread, this.patch);
+    if (this.patch.pr_url && !view.thread.cloud) this.needsWorktreeCheck = true;
     const status = this.patch.status;
     // A failed or rate-limited turn can leave the CLI alive. In those
     // cases display the snapshot until the registry check completes.

@@ -86,6 +86,14 @@ class ProjectStore {
     this.started = true;
     await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
     await onEvent("remote-reconnected", () => {
+      // Bind the gap to the visit and the message visible at reconnect.
+      // A later delta may already belong to a different reply.
+      if (this.opening) this.opening.reconnectMessage = this.streams.get(this.opening.id)?.messageId;
+      if (this.chatReading && !this.chat) {
+        for (const [id, partial] of this.streams) {
+          if (partial.messageId) this.missingWhileOpening.set(id, partial.messageId);
+        }
+      }
       const view = this.view;
       if (view && this.streams.get(view.thread.id)?.messageId) void this.refreshHeader(view, "header");
       for (const seat of [this.chat?.coordinator, this.chat?.reviewer]) {
@@ -351,7 +359,12 @@ class ProjectStore {
       else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = this.streams.get(id)?.text ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
-      if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree", 0, opening.missingMessage);
+      const target = opening.missingMessage ?? opening.reconnectMessage;
+      const missing = target && !this.itemPositions.has(target) ? target : undefined;
+      if (opening.needsWorktreeCheck || missing) {
+        const reconnect = missing && missing === opening.reconnectMessage && !opening.needsLivenessCheck;
+        void this.refreshHeader(this.view, reconnect ? "header" : "worktree", 0, missing);
+      }
     } catch (e) {
       if (this.opening === opening) this.error = String(e);
     } finally {
@@ -375,14 +388,16 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm", retries = 2, missing?: string) {
-    const request = ++this.headerRequest;
-    const running = scope === "worktree" ? null : ++this.runningRequest;
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm" | "delivery", retries = 2, missing?: string) {
+    // A PR push changes Git metadata only. It cannot supersede a pending
+    // status read or cancel confirmation of a missed completion.
+    const request = scope === "delivery" ? this.headerRequest : ++this.headerRequest;
+    const running = scope === "worktree" || scope === "delivery" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     const pr = this.prRevision;
     const before = this.streams.get(view.thread.id);
-    const message = missing ?? before?.messageId;
+    const message = missing ?? (running === null ? undefined : before?.messageId);
     try {
       const id = view.thread.id;
       const fresh = message ? await api.threadGet(id, 0, message) : await api.threadGet(id, 0);
@@ -399,8 +414,10 @@ class ProjectStore {
       if (request !== this.headerRequest) return;
       // An exit supersedes liveness, but the worktree check still matters
       // for the removal prompt. A new registration supersedes both reads.
-      view.dirty = fresh.dirty;
-      view.delivery = fresh.delivery;
+      if (pr === this.prRevision) {
+        view.dirty = fresh.dirty;
+        view.delivery = fresh.delivery;
+      }
       // Opening already merged the events and may have a newer registry
       // probe pending. Its Git follow-up must not replace either result.
       if (running === null) return;
@@ -409,6 +426,7 @@ class ProjectStore {
       // can still overtake it without scheduling another header read.
       const latest = running === this.runningRequest;
       const partial = this.streams.get(current.id);
+      if (message && partial && partial.messageId !== message) return;
       const sameFinished = turnFinished(fresh.thread.status) && before?.messageId && partial?.messageId === before.messageId;
       const newerText = partial !== undefined && partial !== before && !sameFinished;
       if (latest && turnFinished(fresh.thread.status)) {
@@ -418,8 +436,7 @@ class ProjectStore {
         // The delta might precede or follow the backend's terminal snapshot.
         // Bound Git metadata reads per status. If still ambiguous after
         // two confirmations, keep the live reply until the next event.
-        const distinctMessage = message && partial?.messageId && message !== partial.messageId;
-        if (newerText && !distinctMessage && retries > 0) window.setTimeout(() => {
+        if (newerText && retries > 0) window.setTimeout(() => {
           if (this.view === view && request === this.headerRequest && running === this.runningRequest)
             void this.refreshHeader(view, "confirm", retries - 1);
         }, 150);
@@ -471,8 +488,10 @@ class ProjectStore {
       const answer = fresh.items.find(i => i.id === message && i.thread_id === id && i.kind === "assistant");
       if (answer) this.publishSeatAnswer(answer);
       const current = this.streams.get(id);
-      if (process !== this.processes.get(id) || (current !== before && current?.messageId !== message)) return;
-      if (answer || !fresh.running || turnFinished(fresh.thread.status)) this.clearStream(id);
+      if (process !== this.processes.get(id) || (current && current.messageId !== message) ||
+          (!current && before)) return;
+      if (current?.messageId === message && (answer || !fresh.running || turnFinished(fresh.thread.status)))
+        this.clearStream(id);
       this.chat = { ...this.chat, [role]: { ...seat, status: fresh.thread.status, error: fresh.thread.error },
         [role + "_running"]: fresh.running };
     } catch (e) {
@@ -535,7 +554,7 @@ class ProjectStore {
           if (missing) void this.recoverSeat(id, missing);
         } else if (!c && this.chatReading && missing) this.missingWhileOpening.set(id, missing);
       } else if (seat) this.scheduleChat();
-      else if (!c && this.chatProject) this.changedWhileOpening.add(id);
+      else if (!c && this.chatProject && e.kind !== "status") this.changedWhileOpening.add(id);
     }
     if (missing && this.opening?.id === id) this.opening.missingMessage = missing;
     this.opening?.record(e);
@@ -545,6 +564,7 @@ class ProjectStore {
       case "pr":
         ++this.prRevision;
         v.thread.pr_url = e.url;
+        if (!v.thread.cloud) void this.refreshHeader(v, "delivery");
         break;
       case "process":
         ++this.runningRequest;
