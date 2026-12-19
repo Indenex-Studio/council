@@ -47,9 +47,14 @@
   let prTitle = $state("");
   let prCloses = $state(false);
   let pr = $state<{ state: string; url: string } | null>(null);
+  const prUrl = $derived(timeline.view?.thread.pr_url);
   $effect(() => {
+    let active = true;
     pr = null;
-    if (v?.thread.pr_url && app.settings?.github_enabled) api.threadPrState(id).then((x) => (pr = x)).catch(() => {});
+    if (prUrl && app.settings?.github_enabled) {
+      void api.threadPrState(id).then(x => { if (active) pr = x; }).catch(() => {});
+    }
+    return () => { active = false; };
   });
   const project = $derived(projects.list.find((p) => p.id === v?.thread.project_id));
   async function openPr() {
@@ -318,7 +323,7 @@
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
-        <JumpNav {scroller} reveal={() => timeline.older(true)} key={id} mine=".user" />
+        <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={id} mine=".user" />
     </div>
     {:else}
       <div class="scroll">

@@ -1,3 +1,7 @@
+<script module lang="ts">
+  // Only remember reading positions, never pin a returning reader to yesterday's bottom.
+  const positions = new Map<string, { id: string; offset: number }>();
+</script>
 <script lang="ts">
   import { untrack } from "svelte";
   import { app } from "./state.svelte";
@@ -31,17 +35,34 @@
   // Opening (or switching) a chat: stay pinned to the bottom while its messages load in, unless the
   // Index asked for a particular message, which is then scrolled to and highlighted.
   let want: string | null = null;
+  let offset: number | undefined;
   let wantUntil = 0;
+  function remember() {
+    if (!scroller || !key || want || Date.now() < pinUntil) return;
+    refresh();
+    if (atBottom) {
+      positions.delete(key);
+      return;
+    }
+    const top = scroller.getBoundingClientRect().top;
+    const el = [...scroller.querySelectorAll<HTMLElement>("[data-item]")].find(e => e.getBoundingClientRect().bottom > top);
+    if (el?.dataset.item) positions.set(key, { id: el.dataset.item, offset: el.getBoundingClientRect().top - top });
+  }
   $effect(() => {
-    void key;
-    if (app.focusItem) {
-      want = app.focusItem;
-      wantUntil = Date.now() + 4000;
-      app.focusItem = null;
+    const saved = positions.get(key);
+    const focus = untrack(() => app.focusItem);
+    if (focus) app.focusItem = null;
+    want = focus ?? saved?.id ?? null;
+    offset = focus ? undefined : saved?.offset;
+    if (want) {
+      wantUntil = Date.now() + 10000;
       pinUntil = 0;
-      untrack(() => reveal?.());
-      queueMicrotask(seek);
-    } else if (!want) {
+      queueMicrotask(() => {
+        if (!scroller?.isConnected) return;
+        seek();
+        if (want) reveal?.();
+      });
+    } else {
       pinUntil = Date.now() + 2500;
       queueMicrotask(() => bottom());
     }
@@ -51,6 +72,10 @@
     const el = scroller.querySelector<HTMLElement>(`[data-item="${CSS.escape(want)}"]`);
     if (!el) return;
     want = null;
+    if (offset !== undefined) {
+      scroller.scrollTop += el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
+      return;
+    }
     el.scrollIntoView({ block: "center" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 2200);
@@ -61,23 +86,27 @@
     if (!scroller) return;
     const s = scroller;
     const stopPin = () => (pinUntil = 0);
+    const userScroll = () => {
+      stopPin();
+      want = null;
+    };
     const mo = new MutationObserver(() => {
       if (want) seek();
       else if (Date.now() < pinUntil) bottom();
       refresh();
     });
     mo.observe(s, { childList: true, subtree: true, characterData: true });
-    s.addEventListener("scroll", refresh, { passive: true });
+    s.addEventListener("scroll", remember, { passive: true });
     s.addEventListener("unpin", stopPin);
-    s.addEventListener("wheel", stopPin, { passive: true });
-    s.addEventListener("touchmove", stopPin, { passive: true });
+    s.addEventListener("wheel", userScroll, { passive: true });
+    s.addEventListener("touchmove", userScroll, { passive: true });
     refresh();
     return () => {
       mo.disconnect();
-      s.removeEventListener("scroll", refresh);
+      s.removeEventListener("scroll", remember);
       s.removeEventListener("unpin", stopPin);
-      s.removeEventListener("wheel", stopPin);
-      s.removeEventListener("touchmove", stopPin);
+      s.removeEventListener("wheel", userScroll);
+      s.removeEventListener("touchmove", userScroll);
     };
   });
 </script>
