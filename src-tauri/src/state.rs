@@ -15,6 +15,8 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     /// Running replies by message id; cancelling one stops (kills) its CLI process.
     pub replies: Replies,
+    /// Only turns sharing an Ask seat share a CLI session.
+    pub(crate) ask_turns: crate::chats::AskTurns,
     /// Running group-chat engines by chat id.
     pub engines: tokio::sync::Mutex<HashMap<String, CancellationToken>>,
     /// Last known usage-limit state per account, from real turns.
@@ -56,6 +58,7 @@ impl AppState {
             store,
             settings: RwLock::new(settings),
             replies: Default::default(),
+            ask_turns: Default::default(),
             engines: Default::default(),
             limits: Default::default(),
             codex_features: Default::default(),

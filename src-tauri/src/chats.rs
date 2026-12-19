@@ -416,9 +416,54 @@ async fn finish_owned<T>(st: &AppState, id: &str, owner: &Arc<CancellationToken>
     Some(result)
 }
 
+// Register in FIFO order before spawning, so scheduling a newer task first
+// cannot give it the older turn's place. Only live seats retain a mutex.
+#[derive(Default)]
+pub(crate) struct AskTurns(std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>);
+
+impl AskTurns {
+    fn queue(&self, seat: &str) -> impl std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>> + Send + 'static {
+        use futures_util::FutureExt;
+        let mut seats = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        seats.retain(|_, lock| lock.strong_count() != 0);
+        let lock = seats.get(seat).and_then(std::sync::Weak::upgrade).unwrap_or_default();
+        seats.insert(seat.to_owned(), Arc::downgrade(&lock));
+        let mut wait = Box::pin(lock.lock_owned());
+        // Tokio queues lock requests on their first poll.
+        let ready = wait.as_mut().now_or_never();
+        async move {
+            match ready {
+                Some(guard) => guard,
+                None => wait.await,
+            }
+        }
+    }
+}
+
 async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, restart: bool) -> Result<()> {
     let owner = reserve_reply(&st, &message_id, CancellationToken::new(), restart).await?;
-    tokio::spawn(run_reply(st, app, seat, message_id, prompt, mode, owner));
+    let queued = matches!(mode, Mode::Ask).then(|| st.ask_turns.queue(&seat.id));
+    tokio::spawn(async move {
+        // Read the session and advance generation only after the previous
+        // turn finished saving its result. Cancelled waiters never launch.
+        let _turn = if let Some(wait) = queued {
+            tokio::select! {
+                biased;
+                _ = owner.cancelled() => {
+                    if finish_owned(&st, &message_id, &owner, || {
+                        let _ = st.store.finish_message(&message_id, "", "stopped", None, None);
+                    }).await.is_some() {
+                        emit(&app, ChatEvent::Finished { chat_id: seat.chat_id, message_id });
+                    }
+                    return;
+                }
+                guard = wait => Some(guard),
+            }
+        } else {
+            None
+        };
+        run_reply(st, app, seat, message_id, prompt, mode, owner).await;
+    });
     Ok(())
 }
 
@@ -796,6 +841,79 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn overlapping_first_ask_success_then_failure_resumes_original_session() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{UnixListener, UnixStream};
+
+        async fn turn(gate: &UnixListener, prompt: &str, flag: &str) -> (UnixStream, String) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (socket, _) = gate.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["prompt"], prompt);
+                let args = request["args"].as_array().unwrap();
+                let pair = args.windows(2).find(|pair| pair[0] == flag).expect("expected session flag");
+                (reader.into_inner(), pair[1].as_str().unwrap().to_owned())
+            }).await.expect("fake CLI did not start")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        paths.ensure().unwrap();
+        let gate = UnixListener::bind(dir.path().join("ask.sock")).unwrap();
+        let mut settings = Settings::default();
+        settings.index_auto = false;
+        settings.parking_auto = false;
+        settings.claude_path = format!("{}/../scripts/fixtures/ask-context.py", env!("CARGO_MANIFEST_DIR"));
+        let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), settings));
+        let a = st.store.add_account(BackendKind::Claude, "Fixture", None).unwrap();
+        let chat = st.store.create_chat("ask", "Session continuity").unwrap();
+        let (sink, _) = collector();
+        let send = |text: &str| ask_send(st.clone(), sink.clone(), Some(chat.id.clone()), text.to_owned(), vec![a.id.clone()]);
+
+        send("first").await.unwrap();
+        let (mut first, session) = turn(&gate, "first", "--session-id").await;
+        // The second send is accepted before the first process can succeed.
+        send("second").await.unwrap();
+        let seat = st.store.seats(&chat.id).unwrap().remove(0);
+        assert!(seat.session_id.is_none());
+        assert_eq!(st.replies.lock().await.len(), 2);
+        first.write_all(b"1").await.unwrap();
+        let (mut second, resumed) = turn(&gate, "second", "--resume").await;
+        assert_eq!(resumed, session);
+        second.write_all(b"0").await.unwrap();
+        settle(&st, &chat.id).await;
+        assert_eq!(st.store.seat(&seat.id).unwrap().session_id.as_ref(), Some(&session));
+        send("third").await.unwrap();
+        let (mut third, resumed) = turn(&gate, "third", "--resume").await;
+        assert_eq!(resumed, session);
+        third.write_all(b"1").await.unwrap();
+        settle(&st, &chat.id).await;
+        let statuses: Vec<_> = st.store.messages(&chat.id).unwrap().into_iter()
+            .filter(|m| m.speaker == "seat").map(|m| m.status).collect();
+        assert_eq!(statuses, ["done", "failed", "done"]);
+    }
+
+    #[tokio::test]
+    async fn ask_queue_is_fifo_per_seat_and_skips_cancelled_waiters() {
+        use futures_util::FutureExt;
+        let turns = AskTurns::default();
+        let first = turns.queue("a").await;
+        let cancelled = turns.queue("a");
+        let second = turns.queue("a");
+        let mut third = Box::pin(turns.queue("a"));
+        assert!(turns.queue("b").now_or_never().is_some());
+        drop(cancelled);
+        drop(first);
+        assert!(third.as_mut().now_or_never().is_none());
+        let guard = second.await;
+        drop(guard);
+        drop(third.await);
+    }
 
     #[tokio::test]
     async fn concurrent_retries_launch_one_fake_cli_and_only_owner_can_finish() {

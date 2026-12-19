@@ -22,12 +22,18 @@ seat's recorded queue outcome. An interrupted send stays unconfirmed until
 its outcome is known. The primary project row stores the delivery map as
 well, since T22 can omit mirrored rows during the bounded read.
 
-A named mention of a removed, renamed or replaced reviewer is rejected.
+The exact, case-insensitive handle `@reviewer` always refers to the configured
+seat, even if a former account was named Reviewer. Longer handles keep their
+full names. A named mention of a removed, renamed or replaced reviewer is rejected.
 Former reviewer names stay local to the project and are deleted with it.
 When an older database has a dangling reviewer ID without a recorded name,
 unrecognized standalone mentions remain blocked in that project even after
 the setting is cleared or replaced. Ordinary messages, email addresses and
 explicit mentions of the current reviewer still use the normal route.
+
+Ask turns and retries queue per seat. Each reads the saved session after the
+previous turn finishes. Stopping a queued reply cancels it before launch.
+Different seats can still answer in parallel.
 
 Ask prompt insertion allocates its exchange in SQLite. Answer receipts use
 the prompt ID and seat ID. Legacy answers require an unambiguous exchange
@@ -35,7 +41,8 @@ before retry. Drafts and retry tokens are window-local. Sent messages survive re
 
 ## Seat controls
 
-Both desktop and Remote use T22's `seat_stop` and `seat_interrupt` arguments
+Generic thread Stop and Interrupt accept only worker IDs. Project seats require
+the runner identity. Both desktop and Remote use T22's `seat_stop` and `seat_interrupt` arguments
 `projectId`, `kind`, `id`, `accountId` and `generation`. Use the attached
 `coordinator_runner` or `reviewer_runner` identity from the project chat.
 The stored thread generation can advance when settings change while the
