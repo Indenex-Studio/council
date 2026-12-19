@@ -22,7 +22,7 @@ pub(super) fn active(c: &Connection, now: i64) -> Result<Option<String>> {
 
 pub(super) fn hold_for_review(
     c: &Connection,
-    window: &str,
+    window: Option<&str>,
     id: &str,
     now: i64,
 ) -> Result<Option<String>> {
@@ -36,46 +36,33 @@ pub(super) fn hold_for_review(
             ?2,?3,1 FROM threads WHERE id=?4",
         params![review, r#"["Reviewed"]"#, now, id],
     )?;
-    c.execute(
-        "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
+    if let Some(window) = window {
+        c.execute(
+            "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
                 'Approval expired when the session ended. Review before resuming.')",
-        params![window, id],
-    )?;
+            params![window, id],
+        )?;
+    }
     Ok((inserted == 1).then_some(review))
 }
 
 /// Called while marking interrupted sessions stopped, before any resume or report.
 /// Only CLI cards expire. Owner questions survive and remain answerable.
 pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result<()> {
-    let held = c
-        .prepare("SELECT thread_id FROM decisions WHERE owner_review=1 AND answer IS NULL")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-    let pending: Option<(String,i64)> = c.query_row(
-        "SELECT id,ends FROM unattended WHERE starts<=?1 AND cancelled IS NULL AND report IS NULL",
-        [now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((window, end)) = pending else {
-        ids.retain(|id| !held.contains(id));
-        return Ok(());
-    };
-    let mut blocked = held;
+    // Window state only determines report attribution. Never use it to decide
+    // whether a question has been answered or a CLI request is safe to resume.
+    let window = active(c, now)?;
+    let mut blocked = std::collections::HashSet::new();
     for id in ids.iter() {
         let expired = c.execute(
             "UPDATE thread_items SET status='expired'
-            WHERE thread_id=?1 AND kind='approval' AND status='open' AND created_at<?2",
-            params![id, end],
+             WHERE thread_id=?1 AND kind='approval' AND status='open'",
+            [id],
         )?;
         if expired > 0 {
-            hold_for_review(c, &window, id, now)?;
+            hold_for_review(c, window.as_deref(), id, now)?;
         }
-        if expired > 0
-            || c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM decisions
-            WHERE (thread_id=?1 OR signoff_for=?1) AND answer IS NULL AND ts<?2)",
-                params![id, end],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if pending_owner(c, id)? {
             blocked.insert(id.clone());
         }
     }
@@ -83,7 +70,21 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
     Ok(())
 }
 
+fn pending_owner(c: &Connection, thread: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE answer IS NULL
+        AND (thread_id=?1 OR signoff_for=?1)) OR EXISTS(SELECT 1 FROM thread_items
+        WHERE thread_id=?1 AND kind='approval' AND status='open')",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
 impl Store {
+    pub fn pending_owner(&self, thread: &str) -> Result<bool> {
+        pending_owner(&self.conn(), thread)
+    }
+
     pub fn unattended_at(&self, now: i64) -> Result<Option<String>> {
         active(&self.conn(), now)
     }
@@ -326,6 +327,76 @@ mod tests {
         assert_ne!(fresh, first);
         assert_eq!(ask(&s, &a.id), fresh);
         assert_eq!(s.open_decisions().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recovery_after_report_or_cancel_holds_all_unanswered_work() {
+        for cancelled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("restart.db");
+            let s = Store::open(&path).unwrap();
+            let p = s
+                .create_project(&ProjectInput {
+                    name: "Demo".into(),
+                    short: "demo".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let make = |name: &str| {
+                s.create_thread(&p.id, name, name, "claude", "a", None, "read_only", "user")
+                    .unwrap()
+                    .id
+            };
+            let (cli, ask, free) = (make("CLI"), make("Question"), make("Free"));
+            s.schedule_window(0, MAX_DATE_MS, 0).unwrap();
+            let card = s
+                .add_item(
+                    &cli,
+                    "approval",
+                    "Bash",
+                    "Publish?",
+                    None,
+                    Some("open"),
+                    None,
+                )
+                .unwrap();
+            let d = s
+                .add_decision(&p.id, &ask, "Worker", "Proceed?", &[], None)
+                .unwrap();
+            s.set_thread_status(&cli, "waiting_for_you", None).unwrap();
+            if cancelled {
+                s.cancel_window(&s.latest_window().unwrap().unwrap().id, 100)
+                    .unwrap();
+            } else {
+                assert!(s.finish_window(MAX_DATE_MS).unwrap());
+            }
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.mark_threads_interrupted().unwrap(), [free]);
+            assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+            assert!(s.pending_owner(&ask).unwrap() && s.pending_owner(&cli).unwrap());
+            let review = s
+                .open_decisions()
+                .unwrap()
+                .into_iter()
+                .find(|x| x.owner_review)
+                .unwrap();
+            for id in [&cli, &ask] {
+                s.set_thread_status(id, "working", None).unwrap();
+            }
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            assert!(s.mark_threads_interrupted().unwrap().is_empty());
+            assert_eq!(s.open_decisions().unwrap().len(), 2);
+            s.answer_decision(&d.id, "Proceed").unwrap();
+            s.answer_decision(&review.id, "Reviewed").unwrap();
+            for id in [&cli, &ask] {
+                s.set_thread_status(id, "working", None).unwrap();
+            }
+            let resumed = s.mark_threads_interrupted().unwrap();
+            assert!(resumed.contains(&cli) && resumed.contains(&ask));
+            assert!(!s.finish_window(MAX_DATE_MS + 1).unwrap());
+        }
     }
 
     #[test]

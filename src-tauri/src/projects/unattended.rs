@@ -80,7 +80,7 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     let mut candidates = queue.into_iter().filter(|t| {
         !decisions
             .iter()
-            .any(|d| d.owner_review && d.project_id == t.project_id)
+            .any(|d| d.project_id == t.project_id)
     });
     if !active {
         return Ok(candidates.next());
@@ -381,6 +381,8 @@ mod tests {
         assert!(next(&s).unwrap().is_none());
         s.cancel_window(&s.latest_window().unwrap().unwrap().id, now_ms())
             .unwrap();
+        assert_eq!(next(&s).unwrap().unwrap().id, independent);
+        s.answer_decision(&s.open_decisions().unwrap()[0].id, "Proceed").unwrap();
         assert_eq!(next(&s).unwrap().unwrap().id, related);
     }
 

@@ -518,10 +518,10 @@ impl Store {
         let tx = c.unchecked_transaction()?;
         let now = now_ms();
         let expired = tx.execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
-        let review = match super::unattended::active(&tx, now)? {
-            Some(window) if expired > 0 => super::unattended::hold_for_review(&tx, &window, thread_id, now)?,
-            _ => None,
-        };
+        let review = if expired > 0 {
+            let window = super::unattended::active(&tx, now)?;
+            super::unattended::hold_for_review(&tx, window.as_deref(), thread_id, now)?
+        } else { None };
         tx.commit()?;
         drop(c);
         review.map(|id| self.decision(&id)).transpose()
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(items[0].status.as_deref(), Some("ok"));
         assert_eq!(items[1].status.as_deref(), Some("expired"));
 
-        assert_eq!(s.mark_threads_interrupted().unwrap().len(), 2, "working + starting");
+        assert_eq!(s.mark_threads_interrupted().unwrap(), [t2.id.clone()], "expired request holds the first worker");
         assert_eq!(s.threads(Some(&p.id)).unwrap().len(), 2);
         s.delete_thread(&t2.id).unwrap();
         s.delete_project(&p.id).unwrap();
