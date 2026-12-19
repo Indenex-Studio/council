@@ -4,6 +4,7 @@ mod chats;
 mod projects;
 mod schema;
 mod visuals;
+mod signoff;
 mod devices;
 mod followups;
 mod knowledge;

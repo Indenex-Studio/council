@@ -262,6 +262,8 @@ const MIGRATIONS: &[&str] = &[
         FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN unattended w ON w.id=f.window_id
         WHERE f.reason='interrupted' AND t.status='stopped';
     "#,
+    // 18: historical sign-offs with no request SHA cannot authorize a commit.
+    "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

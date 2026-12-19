@@ -603,6 +603,10 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
 /// Push the worker's branch and open its PR with Council's body and lane label.
 pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, closes: bool) -> Result<String> {
     let t = st.store.thread(thread_id)?;
+    // The branch may have changed while a confirmation card was open.
+    if t.visual {
+        st.store.require_visual_approval(&t, &current_head(st, &t).await?)?;
+    }
     let project = st.store.project(&t.project_id)?;
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
     if t.cloud {
@@ -637,6 +641,10 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
 /// Push a worker's newly reviewed commits to its open pull request (the caller checked the review gate).
 pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
+    // The branch may have changed while a confirmation card was open.
+    if t.visual {
+        st.store.require_visual_approval(&t, &current_head(st, &t).await?)?;
+    }
     if t.cloud {
         // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
         note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
@@ -714,15 +722,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
         }
     }
     if t.visual {
-        let s = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "signoff");
-        let Some(s) = s else { bail!("This is graphical work: the user hasn't signed off its visuals yet. Share the final images and call request_visual_signoff") };
-        let d = s.data.clone().unwrap_or_default();
-        if d["approved"] != true {
-            bail!("The user asked for changes to the visuals: {}", s.text);
-        }
-        if d["commit"].as_str() != Some(head.as_str()) {
-            bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
-        }
+        st.store.require_visual_approval(t, &head)?;
     }
     Ok(())
 }

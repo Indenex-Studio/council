@@ -233,7 +233,7 @@ mod tests {
             .record_finding(start, &t.id, "stall:1", "No progress")
             .unwrap());
         assert_ne!(
-            s.add_signoff(&p.id, &t.id, "Worker", "Publish?", &["img".into()], &t.id)
+            s.add_decision(&p.id, &t.id, "Worker", "Publish?", &["Yes".into(), "No".into()], None)
                 .unwrap()
                 .id,
             d.id

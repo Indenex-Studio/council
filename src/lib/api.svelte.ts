@@ -419,6 +419,7 @@ export interface Decision {
   images: string[];
   signoff_for: string | null;
   owner_review?: boolean;
+  signoff_sha?: string | null;
 }
 
 export interface Visual {

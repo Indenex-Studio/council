@@ -535,6 +535,7 @@ pub struct Decision {
     /// A visual sign-off for this worker thread: "Approve" approves its visuals.
     pub signoff_for: Option<String>,
     pub owner_review: bool,
+    pub signoff_sha: Option<String>,
 }
 
 impl Decision {
@@ -575,29 +576,28 @@ impl Store {
         Ok(self.request_decision(project_id, thread_id, asked_by, question, options, recommended, None)?.0)
     }
 
-    pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
-        Ok(self.request_decision(project_id, thread_id, asked_by, question, &["Approve".into(), "Request changes".into()], Some(0), Some((images, worker_id)))?.0)
-    }
-
     /// Return the card and whether it was parked. Never replay an answer as authorization.
-    pub fn request_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>, signoff: Option<(&[String], &str)>) -> Result<(Decision, bool)> {
+    pub fn request_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>, signoff: Option<(&[String], &str, &str)>) -> Result<(Decision, bool)> {
         let options = serde_json::to_string(options)?;
-        let (images, worker) = signoff.map_or((&[][..], None), |(i,w)| (i,Some(w)));
-        let images = serde_json::to_string(images)?;
+        let (images, worker, sha) = signoff.map_or((&[][..], None, None), |(i,w,h)| (i,Some(w),Some(h)));
         let c = self.conn();
+        if let Some((_, worker_id, head)) = signoff {
+            super::signoff::check_request(&c, project_id, worker_id, images, head)?;
+        }
+        let images = serde_json::to_string(images)?;
         let now = now_ms();
         let parked = super::unattended::active(&c, now)?.is_some();
-        if parked {
+        if parked || worker.is_some() {
             let prior = c.query_row(
-                "SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions
-                 WHERE project_id=?1 AND thread_id=?2 AND question=?3 AND options=?4 AND images=?5 AND signoff_for IS ?6 AND owner_review=0 AND answer IS NULL LIMIT 1",
-                params![project_id,thread_id,question,options,images,worker], decision_row).optional()?;
+                "SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review, signoff_sha FROM decisions
+                 WHERE project_id=?1 AND thread_id=?2 AND question=?3 AND options=?4 AND images=?5 AND signoff_for IS ?6 AND signoff_sha IS ?7 AND owner_review=0 AND answer IS NULL LIMIT 1",
+                params![project_id,thread_id,question,options,images,worker,sha], decision_row).optional()?;
             if let Some(d) = prior { return Ok((d, true)); }
         }
         let id = uuid::Uuid::new_v4().to_string();
         c.execute(
-            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts, images, signoff_for) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![id, project_id, thread_id, asked_by, question, options, recommended, now, images, worker],
+            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts, images, signoff_for, signoff_sha) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![id, project_id, thread_id, asked_by, question, options, recommended, now, images, worker, sha],
         )?;
         drop(c);
         Ok((self.decision(&id)?, parked))
@@ -605,14 +605,14 @@ impl Store {
 
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review, signoff_sha FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review, signoff_sha FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -620,7 +620,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review, signoff_sha FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -632,7 +632,7 @@ impl Store {
     }
 
     pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
-        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND (owner_review=0 OR ?1='Reviewed')", params![answer, id])?;
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND signoff_for IS NULL AND (owner_review=0 OR ?1='Reviewed')", params![answer, id])?;
         if n == 0 {
             bail!("That question was already answered or requires an explicit review acknowledgment");
         }
@@ -655,6 +655,7 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         signoff_for: r.get(10)?,
         owner_review: r.get(11)?,
+        signoff_sha: r.get(12)?,
     })
 }
 

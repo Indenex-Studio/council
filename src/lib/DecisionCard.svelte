@@ -18,6 +18,9 @@
 <div class="card decision" class:open={!d.answer}>
   <div class="small muted">{d.asked_by} asks</div>
   <div class="q">{d.question}</div>
+  {#if d.signoff_for}
+    <div class="small muted">{d.signoff_sha ? "Commit " + d.signoff_sha : "Unknown commit · request a fresh sign-off"}</div>
+  {/if}
   {#if d.images?.length}
     <div class="imgs">{#each d.images as v (v)}<VisualThumb id={v} size={d.images.length > 2 ? 140 : 220} />{/each}</div>
   {/if}
@@ -26,7 +29,7 @@
   {:else}
     {#if d.signoff_for}
       <div class="opts">
-        <button class="primary" disabled={busy} onclick={() => answer("Approve")}>Approve</button>
+        <button class="primary" disabled={busy || !d.signoff_sha} onclick={() => answer("Approve")}>Approve</button>
       </div>
       <div class="row">
         <input type="text" class="grow" placeholder="What should change?" bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other.trim() || "Request changes")} aria-label="Changes" />

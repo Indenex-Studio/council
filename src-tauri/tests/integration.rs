@@ -255,12 +255,13 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(err && out.contains("home folder"), "{out}");
     // The user asks for changes, then approves.
     let coord_thread = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
-    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id).unwrap();
+    let head = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (d, _) = st.store.request_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", std::slice::from_ref(&vid), &w1id, &head).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "More cracks on the arches").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "changes");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("asked for changes") && out.contains("More cracks"), "{out}");
-    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", &[vid.clone()], &w1id).unwrap();
+    let (d, _) = st.store.request_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", std::slice::from_ref(&vid), &w1id, &head).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Approve").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "approved");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));

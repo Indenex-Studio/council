@@ -439,41 +439,36 @@ pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
 }
 
 /// The user's answer to an `ask_user` question.
-/// The user answered a visual sign-off: mark its images, and record it on the worker (with the commit it
-/// covers, so open_pr can require a sign-off of the current work).
-pub fn apply_signoff(st: &AppState, sink: &Sink, d: &crate::store::Decision, answer: &str) -> Result<()> {
-    let Some(worker_id) = &d.signoff_for else { return Ok(()) };
-    let approved = answer == "Approve";
-    let feedback = (!approved && answer != "Request changes").then_some(answer);
-    st.store.set_visuals_status(&d.images, if approved { "approved" } else { "changes" }, feedback)?;
-    for v in &d.images {
-        if let Ok(v) = st.store.visual(v) {
-            sink("visual", json!({"visual": v}));
-        }
-    }
-    let t = st.store.thread(worker_id)?;
-    let commit = t.worktree_path.as_deref().and_then(|w| super::git::git(Path::new(w), &["rev-parse", "HEAD"]).ok()).map(|c| c.trim().to_string());
-    let text = if approved { "You approved the visuals.".to_string() } else { format!("You asked for changes{}", feedback.map(|f| format!(": {f}")).unwrap_or_default()) };
-    let it = st.store.add_item(worker_id, "signoff", "You", &text, Some(&json!({"approved": approved, "commit": commit, "images": d.images})), Some(if approved { "approved" } else { "changes" }), None)?;
-    crate::projects::worker::emit(sink, worker_id, "item", json!({"item": it}));
-    Ok(())
-}
-
 pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &str) -> Result<()> {
     let answer = answer.trim();
     if answer.is_empty() || answer.len() > 4000 {
         bail!("Give an answer (up to 4,000 characters)");
     }
-    let d = st.store.answer_decision(id, answer)?;
+    let request = st.store.decision(id)?;
+    let d = if let Some(worker) = &request.signoff_for {
+        let t = st.store.thread(worker)?;
+        let head = super::current_head(&st, &t).await.ok();
+        let (resolved, item) = st.store.resolve_signoff(id, answer, head.as_deref())?;
+        if let Some(it) = item {
+            for image in &resolved.images {
+                if let Ok(v) = st.store.visual(image) {
+                    sink("visual", json!({"visual": v}));
+                }
+            }
+            emit_item(&sink, &it);
+        }
+        resolved
+    } else {
+        st.store.answer_decision(id, answer)?
+    };
+    // An expired approval must never reach a waiter or a resumed session as "Approve".
+    let answer = d.answer.as_deref().context("Missing decision result")?;
     sink("decision", json!({"decision": d}));
     if d.owner_review {
         start_queued(&st, &sink).await;
         return Ok(());
     }
     crate::knowledge::decision_answered(&st, &d);
-    if d.signoff_for.is_some() {
-        apply_signoff(&st, &sink, &d, answer)?;
-    }
     if let Some(tx) = st.decision_waiters.lock().await.remove(id) {
         let _ = tx.send(answer.to_string());
         return Ok(());
