@@ -57,7 +57,11 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         let (mut tools, mut allowed, mut denied) = rules(spec);
         // Web pages: only the allowed websites go through without asking; any other site asks the user.
         // With none allowed, WebFetch isn't offered at all.
-        if spec.allowed_sites.is_empty() {
+        if spec.web_research {
+            // Research: search the web and read any page, without asking.
+            tools.push_str(",WebSearch,WebFetch");
+            allowed.extend(["WebSearch".to_string(), "WebFetch".to_string()]);
+        } else if spec.allowed_sites.is_empty() {
             denied.push("WebFetch".into());
         } else {
             tools.push_str(",WebFetch");
@@ -69,7 +73,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         // The user's own tools the project allows: every tool of each server, without asking.
         allowed.extend(spec.mcp_servers.iter().map(|m| format!("mcp__{}", m.name)));
         allowed.extend(spec.extra_allow.iter().filter(|r| !r.contains(',')).cloned());
-        denied.extend(ALWAYS_DENIED.iter().map(|s| s.to_string()));
+        denied.extend(ALWAYS_DENIED.iter().filter(|s| !(spec.web_research && **s == "WebSearch")).map(|s| s.to_string()));
         dedupe(&mut allowed);
         dedupe(&mut denied);
         a.extend(["--tools".into(), tools]);
@@ -462,6 +466,22 @@ mod tests {
         c.repo_settings = true;
         assert_eq!(after(&plan(&c).args_str(), "--setting-sources").unwrap(), "", "never for chat seats");
         assert!(!allowed.contains("bad"));
+    }
+
+    #[test]
+    fn web_research_allows_search_and_any_page() {
+        let mut s = spec(BackendKind::Claude, None, Role::Coordinator, PermissionProfile::ReadOnly);
+        let a = plan(&s).args_str();
+        assert!(after(&a, "--disallowedTools").unwrap().split(',').any(|r| r == "WebSearch"));
+        s.web_research = true;
+        let a = plan(&s).args_str();
+        let tools = after(&a, "--tools").unwrap();
+        assert!(tools.contains("WebSearch") && tools.contains("WebFetch"));
+        let allowed = after(&a, "--allowedTools").unwrap();
+        assert!(allowed.split(',').any(|r| r == "WebSearch") && allowed.split(',').any(|r| r == "WebFetch"));
+        let denied = after(&a, "--disallowedTools").unwrap();
+        assert!(!denied.split(',').any(|r| r == "WebSearch" || r == "WebFetch"));
+        assert!(denied.contains("Bash(curl:*)"), "commands still have no network");
     }
 
     #[test]

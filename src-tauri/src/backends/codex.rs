@@ -111,6 +111,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                     a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
                 }
             }
+            if spec.web_research {
+                a.extend(["-c".into(), "web_search=\"live\"".into()]);
+            }
             for m in &spec.mcp_servers {
                 a.extend(shared_overrides(m));
             }
@@ -140,6 +143,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                 for f in spec.disable_features.iter().filter(|f| !keep.contains(&f.as_str())) {
                     a.extend(["--disable".into(), f.clone()]);
                 }
+            }
+            if spec.web_research && spec.role != Role::ChatSeat {
+                a.extend(["-c".into(), "web_search=\"live\"".into()]);
             }
             if spec.ephemeral {
                 a.push("--ephemeral".into());
@@ -304,6 +310,17 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
             vec![BackendEvent::ToolCall { id, kind: ToolKind::Mcp, title: t, input: item.clone() }]
         }
         "mcpToolCall" | "mcp_tool_call" => vec![BackendEvent::ToolResult { id, output: item["status"].as_str().unwrap_or("").into(), is_error: item["status"] == "failed" }],
+        // Web search runs on OpenAI's side: one item per search or page opened.
+        "webSearch" | "web_search" if !completed => vec![],
+        "webSearch" | "web_search" => {
+            let act = &item["action"];
+            let title = match act["type"].as_str().unwrap_or("") {
+                "openPage" | "open_page" => format!("Read {}", act["url"].as_str().unwrap_or("a web page")),
+                "findInPage" | "find_in_page" => format!("Find \"{}\" in {}", act["pattern"].as_str().unwrap_or(""), act["url"].as_str().unwrap_or("a page")),
+                _ => format!("Search the web: {}", item["query"].as_str().or(act["query"].as_str()).unwrap_or("")),
+            };
+            vec![BackendEvent::ToolCall { id: id.clone(), kind: ToolKind::Search, title, input: item.clone() }, BackendEvent::ToolResult { id, output: "done".into(), is_error: false }]
+        }
         "todo_list" if completed => vec![BackendEvent::Plan {
             items: item["items"].as_array().into_iter().flatten().map(|t| TodoItem {
                 text: t["text"].as_str().unwrap_or("").into(),
@@ -456,6 +473,20 @@ mod tests {
         assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
         let s2 = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::EditAndPush);
         assert_eq!(thread_start_params(&s2)["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn web_research_turns_on_live_search() {
+        let mut s = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::ReadOnly);
+        s.input = InputMode::Streaming;
+        assert!(!plan(&s).args_str().iter().any(|x| x.contains("web_search")));
+        s.web_research = true;
+        assert!(plan(&s).args_str().iter().any(|x| x == "web_search=\"live\""));
+        assert_eq!(thread_start_params(&s)["sandbox"], "read-only", "search runs on OpenAI's side; the sandbox keeps no network");
+        let ev = parse_appserver(&json!({"method": "item/completed", "params": {"item": {"type": "webSearch", "id": "w1", "query": "godot latest", "action": {"type": "search", "query": "godot latest"}}}}));
+        assert!(matches!(&ev[0], BackendEvent::ToolCall { kind: ToolKind::Search, title, .. } if title == "Search the web: godot latest"), "{ev:?}");
+        let ev = parse_appserver(&json!({"method": "item/completed", "params": {"item": {"type": "webSearch", "id": "w2", "query": "", "action": {"type": "openPage", "url": "https://godotengine.org"}}}}));
+        assert!(matches!(&ev[0], BackendEvent::ToolCall { title, .. } if title == "Read https://godotengine.org"));
     }
 
     #[test]

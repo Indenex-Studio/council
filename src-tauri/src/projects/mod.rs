@@ -266,6 +266,13 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         BackendKind::Codex => Some(s.codex_model.clone()),
     })
     .filter(|m| !m.is_empty());
+    // Research: the coordinator and read-only workers (they change nothing, so reading the web is safe).
+    spec.web_research = s.web_research && (thread.kind == "coordinator" || (!seat && profile == PermissionProfile::ReadOnly));
+    if spec.web_research && !seat {
+        if let Some(b) = spec.system_append.as_mut() {
+            b.push_str("- You can search the web and read pages with your web search tool (not curl). Use it for facts outside the repo, and cite the pages you used.\n");
+        }
+    }
     let files_dir = files::dir(&st.paths.data, &project.id);
     // The user's own tools, as the project allows (workers only; the coordinator works through Council).
     if !seat {

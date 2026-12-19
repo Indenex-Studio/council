@@ -369,6 +369,8 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Coordinator</span>
       <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
+      <span>Web research</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files still reach only Allowed websites)</label>
       <span>Index</span>
       <label class="check"><input type="checkbox" bind:checked={draft.index_auto} /> Index conversations: a one-line summary, category and tags for each question, so you can find it again (a short model call after a conversation turn, shared with the parking lot's)</label>
       <span>Parking lot</span>

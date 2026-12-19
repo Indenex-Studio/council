@@ -160,6 +160,7 @@ export interface Settings {
   ui_zoom: number;
   chunked_replies: boolean;
   coordinator_delegates: boolean;
+  web_research: boolean;
   devices: DeviceConfig[];
   runner_units: string[];
   default_device: string;

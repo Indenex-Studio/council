@@ -131,6 +131,9 @@ pub struct LaunchSpec {
     pub remote: Option<RemoteTarget>,
     /// Chat seat in a project group chat: may read (never change) the repo it runs in.
     pub read_repo: bool,
+    /// May search the web and read any page (Claude WebSearch + WebFetch; Codex `web_search="live"`, which
+    /// runs on OpenAI's side, so the sandbox stays without network).
+    pub web_research: bool,
 }
 
 impl LaunchSpec {
@@ -161,6 +164,7 @@ impl LaunchSpec {
             repo_settings: false,
             read_repo: false,
             remote: None,
+            web_research: false,
         }
     }
 }

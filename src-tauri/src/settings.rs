@@ -144,6 +144,8 @@ pub struct Settings {
     /// Decline the coordinator's own requests to change files or run commands (it starts workers for
     /// that), instead of asking the user each time.
     pub coordinator_delegates: bool,
+    /// The coordinator and read-only workers may search the web and read pages (the model's own web search).
+    pub web_research: bool,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,
 }
@@ -202,6 +204,7 @@ impl Default for Settings {
             ui_zoom: 100,
             chunked_replies: true,
             coordinator_delegates: true,
+            web_research: true,
         }
     }
 }
