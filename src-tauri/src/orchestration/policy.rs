@@ -90,6 +90,7 @@ impl<'a> Policy<'a> {
         }
         let mut p = Self {
             profile: "balanced",
+            cross_review: "prefer",
             ..Self::default()
         };
         // The flat request is the default task layer. The caller selects the
@@ -204,7 +205,7 @@ impl<'a> Policy<'a> {
     }
 }
 
-const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 fn level(value: &Value) -> Check<u64> {
     match value {
@@ -238,6 +239,15 @@ struct Task<'a> {
 
 impl<'a> Task<'a> {
     fn parse(input: &'a Value, policy: &Policy) -> Check<Self> {
+        if ["stage", "role", "task_kind", "author_provider"]
+            .iter()
+            .any(|k| !input[*k].is_null() && !input[*k].is_string())
+            || ["blocking", "visual"]
+                .iter()
+                .any(|k| !input[*k].is_null() && !input[*k].is_boolean())
+        {
+            return Err("invalid task fields");
+        }
         let kind = string(&input["task_kind"]);
         let stage = string(&input["stage"]);
         let role = string(&input["role"]);
@@ -262,11 +272,11 @@ impl<'a> Task<'a> {
             60
         });
         let min_effort = if risk >= 2 || stage == "final_review" {
-            3
-        } else if light && !demanding {
-            1
-        } else {
             2
+        } else if light && !demanding {
+            0
+        } else {
+            1
         };
         let author = string(&input["author_provider"]);
         if review && policy.cross_review == "require" && !matches!(author, "claude" | "codex") {
@@ -442,6 +452,7 @@ const DAY: u64 = 24 * HOUR;
 
 struct Prediction {
     elapsed: u64,
+    risk: u64,
     samples: u64,
     pressure: u64,
     switch: u64,
@@ -500,6 +511,7 @@ fn predict(model: &Value, c: &Candidate, task: &Task, history: &[Value]) -> Pred
     let risk = base * task.risk * (100 - c.quality) / 200;
     Prediction {
         elapsed: base + risk + pressure + switch,
+        risk,
         samples,
         pressure,
         switch,
@@ -595,6 +607,98 @@ fn allowance(input: &Value, provider: &str, p: &Policy) -> Check<Allowance> {
     })
 }
 
+struct Ranked<'a> {
+    candidate: Candidate<'a>,
+    time: Prediction,
+    allowance: Allowance,
+    same_author: bool,
+    preference: Option<usize>,
+    index: usize,
+}
+
+impl Ranked<'_> {
+    fn trace(&self) -> Value {
+        let c = &self.candidate;
+        json!({
+            "model": c.id, "provider": c.provider, "effort": c.effort, "speed": c.speed,
+            "quality": c.quality, "predicted_ms": self.time.elapsed, "samples": self.time.samples,
+            "risk_ms": self.time.risk, "context_ms": self.time.pressure, "switch_ms": self.time.switch,
+            "short": self.allowance.short, "weekly": self.allowance.weekly,
+            "allowance_bps": self.allowance.score, "same_author": self.same_author,
+            "preference": self.preference
+        })
+    }
+}
+
+fn select(eligible: &[Ranked], p: &Policy, mut trace: Value) -> Value {
+    // Compare everyone to the same fastest time. Pairwise tolerance tests
+    // would be non-transitive and depend on registry order.
+    let best = eligible.iter().map(|r| r.time.elapsed).min().unwrap();
+    let ceiling = best + best * p.tolerance / 100;
+    trace["time_ceiling_ms"] = json!(ceiling);
+    let soft_choices = |c: &Candidate| {
+        (
+            c.provider != p.provider.value,
+            c.effort != p.effort.value,
+            c.speed != p.speed.value,
+        )
+    };
+    let winner = eligible
+        .iter()
+        .min_by_key(|r| {
+            (
+                r.time.elapsed > ceiling,
+                r.same_author,
+                -r.allowance.score,
+                r.preference.unwrap_or(usize::MAX),
+                soft_choices(&r.candidate),
+                r.time.elapsed,
+                r.candidate.id,
+            )
+        })
+        .expect("at least one eligible candidate");
+    let c = &winner.candidate;
+    for r in eligible {
+        let decision = if r.index == winner.index {
+            "selected"
+        } else if r.time.elapsed > ceiling {
+            "outside time band"
+        } else if r.same_author != winner.same_author {
+            "cross-provider review preferred"
+        } else if r.allowance.score != winner.allowance.score {
+            "less allowance headroom"
+        } else if r.preference != winner.preference || soft_choices(&r.candidate) != soft_choices(c)
+        {
+            "lower preference"
+        } else if r.time.elapsed != winner.time.elapsed {
+            "slower acceptance"
+        } else {
+            "model ID tie-break"
+        };
+        trace["candidates"][r.index]["decision"] = json!(decision);
+    }
+    let basis = if p.model.pinned {
+        "pinned"
+    } else if c.id == p.model.value {
+        "requested"
+    } else if p.preferred.contains(&c.id) {
+        "preferred"
+    } else if p.fallbacks.contains(&c.id) {
+        "fallback"
+    } else {
+        "automatic"
+    };
+    trace["selection"] = json!(basis);
+    let reason = format!(
+        "Selected {} ({basis}). Quality {} meets floor {}. Predicted {} ms to acceptance. Short allowance {}, weekly {}.",
+        c.id, c.quality, trace["quality_floor"], winner.time.elapsed, winner.allowance.short, winner.allowance.weekly
+    );
+    let mut result = json!({"status":"selected","provider":c.provider,"model":c.id,"effort":c.effort,
+        "speed":c.speed,"reason":reason});
+    result["trace"] = trace;
+    result
+}
+
 fn blocked(reason: &str, trace: Value) -> Value {
     json!({"status":"blocked", "provider":null, "model":null, "effort":null, "speed":null,
         "reason":reason, "trace":trace})
@@ -623,7 +727,7 @@ pub fn route(input: &Value) -> Value {
     } else {
         "no matching registry entry"
     };
-    for model in models {
+    for (index, model) in models.iter().enumerate() {
         let id = string(&model["id"]);
         let provider = string(&model["provider"]);
         let result = qualify(model, &task, &p).and_then(|c| {
@@ -645,58 +749,30 @@ pub fn route(input: &Value) -> Value {
                 let preference = std::iter::once(&p.model.value)
                     .chain(&p.preferred)
                     .chain(&p.fallbacks)
+                    .filter(|s| !s.is_empty())
                     .position(|s| *s == id);
-                decisions.push(
-                    json!({"model":id,"provider":provider,"effort":c.effort,"speed":c.speed,
-                    "quality":c.quality,"predicted_ms":time.elapsed,"samples":time.samples,
-                    "context_ms":time.pressure,"switch_ms":time.switch,"short":quota.short,
-                    "weekly":quota.weekly,"allowance_bps":quota.score,"same_author":same_author,
-                    "preference":preference}),
-                );
-                eligible.push((
-                    c,
-                    time.elapsed,
+                let ranked = Ranked {
+                    candidate: c,
+                    time,
                     same_author,
-                    quota.score,
-                    preference.unwrap_or(usize::MAX),
-                ));
+                    allowance: quota,
+                    preference,
+                    index,
+                };
+                decisions.push(ranked.trace());
+                eligible.push(ranked);
             }
         }
     }
-
     let mut trace = json!({"profile":p.profile,"quality_floor":task.floor,
         "min_effort":EFFORTS[task.min_effort],"time_tolerance_pct":p.tolerance,
         "reserve_pct":p.reserve,"weekly_reserve_pct":p.weekly_reserve,
-        "review":task.review,"candidates":decisions});
-    let Some(best) = eligible.iter().map(|e| e.1).min() else {
+        "review":task.review,"stage":task.stage,"cross_provider_review":p.cross_review});
+    trace["candidates"] = Value::Array(decisions);
+    if eligible.is_empty() {
         return blocked(failure, trace);
-    };
-    // Compare everyone to the same fastest time. Pairwise tolerance tests
-    // would be non-transitive and depend on registry order.
-    let ceiling = best + best * p.tolerance / 100;
-    trace["time_ceiling_ms"] = json!(ceiling);
-    let (c, elapsed, _, score, _) = eligible
-        .iter()
-        .filter(|e| e.1 <= ceiling)
-        .min_by_key(|(c, ms, same_author, score, pref)| {
-            (
-                *same_author,
-                -score,
-                *pref,
-                c.provider != p.provider.value,
-                c.effort != p.effort.value,
-                c.speed != p.speed.value,
-                *ms,
-                c.id,
-            )
-        })
-        .expect("the fastest candidate is inside its own time band");
-    let reason = format!(
-        "{}: quality {} meets {}, predicted {} ms to acceptance (limit {} ms), allowance {} bps",
-        p.profile, c.quality, task.floor, elapsed, ceiling, score
-    );
-    json!({"status":"selected","provider":c.provider,"model":c.id,"effort":c.effort,
-        "speed":c.speed,"reason":reason,"trace":trace})
+    }
+    select(&eligible, &p, trace)
 }
 
 #[cfg(test)]
@@ -733,6 +809,11 @@ mod tests {
         assert_eq!(out["speed"], "standard");
         assert_eq!(out["effort"], "medium");
         assert_eq!(out["trace"]["candidates"][1]["short"], "unknown");
+        assert_eq!(out["trace"]["selection"], "fallback");
+        assert_eq!(
+            out["trace"]["candidates"][2]["decision"],
+            "lower preference"
+        );
         input["model"] = json!("a");
         input["pinned"] = json!(true);
         assert_eq!(route(&input)["status"], "blocked");
@@ -852,6 +933,7 @@ mod tests {
         let trace = &out["trace"]["candidates"];
         assert_eq!(trace[0]["predicted_ms"], 57500);
         assert_eq!(trace[0]["samples"], 2);
+        assert_eq!(trace[0]["decision"], "outside time band");
         assert_eq!(trace[1]["predicted_ms"], 40000);
         assert_eq!(trace[1]["samples"], 1);
     }
@@ -1050,6 +1132,51 @@ mod tests {
         }
         let elapsed = start.elapsed();
         eprintln!("10000 routes: {elapsed:?}, mean {:?}", elapsed / 10000);
+    }
+
+    #[test]
+    fn specialties_require_evidence_and_pick_an_effort_independently() {
+        for (kind, capabilities, effort) in [
+            ("visual_qa", json!(["vision"]), "medium"),
+            ("graphics", json!(["graphics", "visual"]), "medium"),
+            ("architecture", json!(["architecture"]), "medium"),
+            (
+                "complex_engineering",
+                json!(["complex_engineering"]),
+                "medium",
+            ),
+            ("extraction", json!(["extraction"]), "low"),
+            ("transformation", json!(["transformation"]), "low"),
+        ] {
+            let mut input = pair();
+            input["task_kind"] = json!(kind);
+            assert_eq!(route(&input)["status"], "blocked", "{kind}");
+            input["models"][1]["capabilities"] = capabilities;
+            let out = route(&input);
+            assert_eq!(out["model"], "b", "{kind} → {out}");
+            assert_eq!(out["effort"], effort);
+        }
+    }
+
+    #[test]
+    fn malformed_task_fields_and_extreme_context() {
+        let mut input = pair();
+        for (key, value) in [
+            ("visual", json!("true")),
+            ("task_kind", json!(42)),
+            ("risk", json!(-1)),
+            ("context_tokens", json!(-1)),
+            ("stage", json!({})),
+        ] {
+            let mut broken = input.clone();
+            broken[key] = value;
+            assert_eq!(route(&broken)["status"], "blocked", "{broken}");
+        }
+        input["context_tokens"] = json!(u64::MAX);
+        input["models"][0]["context_window"] = json!(u64::MAX);
+        input["history"] = json!([{"model":"a","elapsed_ms":DAY,"corrections":u64::MAX,
+            "correction_ms":u64::MAX,"verification_ms":u64::MAX,"accepted":false}]);
+        assert_eq!(route(&input)["model"], "a");
     }
 
     #[test]
