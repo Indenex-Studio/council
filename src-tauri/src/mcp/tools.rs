@@ -228,7 +228,6 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args[k].as_str().filter(|x| !x.trim().is_empty()).with_context(|| format!("`{k}` is required"))
 }
 
-/// A worker of the caller's project, by id or number.
 fn reviewed_sha(args: &Value) -> Result<String> {
     let sha = args["reviewed_sha"].as_str().unwrap_or_default();
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -244,6 +243,7 @@ fn check_review_head(expected: &str, current: &str) -> Result<()> {
     Ok(())
 }
 
+/// A worker of the caller's project, by id or number.
 fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
     let t = match id.trim().trim_start_matches('#').parse::<i64>() {
         Ok(n) => st.store.threads(Some(&g.project_id))?.into_iter().find(|t| t.number == n && t.kind == "worker"),

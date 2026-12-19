@@ -89,6 +89,33 @@ fn destination(repo: &str, urls: &str) -> Result<String> {
     Ok(url.to_owned())
 }
 
+// Git treats an absolute credential helper as a program, with the operation
+// appended after its arguments. Restrict the path to literal shell-safe bytes.
+// The helper and redirect policy live only for this one HTTPS push.
+fn push_options(endpoint: &str, gh: &Path) -> Result<Vec<String>> {
+    if !endpoint.starts_with("https://") {
+        return Ok(vec![]);
+    }
+    let path = gh.to_str().context("Invalid gh path")?;
+    ensure!(
+        gh.is_absolute()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b)),
+        "Expected an absolute gh executable path without spaces or special characters"
+    );
+    Ok(vec![
+        "-c".into(),
+        "http.followRedirects=false".into(),
+        "-c".into(),
+        "credential.helper=".into(),
+        "-c".into(),
+        "credential.https://github.com.helper=".into(),
+        "-c".into(),
+        format!("credential.https://github.com.helper={path} auth git-credential"),
+    ])
+}
+
 impl Target {
     pub fn reviewed(st: &AppState, t: &Thread, sha: String, review: &Value) -> Result<Self> {
         let repo = st
@@ -153,10 +180,30 @@ impl Target {
         ])
     }
 
-    fn push(&self, wt: &Path) -> Result<()> {
+    async fn push(&self, wt: &Path, gh: &Path) -> Result<()> {
         let urls = git::git(wt, &["remote", "get-url", "--push", "--all", "origin"])
             .context("Cannot resolve push destination")?;
         let endpoint = destination(&self.repo, &urls)?;
+        let device = wt.to_str().and_then(crate::devices::split);
+        let local_gh;
+        let gh = if let Some((name, _)) = device.filter(|_| endpoint.starts_with("https://")) {
+            local_gh = crate::devices::hello(crate::devices::get(name)?).await?;
+            Path::new(
+                local_gh["programs"]["gh"]
+                    .as_str()
+                    .context("gh missing on worker device")?,
+            )
+        } else {
+            gh
+        };
+        let mut args = push_options(&endpoint, gh)?;
+        // An explicit URL must not also resolve as a configured remote name.
+        ensure!(
+            !git::git(wt, &["remote"])?
+                .lines()
+                .any(|name| name == endpoint),
+            "Push URL shadows a named remote"
+        );
         // Check rewriting of the explicit URL too (including pushInsteadOf).
         let key = format!("council-{}", uuid::Uuid::new_v4().simple());
         let resolved = git::git(
@@ -176,20 +223,20 @@ impl Target {
             "Push destination was rewritten"
         );
         let head = assigned_head(wt, &self.branch)?;
-        let args = self.push_args(&head, &urls)?;
+        args.extend(self.push_args(&head, &urls)?);
         git::git(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
         Ok(())
     }
 
     pub async fn publish(&self, st: &AppState, t: &Thread) -> Result<()> {
         github::enabled(st)?;
-        github::gh_program(st)?;
+        let gh = github::gh_program(st)?;
         ensure!(
             &super::review_gate(st, t).await? == self,
             "Publication target changed during confirmation. Check the new review."
         );
         if let Some(wt) = &self.worktree {
-            self.push(Path::new(wt))?;
+            self.push(Path::new(wt), &gh).await?;
         }
         self.verify_remote(st).await
     }
@@ -295,6 +342,45 @@ mod tests {
         assert!(t
             .validate(&json!({"commit":SHA,"branch":"codex/topic"}))
             .is_err());
+    }
+
+    #[test]
+    fn gh_helper_is_scoped_to_the_verified_https_push() {
+        let t = target();
+        let fake = Path::new("/fixture/bin/gh");
+        let mut args = push_options(URL, fake).unwrap();
+        args.extend(t.push_args(SHA, URL).unwrap());
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.https://github.com.helper=",
+                "-c",
+                "credential.https://github.com.helper=/fixture/bin/gh auth git-credential",
+                "push",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                URL,
+                &format!("{SHA}:refs/heads/codex/topic"),
+            ]
+        );
+        assert!(push_options("git@github.com:owner/project", fake)
+            .unwrap()
+            .is_empty());
+        for bad in [
+            "gh",
+            "/tmp/gh;other",
+            "/tmp/gh extra",
+            "/bin/$cmd",
+            r"/bin/gh\x",
+        ] {
+            assert!(push_options(URL, Path::new(bad)).is_err());
+        }
     }
 
     #[test]
