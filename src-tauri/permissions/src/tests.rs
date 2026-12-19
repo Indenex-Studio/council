@@ -166,3 +166,80 @@ fn browser_and_server_are_narrow() {
     argv[2] = "0.0.0.0".into();
     assert!(!evaluate(&gs, &c, Request::IsolatedServer { argv: &argv }));
 }
+
+#[test]
+fn github_is_bound_to_repo_tool_and_role() {
+    let mut read = grant("github_pr_view", Github, "x/y");
+    let c = Context {
+        scope: &scope(),
+        writable: false,
+        now_ms: 1,
+    };
+    let check = |tool, repo| {
+        evaluate(
+            std::slice::from_ref(&read),
+            &c,
+            Request::Github { tool, repo },
+        )
+    };
+    assert!(check("github_pr_view", "x/y"));
+    assert!(!check("github_pr_checks", "x/y"));
+    assert!(!check("github_pr_view", "x/another"));
+    assert!(!check("github_issue_update", "x/y"));
+    read.revoked = true;
+    assert!(!evaluate(
+        &[read],
+        &c,
+        Request::Github {
+            tool: "github_pr_view",
+            repo: "x/y"
+        }
+    ));
+    let mut publish = grant("open_pr", Publish, "x/y");
+    assert!(!publish.valid());
+    publish.scope.role = "coordinator".into();
+    let publish_ok = |ctx| {
+        evaluate(
+            std::slice::from_ref(&publish),
+            ctx,
+            Request::ReviewedPublish { repo: "x/y" },
+        )
+    };
+    assert!(!publish_ok(&c));
+    assert!(publish_ok(&Context {
+        scope: &publish.scope,
+        writable: false,
+        now_ms: 1
+    }));
+}
+
+#[test]
+fn deny_unknown_provider_fields_and_privilege_escalation() {
+    let c = Context {
+        scope: &scope(),
+        writable: true,
+        now_ms: 1,
+    };
+    let gs = [grant("commandExecution", Test, "")];
+    for field in [
+        "permissions",
+        "networkApprovalContext",
+        "additionalPermissions",
+        "kind",
+        "unknown",
+    ] {
+        let mut v = json!({"cwd":c.scope.workspace,"command":"cargo test"});
+        v[field] = json!("network");
+        assert!(!approval(&gs, &c, "commandExecution", &v));
+    }
+    for tool in [
+        "writeStdin",
+        "fileChange",
+        "mcp__browser__click",
+        "purchase",
+        "visual_signoff",
+        "change_settings",
+    ] {
+        assert!(!approval(&gs, &c, tool, &json!({"command":"cargo test"})));
+    }
+}

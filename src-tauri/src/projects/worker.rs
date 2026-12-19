@@ -7,7 +7,7 @@
 //!
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
-use super::status;
+use super::{status, routine::{self, Route}};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 pub enum Cmd {
     Send(String),
     /// `remember`: also allow the same thing for the rest of this thread.
-    Answer { item_id: String, allow: bool, remember: bool },
+    Answer { item_id: String, allow: bool, remember: bool, route: Route },
     Interrupt,
     Stop,
 }
@@ -183,23 +183,12 @@ impl Ctx {
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
-                    let mode = self.st.settings().auto_approve;
-                    let auto = if coordinator {
-                        None
-                    } else if mode == "reads" || mode == "routine" {
-                        super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| super::routine::stdin_routine(&input).map(|c| ("input to a terminal it already started", c))).or_else(|| {
-                            (mode == "routine").then(|| super::routine::routine(&tool, &input)).flatten().map(|c| ("a routine command", c))
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some((what, cmd)) = auto {
-                        let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
+                    let route = self.st.store.thread(&self.thread_id).map(|t| routine::route(&self.st, &t, &tool, &input)).unwrap_or(Route::Owner);
+                    if route == Route::Automatic {
+                        let (st, tid, item_id) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
-                            let _ = super::answer(&st, &tid, &iid, true, false).await;
+                            let _ = super::command(&st, &tid, Cmd::Answer { item_id, allow: true, remember: false, route }).await;
                         });
-                        let short: String = cmd.chars().take(120).collect();
-                        self.activity(&format!("Council allowed {what}: {short}"));
                     } else if coordinator && self.st.settings().coordinator_delegates {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
@@ -362,7 +351,24 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         break;
                     }
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Answer { item_id, allow, remember, route }) => {
+                        // Re-check after queueing. Revocation, expiry or a concurrent owner answer wins.
+                        if !ctx.approvals.contains_key(&item_id) { continue }
+                        if route != Route::Owner {
+                            let Ok(t) = ctx.st.store.thread(&ctx.thread_id) else { continue };
+                            let Ok(it) = ctx.st.store.item(&item_id) else { continue };
+                            let Some(d) = it.data.as_ref() else { continue };
+                            let tool = d["tool"].as_str().unwrap_or_default();
+                            if it.thread_id != t.id || it.status.as_deref() != Some("open") ||
+                                d["input"] != ctx.approvals[&item_id].1 ||
+                                routine::route(&ctx.st, &t, tool, &d["input"]) != route {
+                                ctx.activity("Permission changed. Waiting for your decision.");
+                                continue
+                            }
+                            if allow { ctx.activity(&format!("Allowed {tool} by scoped permission")); }
+                        }
+                        answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?
+                    },
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }

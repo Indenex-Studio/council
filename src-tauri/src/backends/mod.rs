@@ -106,6 +106,7 @@ pub struct LaunchSpec {
     pub new_session_id: Option<String>,
     /// Command prefixes from Settings for the edit profiles.
     pub allowlist: Vec<String>,
+    pub scoped: bool,
     /// The worker's own branch (Edit and push only).
     pub branch: Option<String>,
     /// Don't save the session (group-chat turns: the transcript is the only context).
@@ -154,6 +155,7 @@ impl LaunchSpec {
             resume: None,
             new_session_id: None,
             allowlist: vec![],
+            scoped: false,
             branch: None,
             ephemeral: false,
             disable_features: vec![],

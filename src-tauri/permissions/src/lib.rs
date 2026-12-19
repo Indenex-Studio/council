@@ -49,15 +49,22 @@ impl Grant {
         !s.project.trim().is_empty()
             && !s.device.trim().is_empty()
             && Path::new(&s.workspace).is_absolute()
-            && s.workspace != "/"
-            && !s.workspace.contains("/../")
+            && s.workspace
+                .split('/')
+                .skip(1)
+                .all(|c| !matches!(c, "" | "." | ".."))
+            && !s.workspace.chars().any(char::is_control)
             && (worker || s.role == "coordinator" || s.role == "reviewer")
             && matches!(
                 (self.persistent, self.expires_ms),
                 (true, None) | (false, Some(1..))
             )
             && (self.argv.is_empty()
-                || matches!(tool, "Bash" | "commandExecution" | "sandbox_server"))
+                || (matches!(tool, "Bash" | "commandExecution" | "sandbox_server")
+                    && self
+                        .argv
+                        .iter()
+                        .all(|a| !a.is_empty() && !a.chars().any(char::is_control))))
             && match self.operation {
                 Github => github_read(tool) && repo(&self.target),
                 Publish => s.role == "coordinator" && tool == "open_pr" && repo(&self.target),
@@ -244,6 +251,12 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
             (tool, if tool == "Read" { Read } else { Edit }, "", &[])
         }
         Request::Command { tool, argv } => {
+            if argv
+                .iter()
+                .any(|a| a.is_empty() || a.chars().any(char::is_control))
+            {
+                return false;
+            }
             if !matches!(tool, "Bash" | "commandExecution") {
                 return false;
             }
@@ -285,7 +298,7 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
         }
         _ => return false,
     };
-    if ctx.now_ms <= 0 || (!ctx.writable && !matches!(op, Read | Github | Publish)) {
+    if ctx.now_ms <= 0 || (!ctx.writable && !matches!(op, Github | Publish)) {
         return false;
     }
     grants.iter().any(|g| {
@@ -388,11 +401,31 @@ pub fn approval(
         "Bash" | "commandExecution" => {
             let codex = tool == "commandExecution";
             if codex {
-                if input["cwd"].as_str() != Some(ctx.scope.workspace.as_str())
+                if !keys(&[
+                    "threadId",
+                    "turnId",
+                    "itemId",
+                    "approvalId",
+                    "command",
+                    "cwd",
+                    "reason",
+                    "commandActions",
+                    "availableDecisions",
+                    "networkApprovalContext",
+                    "additionalPermissions",
+                    "proposedNetworkPolicyAmendments",
+                    "proposedExecpolicyAmendment",
+                    "kind",
+                ]) || input["cwd"].as_str() != Some(ctx.scope.workspace.as_str())
                     || !input["networkApprovalContext"].is_null()
                     || !input["additionalPermissions"].is_null()
                     || !input["proposedNetworkPolicyAmendments"].is_null()
                     || !input["kind"].is_null()
+                    || !input["proposedExecpolicyAmendment"].is_null()
+                    || (!input["availableDecisions"].is_null()
+                        && !input["availableDecisions"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v == "accept")))
                     || input["reason"].as_str().is_some_and(|s| {
                         [
                             "network",

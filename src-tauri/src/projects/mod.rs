@@ -220,7 +220,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             s.push_str(". Never merge, and never add a `cleared` label.\n");
         }
         PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
-        PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
+        PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When committed, tell the coordinator it is ready for review. Only the coordinator can publish after review.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
     if let Some(n) = thread.issue {
@@ -263,6 +263,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
     spec.input = InputMode::Streaming;
+    spec.scoped = routine::scoped(st, &thread.project_id);
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
@@ -273,14 +274,14 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         _ => crate::mcp::Owner::Worker,
     };
     spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
-    spec.repo_settings = project.worker_tools.repo_settings;
+    spec.repo_settings = project.worker_tools.repo_settings && !spec.scoped;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
         BackendKind::Codex => Some(s.codex_model.clone()),
     })
     .filter(|m| !m.is_empty());
     // Research: the coordinator and read-only workers (they change nothing, so reading the web is safe).
-    spec.web_research = s.web_research && (thread.kind == "coordinator" || (!seat && profile == PermissionProfile::ReadOnly));
+    spec.web_research = !spec.scoped && s.web_research && (thread.kind == "coordinator" || (!seat && profile == PermissionProfile::ReadOnly));
     if spec.web_research && !seat {
         if let Some(b) = spec.system_append.as_mut() {
             b.push_str("- You can search the web and read pages with your web search tool (not curl). Use it for facts outside the repo, and cite the pages you used.\n");
@@ -292,6 +293,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
         spec.account_connectors = project.worker_tools.account_connectors;
         spec.allowed_sites = s.allowed_sites.clone();
+    }
+    if spec.scoped {
+        spec.account_connectors = false;
+        spec.allowed_sites.clear();
+        if account.kind == BackendKind::Codex { spec.mcp_servers.clear(); }
     }
     match account.kind {
         BackendKind::Claude => {
@@ -305,7 +311,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         BackendKind::Codex => {
             let (known, codex_servers) = codex_worker_env(st, &program).await;
             let tools = &project.worker_tools;
-            let keep = |f: &str| match f {
+            let keep = |f: &str| !spec.scoped && match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
                 "browser_use" | "browser_use_external" | "in_app_browser" => tools.codex_browser,
                 "computer_use" => tools.codex_computer_use,
@@ -318,7 +324,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             spec.disable_mcp = codex_servers
                 .iter()
                 .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                .filter(|n| !(!spec.scoped && tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
             spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
@@ -772,7 +778,7 @@ pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, 
     if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
         bail!("That request isn't open any more");
     }
-    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember }).await
+    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember, route: routine::Route::Owner }).await
 }
 
 pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {

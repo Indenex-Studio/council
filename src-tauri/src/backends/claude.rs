@@ -75,6 +75,11 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         allowed.extend(spec.mcp_servers.iter().map(|m| format!("mcp__{}", m.name)));
         allowed.extend(spec.extra_allow.iter().filter(|r| !r.contains(',')).cloned());
         denied.extend(ALWAYS_DENIED.iter().filter(|s| !(spec.web_research && **s == "WebSearch")).map(|s| s.to_string()));
+        if spec.scoped {
+            // Route through the host. Council MCP has its own per-call gate.
+            allowed.retain(|r| matches!(r.as_str(), "TodoWrite" | "mcp__council__*"));
+            denied.extend([bash_rule("git push"), bash_rule("gh pr create")]);
+        }
         dedupe(&mut allowed);
         dedupe(&mut denied);
         a.extend(["--tools".into(), tools]);
@@ -394,6 +399,16 @@ mod tests {
         assert_eq!(after(&a, "--resume"), Some("abc"));
         assert!(!a.contains(&"--session-id".to_string()));
         assert_eq!(after(&a, "--model"), Some("sonnet"));
+    }
+
+    #[test]
+    fn scoped_launch_does_not_preapprove_cli_requests() {
+        let mut s = spec(BackendKind::Claude, None, Role::Worker, PermissionProfile::EditAndPush);
+        s.scoped = true;
+        s.extra_allow.push("Bash(cargo test)".into());
+        let a = args(&plan(&s));
+        let allowed = after(&a, "--allowedTools").unwrap();
+        assert!(allowed.split(',').all(|r| matches!(r, "TodoWrite" | "mcp__council__*")));
     }
 
     #[test]

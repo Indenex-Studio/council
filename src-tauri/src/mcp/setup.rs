@@ -60,7 +60,7 @@ pub fn overview(st: &AppState, p: &Project) -> Value {
             "coordinator_rules": p.coordinator_rules,
             "switches": {
                 "repo_settings (Claude loads the repo's CLAUDE.md/skills/.claude settings)": p.worker_tools.repo_settings,
-                "coordinator_approves (you may approve routine worker commands)": p.worker_tools.coordinator_approves,
+                "coordinator_approves (you may approve scoped browser requests)": p.worker_tools.coordinator_approves,
                 "codex_browser (Codex's built-in browser)": p.worker_tools.codex_browser,
                 "codex_computer_use (user-only)": p.worker_tools.codex_computer_use,
                 "account_connectors (user-only)": p.worker_tools.account_connectors,
@@ -179,7 +179,7 @@ pub fn project_change(st: &AppState, p: &Project, a: &Value) -> Result<(ProjectI
         diff.push(format!("Default worker accounts: {} → {}", names(st, &p.default_worker_accounts).join(", "), names(st, &ids).join(", ")));
         i.default_worker_accounts = ids;
     }
-    for (key, label) in [("repo_settings", "Claude loads the repo's CLAUDE.md, skills and .claude settings"), ("coordinator_approves", "Coordinator approves routine worker commands"), ("codex_browser", "Codex built-in browser")] {
+    for (key, label) in [("repo_settings", "Claude loads the repo's CLAUDE.md, skills and .claude settings"), ("coordinator_approves", "Coordinator approves scoped browser requests"), ("codex_browser", "Codex built-in browser")] {
         if let Some(v) = a[key].as_bool() {
             let field = match key {
                 "repo_settings" => &mut i.worker_tools.repo_settings,

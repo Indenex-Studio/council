@@ -2,7 +2,7 @@
 
 use super::{Grant, Owner};
 use crate::artifacts::NewArtifact;
-use crate::projects::{self, files, worker::emit};
+use crate::projects::{self, files, routine, worker::{emit, Cmd}};
 use crate::state::AppState;
 use crate::store::Thread;
 use anyhow::{bail, Context, Result};
@@ -30,7 +30,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree"], "description": "read_only for reviewers; edit_in_worktree (default) for work. Only the coordinator publishes after review."},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
@@ -70,7 +70,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("cancel_followup", "Cancel a pending follow-up by its id.", json!({"id": {"type": "string"}}), &["id"]));
         t.push(tool(
             "approve_worker_request",
-            "Answer a worker's request to run a routine command (only when the project lets you; Council tells you which requests qualify). Push, delete, network and sudo requests always go to the user.",
+            "Answer only the browser requests delegated by the owner for this worker and project.",
             json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "One short sentence, shown to the user"}}),
             &["id", "request", "allow"],
         ));
@@ -128,12 +128,12 @@ pub fn list(owner: Owner) -> Vec<Value> {
             &["id", "passed", "summary"],
         ));
     }
-    if owner != Owner::Reviewer {
+    if owner == Owner::Coordinator {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Requires a publish grant. Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
-            &[],
+            &["id"],
         ));
     }
     t.push(tool(
@@ -254,6 +254,28 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     if !allowed {
         bail!("The tool {name:?} isn't available to this session");
     }
+    let caller = st.store.thread(&g.thread_id)?;
+    let role = match g.owner { Owner::Worker => "worker", Owner::Coordinator => "coordinator", Owner::Reviewer => "reviewer" };
+    if caller.project_id != g.project_id || caller.kind != role {
+        bail!("This session does not match the project and role");
+    }
+    if council_permissions::github_read(name) {
+        let repo = if name == "board_list" {
+            st.store.project(&g.project_id)?.board.context("No project board")?
+        } else { repo_of(st, g)? };
+        if !st.settings().github_enabled ||
+            !routine::permits(st, &caller, routine::Request::Github { tool: name, repo: &repo }) {
+            bail!("This session has no active grant for this GitHub read");
+        }
+        if matches!(name, "github_pr_view" | "github_pr_checks") {
+            let pr = &args["pr"];
+            let number = pr.as_str().unwrap_or("").trim_start_matches('#');
+            let prefix = format!("https://github.com/{repo}/pull/");
+            if pr.as_u64().or_else(|| number.strip_prefix(&prefix).unwrap_or(number).parse().ok()).unwrap_or(0) == 0 {
+                bail!("Use a PR number or URL in the project's repository");
+            }
+        }
+    }
     let sink = st.sink();
     match name {
         "spawn_worker" => {
@@ -264,6 +286,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let project = st.store.project(&g.project_id)?;
             let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
+            if !matches!(profile.as_str(), "read_only" | "edit_in_worktree") {
+                bail!("Only the owner can assign that worker profile");
+            }
             let issue = args["issue"].as_i64();
             let t = projects::start_thread(
                 st.clone(),
@@ -345,6 +370,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "move_runners" => {
             let to = s(args, "to")?;
             let to = if to == "this" || to == "here" { "" } else { to };
+            if !ask_allow(st, g, &format!("Move runner services to {to:?}?")).await? { bail!("The user declined") }
             let r = crate::runners::move_to(st, to).await?;
             Ok(format!("Done: {r}."))
         }
@@ -394,6 +420,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            if !ask_allow(st, g, &format!("Stop worker {}?", t.number)).await? { bail!("The user declined") }
             projects::stop(st, &t.id).await?;
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
@@ -506,30 +533,49 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &commit[..commit.len().min(8)]))
         }
         "open_pr" => {
-            let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
-                (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only open their own pull request"),
-                (Owner::Worker, _) => st.store.thread(&g.thread_id)?,
-                (_, Some(id)) => worker_of(st, g, id)?,
-                (_, None) => bail!("`id` is required"),
+            let t = worker_of(st, g, s(args, "id")?)?;
+            let branch = t.branch.as_deref().context("No worker branch")?;
+            if branch.is_empty() || branch.starts_with('-') || Some(branch) == t.base.as_deref()
+                || matches!(branch, "main" | "master" | "production" | "prod") {
+                bail!("Only worker branches can be published");
+            }
+            let authorize = || -> Result<()> {
+                let caller = st.store.thread(&g.thread_id)?;
+                let repo = repo_of(st, g)?;
+                if g.owner != Owner::Coordinator || caller.kind != "coordinator" || caller.project_id != g.project_id ||
+                    !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") || !st.settings().github_enabled ||
+                    !routine::permits(st, &caller, routine::Request::ReviewedPublish { repo: &repo }) {
+                    bail!("Only a coordinator with an active publish grant may publish a reviewed worker branch");
+                }
+                Ok(())
             };
+            authorize()?;
             // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
             // merged or closed one gets a new PR.
             if let Some(url) = t.pr_url.clone() {
+                let prefix = format!("https://github.com/{}/pull/", repo_of(st, g)?);
+                if !url.strip_prefix(&prefix).is_some_and(|n| n.parse::<u64>().is_ok()) {
+                    bail!("The PR is outside the granted repository");
+                }
                 let state = crate::github::pr_state(st, &url).await?.state;
                 if state == "OPEN" {
                     projects::review_gate(st, &t).await?;
-                    if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
+                    if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
                         bail!("The user declined");
                     }
+                    projects::review_gate(st, &t).await?;
+                    authorize()?;
                     projects::update_pr(st, &sink, &t.id, &url).await?;
                     return Ok(format!("Pushed the reviewed commits to {url}"));
                 }
             }
             projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
-            if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+            if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
                 bail!("The user declined");
             }
+            projects::review_gate(st, &t).await?;
+            authorize()?;
             let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
             Ok(format!("Opened {url}"))
         }
@@ -543,8 +589,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
-            let cmd = projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
-            projects::answer(st, &t.id, &it.id, allow, false).await?;
+            let cmd = routine::delegated(st, &t, &it).context("Only the owner can answer this request")?;
+            projects::command(st, &t.id, Cmd::Answer { item_id: it.id.clone(), allow, remember: false, route: routine::Route::Coordinator }).await?;
             let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
             projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
             Ok(format!("{} thread {}'s request.", if allow { "Allowed" } else { "Denied" }, t.number))
@@ -569,6 +615,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
+            if ch.add_labels.iter().any(|l| l.eq_ignore_ascii_case("cleared")) {
+                bail!("Council never adds the cleared label");
+            }
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
             }
@@ -701,7 +750,7 @@ async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
-    if !st.settings().github_confirm_writes {
+    if !st.settings().github_confirm_writes && !routine::scoped(st, &g.project_id) {
         return Ok(true);
     }
     let (_, who) = author(st, g);
@@ -755,6 +804,7 @@ mod tests {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
+        assert!(c.contains(&"open_pr".into()) && !w.contains(&"open_pr".into()));
         for n in ["spawn_worker", "message_worker", "stop_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
@@ -793,10 +843,26 @@ mod github_tool_tests {
         let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
         let g = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
 
+        st.store.set_thread_worktree(&c.id, t.path().to_str().unwrap(), None, None).unwrap();
+        assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
+        let scope = routine::scope(&st.store.thread(&c.id).unwrap()).unwrap();
+        let grants = ["github_issue_list", "board_list"].into_iter().map(|tool| routine::Grant {
+            scope: scope.clone(), tool: tool.into(), operation: council_permissions::Operation::Github,
+            target: (if tool == "board_list" { "X/1" } else { "X/H" }).into(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+        }).collect();
+        let grants: Vec<routine::Grant> = grants;
+        routine::save(&st, vec![], grants.clone()).unwrap();
+        assert!(routine::save(&st, vec![], vec![]).is_err(), "reject stale tabs");
         let out = call(&st, &g, "github_issue_list", &json!({})).await.unwrap();
         assert!(out.contains("Weapon grip"));
         let out = call(&st, &g, "board_list", &json!({"status": "Todo"})).await.unwrap();
         assert!(out.contains("5671"));
+
+        let mut revoked = grants.clone();
+        revoked[0].revoked = true;
+        routine::save(&st, grants.clone(), revoked.clone()).unwrap();
+        assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
+        assert!(routine::save(&st, revoked, grants).is_err(), "revocations cannot be undone");
 
         // Denied: nothing is sent to GitHub.
         let (st2, pid) = (st.clone(), p.id.clone());

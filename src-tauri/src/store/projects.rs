@@ -17,8 +17,7 @@ pub struct WorkerTools {
     pub codex_browser: bool,
     /// Codex computer use: controls the whole desktop.
     pub codex_computer_use: bool,
-    /// The coordinator may answer workers' routine command requests (never pushes, deletions, network
-    /// or privileges; see projects::routine). Everything else still asks the user.
+    /// The coordinator may answer explicitly granted browser requests.
     pub coordinator_approves: bool,
     /// Claude sessions (coordinator and workers) load the repo's own CLAUDE.md, .claude/skills and
     /// .claude/settings.json (`--setting-sources project`). Never the user's ~/.claude settings.
