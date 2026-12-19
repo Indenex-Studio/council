@@ -8,6 +8,7 @@
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
 use super::status;
+use crate::orchestration::events;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -428,6 +429,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     let thread_id = thread.id.clone();
     let generation = thread.generation;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
+    events::begin(&st.store, &thread_id, Some(&thread.project_id), &account, Some(generation), spec.model.as_deref(), spec.effort.as_deref())?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
     for _attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
@@ -476,6 +478,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
                             BackendKind::Claude => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                                    events::observe(&st.store, &thread_id, generation, &v)?;
+                                }
                                 for e in claude::parse_line(&l) { ctx.apply(e); }
                             }
                             BackendKind::Codex => {
@@ -676,6 +681,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 
 /// One JSON-RPC message from `codex app-server`.
 async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -815,6 +821,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expec
 
 async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
     let thread_id = thread.id.clone();
+    events::begin(&st.store, &thread_id, Some(&thread.project_id), &launch.account, Some(thread.generation), launch.model.as_deref(), None)?;
     let mut ctx = Ctx {
         st: st.clone(),
         sink: sink.clone(),
@@ -1006,6 +1013,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     ctx.raw.push(l.clone());
+                    if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                        events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
+                    }
                     for e in codex::parse_exec_line(&l) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
@@ -1133,6 +1143,25 @@ mod worker_tests {
         let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Claude, name: "fixture".into(), folder: None };
         let spec = LaunchSpec::chat_seat(dir.join("unused"), account, dir.to_owned());
         (AppState::new(paths, store, Default::default()), thread, spec)
+    }
+
+    #[tokio::test]
+    async fn orchestration_switch_preserves_only_same_account() {
+        let (state, thread, spec) = fixture();
+        let store = &state.store;
+        store.set_thread_session(&thread.id, Some("old")).unwrap();
+        store.set_thread_runner(&thread.id, "claude", &spec.account.id, Some("manual")).unwrap();
+        let same = store.thread(&thread.id).unwrap();
+        assert_eq!(same.session_id.as_deref(), Some("old"));
+        let g = events::begin(store, &thread.id, Some(&thread.project_id), &spec.account, Some(same.generation), Some("manual"), None).unwrap();
+        store.set_thread_runner(&thread.id, "codex", "other", None).unwrap();
+        assert!(store.thread(&thread.id).unwrap().session_id.is_none());
+        events::observe(store, &thread.id, g, &json!({"type":"system","subtype":"init","model":"late"})).unwrap();
+        let view = crate::orchestration::get(store, &json!({"scope":"global"})).unwrap();
+        assert_eq!(view["agents"], json!([]));
+        assert_eq!(view["models"], json!([]));
+        let handoff = super::super::handoff_summary(&state, &thread, "previous").unwrap();
+        for section in ["Task", "Decisions", "Files", "Tests", "Issues"] { assert!(handoff.contains(section)); }
     }
 
     #[tokio::test]

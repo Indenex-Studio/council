@@ -1,0 +1,284 @@
+//! Store only runner identity, provider metadata and bounded numeric observations.
+use super::*;
+use crate::backends::Account;
+use crate::store::now_ms;
+
+pub fn begin(
+    store: &Store,
+    id: &str,
+    project: Option<&str>,
+    account: &Account,
+    generation: Option<i64>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<i64> {
+    let c = store.conn();
+    let g = if let Some(g) = generation {
+        ensure!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND generation=? AND account_id=?)",
+                params![id, g, account.id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "Stale launch"
+        );
+        g
+    } else {
+        c.query_row(
+            "SELECT COALESCE(MAX(generation),0)+1 FROM orchestration_runs WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?
+    };
+    let body = json!({"thread_id":id,"project_id":project,"provider":account.kind.as_str(),"account_id":account.id,"generation":g,"requested_model":model,"confirmed_model":null,"effort":effort,"speed":"standard","reason":if model.is_some(){"Explicit request"}else{"CLI default"}});
+    c.execute(
+        "INSERT OR REPLACE INTO orchestration_runs VALUES(?,?,?,?,?,?)",
+        params![
+            id,
+            g,
+            project,
+            account.id,
+            account.kind.as_str(),
+            body.to_string()
+        ],
+    )?;
+    Ok(g)
+}
+
+fn row(account: &str, provider: &str, id: &str) -> Value {
+    json!({"account_id":account,"provider":provider,"id":id,"available":true,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
+}
+
+pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
+    let entries = result["data"].as_array().context("No model list")?;
+    let mut c = store.conn();
+    let tx = c.transaction()?;
+    for entry in entries {
+        let Some(id) = entry["model"]
+            .as_str()
+            .or(entry["id"].as_str())
+            .filter(|m| model_id(m).is_ok())
+        else {
+            continue;
+        };
+        let mut v = row(account, "codex", id);
+        v["available"] = json!(entry["hidden"] != true && entry["available"] != false);
+        v["efforts"] = json!(entry["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["reasoningEffort"].as_str())
+            .collect::<Vec<_>>());
+        v["context_window"] = json!(entry["contextWindow"].as_u64());
+        v["capabilities"] = json!(entry["inputModalities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>());
+        tx.execute(
+            "INSERT OR REPLACE INTO orchestration_models VALUES(?,?,?)",
+            params![account, id, v.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn usage(v: &Value) -> Option<Value> {
+    let mut u = json!({"observed_at_ms":now_ms(),"remaining_pct":null,"weekly_remaining_pct":null,"reset_at_ms":null,"weekly_reset_at_ms":null,"input_tokens":null,"output_tokens":null});
+    let mut window = |weekly: bool, used: Option<f64>, reset: Option<i64>| {
+        let (pct, at) = if weekly {
+            ("weekly_remaining_pct", "weekly_reset_at_ms")
+        } else {
+            ("remaining_pct", "reset_at_ms")
+        };
+        u[pct] = json!(used
+            .filter(|x| (0.0..=100.0).contains(x))
+            .map(|n| 100.0 - n));
+        u[at] = json!(reset.and_then(|n| n.checked_mul(1000)));
+    };
+    match (v["type"].as_str(), v["method"].as_str()) {
+        (Some("rate_limit_event"), _) => {
+            let i = &v["rate_limit_info"];
+            for (name, weekly) in [("five_hour", false), ("seven_day", true)] {
+                let w = &i["unifiedWindows"][name];
+                if w.is_object() {
+                    window(
+                        weekly,
+                        w["utilization"].as_f64().map(|n| n * 100.0),
+                        w["resetsAt"].as_i64(),
+                    )
+                } else if i["rateLimitType"] == name {
+                    window(weekly, None, i["resetsAt"].as_i64())
+                }
+            }
+        }
+        (_, Some("account/rateLimits/updated")) => {
+            for name in ["primary", "secondary"] {
+                let w = &v["params"]["rateLimits"][name];
+                if !w.is_object() {
+                    continue;
+                }
+                let weekly = match w["windowDurationMins"].as_i64() {
+                    Some(10080) => true,
+                    None if name == "secondary" => continue,
+                    _ => false,
+                };
+                window(weekly, w["usedPercent"].as_f64(), w["resetsAt"].as_i64());
+            }
+        }
+        (_, Some("thread/tokenUsage/updated")) => {
+            let t = &v["params"]["tokenUsage"]["total"];
+            u["input_tokens"] = json!(t["inputTokens"].as_u64());
+            u["output_tokens"] = json!(t["outputTokens"].as_u64());
+            u["basis"] = json!("session_total");
+        }
+        (Some("result" | "turn.completed"), _) => {
+            u["input_tokens"] = json!(v["usage"]["input_tokens"].as_u64());
+            u["output_tokens"] = json!(v["usage"]["output_tokens"].as_u64());
+            u["basis"] = json!("turn");
+            if u["input_tokens"].is_null() && u["output_tokens"].is_null() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(u)
+}
+
+pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
+    let model = match (v["type"].as_str(), v["method"].as_str()) {
+        (Some("system"), _) if v["subtype"] == "init" => v["model"].as_str(),
+        (Some("thread.started"), _) => v["model"].as_str(),
+        (_, Some("thread/started")) => v["params"]["thread"]["model"].as_str(),
+        (_, None) if v["result"]["thread"]["id"].is_string() => v["result"]["model"]
+            .as_str()
+            .or(v["result"]["thread"]["model"].as_str()),
+        _ => None,
+    };
+    let sample = usage(v);
+    if model.is_none() && sample.is_none() {
+        return Ok(());
+    }
+    let c = store.conn();
+    let run:Option<(String,String,String)>=c.query_row("SELECT account,provider,body FROM orchestration_runs WHERE id=?1 AND generation=?2 AND NOT EXISTS (SELECT 1 FROM threads WHERE id=?1 AND generation<>?2)",params![id,g],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((account, provider, body)) = run else {
+        return Ok(());
+    };
+    if let Some(m) = model.filter(|m| !m.is_empty()) {
+        let mut body: Value = serde_json::from_str(&body)?;
+        body["confirmed_model"] = json!(m);
+        let mismatch = body["requested_model"]
+            .as_str()
+            .is_some_and(|wanted| wanted != m);
+        if mismatch {
+            body["reason"] = json!("Provider reported a different model")
+        }
+        c.execute(
+            "UPDATE orchestration_runs SET body=? WHERE id=? AND generation=?",
+            params![body.to_string(), id, g],
+        )?;
+        if model_id(m).is_ok() {
+            c.execute(
+                "INSERT OR IGNORE INTO orchestration_models VALUES(?,?,?)",
+                params![account, m, row(&account, &provider, m).to_string()],
+            )?;
+        }
+        if mismatch && provider == "codex" {
+            bail!("Codex reported a different model than requested")
+        }
+    }
+    if let Some(mut u) = sample {
+        u["provider"] = json!(provider);
+        u["account_id"] = json!(account);
+        u["thread_id"] = json!(id);
+        u["generation"] = json!(g);
+        insert_usage(&c, &account, &u)?;
+    }
+    Ok(())
+}
+
+pub fn limits(store: &Store, account: &str, r: &Value) -> Result<()> {
+    if !r.is_object() {
+        return Ok(());
+    }
+    if let Some(mut u) =
+        usage(&json!({"method":"account/rateLimits/updated","params":{"rateLimits":r}}))
+    {
+        u["account_id"] = json!(account);
+        u["provider"] = json!("codex");
+        insert_usage(&store.conn(), account, &u)?;
+    }
+    Ok(())
+}
+
+fn insert_usage(c: &rusqlite::Connection, account: &str, u: &Value) -> Result<()> {
+    c.execute(
+        "INSERT INTO orchestration_usage VALUES(?,?)",
+        params![account, u.to_string()],
+    )?;
+    c.execute("DELETE FROM orchestration_usage WHERE account=?1 AND rowid NOT IN (SELECT rowid FROM orchestration_usage WHERE account=?1 ORDER BY rowid DESC LIMIT 128)",[account])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fake_transport_keeps_confirmation_separate_and_rejects_old_events() {
+        let st = Store::in_memory().unwrap();
+        let a = st.add_account(BackendKind::Codex, "fake", None).unwrap();
+        let chat = st.create_chat("ask", "test").unwrap();
+        let seat = st
+            .add_seat(&chat.id, &a.id, "codex", "fake", "ask")
+            .unwrap();
+        let start = || begin(&st, &seat.id, None, &a, None, Some("fake"), Some("high")).unwrap();
+        let old = start();
+        let g = start();
+        let reply = json!({"result":{"model":"fake","thread":{"id":"session"}}});
+        observe(&st, &seat.id, old, &reply).unwrap();
+        let snapshot = || get(&st, &json!({"scope":"global"})).unwrap();
+        assert!(snapshot()["agents"][0]["confirmed_model"].is_null());
+        observe(&st, &seat.id, g, &reply).unwrap();
+        assert_eq!(snapshot()["agents"][0]["confirmed_model"], "fake");
+        assert!(observe(
+            &st,
+            &seat.id,
+            g,
+            &json!({"result":{"model":"other","thread":{"id":"session"}}})
+        )
+        .is_err());
+        assert_eq!(snapshot()["agents"][0]["requested_model"], "fake");
+        catalog(&st,&a.id,&json!({"data":[{"model":"fake","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]})).unwrap();
+        assert_eq!(snapshot()["models"][0]["efforts"], json!(["high"]));
+        observe(
+            &st,
+            &seat.id,
+            g,
+            &json!({"type":"turn.completed","usage":{"input_tokens":55}}),
+        )
+        .unwrap();
+        let u = &snapshot()["usage"][0];
+        assert_eq!(u["account_id"], a.id);
+        assert_eq!(u["input_tokens"], 55);
+        assert!(u["output_tokens"].is_null() && u["remaining_pct"].is_null());
+    }
+    #[test]
+    fn actual_weekly_windows_are_not_short_windows() {
+        for line in [
+            include_str!("../../../docs/samples/codex-appserver.jsonl")
+                .lines()
+                .find(|l| l.contains("account/rateLimits/updated"))
+                .unwrap(),
+            include_str!("../../../docs/samples/claude-chat.jsonl")
+                .lines()
+                .find(|l| l.contains("rate_limit_event"))
+                .unwrap(),
+        ] {
+            let u = usage(&serde_json::from_str(line).unwrap()).unwrap();
+            assert!(u["weekly_remaining_pct"].is_number());
+            assert!(u["weekly_reset_at_ms"].as_i64().unwrap() > 1_000_000_000_000);
+        }
+    }
+}

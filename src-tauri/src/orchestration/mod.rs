@@ -1,4 +1,5 @@
 //! Explicit launch settings. Automatic planning stays disconnected until sibling integration.
+pub mod events;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
@@ -136,6 +137,7 @@ pub fn save(store: &Store, input: &Value) -> Result<()> {
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
+    scoped_model: bool,
 }
 
 pub fn resolve(
@@ -153,6 +155,7 @@ pub fn resolve(
         BackendKind::Codex => &s.codex_model,
     };
     let mut model = (!legacy.is_empty()).then(|| legacy.clone());
+    let mut scoped_model = false;
     let mut effort = None;
     let mut pin = None;
     let mut denied = vec![];
@@ -181,6 +184,7 @@ pub fn resolve(
         }
         validate(&v, Some(provider))?;
         if let Some(m) = v["model"].as_str() {
+            scoped_model = true;
             model = Some(m.into());
             if v["pinned"] == true {
                 pin = model.clone()
@@ -194,6 +198,7 @@ pub fn resolve(
         }
     }
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
+        scoped_model = pin.is_some() || preview.is_some_and(|x| x["policy"]["model"] == m);
         model = Some(m.to_owned())
     }
     if let Some(m) = &model {
@@ -207,7 +212,65 @@ pub fn resolve(
             "Explicit model conflicts with a pin"
         );
     }
-    Ok(Choice { model, effort })
+    Ok(Choice {
+        model,
+        effort,
+        scoped_model,
+    })
+}
+
+impl Choice {
+    // Existing model text fields can contain CLI aliases. New policies and delegated
+    // model choices must instead refer to an ID reported for this account.
+    fn check(self, store: &Store, account: Option<&str>, kind: BackendKind) -> Result<Self> {
+        let Some(model) = &self.model else {
+            return Ok(self);
+        };
+        let c = store.conn();
+        let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
+        if let Some(data) = body {
+            let v: Value = serde_json::from_str(&data)?;
+            ensure!(v["available"] == true, "Model unavailable on this account");
+            if let (Some(e), Some(es)) = (&self.effort, v["efforts"].as_array()) {
+                ensure!(
+                    es.is_empty() || es.iter().any(|x| x.as_str() == Some(e.as_str())),
+                    "Effort unsupported by selected model"
+                );
+            }
+        } else {
+            ensure!(
+                !self.scoped_model,
+                "Model has not been confirmed for this account"
+            );
+        }
+        Ok(self)
+    }
+}
+
+pub fn launch(
+    store: &Store,
+    s: &Settings,
+    account: &crate::backends::Account,
+    project: Option<&str>,
+    agent: Option<&str>,
+    explicit: Option<&str>,
+    options: Option<&Value>,
+) -> Result<Choice> {
+    resolve(store, s, account.kind, project, agent, explicit, options)?.check(
+        store,
+        Some(&account.id),
+        account.kind,
+    )
+}
+
+pub fn delegation_provider(store: &Store, project: &str) -> Result<String> {
+    let c = store.conn();
+    for k in [json!(["project", project, ""]), json!(["global", "", ""])] {
+        if let Some(p) = read(&c, &k.to_string())?["provider"].as_str() {
+            return Ok(p.to_owned());
+        }
+    }
+    Ok("claude".into())
 }
 
 pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
@@ -227,7 +290,20 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .as_ref()
         .filter(|t| t.backend == kind.as_str())
         .and_then(|t| t.model.as_deref());
-    match resolve(store, s, kind, project, id, explicit, Some(input)) {
+    let seat = id.and_then(|id| store.seat(id).ok());
+    let chat = seat
+        .as_ref()
+        .and_then(|seat| store.chat(&seat.chat_id).ok());
+    let project = project.or_else(|| chat.as_ref()?.project_id.as_deref());
+    let account = t
+        .as_ref()
+        .filter(|t| t.backend == kind.as_str())
+        .and_then(|t| t.account_id.as_deref())
+        .or_else(|| seat.as_ref().map(|s| s.account_id.as_str()))
+        .or(input["account_id"].as_str());
+    match resolve(store, s, kind, project, id, explicit, Some(input))
+        .and_then(|c| c.check(store, account, kind))
+    {
         Ok(c) if c.model.is_some() => Ok(
             json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":"Explicit model"}),
         ),
@@ -253,7 +329,7 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
         }
         Ok(out)
     };
-    let mut agents = rows("SELECT body FROM orchestration_runs")?;
+    let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;
     agents.retain(|v| {
         (!input["thread_id"].is_string() || input["thread_id"] == v["thread_id"])
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])

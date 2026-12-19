@@ -682,6 +682,7 @@ export interface OrchestrationPolicy {
   denied?: string[];
 }
 export interface OrchestrationInput {
+  account_id?: string;
   scope: "global" | "provider" | "project" | "agent";
   provider?: Provider;
   project_id?: string;

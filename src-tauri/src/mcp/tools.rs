@@ -261,7 +261,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let sink = st.sink();
     match name {
         "spawn_worker" => {
-            let backend = args["backend"].as_str().unwrap_or("claude");
+            let default_provider = crate::orchestration::delegation_provider(&st.store, &g.project_id)?;
+            let backend = match args.get("backend") {
+                Some(value) => value.as_str().context("Expected backend name")?,
+                None => default_provider.as_str(),
+            };
             if !["claude", "codex"].contains(&backend) {
                 bail!("backend must be claude or codex");
             }

@@ -323,7 +323,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
-    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+    let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
     spec.model = choice.model;
     spec.effort = choice.effort;
     // Research: the coordinator and read-only workers (they change nothing, so reading the web is safe).
@@ -483,7 +483,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.trim().is_empty());
     let mut input = json!({"scope":"agent","thread_id":"pending","provider":account.kind.as_str(),"policy":options});
-    let choice = crate::orchestration::resolve(&st.store, &st.settings(), account.kind, Some(&project.id), Some("pending"), model.as_deref(), Some(&input))?;
+    let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some("pending"), model.as_deref(), Some(&input))?;
     if n.cloud && choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
@@ -647,7 +647,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
-    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+    let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
     if choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
@@ -927,7 +927,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let account = st.store.account(account_id)?;
     let before = st.store.thread(thread_id)?;
     let model = model.filter(|m| !m.is_empty());
-    crate::orchestration::resolve(&st.store, &st.settings(), account.kind, Some(&before.project_id), Some(thread_id), model.as_deref(), None)?;
+    crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&before.project_id), Some(thread_id), model.as_deref(), None)?;
     if before.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }

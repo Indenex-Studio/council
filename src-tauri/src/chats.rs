@@ -3,6 +3,7 @@
 
 use crate::backends::{turn, turn::TurnStatus, Account, BackendEvent, BackendKind, InputMode, LaunchSpec};
 use crate::groupchat;
+use crate::orchestration::events;
 use crate::paths;
 use crate::setup;
 use crate::state::AppState;
@@ -127,7 +128,7 @@ async fn scoped_seat_spec(st: &AppState, account: &Account, cwd: std::path::Path
     let program = setup::find_cli(account.kind, &s, &st.paths.home)?;
     let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
     spec.input = InputMode::OneShot;
-    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, project, seat, None, None)?;
+    let choice = crate::orchestration::launch(&st.store, &s, &account, project, seat, None, None)?;
     spec.model = choice.model;
     spec.effort = choice.effort;
     if account.kind == BackendKind::Codex {
@@ -178,9 +179,16 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
             },
             Mode::Fresh => spec.ephemeral = true,
         }
+        let generation = events::begin(&st.store, &seat.id, chat.project_id.as_deref(), &account, None, spec.model.as_deref(), spec.effort.as_deref())?;
+        let mut observation_error = None;
         let mut raw = Vec::new();
         let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());
         let out = turn::run(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
+            if let Ok(v) = serde_json::from_str(line) {
+                if let Err(e) = events::observe(&st.store, &seat.id, generation, &v) {
+                    observation_error = Some(e);
+                }
+            }
             raw.push(line.to_string());
             for e in events {
                 match e {
@@ -192,6 +200,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         })
         .await?;
         let _ = st.store.add_events("seat", &seat.id, &raw);
+        if let Some(e) = observation_error { return Err(e); }
         // Keep the session only once a turn really happened, so a failed first turn never leaves a
         // session id that can't be resumed.
         if matches!(mode, Mode::Ask) && out.status == TurnStatus::Done {
@@ -262,13 +271,13 @@ pub async fn refresh_codex_usage(st: &Arc<AppState>) {
     let s = st.settings();
     let Ok(program) = crate::setup::find_cli(crate::backends::BackendKind::Codex, &s, &st.paths.home) else { return };
     for a in accounts.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex) {
-        if let Ok(Some((pct, resets))) = codex_usage(&program, &a).await {
+        if let Ok(Some((pct, resets))) = codex_usage(&program, &a, Some(&st.store)).await {
             set_usage(st, &st.sink(), &a.id, pct, resets);
         }
     }
 }
 
-async fn codex_usage(program: &std::path::Path, account: &crate::backends::Account) -> Result<Option<(f64, Option<i64>)>> {
+async fn codex_usage(program: &std::path::Path, account: &crate::backends::Account, store: Option<&crate::store::Store>) -> Result<Option<(f64, Option<i64>)>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (env_set, env_remove) = crate::backends::account_env(account);
     let mut c = tokio::process::Command::new(program);
@@ -286,26 +295,41 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
         crate::backends::codex::rpc_request(1, "initialize", crate::backends::codex::initialize_params()),
         crate::backends::codex::rpc_notification("initialized", serde_json::json!({})),
         crate::backends::codex::rpc_request(2, "account/rateLimits/read", serde_json::Value::Null),
+        crate::backends::codex::rpc_request(3, "model/list", serde_json::json!({"limit":100})),
     ];
     for m in msgs {
         stdin.write_all(format!("{m}\n").as_bytes()).await?;
     }
     stdin.flush().await?;
+    let mut limits = None;
     let read = async {
+        let mut listed = false;
+        let mut received = false;
         while let Some(l) = lines.next_line().await? {
             let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
+            if v["id"] == 3 {
+                listed = true;
+                if let Some(store) = store {
+                    let _ = events::catalog(store, &account.id, &v["result"]);
+                }
+            }
             if v["id"] == 2 {
+                received = true;
                 let r = &v["result"]["rateLimits"];
+                if let Some(store) = store {
+                    let _ = events::limits(store, &account.id, r);
+                }
                 let windows: Vec<&serde_json::Value> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| w["usedPercent"].is_number()).collect();
                 let top = windows.into_iter().max_by(|a, b| a["usedPercent"].as_f64().partial_cmp(&b["usedPercent"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-                return Ok::<_, anyhow::Error>(top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64())));
+                limits = top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64()));
             }
+            if listed && received { break; }
         }
-        Ok(None)
+        Ok::<(), anyhow::Error>(())
     };
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), read).await.unwrap_or(Ok(None));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), read).await;
     let _ = child.kill().await;
-    out
+    Ok(limits)
 }
 
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
@@ -730,13 +754,36 @@ pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn orchestration_fake_discovery_is_account_scoped() {
+        use crate::orchestration::{get, preview};
+        use serde_json::json;
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account(BackendKind::Codex, "fake", None).unwrap();
+        let program = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_codex_appserver.py");
+        assert_eq!(codex_usage(&program, &account, Some(&store)).await.unwrap(), Some((15.0, Some(42))));
+        let snapshot = get(&store, &json!({"scope":"global"})).unwrap();
+        assert_eq!(snapshot["usage"][0]["remaining_pct"], 85.0);
+        assert_eq!(snapshot["usage"][0]["reset_at_ms"], 42000);
+        assert_eq!(snapshot["models"][0]["id"], "fixture-model");
+        let mut input = json!({"scope":"provider","provider":"codex","account_id":account.id,
+            "policy":{"pinned":true,"model":"fixture-model","effort":"medium"}});
+        let status = |v: &serde_json::Value| preview(&store, &Settings::default(), v).unwrap()["status"].clone();
+        assert_eq!(status(&input), "selected");
+        input["policy"]["effort"] = json!("high");
+        assert_eq!(status(&input), "blocked");
+        input["policy"]["effort"] = json!("medium");
+        input["account_id"] = json!("other");
+        assert_eq!(status(&input), "blocked");
+    }
+
     /// Real (the user's default Codex sign-in): read its usage %.
     #[tokio::test]
     #[ignore]
     async fn real_codex_usage() {
         let prog = crate::paths::which("codex").expect("codex on PATH");
         let a = crate::backends::Account { id: "x".into(), kind: crate::backends::BackendKind::Codex, name: "c".into(), folder: None };
-        let u = codex_usage(&prog, &a).await.unwrap();
+        let u = codex_usage(&prog, &a, None).await.unwrap();
         println!("USAGE {u:?}");
         assert!(u.is_some_and(|(p, _)| (0.0..=100.0).contains(&p)));
     }
