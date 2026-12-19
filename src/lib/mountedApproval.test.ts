@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { expect, test, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
+import ThreadView from "../views/ThreadView.svelte";
 import ProjectChat from "../views/ProjectChat.svelte";
 import { projects } from "./projects.svelte";
 import { api, type Item, type Project, type ProjectChat as Chat, type Thread, type ThreadEvent } from "./api.svelte";
@@ -70,5 +71,31 @@ test("mounted chat and cached timeline expire before refresh and stay expired af
     await unmount(component);
     vi.restoreAllMocks();
     vi.useRealTimers();
+  }
+});
+
+test("queued thread hides Resume and preserves the original task until scheduled", async () => {
+  const thread = { id: "queued", project_id: "demo", kind: "worker", backend: "claude",
+    status: "queued", task: "Original task", profile: "read_only" } as Thread;
+  vi.spyOn(api, "threadGet").mockResolvedValue({
+    thread, items: [], running: false, delivery_paused: false, delivery: null, dirty: null,
+  });
+  const resume = vi.spyOn(api, "threadResume").mockResolvedValue(undefined);
+  const component = mount(ThreadView, { target: document.body, props: { id: thread.id } });
+  try {
+    await tick();
+    await tick();
+    const buttons = () => Array.from(document.querySelectorAll("button"), b => b.textContent?.trim());
+    expect(document.body.textContent).toContain("original task");
+    expect(buttons()).not.toContain("Resume");
+    expect(buttons()).not.toContain("Send");
+    expect(projects.view?.thread.task).toBe("Original task");
+    expect(resume).not.toHaveBeenCalled();
+    projects.view!.thread.status = "stopped";
+    await tick();
+    expect(buttons()).toContain("Resume");
+  } finally {
+    await unmount(component);
+    vi.restoreAllMocks();
   }
 });

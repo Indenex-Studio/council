@@ -326,6 +326,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_interrupt": case "thread_resume": {
         const t = mockThreads.find((x) => x.id === args.id);
         if (!t) return null;
+        if (t.status === "queued") throw new Error("This worker must start through the queue");
         if (cmd === "thread_interrupt") pausedThreads.add(t.id);
         else pausedThreads.delete(t.id);
         t.status = "idle";

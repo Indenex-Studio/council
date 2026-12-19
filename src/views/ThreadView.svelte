@@ -187,10 +187,10 @@
         {#if busy}
           <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
-        {:else if (!v.running || v.delivery_paused) && t.status !== "done"}
+        {:else if (!v.running || v.delivery_paused) && t.status !== "done" && t.status !== "queued"}
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
-        <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        <button class="ghost" disabled={t.status === "queued"} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
         {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
         {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
@@ -339,10 +339,14 @@
     {/if}
 
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
-    <div class="composer card">
-      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
-    </div>
+    {#if t.status === "queued"}
+      <p class="small muted">Council will send the original task when this worker is eligible and a slot opens.</p>
+    {:else}
+      <div class="composer card">
+        <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+        <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      </div>
+    {/if}
   </div>
 {/if}
 
