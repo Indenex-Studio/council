@@ -56,9 +56,9 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
 }
 
 /// What a cloud worker is told (its first message, before the task).
-pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
-    let base = thread.base.clone().unwrap_or_else(|| "main".into());
-    let branch = thread.branch.clone().unwrap_or_default();
+pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> {
+    let base = thread.base.as_deref().filter(|s| !s.trim().is_empty()).context("Missing cloud base")?;
+    let branch = thread.branch.as_deref().filter(|s| !s.trim().is_empty()).context("Missing cloud branch")?;
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
     s.push_str(rules);
     if !project.instructions.trim().is_empty() {
@@ -72,7 +72,7 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     }
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
     s.push_str(&thread.task);
-    s
+    Ok(s)
 }
 
 /// The branch's latest commit on GitHub (None if it isn't there yet).

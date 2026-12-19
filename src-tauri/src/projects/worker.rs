@@ -614,8 +614,16 @@ impl CloudLaunch {
 
 /// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
 /// follow-up when resuming.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
-    if launch.account.kind != BackendKind::Codex || st.store.thread(&thread_id)?.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
+    let thread = st.store.thread(&thread_id)?;
+    if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env {
+        bail!("Expected the configured Codex cloud worker");
+    }
+    if create {
+        st.store.begin_cloud_dispatch(&thread_id)?;
+    } else {
+        st.store.require_cloud_session(&thread)?;
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     {
         let mut w = st.workers.lock().await;
@@ -693,7 +701,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        let turn = cloud_turn(&mut ctx, &launch, &msg, &mut rx).await?;
+        if ctx.codex_thread.is_none() && !matches!(turn, CloudTurn::Stopped) {
+            bail!("No Codex cloud session receipt. Check chatgpt.com/codex before creating another worker.");
+        }
+        match turn {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
@@ -836,7 +848,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
                                     ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+                                    ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id))?;
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {

@@ -412,12 +412,43 @@ impl Store {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)
     }
+    /// Consume the only permission to create a cloud session. A crash after this
+    /// update is ambiguous, so recovery always requires an existing session ID.
+    pub(crate) fn begin_cloud_dispatch(&self, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET cloud_phase='sent'
+             WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
+               AND started_at IS NOT NULL AND session_id IS NULL AND length(trim(branch))>0
+               AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
+               AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
+               AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
+                 AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)",
+            [id],
+        )?;
+        if n != 1 { bail!("Incomplete or previously dispatched cloud launch. Check the provider before retrying."); }
+        Ok(())
+    }
+
+    pub(crate) fn require_cloud_session(&self, t: &Thread) -> Result<()> {
+        let valid: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
+             WHERE t.id=?1 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id=?3
+               AND length(trim(t.session_id))>0 AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
+               AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
+               AND t.cloud_env IS ?4 AND p.github_repo=t.reserved_repo COLLATE NOCASE
+               AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
+            params![t.id, t.backend, t.session_id, t.cloud_env], |r| r.get(0),
+        )?;
+        if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
+        Ok(())
+    }
+
     /// A receipt can arrive before the CLI exits. Commit it before any further await.
     pub(crate) fn save_cloud_receipt(&self, id: &str, session: &str) -> Result<()> {
         let n = self.conn().execute(
             "UPDATE threads SET session_id=?2, updated_at=?3
              WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
-             AND session_id IS NULL AND cloud_env IS NOT NULL",
+             AND session_id IS NULL AND cloud_env IS NOT NULL AND cloud_phase='sent'",
             params![id, session, now_ms()],
         )?;
         if n != 1 { bail!("Claude launch changed before its receipt could be saved"); }
@@ -540,6 +571,11 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
+        c.execute("UPDATE threads SET status='failed', error='Cloud launch interrupted. Check the provider manually. No automatic retry.'
+                   WHERE cloud=1 AND status IN ('starting','working','waiting_for_you')
+                     AND (cloud_phase!='sent' OR coalesce(trim(session_id),'')='' OR coalesce(trim(branch),'')=''
+                       OR coalesce(trim(base),'')='' OR coalesce(trim(account_id),'')='' OR started_at IS NULL
+                       OR coalesce(reserved_repo,'')='' OR (backend='claude' AND cloud_env IS NULL))", [])?;
         c.execute("UPDATE threads SET status='cloud_pending', error=NULL
                    WHERE cloud=1 AND backend='claude' AND status='starting' AND session_id IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
