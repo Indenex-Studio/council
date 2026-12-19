@@ -18,8 +18,9 @@ vi.mock("./api.svelte", () => ({
 function history(id: string): ProjectChat {
   return {
     coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
-    items: Array.from({ length: 1000 }, (_, i) => ({ id: String(i), kind: "note", text: id + i })),
-  } as ProjectChat;
+    items: Array.from({ length: 1000 }, (_, i) => ({ id: String(i), kind: "note" as const, text: id + i,
+      thread_id: id, label: "", data: null, status: null, ref: null, created_at: i })),
+  };
 }
 
 it("switches the shell before history arrives and ignores superseded responses", async () => {
