@@ -19,7 +19,25 @@ gh release download ${tag:+"$tag"} --repo "$repo" --pattern 'council-linux-x86_6
 chmod +x "$tmp/council-linux-x86_64"
 # Check the downloaded helper in this distrobox before replacing the installed binary.
 command -v jq >/dev/null || { echo "Council needs jq for the worker isolation check." >&2; exit 1; }
-if ! echo '{"op":"hello"}' | "$tmp/council-linux-x86_64" node | jq -e '.ok == true and .worker_isolation == true' >/dev/null; then
+check_worker_isolation() {
+  local hello probe_fd result
+  hello="$(echo '{"op":"hello"}' | "$tmp/council-linux-x86_64" node)" || return 1
+  jq -se 'length == 1 and .[0].ok == true' <<<"$hello" >/dev/null || return 1
+  if jq -e 'has("worker_isolation")' <<<"$hello" >/dev/null; then
+    jq -e '.worker_isolation == true' <<<"$hello" >/dev/null
+    return
+  fi
+  # Only an explicitly selected legacy release may lack this field. Exercise
+  # the same mount options independently, never override a reported failure.
+  [ -n "$tag" ] || return 1
+  exec {probe_fd}<"$HOME" || return 1
+  result="$(/usr/bin/bwrap --die-with-parent --dev-bind / / --bind-fd "$probe_fd" "$HOME" \
+    --perms 0700 --tmpfs /var/tmp --chdir "$HOME" --setenv TMPDIR /var/tmp \
+    --setenv TMP /var/tmp --setenv TEMP /var/tmp -- /usr/bin/mktemp --tmpdir council-probe.XXXXXXXXXX)" || return 1
+  exec {probe_fd}<&-
+  [[ "$result" == /var/tmp/council-probe.* ]]
+}
+if ! check_worker_isolation; then
   echo "Worker isolation failed. Check Council and Bubblewrap support for --bind-fd, --perms, --tmpfs and namespaces in this distrobox." >&2
   exit 1
 fi
