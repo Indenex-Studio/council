@@ -122,7 +122,11 @@ exits. No status transition traverses, modifies or removes legacy
 
 The launcher requires a non-root account, unprivileged Linux user and
 mount namespaces, and a separate `/var/tmp` outside the program and working
-directory. Isolation failure blocks launch. The child sets up the mount
+directory. Before each probe and launch attempt, Council resolves any
+explicitly configured account directory and passes its resolved path to
+the CLI. A missing directory or a configured or resolved path under
+`/var/tmp` blocks launch before mounting. Default accounts keep the CLI's
+normal environment selection. The child sets up the mount
 before exec to preserve process-group leadership and pipe EOF detection.
 When integrating T15, retain one private mount per process launch and
 preserve its workspace identity checks. Remote execution is unchanged.

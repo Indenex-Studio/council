@@ -26,6 +26,26 @@ pub(super) fn configure(cmd: &mut Command, spec: &LaunchSpec) -> io::Result<()> 
             "Worker scratch needs a separate /var/tmp mount point",
         ));
     }
+    if let Some(folder) = &spec.account.folder {
+        // Check the configured path and its target before every discovery
+        // probe and spawn attempt. Never fall back to an empty account in
+        // the private mount. Only resolve directory metadata, not contents.
+        let resolved = folder
+            .canonicalize()
+            .map_err(|_| io::Error::other("Cannot resolve configured worker account directory"))?;
+        if !folder.is_absolute() || !resolved.is_dir() {
+            return Err(io::Error::other(
+                "Invalid configured worker account directory",
+            ));
+        }
+        if folder.starts_with(tmp) || resolved.starts_with(tmp) {
+            return Err(io::Error::other(
+                "Private worker scratch would hide the configured account directory under /var/tmp",
+            ));
+        }
+        // Do not ask the CLI to follow the alias again after mounting.
+        cmd.env(spec.account.kind.account_env(), resolved);
+    }
     for key in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(key, TMP);
     }

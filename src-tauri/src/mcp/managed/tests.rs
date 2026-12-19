@@ -436,6 +436,7 @@ async fn t74_account_scoped_discovery_same_executable_and_refresh() {
     let default = worker_spec(&st, &t).await.unwrap();
     assert_eq!(default.disable_mcp, ["default-tool"]);
     for name in ["first", "second"] {
+        std::fs::create_dir(folder.path().join(name)).unwrap();
         let account = st
             .store
             .add_account(BackendKind::Codex, name, Some(&folder.path().join(name)))
@@ -2040,4 +2041,88 @@ async fn t74_claude_rejection_without_result_reaps_before_notifying_supervisor()
     assert!(warnings[0].text.contains("One queued message was not sent"));
     assert!(warnings[0].text.contains("did not replay"));
     assert!(crate::chats::limits(&st).iter().any(|l| l.limited));
+}
+
+#[tokio::test]
+async fn t74_private_scratch_rejects_hidden_accounts_before_probe_or_worker() {
+    use crate::projects;
+    use std::{os::unix::fs::symlink, time::Duration};
+
+    let hidden = tempfile::Builder::new()
+        .prefix("council-empty-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    for kind in [BackendKind::Claude, BackendKind::Codex] {
+        for alias in [false, true] {
+            let (folder, st, t) = discovery("block-probe-1");
+            st.settings.write().unwrap().claude_path = fake_codex();
+            let link = folder.path().join("account-alias");
+            symlink(hidden.path(), &link).unwrap();
+            let configured = if alias { link.as_path() } else { hidden.path() };
+            let a = st
+                .store
+                .add_account(kind, "Synthetic", Some(configured))
+                .unwrap();
+            st.store
+                .set_thread_runner(&t.id, kind.as_str(), &a.id, None)
+                .unwrap();
+            let launch =
+                projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("unsent".into()));
+            let result = tokio::time::timeout(Duration::from_secs(2), launch)
+                .await
+                .unwrap();
+            // Discovery runs before the spawn acknowledgement. Claude's
+            // process setup reports failures through the registered worker.
+            assert_eq!(result.is_err(), kind == BackendKind::Codex);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while projects::is_running(&st, &t.id).await {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let thread = st.store.thread(&t.id).unwrap();
+            assert_eq!(thread.status, "failed");
+            let message = thread.error.unwrap();
+            assert!(
+                message.contains("hide the configured account directory"),
+                "{message}"
+            );
+            assert!(
+                message.contains("One queued message was not sent"),
+                "{message}"
+            );
+            assert!(!message.contains("uncertain"));
+            assert!(!folder.path().join("unexpected-launch").exists());
+            assert!(!folder.path().join("probes").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn t74_private_scratch_rechecks_account_alias_after_discovery() {
+    use crate::projects::worker_spec;
+    use std::os::unix::fs::symlink;
+    let (folder, st, mut t) = discovery("accounts");
+    let safe = folder.path().join("first");
+    std::fs::create_dir(&safe).unwrap();
+    let link = folder.path().join("account-alias");
+    symlink(&safe, &link).unwrap();
+    let a = st
+        .store
+        .add_account(BackendKind::Codex, "Synthetic", Some(&link))
+        .unwrap();
+    t.account_id = Some(a.id);
+    let spec = worker_spec(&st, &t).await.unwrap();
+    assert_eq!(spec.disable_mcp, ["first-tool"]);
+    let hidden = tempfile::Builder::new()
+        .prefix("council-empty-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::rename(&link, folder.path().join("original-link")).unwrap();
+    let missing = worker_spec(&st, &t).await.unwrap_err();
+    assert!(format!("{missing:#}").contains("Cannot resolve configured worker account directory"));
+    symlink(hidden.path(), &link).unwrap();
+    let error = worker_spec(&st, &t).await.unwrap_err();
+    assert!(format!("{error:#}").contains("hide the configured account directory"));
 }
