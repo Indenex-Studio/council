@@ -13,7 +13,6 @@ use council_lib::projects;
 use council_lib::settings::Settings;
 use council_lib::state::AppState;
 use council_lib::store::{ProjectInput, Store};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +37,7 @@ async fn worker_runs_on_another_computer() {
     std::fs::create_dir_all(&seed).unwrap();
     git(&seed, &["init", "-q", "-b", "main"]);
     std::fs::write(seed.join("a.txt"), "a\n").unwrap();
+    std::fs::write(seed.join(".gitignore"), "!/.council-tmp/\n!/.council-tmp/**\n").unwrap();
     git(&seed, &["add", "."]);
     git(&seed, &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "init"]);
     git(&seed, &["remote", "add", "origin", origin.to_str().unwrap()]);
@@ -171,7 +171,7 @@ async fn worker_runs_on_another_computer() {
     // even though the folder and the Git metadata still exist.
     let timeout = Duration::from_secs(10);
     let prepared = devices::run_blocking(&laptop, &serde_json::json!({
-        "op": "prepare_worker", "cwd": devices::split(&wt).unwrap().1,
+        "op": "prepare_isolated_worker", "cwd": devices::split(&wt).unwrap().1,
         "repo": "~/Hearthwood/", "branch": th.branch,
     }), timeout).unwrap();
     let workspace: serde_json::Value = serde_json::from_slice(&prepared).unwrap();
@@ -180,17 +180,15 @@ async fn worker_runs_on_another_computer() {
     let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
     assert!(error.to_string().contains("wrong branch"), "{error:#}");
     git(&on_disk, &["switch", "-q", th.branch.as_deref().unwrap()]);
-    let tmp = on_disk.join(projects::WORKER_TMP);
-    // Even with the same branch, owner and private mode, the prepared request is stale
-    // once the original scratch directory has been replaced.
+    let tmp = on_disk.join(".council-tmp");
+    // Even with a conflicting .gitignore, worker and child output stays off disk.
     let probe = serde_json::json!({"op":"run_worker", "program":"codex", "cwd":on_disk, "workspace":workspace});
-    let child = devices::node_plan(&laptop, &probe, &[]).spawn_piped().await.unwrap();
-    scratch_probe::replace_after_launch(child, &tmp, &lap_home.join("previous-scratch")).await;
-    for _ in 0..2 {
-        let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
-        assert!(error.to_string().contains("scratch was replaced"), "{error:#}");
+    for attempt in 0..2 {
+        let child = devices::node_plan(&laptop, &probe, &[]).spawn_piped().await.unwrap();
+        scratch_probe::replace_after_launch(child, &tmp, &lap_home.join(format!("previous-{attempt}"))).await;
+        assert!(projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap().is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
     }
-    std::fs::remove_dir(&tmp).unwrap();
     let mut malformed = st.store.thread(&th.id).unwrap();
     malformed.worktree_path = Some(format!("@laptop:{wt}"));
     assert!(projects::worker_spec(&st, &malformed).await.is_err());
@@ -204,7 +202,7 @@ async fn worker_runs_on_another_computer() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(status, "waiting_for_you");
-    assert_eq!(tmp.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert!(!tmp.exists());
     assert_eq!(st.store.thread(&th.id).unwrap().worktree_path.as_deref(), Some(wt.as_str()));
     assert!(projects::git::git(Path::new(&wt), &["status", "--porcelain"]).unwrap().is_empty());
 

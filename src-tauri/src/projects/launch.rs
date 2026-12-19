@@ -12,7 +12,6 @@ pub(super) async fn prepare(
     project: &str,
     repo: Option<&str>,
     scratch: &Path,
-    owner: &str,
 ) -> Result<Option<(DeviceConfig, Workspace)>> {
     let raw = spec.cwd.to_str().context("invalid worker path")?;
     let mut remote = None;
@@ -22,7 +21,8 @@ pub(super) async fn prepare(
             let d = devices::get(name)?;
             devices::validate(&d)?;
             let repo = devices::repo_on(&d, project)?;
-            let request = json!({"op":"prepare_worker", "cwd":path, "repo":repo, "branch":branch});
+            // Older nodes mutate checkout scratch during preparation. Fail before that step.
+            let request = json!({"op":"prepare_isolated_worker", "cwd":path, "repo":repo, "branch":branch});
             let device = d.clone();
             let bytes = tokio::task::spawn_blocking(move || {
                 devices::run_blocking(&d, &request, Duration::from_secs(60))
@@ -32,14 +32,14 @@ pub(super) async fn prepare(
             ws
         } else {
             let repo = repo.context("worker repository missing")?;
-            let ws = workspace::prepare_for(&spec.cwd, Path::new(repo), branch, Some(owner))?;
+            let ws = workspace::prepare(&spec.cwd, Path::new(repo), branch)?;
             spec.local_workspace = Some(LocalWorkspace::Checkout(Box::new(ws.clone())));
             ws
         };
         apply(spec, ws)?;
     } else {
         ensure!(spec.cwd == scratch && scratch.is_absolute() && scratch.symlink_metadata()?.is_dir(), "invalid worker folder");
-        spec.local_workspace = Some(LocalWorkspace::folder(scratch, owner)?);
+        spec.local_workspace = Some(LocalWorkspace::folder(scratch)?);
     }
     Ok(remote)
 }
@@ -57,7 +57,6 @@ fn apply(spec: &mut LaunchSpec, ws: Workspace) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projects::workspace::WORKER_TMP;
     mod scratch_probe {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/scratch_probe.rs"));
     }
@@ -88,7 +87,6 @@ mod tests {
                         cwd: cwd.clone(), common: "/repo/.git".into(),
                         own: "/repo/.git/worktrees/worker".into(), branch: "worker".into(),
                     },
-                    scratch_id: (3, 4),
                 };
                 apply(&mut s, serde_json::from_value(json!(ws))?)?;
                 s.remote = Some(RemoteTarget {
@@ -134,7 +132,7 @@ mod tests {
             let mut spec = worker(kind, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
             spec.program = "/bin/pwd".into();
             spec.branch = Some("test/topic".into());
-            prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+            prepare(&mut spec, "fixture", repo.to_str(), home.path()).await?;
             let mut plan = backends::plan(&spec);
             plan.args.clear();
             let result = plan.spawn_piped().await?.wait_with_output().await?;
@@ -148,7 +146,6 @@ mod tests {
             fs::rename(&cwd, &original)?;
             fs::create_dir(&cwd)?;
             fs::copy(original.join(".git"), cwd.join(".git"))?;
-            workspace::scratch(&cwd, None)?;
             // Worker retries build another plan from the same spec.
             let mut retry = backends::plan(&spec);
             retry.args.clear();
@@ -163,59 +160,11 @@ mod tests {
         let mut spec = worker(BackendKind::Claude, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
         spec.program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_scratch_worker.py").into();
         spec.branch = Some("test/topic".into());
-        prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+        prepare(&mut spec, "fixture", repo.to_str(), home.path()).await?;
         let mut plan = backends::plan(&spec);
         plan.args.clear();
         let child = plan.spawn_piped().await?;
-        scratch_probe::replace_after_launch(child, &cwd.join(WORKER_TMP), &home.path().join("previous")).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn local_spawn_and_rebuilt_plans_reject_private_scratch_substitution() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        for checkout in [true, false] {
-            let (home, repo, worktree) = workspace::tests::fixture()?;
-            let cwd = if checkout { worktree } else { home.path().join("folder") };
-            if !checkout { std::fs::create_dir(&cwd)?; }
-            let mut spec = worker(BackendKind::Claude, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
-            spec.program = "/bin/true".into();
-            spec.branch = checkout.then(|| "test/topic".into());
-            prepare(&mut spec, "fixture", repo.to_str(), &cwd, "worker").await?;
-            let plan = backends::plan(&spec);
-            let tmp = cwd.join(WORKER_TMP);
-            std::fs::rename(&tmp, home.path().join("previous"))?;
-            std::fs::create_dir(&tmp)?;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))?;
-            for attempt in [plan, backends::plan(&spec)] {
-                let error = attempt.spawn_piped().await.unwrap_err();
-                assert!(error.to_string().contains("scratch was replaced"), "{error}");
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn busy_retry_rejects_private_scratch_substitution() -> Result<()> {
-        let (home, repo, cwd) = workspace::tests::fixture()?;
-        let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
-        spec.branch = Some("test/topic".into());
-        let busy = home.path().join("busy");
-        std::fs::copy(workspace::BWRAP, &busy)?;
-        let writer = std::fs::OpenOptions::new().write(true).open(&busy)?;
-        prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
-        let plan = backends::plan(&spec);
-        let (result, changed) = tokio::join!(biased;
-            plan.spawn_with_bwrap(&busy),
-            async {
-                std::fs::rename(cwd.join(WORKER_TMP), home.path().join("previous"))?;
-                let changed = workspace::scratch(&cwd, None);
-                drop(writer);
-                changed
-            }
-        );
-        changed?;
-        assert!(result.unwrap_err().to_string().contains("scratch was replaced"));
+        scratch_probe::replace_after_launch(child, &cwd.join(".council-tmp"), &home.path().join("previous")).await;
         Ok(())
     }
 
@@ -227,7 +176,7 @@ mod tests {
         let busy = home.path().join("busy");
         std::fs::copy(workspace::BWRAP, &busy)?;
         let writer = std::fs::OpenOptions::new().write(true).open(&busy)?;
-        prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+        prepare(&mut spec, "fixture", repo.to_str(), home.path()).await?;
         let mut plan = backends::plan(&spec);
         plan.args.clear();
         // Poll spawn first. Its first yield is the ETXTBSY sleep while the writer is open.
@@ -251,10 +200,9 @@ mod tests {
         std::fs::create_dir(&cwd)?;
         let mut spec = worker(BackendKind::Claude, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
         spec.program = "/bin/true".into();
-        prepare(&mut spec, "fixture", None, &cwd, "worker").await?;
+        prepare(&mut spec, "fixture", None, &cwd).await?;
         std::fs::rename(&cwd, home.path().join("original"))?;
         std::fs::create_dir(&cwd)?;
-        workspace::scratch(&cwd, None)?;
         assert!(backends::plan(&spec).spawn_piped().await.unwrap_err().to_string().contains("replaced"));
         Ok(())
     }
@@ -263,24 +211,15 @@ mod tests {
     async fn restarted_worker_can_compile_and_run_tests_in_scratch() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let cwd = folder.path();
-        let tmp = cwd.join(WORKER_TMP);
         for _ in 0..2 {
             let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
-            prepare(&mut spec, "fixture", None, cwd, "worker").await?;
+            prepare(&mut spec, "fixture", None, cwd).await?;
             let mut plan = backends::plan(&spec);
-            let source = tmp.join("fixture.rs");
-            std::fs::write(&source, r#"#[test] fn output() { std::fs::write(std::env::temp_dir().join("result"), "ok").unwrap(); }"#)?;
-            let exe = tmp.join("fixture");
-            plan.program = "rustc".into();
-            plan.args = vec!["--test".into(), source.into_os_string(), "-o".into(), exe.clone().into_os_string()];
-            let compiled = plan.spawn_piped().await?.wait_with_output().await?;
-            assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
-            plan.program = exe;
-            plan.args.clear();
+            plan.program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_scratch_worker.py").into();
+            plan.args = vec!["compile".into()];
             let ran = plan.spawn_piped().await?.wait_with_output().await?;
             assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
-            assert_eq!(std::fs::read_to_string(tmp.join("result"))?, "ok");
-            std::fs::remove_dir_all(&tmp)?;
+            assert!(!cwd.join(".council-tmp").exists());
         }
         Ok(())
     }

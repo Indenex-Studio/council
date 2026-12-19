@@ -10,7 +10,6 @@ pub mod routine;
 pub mod status;
 pub mod worker;
 pub(crate) mod workspace;
-pub use workspace::WORKER_TMP;
 
 use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
 use crate::chats::Sink;
@@ -34,9 +33,6 @@ pub struct StatusChange {
 pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if old == new {
         return;
-    }
-    if matches!(new, "idle" | "done" | "stopped") {
-        clean_worker_tmp(st, thread_id);
     }
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
@@ -259,7 +255,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         None
     } else {
         let scratch = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
-        launch::prepare(&mut spec, &project.id, project.repo_path.as_deref(), &scratch, &thread.id).await?
+        launch::prepare(&mut spec, &project.id, project.repo_path.as_deref(), &scratch).await?
     };
     spec.input = InputMode::Streaming;
     spec.allowlist = s.command_allowlist.clone();
@@ -637,29 +633,6 @@ pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -
     let head = current_head(st, &t).await.unwrap_or_default();
     note(st, sink, thread_id, &format!("Pushed reviewed commits (now at {}) to {url}", &head[..head.len().min(8)]));
     Ok(())
-}
-
-/// Empty a worker's temp folder (when it finishes a turn, stops or is done). The folder itself stays:
-/// a session that goes on (its next message) still has TMPDIR pointing at it, and Codex's sandbox
-/// won't start without it.
-pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
-    let Ok(t) = st.store.thread(thread_id) else { return };
-    if t.kind != "worker" { return; }
-    let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
-    let Ok(project) = st.store.project(&t.project_id) else { return };
-    let expected = match &t.branch {
-        Some(branch) => worktree_dir(st, &project.id, branch),
-        None => st.paths.data.join("projects").join(&project.id).join("scratch").join(&t.id),
-    };
-    if expected != Path::new(&wt) { return; }
-    std::thread::spawn(move || {
-        let checkout = match (&t.branch, &project.repo_path) {
-            (Some(branch), Some(repo)) => Some((Path::new(repo), branch.as_str())),
-            (None, None) => None,
-            _ => return,
-        };
-        let _ = workspace::clean(&expected, checkout, &t.id);
-    });
 }
 
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
@@ -1053,29 +1026,6 @@ mod tests {
 
     fn open_approval(st: &AppState, id: &str) -> Item {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
-    }
-
-    #[test]
-    fn worker_tmp_is_ignored_and_emptied() {
-        let d = tempfile::tempdir().unwrap();
-        let repo = d.path();
-        let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
-        g(&["init", "-q", "-b", "main"]);
-        workspace::scratch(repo, None).unwrap();
-        let tmp = repo.join(WORKER_TMP);
-        workspace::exclude(&repo.join(".git")).unwrap();
-        workspace::exclude(&repo.join(".git")).unwrap();
-        std::fs::write(tmp.join("x"), "x").unwrap();
-        let ex = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert_eq!(ex.matches("/.council-tmp/").count(), 1, "{ex}");
-        let out = std::process::Command::new("git").arg("-C").arg(repo).args(["status", "--porcelain"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "git doesn't see it");
-        std::fs::create_dir_all(tmp.join("sub/deep")).unwrap();
-        std::fs::create_dir_all(tmp.join("codex-bwrap-x")).unwrap();
-        workspace::empty_dir(&tmp, 0).unwrap();
-        assert!(tmp.is_dir(), "the folder stays");
-        assert!(!tmp.join("x").exists() && !tmp.join("sub").exists());
-        assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
     }
 
     #[test]

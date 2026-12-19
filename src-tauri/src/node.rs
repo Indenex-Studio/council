@@ -4,7 +4,7 @@
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
 //! * `add_worktree` and `remove_worktree` → verify the exact checkout root before modifying it;
-//! * `prepare_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
+//! * `prepare_isolated_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
 //! * `{"op": "run_worker", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);
@@ -28,7 +28,7 @@ enum Request {
     Hello,
     AddWorktree { repo: String, dir: String, branch: String, base: String },
     RemoveWorktree { repo: String, dir: String, force: bool },
-    PrepareWorker { cwd: String, repo: String, branch: String },
+    PrepareIsolatedWorker { cwd: String, repo: String, branch: String },
     #[serde(alias = "run_worker")]
     Run {
         program: String,
@@ -108,7 +108,7 @@ fn serve() -> Result<()> {
             let home = dirs::home_dir().context("device home unavailable")?;
             workspace::remove_worktree(&target_path(&repo, &home)?, &target_path(&dir, &home)?, force)
         }
-        Request::PrepareWorker { cwd, repo, branch } => {
+        Request::PrepareIsolatedWorker { cwd, repo, branch } => {
             let home = dirs::home_dir().context("device home unavailable")?;
             let ws = workspace::prepare(&target_path(&cwd, &home)?, &target_path(&repo, &home)?, &branch)?;
             println!("{}", serde_json::to_string(&ws)?);
