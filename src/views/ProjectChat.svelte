@@ -136,15 +136,24 @@
     });
   }
 
+  let sending = $state(false);
   async function send() {
-    if ((!text.trim() && !pending.length) || adding) return;
+    if (sending || (!text.trim() && !pending.length) || adding) return;
+    const id = project.id;
     const t = text;
     const imgs = pending.map((p) => p.id);
-    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
-    if (ok !== undefined) {
-      text = "";
-      pending = [];
-      await projects.openChat(project.id);
+    sending = true;
+    try {
+      await projects.run(async () => {
+        await api.projectChatSend(id, t, imgs);
+        if (project.id !== id) return;
+        // The previous Claude turn can still be running while the owner edits.
+        if (text === t) text = "";
+        pending = pending.filter((p) => !imgs.includes(p.id));
+        await projects.openChat(id);
+      });
+    } finally {
+      sending = false;
     }
   }
   function onKey(e: KeyboardEvent) {
@@ -352,7 +361,7 @@
       </div>
     {/if}
     <textarea rows="3" bind:value={text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!text.trim() && !pending.length) || !!adding || !project.coordinator_account_id}>Send</button></div>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={sending || (!text.trim() && !pending.length) || !!adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 

@@ -138,3 +138,54 @@ test("paused coordinator preserves a rejected draft and requires explicit Resume
     vi.restoreAllMocks();
   }
 });
+
+test.each([
+  { limited: true, edited: false },
+  { limited: true, edited: true },
+  { limited: false, edited: true },
+  { limited: false, edited: false },
+])("Claude chat preserves the current draft during send (limited=$limited, edited=$edited)", async ({ limited, edited }) => {
+  const project = { id: "limit", name: "Demo", coordinator_account_id: "account" } as Project;
+  const thread = { id: "claude-seat", project_id: project.id, backend: "claude", status: "working", kind: "coordinator" } as Thread;
+  vi.spyOn(api, "projectChat").mockImplementation(async () => ({
+    coordinator: { ...thread }, reviewer: null, coordinator_running: true, reviewer_running: false,
+    coordinator_paused: false, reviewer_paused: false, items: [], decisions: [],
+  }));
+  let finish!: () => void;
+  const send = vi.spyOn(api, "projectChatSend").mockImplementation(() => new Promise<void>((resolve, reject) => {
+    finish = () => thread.status === "usage_limit" ? reject(new Error("Claude reached its usage limit")) : resolve();
+  }));
+  const component = mount(ProjectChat, { target: document.body, props: { project } });
+  try {
+    await tick();
+    await tick();
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === "Send")!;
+    const draft = document.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    const edit = (value: string) => {
+      draft.value = value;
+      draft.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submission = vi.spyOn(projects, "run");
+    edit("Original");
+    await tick();
+    button.click();
+    await tick();
+    expect(send).toHaveBeenCalledWith(project.id, "Original", []);
+    expect(button.disabled).toBe(true);
+    if (edited) edit("Newer edits");
+    thread.status = limited ? "usage_limit" : "idle";
+    await projects.openChat(project.id);
+    await tick();
+    expect(projects.chat?.coordinator?.status).toBe(thread.status);
+    finish();
+    await submission.mock.results[0].value;
+    await tick();
+    expect(draft.value).toBe(edited ? "Newer edits" : limited ? "Original" : "");
+    if (limited) expect(projects.error).toContain("usage limit");
+    if (limited || edited) expect(button.disabled).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    await unmount(component);
+    vi.restoreAllMocks();
+  }
+});

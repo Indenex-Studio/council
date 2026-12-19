@@ -105,7 +105,7 @@
     if (!text.trim()) return;
     const m = text;
     const ok = await projects.run(() => api.threadSend(id, m));
-    if (ok !== undefined) text = "";
+    if (ok !== undefined && text === m) text = "";
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
