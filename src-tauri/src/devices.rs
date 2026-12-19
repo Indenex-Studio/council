@@ -191,7 +191,11 @@ pub fn git(device: &str, cwd: &str, args: &[&str]) -> Result<String> {
 
 /// Keep one device configuration throughout an operation, including identity checks.
 pub(crate) fn git_on(d: &DeviceConfig, cwd: &str, args: &[&str]) -> Result<String> {
-    let out = run_blocking(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), Duration::from_secs(120))?;
+    let mut env = vec![["GIT_TERMINAL_PROMPT", "0"]];
+    if args.contains(&"--no-optional-locks") {
+        env.push(["GIT_NO_LAZY_FETCH", "1"]);
+    }
+    let out = run_blocking(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": env}), Duration::from_secs(120))?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 

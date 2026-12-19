@@ -122,9 +122,14 @@ impl Target {
                     cmd.extend_from_slice(args);
                     git(&cmd)
                 };
-                let missing = inspect(&["ls-files", "--deleted", "--unmerged", "-z"])
-                    .context("Cannot read device checkout index")?;
-                ensure!(missing.is_empty(), "Device checkout has missing or unresolved files");
+                // Unlike ls-files, fsck verifies the index signature and checks
+                // that staged objects are reachable even outside HEAD's tree.
+                inspect(&["fsck", "--cache", "--connectivity-only", "--no-reflogs", "--no-dangling", head])
+                    .context("Cannot verify device index or required objects")?;
+                // A directory in place of a file is present to ls-files, but
+                // diff-files reports a deletion. Allow ordinary content edits.
+                let missing = inspect(&["diff-files", "--no-ext-diff", "--no-renames", "--diff-filter=DTU", "--name-only", "-z", "--"])?;
+                ensure!(missing.is_empty(), "Device checkout has missing, mistyped or unresolved files");
                 // An empty or partial index can hide missing files from ls-files.
                 // Staged deletions are indistinguishable here. Leave them intact.
                 let omitted = inspect(&["diff-index", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z", head, "--"])?;
@@ -294,7 +299,31 @@ mod tests {
                 assert_eq!(std::fs::read(&index).unwrap(), b"broken");
                 std::fs::write(&index, &original).unwrap();
 
-                std::fs::remove_file(wt.join("a.txt")).unwrap();
+                let mut bad_checksum = original.clone();
+                *bad_checksum.last_mut().unwrap() ^= 1;
+                std::fs::write(&index, &bad_checksum).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert_eq!(std::fs::read(&index).unwrap(), bad_checksum);
+                std::fs::write(&index, &original).unwrap();
+
+                // Git writes a correctly checksummed index with an absent blob.
+                let missing_blob = "1".repeat(pin.len());
+                git(&wt, &["update-index", "--cacheinfo", "100644", &missing_blob, "a.txt"]).unwrap();
+                let damaged = std::fs::read(&index).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert_eq!(std::fs::read(&index).unwrap(), damaged);
+                std::fs::write(&index, &original).unwrap();
+
+                let tracked = wt.join("a.txt");
+                std::fs::remove_file(&tracked).unwrap();
+                std::fs::create_dir(&tracked).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert!(tracked.is_dir());
+                std::fs::remove_dir(&tracked).unwrap();
+                std::os::unix::fs::symlink("keep", &tracked).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert!(tracked.is_symlink());
+                std::fs::remove_file(&tracked).unwrap();
                 assert!(target.retry(&fake).is_err());
                 assert_eq!(std::fs::read(&index).unwrap(), original);
                 git(&wt, &["read-tree", "--empty"]).unwrap();
