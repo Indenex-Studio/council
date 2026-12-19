@@ -161,6 +161,7 @@ export interface Settings {
   chunked_replies: boolean;
   coordinator_delegates: boolean;
   web_research: boolean;
+  auto_approve: "off" | "reads" | "routine";
   devices: DeviceConfig[];
   runner_units: string[];
   default_device: string;

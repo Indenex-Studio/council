@@ -124,10 +124,184 @@ fn is_routine(cmd: &str) -> bool {
     any
 }
 
+/// Places a worker must never read without the user: the CLIs' sign-ins and other secrets.
+const SECRET: &[&str] = &[
+    ".ssh", ".gnupg", ".claude", ".codex", ".config/gh", ".config/council", ".credentials", "credentials", ".netrc", ".git-credentials",
+    "id_rsa", "id_ed25519", ".pem", ".key", ".env", "keyring", "secrets", "token", ".aws", ".kube", ".docker/config",
+];
+
+/// Programs that only read (with the options checked below).
+const READERS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "find", "stat", "file", "du", "df", "tree", "pwd", "which",
+    "whereis", "realpath", "readlink", "basename", "dirname", "sort", "uniq", "cut", "tr", "column", "nl", "diff", "cmp", "md5sum",
+    "sha256sum", "sha1sum", "jq", "echo", "printf", "true", "date", "uname", "id", "whoami", "hostname", "nproc", "free", "lscpu",
+    "less", "more", "strings", "xxd", "od", "hexdump", "identify", "ffprobe", "gltf-validator", "fd", "fdfind", "locate", "test",
+];
+
+/// Simple commands (as words, quotes removed) split on unquoted `;`, `|`, `&&`, `||` and new lines.
+/// None for a lone `&` (backgrounding) or an unclosed quote.
+fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
+    let mut cmds = vec![];
+    let mut words: Vec<String> = vec![];
+    let mut w = String::new();
+    let mut in_word = false;
+    let mut q: Option<char> = None;
+    let mut it = c.chars().peekable();
+    let end_word = |w: &mut String, words: &mut Vec<String>, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(w));
+            *in_word = false;
+        }
+    };
+    while let Some(ch) = it.next() {
+        match (q, ch) {
+            (Some(qc), x) if x == qc => q = None,
+            (Some(_), '\\') if q == Some('"') => {
+                if let Some(n) = it.next() {
+                    w.push(n);
+                }
+            }
+            (Some(_), x) => w.push(x),
+            (None, '"' | '\'') => {
+                q = Some(ch);
+                in_word = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = it.next() {
+                    w.push(n);
+                    in_word = true;
+                }
+            }
+            (None, ' ' | '\t') => end_word(&mut w, &mut words, &mut in_word),
+            (None, ';' | '\n' | '|') => {
+                end_word(&mut w, &mut words, &mut in_word);
+                if ch == '|' && it.peek() == Some(&'|') {
+                    it.next();
+                }
+                cmds.push(std::mem::take(&mut words));
+            }
+            (None, '&') => {
+                end_word(&mut w, &mut words, &mut in_word);
+                if it.peek() == Some(&'&') {
+                    it.next();
+                    cmds.push(std::mem::take(&mut words));
+                } else if words.last().is_some_and(|x| x.ends_with('>') || x.ends_with('2')) || w.ends_with('>') {
+                    w.push('&');
+                    in_word = true;
+                } else {
+                    return None;
+                }
+            }
+            (None, x) => {
+                w.push(x);
+                in_word = true;
+            }
+        }
+    }
+    if q.is_some() {
+        return None;
+    }
+    end_word(&mut w, &mut words, &mut in_word);
+    cmds.push(words);
+    Some(cmds)
+}
+
+/// The command, when it only reads files and stays away from secrets: Council approves it by itself.
+pub fn read_only(tool: &str, input: &Value) -> Option<String> {
+    let cmd = match tool {
+        "Bash" => input["command"].as_str()?,
+        "commandExecution" => input["command"].as_str()?,
+        _ => return None,
+    };
+    let inner = unwrap_shell(cmd);
+    is_read_only(&inner).then(|| inner.to_string())
+}
+
+fn is_read_only(cmd: &str) -> bool {
+    let c = cmd.trim();
+    if c.is_empty() || c.len() > 4000 {
+        return false;
+    }
+    let low = c.to_lowercase();
+    if SECRET.iter().any(|s| low.contains(s)) {
+        return false;
+    }
+    // Nothing that runs other code or writes: substitution, here-docs, backgrounding, redirects (except
+    // to /dev/null or between descriptors).
+    if c.contains("$(") || c.contains('`') || c.contains("<(") || c.contains(">(") || c.contains("<<") {
+        return false;
+    }
+    for (i, _) in c.match_indices('>') {
+        let rest = c[i + 1..].trim_start_matches('>').trim_start();
+        if !(rest.starts_with("/dev/null") || rest.starts_with('&')) {
+            return false;
+        }
+    }
+    let Some(parts) = split_unquoted(c) else { return false };
+    let mut any = false;
+    for words in parts {
+        if words.is_empty() {
+            continue;
+        }
+        any = true;
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let Some(prog) = words.first() else { continue };
+        let prog = prog.rsplit('/').next().unwrap_or(prog);
+        let args = &words[1..];
+        let ok = match prog {
+            "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")
+                || (args.first() == Some(&"branch") && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
+            "find" | "fd" | "fdfind" => !args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0" | "-fprintf" | "-fls" | "-x" | "--exec" | "-X" | "--exec-batch")),
+            "sort" => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
+            "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+            p => READERS.contains(&p),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    any
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_are_approved_by_council() {
+        let ro = |c: &str| read_only("Bash", &json!({"command": c})).is_some();
+        for c in [
+            r#"find /var/home/ky -xdev -maxdepth 8 -not -path "*/.git/*" -not -path "*/containers/*" -iregex ".*\(Selected10-Private15\.glb\|metals153\).*""#,
+            "ls -la /run/media/system/NVME2TB/WAR | head -50",
+            "rg -n 'SaveGame' src/ 2>/dev/null | sort | uniq -c",
+            "git log --oneline -20 && git status -sb",
+            "cat docs/README.md",
+            "du -sh /home/ky/Downloads/* 2>&1 | sort -h | tail",
+            "/usr/bin/bash -lc 'find . -name \"*.glb\"'",
+        ] {
+            assert!(ro(c), "{c}");
+        }
+        for c in [
+            "find . -name x -delete",
+            "find . -exec rm {} ;",
+            "cat ~/.claude/.credentials.json",
+            "ls ~/.ssh",
+            "cat ~/.codex/auth.json",
+            "ls > out.txt",
+            "cat $(which x)",
+            "sed -i s/a/b/ f",
+            "git push",
+            "git branch -D x",
+            "sort -o x y",
+            "rg --pre cat x",
+            "python3 -c 'print(1)'",
+            "sleep 100 &",
+            "cp a b",
+        ] {
+            assert!(!ro(c), "{c}");
+        }
+    }
 
     fn bash(c: &str) -> Option<String> {
         routine("Bash", &json!({"command": c}))

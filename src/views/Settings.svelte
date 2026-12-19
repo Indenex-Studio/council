@@ -369,6 +369,12 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Coordinator</span>
       <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
+      <label for="aa">Approve by itself<span class="small muted block">Worker requests Council answers without asking you. Never: pushing, deleting, the network, sudo, or reading sign-ins and other secrets.</span></label>
+      <select id="aa" bind:value={draft.auto_approve}>
+        <option value="reads">Read-only commands (find, ls, grep, cat, git log…)</option>
+        <option value="routine">Also routine work (builds, tests, commits, moving files in the repo)</option>
+        <option value="off">Nothing: ask me every time</option>
+      </select>
       <span>Web research</span>
       <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files still reach only Allowed websites)</label>
       <span>Index</span>

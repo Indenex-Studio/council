@@ -179,11 +179,28 @@ impl Ctx {
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
-                    self.approvals.insert(it.id.clone(), (req_id, input));
+                    self.approvals.insert(it.id.clone(), (req_id, input.clone()));
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
-                    if coordinator && self.st.settings().coordinator_delegates {
+                    let mode = self.st.settings().auto_approve;
+                    let auto = if coordinator {
+                        None
+                    } else if mode == "reads" || mode == "routine" {
+                        super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| {
+                            (mode == "routine").then(|| super::routine::routine(&tool, &input)).flatten().map(|c| ("a routine command", c))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((what, cmd)) = auto {
+                        let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
+                        tokio::spawn(async move {
+                            let _ = super::answer(&st, &tid, &iid, true, false).await;
+                        });
+                        let short: String = cmd.chars().take(120).collect();
+                        self.activity(&format!("Council allowed {what}: {short}"));
+                    } else if coordinator && self.st.settings().coordinator_delegates {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, false, false).await;
