@@ -7,7 +7,7 @@ import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
-  api: { chatSetProject: vi.fn(), replyRetry: vi.fn(), chatsRecent: async () => [], accountLimits: async () => [], groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
+  api: { chatSetProject: vi.fn(), replyRetry: vi.fn(), chatsRecent: vi.fn(async () => []), accountLimits: async () => [], groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
   onEvent: async (name: string, cb: (e: unknown) => void) => {
     listeners.set(name, cb);
     return () => listeners.delete(name);
@@ -916,4 +916,35 @@ it("drops only the deleted project's worker drafts and ignores delayed dictation
   expect(a.text).toBe("private A");
   expect(reopened.text).toBe("");
   expect(draftFor("ThreadView:WB", "B").text).toBe("keep B active");
+});
+
+it("coalesces offscreen bursts, suppresses stale sidebar rows and discards late reads after reset", async () => {
+  vi.useFakeTimers();
+  try {
+    await chat.init();
+    await chat.open(null);
+    const recent = vi.mocked(api.chatsRecent);
+    recent.mockClear();
+    type Rows = Awaited<ReturnType<typeof api.chatsRecent>>;
+    const rows = (id: string): Rows => [groupView(id).chat];
+    const first = deferred<Rows>(), next = deferred<Rows>(), late = deferred<Rows>();
+    recent.mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise)
+      .mockReturnValueOnce(late.promise).mockResolvedValueOnce(rows("current"));
+    const emit = listeners.get("chat-event")!;
+    for (let i = 0; i < 100; i++) emit({ kind: "changed", chat_id: "away" + i });
+    expect(recent).toHaveBeenCalledTimes(1);
+    first.resolve(rows("stale"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(chat.recent).toEqual([]);
+    expect(recent).toHaveBeenCalledTimes(2);
+    next.resolve(rows("latest"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(chat.recent[0].id).toBe("latest");
+    const old = chat.loadRecent();
+    forgetHistory(null);
+    await chat.loadRecent();
+    late.resolve(rows("private"));
+    await old;
+    expect(chat.recent[0].id).toBe("current");
+  } finally { vi.useRealTimers(); }
 });
