@@ -5,7 +5,13 @@ import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
-type PartialReply = { text: string; turn: symbol };
+// A continuous buffer can span a missed completion. A working transition
+// starts a turn unless it resumes an approval in the same turn.
+type PartialReply = {
+  text: string;
+  buffer: symbol;
+  phase?: { start: number; paused: boolean };
+};
 
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
@@ -132,6 +138,7 @@ class ProjectStore {
   // before the initial snapshot identifies the two seat threads.
   private streams = new Map<string, PartialReply>();
   private changedWhileOpening = new Set<string>();
+  private seatTransitions = new Map<string, Extract<ThreadEvent, { kind: "status" }>>();
 
   private clearStream(id: string) {
     this.streams.delete(id);
@@ -143,13 +150,17 @@ class ProjectStore {
   // retires the prefix present when the read began, never a newer turn.
   private reconcileIdle(id: string, before: PartialReply | undefined) {
     const current = this.streams.get(id);
-    if (!before || current?.turn !== before.turn) return;
-    const text = current.text.slice(before.text.length);
+    if (!before || current?.buffer !== before.buffer) return;
+    // A pause or resume of the original turn protects its prefix. A pause
+    // in a *new* turn only protects the text received after this read began.
+    const start = current.phase?.start ?? 0;
+    if (current.phase !== before.phase && start === (before.phase?.start ?? 0)) return;
+    const text = current.text.slice(Math.max(before.text.length, start));
     if (!text) {
       this.clearStream(id);
       return;
     }
-    this.streams.set(id, { text, turn: Symbol() });
+    this.streams.set(id, { text, buffer: Symbol(), phase: { start: 0, paused: current.phase?.paused ?? false } });
     if (this.view?.thread.id === id) this.live = text;
     if (this.chatLive[id] !== undefined) this.chatLive[id] = text;
   }
@@ -182,6 +193,7 @@ class ProjectStore {
     // Seat IDs are unknown until the response arrives. Only active replies
     // are tracked, and the immutable values share their text with the cache.
     const before = new Map(this.streams);
+    this.seatTransitions.clear();
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
@@ -197,6 +209,12 @@ class ProjectStore {
         const running = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
         if (!running) this.clearStream(seat.id);
         else if (seat.status === "idle") this.reconcileIdle(seat.id, before.get(seat.id));
+        // Reconcile against the original snapshot before overlaying events.
+        const transition = this.seatTransitions.get(seat.id);
+        if (transition) {
+          seat.status = transition.status;
+          seat.error = transition.error ?? null;
+        }
         const text = this.streams.get(seat.id)?.text;
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -259,7 +277,7 @@ class ProjectStore {
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
-      else if (wasIdle && view.thread.status !== "waiting_for_you") this.reconcileIdle(id, before);
+      else if (wasIdle) this.reconcileIdle(id, before);
       this.live = this.streams.get(id)?.text ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
@@ -302,15 +320,21 @@ class ProjectStore {
       // Opening already merged the events and may have a newer registry
       // probe pending. Its Git follow-up must not replace either result.
       if (running === null) return;
-      this.applyRunning(view, running, fresh.running);
       const current = view.thread;
-      if (fresh.thread.status === "idle" && current.status !== "waiting_for_you") {
-        this.reconcileIdle(current.id, before);
-      }
+      // Later status events invalidate this request. An exit or a delta
+      // can still overtake it without scheduling another header read.
+      const latest = running === this.runningRequest;
+      const partial = this.streams.get(current.id);
+      const newerText = partial !== undefined && partial !== before;
+      if (latest && fresh.thread.status === "idle") this.reconcileIdle(current.id, before);
+      if (!newerText) this.applyRunning(view, running, fresh.running);
+      // A fresh header can finish a missed turn. Do not regress a terminal
+      // status to working on a late response from the previous turn.
+      const acceptStatus = latest && !newerText && ["starting", "working", "waiting_for_you"].includes(current.status);
       view.thread = {
         ...fresh.thread,
-        status: current.status,
-        error: current.error,
+        status: acceptStatus ? fresh.thread.status : current.status,
+        error: acceptStatus ? fresh.thread.error : current.error,
         last_activity: activity === this.activityRevision ? fresh.thread.last_activity : current.last_activity,
         plan: plan === this.planRevision ? fresh.thread.plan : current.plan,
       };
@@ -341,14 +365,19 @@ class ProjectStore {
     } else if (e.kind === "delta") {
       const partial = this.streams.get(id);
       const text = (partial?.text ?? "") + e.text;
-      this.streams.set(id, { text, turn: partial?.turn ?? Symbol() });
+      this.streams.set(id, partial ? { ...partial, text } : { text, buffer: Symbol() });
       if (seat) this.chatLive[id] = text;
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
+      if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
       if (endsReply(e)) this.clearStream(id);
-      else if (e.kind === "status" && e.status === "waiting_for_you") {
-        // A pause observed during an older read protects the full prefix.
+      else if (e.kind === "status") {
         const partial = this.streams.get(id);
-        if (partial) this.streams.set(id, { text: partial.text, turn: Symbol() });
+        if (partial) {
+          const paused = e.status === "waiting_for_you";
+          const continuing = paused || partial.phase?.paused;
+          const start = continuing ? partial.phase?.start ?? 0 : partial.text.length;
+          this.streams.set(id, { ...partial, phase: { start, paused } });
+        }
       }
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
