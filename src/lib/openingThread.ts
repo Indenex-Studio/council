@@ -1,9 +1,17 @@
 import type { Item, Thread, ThreadEvent, ThreadView } from "./api.svelte";
 
+// An approval pauses the turn. Its partial reply belongs to the same
+// stream when the user answers, even across a remount.
+export function endsReply(e: ThreadEvent) {
+  return (e.kind === "item" && e.item.kind === "assistant") ||
+    (e.kind === "status" && !["working", "starting", "waiting_for_you"].includes(e.status));
+}
+
 // Keep only the latest value per changed field/item during one navigation.
 // Deltas are already accumulated separately in the store's live streams.
 export class OpeningThread {
   private running?: boolean;
+  needsWorktreeCheck = false;
   private patch: Partial<Thread> = {};
   private added = new Map<string, Item>();
   private updates = new Map<string, Item>();
@@ -12,6 +20,10 @@ export class OpeningThread {
 
   record(e: ThreadEvent) {
     if (e.thread_id !== this.id) return;
+    // Git state is sampled before history. Coalesce all completions in
+    // this read and discard a prior generation's check on a restart.
+    if (e.kind === "process") this.needsWorktreeCheck = !e.running;
+    else if (endsReply(e)) this.needsWorktreeCheck = true;
     switch (e.kind) {
       case "item":
         if (!this.added.has(e.item.id)) this.added.set(e.item.id, e.item);

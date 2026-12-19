@@ -49,7 +49,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "file_delete" => res(commands::file_delete(app.state(), arg(&a, "projectId")?, arg(&a, "name")?)),
         "thread_create" => res(commands::thread_create(app.state(), app.clone(), arg(&a, "req")?).await),
         "threads_list" => res(commands::threads_list(app.state(), arg(&a, "projectId")?)),
-        "thread_get" => res(commands::thread_get(app.state(), arg(&a, "id")?).await),
+        "thread_get" => res(commands::thread_get(app.state(), arg(&a, "id")?, arg(&a, "limit")?).await),
         "thread_send" => res(commands::thread_send(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "text")?).await),
         "thread_answer" => res(commands::thread_answer(app.state(), arg(&a, "id")?, arg(&a, "itemId")?, arg(&a, "allow")?, arg(&a, "remember")?).await),
         "thread_interrupt" => res(commands::thread_interrupt(app.state(), arg(&a, "id")?).await),

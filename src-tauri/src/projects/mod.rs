@@ -956,11 +956,13 @@ pub struct ThreadView {
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    // A zero limit requests only the header and Git state.
+    let items = if limit == Some(0) { Vec::new() } else { st.store.items(thread_id, None)? };
+    Ok(ThreadView { items, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
@@ -1106,6 +1108,24 @@ mod tests {
         assert!(tmp.is_dir(), "the folder stays");
         assert!(!tmp.join("x").exists() && !tmp.join("sub").exists());
         assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
+    }
+
+    #[tokio::test]
+    async fn zero_limit_refreshes_git_state_without_history() {
+        let (_tmp, st, _sink, _events, project) = setup(true);
+        let thread = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let path = project.repo_path.as_deref().unwrap();
+        st.store.set_thread_worktree(&thread.id, path, Some("main"), Some("main")).unwrap();
+        st.store.add_item(&thread.id, "assistant", "Worker", "finished", None, None, None).unwrap();
+        let initial = thread_view(&st, &thread.id, None).await.unwrap();
+        assert_eq!(initial.items.len(), 1);
+        assert_eq!(initial.dirty, Some(false));
+
+        std::fs::write(Path::new(path).join("a.txt"), "changed").unwrap();
+        let refreshed = thread_view(&st, &thread.id, Some(0)).await.unwrap();
+        assert!(refreshed.items.is_empty());
+        assert_eq!(refreshed.dirty, Some(true));
+        assert!(refreshed.delivery.unwrap().uncommitted);
     }
 
     #[test]
