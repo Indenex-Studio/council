@@ -67,7 +67,8 @@ function observe(cb: (e: ThreadEvent) => void) {
     void onEvent<ThreadEvent>("thread-event", e => {
       if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
       else if (ended(e)) streams.delete(e.thread_id);
-      historyCache.item(e);
+      if (e.kind === "activity" || e.kind === "plan") historyCache.progress(e);
+      else historyCache.item(e);
       for (const notify of observers) notify(e);
     }).catch(() => { listening = false; });
   }
@@ -84,6 +85,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   active = true;
   private request = 0;
   private gitRequest = 0;
+  private progress?: Partial<Pick<ThreadView["thread"], "plan" | "last_activity">>;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
   private restore = false;
@@ -169,10 +171,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       return;
     }
     if (e.kind === "activity" || e.kind === "plan") {
-      if (v && "thread" in v) {
-        const patch = e.kind === "plan" ? { plan: e.plan } : { last_activity: e.text };
-        this.view = { ...v, thread: { ...v.thread, ...patch } };
-      }
+      if (!this.worker) return;
+      const patch = e.kind === "plan" ? { plan: e.plan } : { last_activity: e.text };
+      if (this.progress) Object.assign(this.progress, patch);
+      if (v && "thread" in v) this.view = { ...v, thread: { ...v.thread, ...patch } };
       return;
     }
     if (ended(e)) delete this.live[id];
@@ -225,6 +227,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   async refresh() {
     if (!this.active) return;
     const request = ++this.request;
+    // Rust persists progress before emitting it. Only events received after this
+    // read began need to override its snapshot, including on a cold mount.
+    this.progress = this.worker ? {} : undefined;
     this.loading = true;
     this.error = "";
     try {
@@ -241,9 +246,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         throw new Error("Mismatched timeline");
       }
       if (response.unchanged && (!cached || response.revision !== cached.revision)) throw new Error("Invalid timeline revision");
-      const v = response.unchanged && cached
+      let v = response.unchanged && cached
         ? { ...response, items: cached.items, has_older: cached.has_older, unchanged: false }
         : response;
+      if ("thread" in v && this.progress) v = { ...v, thread: { ...v.thread, ...this.progress } };
       const restore = this.restore ? anchor(this.scroller()) : undefined;
       this.restore = false;
       this.syncLive(v);
@@ -275,7 +281,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         this.error = String(e);
       }
     } finally {
-      if (this.active && request === this.request) this.loading = false;
+      if (this.active && request === this.request) {
+        this.progress = undefined;
+        this.loading = false;
+      }
     }
   }
 }
