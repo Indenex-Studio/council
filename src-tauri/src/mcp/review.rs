@@ -86,6 +86,7 @@ pub(crate) fn restore_session(st: &AppState, t: &Thread, ticket: &str, repo: &st
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure!(tx.execute("UPDATE worker_launches SET session=?1 WHERE project=?2 AND author=?3
         AND repo=?4 COLLATE NOCASE AND branch=?5 AND worker_branch=?6 AND (session IS NULL OR session=?1)
+        AND NOT EXISTS(SELECT 1 FROM cloud_dispatch WHERE ticket=?7 AND unsent IS NOT NULL)
         AND EXISTS(SELECT 1 FROM captures WHERE ticket=?7 AND project=?2 AND author=?3 AND acknowledged=0)",
         params![session,t.project_id,t.id,repo,t.base,t.branch,ticket])? == 1, "Capture or launch identity changed");
     tx.execute("INSERT OR IGNORE INTO recovered_sessions VALUES(?,?)",params![ticket,crate::store::now_ms()])?;

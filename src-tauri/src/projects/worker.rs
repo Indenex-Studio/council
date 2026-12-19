@@ -628,7 +628,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
-        let _ = cloud_delivery::interrupted(&st.store,&sink,&thread_id);
+        let _ = cloud_delivery::reconcile(&st,&sink,&thread_id);
         st.workers.lock().await.remove(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -668,12 +668,12 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     anyhow::ensure!(thread.cloud && thread.kind == "worker", "invalid cloud source");
-    cloud_delivery::interrupted(&st.store,&sink,&thread_id)?;
+    cloud_delivery::reconcile(&st,&sink,&thread_id)?;
     capture::dispatchable(&st.paths.data,&thread)?;
     let mut active = capture::pending(&st.paths.data,&thread.project_id,&thread_id)?;
-    if active.is_some() && ctx.codex_thread.is_some() && ctx.queued.first().is_some_and(|s| s == CLOUD_CHECK_IN) {
-        ctx.queued.remove(0);
-    }
+    let mut prepared = active.as_ref().map(|c|c.prepared()).transpose()?.flatten();
+    // Resume's synthesized brief/check-in is redundant for an existing ticket.
+    if active.is_some() { ctx.queued.clear(); }
     let mut retries = 0;
     let mut busy = None;
     // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
@@ -691,6 +691,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
     loop {
         let (msg,work,mut delivery) = if let Some(previous) = busy.take() {
             previous
+        } else if let Some((message,id)) = prepared.take() {
+            (message,true,id)
         } else if active.is_some() && ctx.codex_thread.is_some() {
             (format!("Council check-in: {}",capture::RETRY),false,None)
         } else if let Some(item) = cloud_delivery::next(&st.store,&thread_id)? {
@@ -715,12 +717,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         ctx.set_status("working", None);
         if active.is_none() {
-            active = Some(if ctx.codex_thread.is_none() {
-                capture::first_dispatch(&st.paths.data,&thread.project_id,&thread_id)?
-            } else {
-                capture::begin(&st.paths.data,&thread.project_id,&thread_id)?
-            });
-        } else if ctx.codex_thread.is_none() {
+            active = Some(capture::prepare(&st.paths.data,&thread.project_id,&thread_id,
+                ctx.codex_thread.is_none(),delivery.as_deref(),&msg)?);
+        } else if !work && ctx.codex_thread.is_none() {
             bail!("A pending capture cannot be dispatched as a new cloud task");
         }
         let ticket = active.as_ref().context("missing capture")?;
@@ -728,14 +727,15 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         if let Some(id) = &delivery {
             cloud_delivery::reserve(&st.store,&sink,id,ticket.ticket())?;
         }
-        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work,&mut delivery).await {
+        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work.then_some(msg.as_str()),&mut delivery).await {
             Ok(turn) => turn,
-            Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
-            Err(e) => {
-                if work { ticket.record_task(Some(&e.to_string()))?; }
-                return Err(e);
-            }
+            Err(e) if ctx.codex_thread.is_some() && ticket.prepared()?.is_none() =>
+                CloudTurn::Failed(format!("Cloud transport failed: {e}")),
+            Err(e) => return Err(e),
         };
+        if work && matches!(&turn,CloudTurn::Busy) {
+            ticket.transition(delivery.as_deref(),None,Some(&msg))?;
+        }
         if let Some(id) = &delivery {
             let state = match &turn {
                 CloudTurn::Busy => "queued",
@@ -744,14 +744,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             };
             cloud_delivery::finish(&st.store,&sink,id,ticket.ticket(),state)?;
         }
-        if work {
-            match &turn {
-                CloudTurn::Done => ticket.record_task(None)?,
-                CloudTurn::Failed(reason) => ticket.record_task(Some(reason))?,
-                CloudTurn::Dropped | CloudTurn::Stopped | CloudTurn::Busy => {}
-            }
-        }
-        if ctx.codex_thread.is_none() && !matches!(&turn, CloudTurn::Stopped) {
+        if ctx.codex_thread.is_none() && !matches!(&turn, CloudTurn::Stopped | CloudTurn::Busy) {
             bail!("Capture pending. The stream ended without a cloud session ID. Desktop owner recovery required.");
         }
         let acknowledged = ticket.acknowledged()?;
@@ -783,6 +776,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 retries = 0;
                 quiet_since = None;
                 warned = false;
+                if cloud_delivery::next(&st.store,&thread_id)?.is_some() { continue; }
                 if ctx.status == "working" {
                     ctx.set_status("idle", None);
                 }
@@ -878,10 +872,20 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>,
-    ticket: &capture::Capture, work: bool, delivery: &mut Option<String>) -> Result<CloudTurn> {
+    ticket: &capture::Capture, work: Option<&str>, delivery: &mut Option<String>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    if let Some(text) = work {
+        ticket.transition(delivery.as_deref(),Some(text),None)?;
+    }
+    let mut child = match plan.spawn_piped().await {
+        Ok(child) => child,
+        Err(e) => {
+            // Cloud plans have no stdin preamble, so this error precedes exec.
+            if let Some(text) = work { ticket.transition(delivery.as_deref(),None,Some(text))?; }
+            return Err(e).with_context(|| format!("could not start {}",plan.program.display()));
+        }
+    };
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -939,9 +943,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else {
+                                if *ok {
+                                    if work.is_some() { ticket.record_task(None)?; }
+                                    done = true;
+                                } else {
                                     let reason = message.clone().unwrap_or_else(|| "The cloud task failed".into());
-                                    if work { ticket.record_task(Some(&reason))?; }
+                                    if work.is_some() { ticket.record_task(Some(&reason))?; }
                                     failed = Some(reason);
                                 }
                                 // A terminal task error still proves the message was delivered.

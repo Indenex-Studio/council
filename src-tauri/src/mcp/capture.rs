@@ -66,7 +66,8 @@ pub(crate) fn pending(data: &Path, project: &str, thread: &str) -> Result<Option
 pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> {
     if t.session_id.is_none() {
         let prior: bool = private::open(data)?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM captures WHERE project=? AND author=?)",
+            "SELECT EXISTS(SELECT 1 FROM captures c LEFT JOIN cloud_dispatch d USING(ticket)
+                WHERE c.project=? AND c.author=? AND (c.acknowledged<>0 OR d.unsent IS NULL))",
             params![t.project_id,t.id],|r|r.get(0))?;
         ensure!(!prior, "Cloud dispatch already attempted without a session ID. Recover the original session on the desktop or start a separate worker after resolving the capture.");
     } else if let Some(c) = pending(data,&t.project_id,&t.id)? {
@@ -75,15 +76,27 @@ pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn first_dispatch(data: &Path, project: &str, thread: &str) -> Result<Capture> {
+/// The absence of a dispatch row (legacy tickets) never proves non-delivery.
+pub(crate) fn prepare(data: &Path, project: &str, thread: &str, first: bool,
+    item: Option<&str>, message: &str) -> Result<Capture> {
     let ticket = uuid::Uuid::new_v4().simple().to_string();
-    ensure!(private::open(data)?.execute("INSERT INTO captures(project,author,ticket)
-        SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2)",
+    let mut db = private::open(data)?;
+    let tx = db.transaction()?;
+    let insert = if first {
+        "INSERT INTO captures(project,author,ticket)
+        SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2)"
+    } else {
+        "INSERT INTO captures(project,author,ticket) VALUES(?,?,?)"
+    };
+    ensure!(tx.execute(insert,
         params![project,thread,ticket])? == 1,"A previous cloud dispatch requires owner recovery");
+    tx.execute("INSERT INTO cloud_dispatch(ticket,item,unsent) VALUES(?,?,?)",params![ticket,item,message])?;
+    tx.commit()?;
     Ok(Capture { data:data.into(),ticket,source:Grant {
         owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
 }
 
+#[cfg(test)]
 pub(crate) fn begin(data: &Path, project: &str, thread: &str) -> Result<Capture> {
     let ticket = uuid::Uuid::new_v4().simple().to_string();
     private::open(data)?.execute("INSERT INTO captures(project,author,ticket) VALUES(?,?,?)",
@@ -148,6 +161,23 @@ pub(crate) fn last_failure(data: &Path, project: &str, thread: &str) -> Result<O
 }
 
 impl Capture {
+    pub(crate) fn prepared(&self) -> Result<Option<(String,Option<String>)>> {
+        Ok(private::open(&self.data)?.query_row(
+            "SELECT unsent,item FROM cloud_dispatch JOIN captures USING(ticket)
+             WHERE ticket=? AND acknowledged=0 AND unsent IS NOT NULL",
+            [&self.ticket],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    }
+
+    // Commit uncertainty before crossing the process boundary. Only a positive
+    // rejection without any output permits putting this request back.
+    pub(crate) fn transition(&self,item: Option<&str>,from: Option<&str>,to: Option<&str>) -> Result<()> {
+        ensure!(private::open(&self.data)?.execute(
+            "UPDATE cloud_dispatch SET unsent=?1 WHERE ticket=?2 AND item IS ?3 AND unsent IS ?4
+             AND EXISTS(SELECT 1 FROM captures WHERE ticket=?2 AND acknowledged=0)",
+            params![to,self.ticket,item,from])?==1,"Cloud dispatch state changed");
+        Ok(())
+    }
+
     /// Only the work turn writes this. Capture-only turns never replace it.
     pub(crate) fn record_task(&self, error: Option<&str>) -> Result<()> {
         private::open(&self.data)?.execute("INSERT OR IGNORE INTO cloud_outcomes VALUES(?,?,?)",
@@ -194,6 +224,7 @@ impl Capture {
         // Only one pending capture per cloud producer. Never remove completed or shared files.
         tx.execute("DELETE FROM blocks WHERE file IN (SELECT id FROM files WHERE project=? AND author=? AND complete=0)",
             params![g.project_id,g.thread_id])?;
+        tx.execute("DELETE FROM cloud_dispatch WHERE ticket=?", [&self.ticket])?;
         let n = tx.execute("DELETE FROM files WHERE project=? AND author=? AND complete=0",
             params![g.project_id,g.thread_id])?;
         tx.execute("INSERT INTO abandoned_captures VALUES(?,?,?,?,?,?)",

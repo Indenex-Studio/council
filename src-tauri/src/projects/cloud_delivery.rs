@@ -46,7 +46,23 @@ pub(super) fn finish(store: &Store, sink: &Sink, id: &str, ticket: &str, status:
     changed(store,sink,id)
 }
 
-pub(super) fn interrupted(store: &Store, sink: &Sink, thread: &str) -> Result<()> {
+pub(super) fn reconcile(st: &AppState, sink: &Sink, thread: &str) -> Result<()> {
+    let t = st.store.thread(thread)?;
+    if let Some(c) = crate::mcp::capture::pending(&st.paths.data,&t.project_id,thread)? {
+        if let Some((_,Some(id))) = c.prepared()? {
+            let item = st.store.item(&id)?;
+            ensure!(item.thread_id==thread && item.kind=="user","Queued work changed");
+            if item.status.as_deref()==Some("sending") {
+                finish(&st.store,sink,&id,c.ticket(),"queued")?;
+            } else {
+                ensure!(item.status.as_deref()==Some("queued"),"Prepared work is no longer queued");
+            }
+        }
+    }
+    interrupted(&st.store,sink,thread)
+}
+
+fn interrupted(store: &Store, sink: &Sink, thread: &str) -> Result<()> {
     let ids = {
         let db = store.conn();
         let mut stmt = db.prepare("SELECT id FROM thread_items WHERE thread_id=? AND kind='user' AND status='sending'")?;

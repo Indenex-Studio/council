@@ -7,7 +7,7 @@
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
-if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/null && [ ! -e "$FAKE_CLOUD_STATE.done" ] && case " $* " in *" resume "*) true;; *) false;; esac; then
+if [ "$FAKE_CLOUD_STATE" = "$PWD/cloud-state" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/null && [ ! -e "$FAKE_CLOUD_STATE.done" ] && case " $* " in *" resume "*) true;; *) false;; esac; then
   touch "$FAKE_CLOUD_STATE.done"
   echo "Error: remote thread already has an active turn" >&2; exit 1
 fi

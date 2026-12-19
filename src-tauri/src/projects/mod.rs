@@ -56,7 +56,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
             continue;
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
-        let what = match resume(st.clone(), sink.clone(), &id, msg).await {
+        let what = match resume_inner(st.clone(), sink.clone(), &id, msg, true).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -580,9 +580,18 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     st.store.thread(&thread.id)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static OFFLINE_LAUNCH: worker::CloudLaunch;
+}
+
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     crate::mcp::capture::dispatchable(&st.paths.data,thread)?;
+    #[cfg(test)]
+    if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
+        return worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await;
+    }
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -827,6 +836,10 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
+    resume_inner(st,sink,thread_id,message,false).await
+}
+
+async fn resume_inner(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>, startup: bool) -> Result<()> {
     if is_running(&st, thread_id).await {
         bail!("This worker is already running");
     }
@@ -847,7 +860,10 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
-    if thread.cloud { crate::mcp::capture::dispatchable(&st.paths.data,&thread)?; }
+    if thread.cloud {
+        cloud_delivery::reconcile(&st,&sink,thread_id)?;
+        crate::mcp::capture::dispatchable(&st.paths.data,&thread)?;
+    }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -862,6 +878,8 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     if thread.cloud {
         // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
         let first = match (cloud_delivery::next(&st.store,thread_id)?, &thread.session_id) {
+            // Startup drains the durable queue or a pending ticket only.
+            _ if startup => None,
             (Some(_), _) => None,
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
             (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
@@ -1108,13 +1126,18 @@ mod tests {
     }
 
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
+        setup_disk(with_repo,false)
+    }
+
+    fn setup_disk(with_repo: bool, disk: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());
         p.ensure().unwrap();
         let mut s = Settings::default();
         s.claude_path = fake("fake_claude_worker.sh");
         s.codex_path = fake("fake_codex_appserver.py");
-        let st = Arc::new(AppState::new(p, Store::in_memory().unwrap(), s));
+        let store = if disk { Store::open(&t.path().join("fixture.db")) } else { Store::in_memory() };
+        let st = Arc::new(AppState::new(p, store.unwrap(), s));
         st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
         st.store.add_account(BackendKind::Codex, "ChatGPT", None).unwrap();
         let repo = if with_repo {
@@ -1251,6 +1274,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_recovers_only_unsent_tickets_and_idle_queues() -> Result<()> {
+        use crate::mcp::{capture,review};
+        for crash in ["ticket","reserved","uncertain","idle"] {
+            let (root,st,sink,_,p) = setup_disk(false,true);
+            let account = st.store.accounts()?.into_iter().find(|a|a.kind==BackendKind::Codex).unwrap();
+            let t = st.store.create_thread(&p.id,"Restart","Original","codex",&account.id,None,"edit_in_worktree","user")?;
+            st.store.set_thread_cloud(&t.id,None,"work","main")?;
+            let t = st.store.thread(&t.id)?;
+            review::record_pin(&st.paths.data,&t,"example/fixture",&"a".repeat(40),false)?;
+            cloud_delivery::enqueue(&st,&sink,&t.id,"Owner","queued work",false)?;
+            let id = cloud_delivery::next(&st.store,&t.id)?.unwrap().id;
+            if crash=="idle" {
+                review::bind_session(&st.paths.data,&t,"cloud-thread-1")?;
+                st.store.set_thread_session(&t.id,Some("cloud-thread-1"))?;
+                st.store.set_thread_status(&t.id,"idle",None)?;
+            } else {
+                st.store.set_thread_status(&t.id,"working",None)?;
+                let c = capture::prepare(&st.paths.data,&p.id,&t.id,true,Some(&id),"saved request")?;
+                if crash!="ticket" { cloud_delivery::reserve(&st.store,&sink,&id,c.ticket())?; }
+                if crash=="uncertain" { c.transition(Some(&id),Some("saved request"),None)?; }
+            }
+            let mut settings = st.settings();
+            settings.resume_after_restart = true;
+            drop(st);
+            let store = Store::open(&root.path().join("fixture.db"))?;
+            let ids = store.mark_threads_interrupted()?;
+            assert_eq!(ids,vec![t.id.clone()]);
+            let st = Arc::new(AppState::new(Paths::under(root.path()),store,settings));
+            *st.interrupted.lock().unwrap() = ids;
+            let launch = worker::CloudLaunch { program:fake("fake_codex_cloud.sh").into(),account,
+                cwd:root.path().into(),env:None,model:None };
+            OFFLINE_LAUNCH.scope(launch,resume_interrupted(&st)).await;
+            if crash=="uncertain" {
+                assert!(!is_running(&st,&t.id).await);
+                assert_eq!(st.store.item(&id)?.status.as_deref(),Some("uncertain"));
+                assert!(st.store.thread(&t.id)?.session_id.is_none());
+                continue;
+            }
+            for _ in 0..200 {
+                if st.store.item(&id)?.status.as_deref()==Some("delivered") { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(st.store.item(&id)?.status.as_deref(),Some("delivered"),"{crash}");
+            assert_eq!(wait_status(&st,&t.id,&["idle","failed"]).await,"idle");
+            stop_and_wait(&st,&t.id).await;
+            let replies: Vec<_> = st.store.items(&t.id,None)?.into_iter().map(|i|i.text)
+                .filter(|s|s.starts_with("Cloud says:")).collect();
+            assert_eq!(replies,vec![if crash=="idle" {"Cloud says: queued work"} else {"Cloud says: saved request"}]);
+            assert!(capture::successful(&st.paths.data,&p.id,&t.id)?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn disconnect_before_session_never_redispatches_the_brief() -> Result<()> {
         use crate::mcp::{capture,review};
         let (root,st,sink,_events,p) = setup(false);
@@ -1270,7 +1347,9 @@ mod tests {
             let err = resume(st.clone(),sink.clone(),&t.id,message).await.unwrap_err();
             assert!(err.to_string().contains("dispatch already attempted"));
         }
-        assert!(capture::first_dispatch(&st.paths.data,&p.id,&t.id).is_err());
+        assert!(lost.task_error()?.unwrap().contains("outcome unknown"));
+        assert!(lost.prepared()?.is_none());
+        assert!(capture::prepare(&st.paths.data,&p.id,&t.id,true,None,"repeat").is_err());
         assert!(review::restore_session(&st,&t,"wrong","example/fixture","original").is_err());
         assert!(review::restore_session(&st,&t,lost.ticket(),"fork/fixture","original").is_err());
         assert!(review::restore_session(&st,&t,lost.ticket(),"example/fixture","--option").is_err());
