@@ -254,6 +254,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
     CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(data, '$.chat')) WHERE kind = 'user';
     CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
+    CREATE INDEX messages_running ON messages(chat_id) WHERE status = 'running';
+    CREATE INDEX messages_summary ON messages(chat_id) WHERE speaker = 'summary' AND status = 'done';
+    CREATE INDEX messages_answered ON messages(chat_id) WHERE speaker = 'seat' AND status = 'done';
     CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
     "#,
 ];

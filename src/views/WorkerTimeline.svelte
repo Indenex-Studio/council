@@ -314,7 +314,7 @@
           {/if}
         {/each}
         {#if (timeline.live[id] ?? "")}
-          <div class="assistant live"><Markdown text={(timeline.live[id] ?? "")} /></div>
+          <div class="assistant live"><Markdown streaming text={(timeline.live[id] ?? "")} /></div>
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}

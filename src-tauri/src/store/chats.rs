@@ -220,6 +220,53 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Walk the chat index backwards, stopping between exchanges for side-by-side Ask.
+    pub fn recent_messages(&self, chat_id: &str, limit: u32, ask: bool) -> Result<(Vec<Message>, bool)> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id = ?1 ORDER BY rowid DESC"))?;
+        let mut messages: Vec<Message> = Vec::new();
+        let mut more = false;
+        for row in st.query_map(params![chat_id], msg_row)? {
+            let m = row?;
+            if messages.len() >= limit.max(1) as usize && (!ask || messages.last().map(|last| last.exchange) != Some(m.exchange)) {
+                more = true;
+                break;
+            }
+            messages.push(m);
+        }
+        messages.reverse();
+        if more {
+            // A retry may still be running outside the current window.
+            let mut pending = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id = ?1 AND status = 'running' ORDER BY rowid"))?;
+            let mut earlier = Vec::new();
+            for row in pending.query_map(params![chat_id], msg_row)? {
+                let m = row?;
+                if !messages.iter().any(|other| other.id == m.id) {
+                    earlier.push(m);
+                }
+            }
+            earlier.append(&mut messages);
+            messages = earlier;
+        }
+        Ok((messages, more))
+    }
+
+    pub fn latest_summary(&self, chat_id: &str) -> Result<Option<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT text FROM messages WHERE chat_id = ?1 AND speaker = 'summary' AND status = 'done' ORDER BY rowid DESC")?;
+        for row in st.query_map(params![chat_id], |r| r.get::<_, String>(0))? {
+            let text = row?;
+            if !text.trim().is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn has_answer(&self, chat_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ?1 AND speaker = 'seat' AND status = 'done')", params![chat_id], |r| r.get(0))?)
+    }
+
     /// Replies left "running" by a crash or quit are not running any more.
     pub fn mark_interrupted(&self) -> Result<usize> {
         Ok(self.conn().execute("UPDATE messages SET status = 'stopped', error = 'Council was closed while this reply was running' WHERE status = 'running'", [])?)
@@ -250,6 +297,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_messages_keep_exchanges_and_older_retries() {
+        let s = Store::in_memory().unwrap();
+        let c = s.create_chat("ask", "Test").unwrap();
+        for exchange in 0..4 {
+            for speaker in ["user", "seat"] {
+                let status = if exchange == 0 && speaker == "seat" { "running" } else { "done" };
+                s.add_message(NewMessage { chat_id: &c.id, seat_id: None, speaker, label: "", text: "test", status, exchange }).unwrap();
+            }
+        }
+        let (ms, more) = s.recent_messages(&c.id, 3, true).unwrap();
+        assert!(more && s.has_answer(&c.id).unwrap());
+        assert_eq!(ms.iter().map(|m| m.exchange).collect::<Vec<_>>(), [0, 2, 2, 3, 3]);
+        assert_eq!(s.recent_messages(&c.id, 3, false).unwrap().0.len(), 4);
+        assert_eq!(s.recent_messages(&c.id, 8, true).unwrap(), (s.messages(&c.id).unwrap(), false));
+    }
 
     #[test]
     fn chat_seat_message_lifecycle() {

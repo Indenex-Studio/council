@@ -198,7 +198,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_get": {
         const chat = chats.find((c) => c.id === args.id);
         if (!chat) throw new Error("no chat");
-        return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
+        const all = messages.filter(m => m.chat_id === chat.id);
+        let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
+        while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
+        return {
+          chat, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
+          messages: all.filter((m, i) => i >= start || m.status === "running").map(m => ({ ...m })),
+          has_older: start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
+          latest_summary: [...all].reverse().find(m => m.speaker === "summary" && m.status === "done" && m.text.trim())?.text ?? null,
+        };
       }
       case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
       case "voice_arm": case "voice_download": return null;

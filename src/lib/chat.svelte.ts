@@ -1,10 +1,12 @@
 // The open chat (Ask or group) and live updates from the Rust side.
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
+import { tick } from "svelte";
+import { anchor, PAGE } from "./timeline.svelte";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
   recent = $state<Chat[]>([]);
-  view = $state<ChatView | null>(null);
+  view = $state.raw<ChatView | null>(null);
   /** Live text for running replies, by message id. */
   live = $state<Record<string, string>>({});
   /** Latest tool/activity line for running replies. */
@@ -23,13 +25,21 @@ class ChatStore {
   /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
   onFinished: ((messageId: string) => void) | null = null;
   private started = false;
+  private target: string | null = null;
+  private visit = 0;
+  private request = 0;
+  private limit: number | undefined = PAGE;
+  private finished = new Set<string>();
+  private prepend?: HTMLElement;
+  loading = $state(false);
 
   async init() {
     if (this.started) return;
     this.started = true;
     await onEvent<ChatEvent>("chat-event", (e) => this.onChatEvent(e));
     await onEvent<GroupState>("group-state", (g) => {
-      if (this.view?.chat.id === g.chat_id) this.group = g;
+      if (this.target !== g.chat_id) return;
+      this.group = g;
       if (!g.running) void this.reload();
     });
     await onEvent<AccountLimit>("account-limit", (l) => (this.limits[l.account_id] = l));
@@ -47,34 +57,73 @@ class ChatStore {
   }
 
   async open(id: string | null) {
+    this.visit++;
+    this.request++;
+    this.target = id;
+    this.limit = PAGE;
+    this.prepend = undefined;
+    this.finished.clear();
     this.error = null;
     this.group = null;
-    if (!id) {
-      this.view = null;
-      return;
+    this.loading = false;
+    if (id !== this.view?.chat.id) this.view = null;
+    if (id) await this.read(id);
+  }
+
+  async older(scroller?: HTMLElement, all = false) {
+    if (!this.target || this.limit === undefined) return;
+    scroller?.dispatchEvent(new Event("unpin"));
+    this.prepend = scroller;
+    this.limit = all ? undefined : this.limit + PAGE;
+    await this.read(this.target);
+  }
+
+  private async read(id: string) {
+    const request = ++this.request;
+    this.loading = true;
+    try {
+      const v = await api.chatGet(id, this.limit);
+      if (request !== this.request || v.chat.id !== this.target) return;
+      const restore = anchor(this.prepend);
+      this.prepend = undefined;
+      this.view = v;
+      for (const m of v.messages) if (m.status !== "running") {
+        delete this.live[m.id];
+        delete this.activity[m.id];
+      }
+      for (const message of this.finished) this.onFinished?.(message);
+      this.finished.clear();
+      if (restore) {
+        await tick();
+        if (request === this.request) restore();
+      }
+    } catch (e) {
+      if (request === this.request) this.error = String(e);
+    } finally {
+      if (request === this.request) this.loading = false;
     }
-    this.view = await api.chatGet(id);
   }
 
   async reload() {
-    if (!this.view) return;
-    const id = this.view.chat.id;
-    const v = await api.chatGet(id);
-    if (this.view?.chat.id === id) this.view = v;
-    // Drop live text for replies that have finished.
-    for (const m of v.messages) if (m.status !== "running") delete this.live[m.id];
+    if (this.target) await this.read(this.target);
     await this.loadRecent();
   }
 
   private onChatEvent(e: ChatEvent) {
     if (e.kind === "delta") this.live[e.message_id] = (this.live[e.message_id] ?? "") + e.text;
     else if (e.kind === "activity") this.activity[e.message_id] = e.text;
-    if (this.view?.chat.id !== e.chat_id) {
+    if (this.target !== e.chat_id) {
+      if (e.kind === "finished") {
+        delete this.live[e.message_id];
+        delete this.activity[e.message_id];
+      }
       if (e.kind === "changed") void this.loadRecent();
       return;
     }
-    if (e.kind === "finished") void this.reload().then(() => this.onFinished?.(e.message_id));
-    else if (e.kind === "changed") void this.reload();
+    if (e.kind === "finished") {
+      this.finished.add(e.message_id);
+      void this.reload();
+    } else if (e.kind === "changed") void this.reload();
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {
@@ -88,9 +137,15 @@ class ChatStore {
   }
 
   async send(prompt: string, accountIds: string[]) {
+    if (this.loading && !this.view) return false;
+    const visit = this.visit;
     const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
     const r = await this.run(() => api.askSend(chatId, prompt, accountIds));
-    if (r) await this.open(r.chat_id);
+    if (visit !== this.visit) return false;
+    if (r) {
+      if (this.target === r.chat_id) await this.read(r.chat_id);
+      else await this.open(r.chat_id);
+    }
     return !!r;
   }
 }
