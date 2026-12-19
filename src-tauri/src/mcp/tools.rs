@@ -328,31 +328,33 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 projects::cloud::check_profile(&profile)?;
                 if backend != "codex" { bail!("This backend cannot launch cloud workers"); }
             }
-            let title = s(args, "title")?;
+            let raw_title = s(args, "title")?;
+            let title = if issue.is_some() { council_permissions::Claim::canonical_title(raw_title) } else { raw_title.trim().to_owned() };
+            if title.chars().count() > 120 { bail!("Thread title must be 1 to 120 characters"); }
             if cloud && routine::scoped(st, &project.id) { bail!("Scoped projects require a local worker"); }
             let claim = match (issue, project.github_repo.as_deref()) {
                 (Some(number), Some(repo)) if st.settings().github_enabled => {
                     if number <= 0 { bail!("Issue numbers are positive") }
                     let mode = if cloud { "cloud" } else { "local" };
-                    let question = format!("Start a {mode} {backend} worker and claim {repo}#{number}? This adds claimed and lane: {backend} labels, assigns you and posts a CLAIM comment with its branch and title {title:?}.");
+                    let question = format!("Start a {mode} {backend} worker and claim {repo}#{number}? This applies existing labels claimed and lane: {backend}, assigns you and posts a CLAIM comment with its branch and title {title:?}.");
                     if question.chars().count() > 2000 || !ask_allow(st, g, &question).await? {
                         bail!("The owner did not approve this issue claim");
                     }
                     Some(projects::ClaimApproval {
-                        target: council_permissions::Claim::new(&project.id, repo, number, backend, cloud, title),
+                        target: council_permissions::Claim::new(&project.id, repo, number, backend, cloud, &title),
                         session: g.clone(), revision: project.updated_at,
                     })
                 }
                 _ => None,
             };
-            let t = projects::start_with_claim(
+            let (t, claim_result) = projects::start_with_claim(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: title.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title, task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                 claim,
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
+            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "claim": claim_result}).to_string())
         }
         "list_workers" => {
             let rows: Vec<Value> = st

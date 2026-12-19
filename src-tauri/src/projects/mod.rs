@@ -453,12 +453,32 @@ pub(crate) fn scratch_dir(st: &AppState, project: &str, thread: &str) -> PathBuf
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
-    start_with_claim(st, sink, n, None).await
+    let project = st.store.project(&n.project_id)?;
+    let should_claim = n.issue.is_some() && project.github_repo.is_some() && st.settings().github_enabled;
+    let t = launch_thread(st.clone(), sink.clone(), n, &project).await?;
+    if should_claim {
+        let worker = t.clone();
+        tokio::spawn(async move {
+            report_claim(&st, &sink, &project, &worker, None).await;
+        });
+    }
+    Ok(t)
 }
 
-pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, claim: Option<ClaimApproval>) -> Result<Thread> {
-    if n.cloud { cloud::check_profile(&n.profile)?; }
+/// Finish launch (including queue registration) before claiming. Return a
+/// separate result so a failed claim never invites a duplicate worker launch.
+pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, approval: Option<ClaimApproval>) -> Result<(Thread, Option<ClaimReport>)> {
     let project = st.store.project(&n.project_id)?;
+    let t = launch_thread(st.clone(), sink.clone(), n, &project).await?;
+    let report = if t.issue.is_some() {
+        Some(report_claim(&st, &sink, &project, &t, approval.as_ref()).await)
+    } else { None };
+    Ok((t, report))
+}
+
+async fn launch_thread(st: Arc<AppState>, sink: Sink, mut n: NewThread, project: &Project) -> Result<Thread> {
+    if n.cloud { cloud::check_profile(&n.profile)?; }
+    if n.issue.is_some() { n.title = council_permissions::Claim::canonical_title(&n.title); }
     if routine::scoped(&st, &project.id) {
         let settings = st.settings();
         let device = n.device.as_ref().unwrap_or(if n.visual { &settings.visual_device } else { &settings.default_device });
@@ -484,7 +504,7 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
     }
     let thread = st.store.thread(&thread.id)?;
     if n.cloud {
-        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by, claim).await;
+        return start_cloud_thread(st, sink, project, &account, thread, &n.created_by).await;
     }
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
@@ -544,7 +564,6 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
         None => "in a scratch folder (this project has no git repo)".into(),
     };
     note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
-    claim_issue(&st, &sink, &project, &thread, claim);
     let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -577,26 +596,48 @@ pub(crate) struct ClaimApproval {
     pub revision: i64,
 }
 
-/// Both local and cloud launches pass through this single write gate. The
-/// coordinator cannot manufacture owner authority through its tool arguments.
-fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, approval: Option<ClaimApproval>) {
-    let (Some(issue), Some(repo), Some(branch)) = (t.issue, project.github_repo.clone(), t.branch.clone()) else {return};
-    let target = council_permissions::Claim::new(&project.id, &repo, issue, &t.backend, t.cloud, &t.title);
-    if !st.settings().github_enabled || !target.authorized(&t.created_by, approval.as_ref().map(|a| &a.target)) {return}
-    if approval.as_ref().is_some_and(|a| a.revision != project.updated_at) { return; }
-    let project = project.clone();
-    let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
-    tokio::spawn(async move {
-        let check = || crate::github::check_issue_target(&st, &project, approval.as_ref().map(|a| &a.session));
-        let msg = match crate::github::claim(&st, &repo, issue, &t.backend, &branch, &t.title, check).await {
-            Ok(()) => format!("Claimed issue #{issue} on GitHub."),
-            Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-        };
-        note(&st, &sink, &t.id, &msg);
-    });
+#[derive(Serialize)]
+pub(crate) struct ClaimReport {
+    claimed: bool,
+    message: String,
 }
 
-async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, claim: Option<ClaimApproval>) -> Result<Thread> {
+async fn report_claim(st: &AppState, sink: &Sink, project: &Project, t: &Thread, approval: Option<&ClaimApproval>) -> ClaimReport {
+    let result = claim_issue(st, project, t, approval).await;
+    let claimed = result.is_ok();
+    let message = match result {
+        Ok(issue) => format!("Claimed issue #{issue} on GitHub."),
+        Err(e) => format!("Couldn't confirm the claim for issue #{} on GitHub: {e:#}", t.issue.unwrap_or_default()),
+    };
+    note(st, sink, &t.id, &message);
+    ClaimReport { claimed, message }
+}
+
+/// Both local and cloud launches pass through this single write gate.
+async fn claim_issue(st: &AppState, project: &Project, t: &Thread, approval: Option<&ClaimApproval>) -> Result<i64> {
+    let issue = t.issue.context("Missing issue number")?;
+    let repo = project.github_repo.as_deref().context("No project repository")?;
+    let branch = t.branch.as_deref().context("No worker branch")?;
+    let target = council_permissions::Claim::new(&project.id, repo, issue, &t.backend, t.cloud, &t.title);
+    if !target.authorized(&t.created_by, approval.map(|a| &a.target)) {
+        bail!("Missing or mismatched owner approval");
+    }
+    if approval.is_some_and(|a| a.revision != project.updated_at) {
+        bail!("Project changed after approval");
+    }
+    let check = || {
+        let current = st.store.thread(&t.id)?;
+        if current.project_id != project.id || current.issue != t.issue || current.branch != t.branch
+            || current.title != t.title || current.backend != t.backend || current.cloud != t.cloud {
+            bail!("Worker changed after approval");
+        }
+        crate::github::check_issue_target(st, project, approval.map(|a| &a.session))
+    };
+    crate::github::claim(st, repo, issue, &t.backend, branch, &t.title, check).await?;
+    Ok(issue)
+}
+
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
     cloud::check_profile(&thread.profile)?;
     let fail = |e: anyhow::Error| -> Result<Thread> {
         let _ = st.store.delete_thread(&thread.id);
@@ -618,7 +659,6 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
-    claim_issue(&st, &sink, project, &thread, claim);
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -1221,6 +1261,52 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn padded_claim_title_matches_card_worker_and_gh_and_errors_reach_the_caller() {
+        use crate::mcp::{tools::call, Grant, Owner};
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        for repo in ["X/H", "X/Missing"] {
+            let (dir, st, sink, _, p) = setup(true);
+            let log = dir.path().join("gh.log");
+            std::env::set_var("FAKE_GH_LOG", &log);
+            {
+                let mut settings = st.settings.write().unwrap();
+                settings.github_enabled = true;
+                settings.notifications = false;
+                settings.gh_path = fake("fake_gh.sh");
+                settings.max_workers = 0; // exercise the queued path without a live CLI
+            }
+            let mut input = project_input(&p);
+            input.github_repo = Some(repo.into());
+            let p = update_project(&st, &p.id, input).unwrap();
+            let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+            let g = Grant { policy: routine::stamp(&st, &c).unwrap(), session: "claim".into(),
+                owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+            st.grants.issue(g.clone());
+            let args = json!({"title":"  Fix \t the grip\n ", "task":"Test", "issue":5671, "backend":"claude", "cloud":false});
+            let answer = async {
+                let d = st.store.open_decisions().unwrap().pop().unwrap();
+                assert!(d.question.contains(r#"title "Fix the grip""#), "{}", d.question);
+                coordinator::answer_decision(st.clone(), sink, &d.id, "Allow").await.unwrap();
+            };
+            let (result, _) = tokio::join!(biased; call(&st, &g, "spawn_worker", &args), answer);
+            let reply: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+            let t = st.store.thread(reply["id"].as_str().unwrap()).unwrap();
+            assert_eq!(t.title, "Fix the grip");
+            assert_eq!(t.status, "queued");
+            let report = &reply["claim"];
+            assert_eq!(report["claimed"], repo == "X/H");
+            assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text == report["message"].as_str().unwrap()));
+            let calls = std::fs::read_to_string(log).unwrap();
+            if repo == "X/H" {
+                assert!(calls.contains("issue|edit|5671") && calls.contains(" next:Fix the grip"));
+            } else {
+                assert!(report["message"].as_str().unwrap().contains("claimed"));
+                assert!(calls.lines().all(|l| l.contains("label|list")));
+            }
+        }
     }
 
     #[tokio::test]

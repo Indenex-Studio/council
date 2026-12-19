@@ -514,6 +514,11 @@ pub struct Claim {
 }
 
 impl Claim {
+    /// One line for the approval card, stored issue thread and CLAIM comment.
+    pub fn canonical_title(title: &str) -> String {
+        title.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     pub fn new(
         project: &str,
         repo: &str,
@@ -528,7 +533,7 @@ impl Claim {
             issue,
             backend: backend.into(),
             cloud,
-            title: title.into(),
+            title: Self::canonical_title(title),
         }
     }
     pub fn authorized(&self, creator: &str, approval: Option<&Self>) -> bool {

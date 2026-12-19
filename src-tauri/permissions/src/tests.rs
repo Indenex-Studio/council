@@ -485,6 +485,9 @@ fn unsupported_devices_and_read_only_cannot_use_server_or_commands() {
 fn indirect_claims_require_exact_owner_confirmation_on_both_paths() {
     for cloud in [true, false] {
         let claim = Claim::new("p", "org/game", 3, "codex", cloud, "test");
+        let padded = Claim::new("p", "org/game", 3, "codex", cloud, "  test\n ");
+        assert!(claim.authorized("coordinator", Some(&padded)));
+        assert_eq!(Claim::canonical_title("  Fix \t the grip\n"), "Fix the grip");
         assert!(claim.authorized("user", None));
         assert!(!claim.authorized("coordinator", None));
         assert!(claim.authorized("coordinator", Some(&claim)));

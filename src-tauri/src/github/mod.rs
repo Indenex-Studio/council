@@ -279,7 +279,7 @@ pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch
     let ch = IssueChange {
         add_labels: vec!["claimed".into(), lane_label(backend)],
         add_assignees: vec!["@me".into()],
-        comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
+        comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", council_permissions::Claim::canonical_title(next))),
         ..Default::default()
     };
     update_issue(st, repo, number, &ch, check).await
