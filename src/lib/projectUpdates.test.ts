@@ -93,3 +93,69 @@ it("keeps the newest worker thread and deltas delivered before its snapshot", as
   expect(projects.live).toBe("stream");
   await projects.openThread(null);
 });
+
+it("merges completion into a delayed worker snapshot once, without fetching another history", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const snapshot = deferred<ThreadView>();
+    const get = vi.mocked(api.threadGet).mockClear().mockReturnValueOnce(snapshot.promise);
+    const opening = projects.openThread("worker");
+    const item = { id: "answer", thread_id: "worker", kind: "assistant", text: "result" } as ThreadView["items"][number];
+    emit({ kind: "delta", thread_id: "worker", text: "partial" });
+    emit({ kind: "item", thread_id: "worker", item });
+    emit({ kind: "item_updated", thread_id: "worker", item: { ...item, text: "complete" } });
+    emit({ kind: "item", thread_id: "worker", item: { ...item, id: "next", text: "second" } });
+    emit({ kind: "status", thread_id: "worker", status: "done" });
+    snapshot.resolve({
+      thread: { id: "worker", status: "working" } as Thread,
+      items: [item], running: true, dirty: null, delivery: null,
+    });
+    await opening;
+    expect(projects.view?.thread.status).toBe("done");
+    expect(projects.view?.running).toBe(false);
+    expect(projects.view?.items.map(i => i.text)).toEqual(["complete", "second"]);
+    expect(projects.live).toBe("");
+    expect(get).toHaveBeenCalledTimes(1);
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it("publishes slow seat refreshes during sustained activity and drains one trailing refresh", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const snapshot = (title: string): ProjectChat => ({
+      coordinator: { id: "seat", project_id: "P", title } as Thread, reviewer: null,
+      coordinator_running: true, reviewer_running: false, items: [], decisions: [],
+    });
+    const reads = Array.from({ length: 4 }, () => deferred<ProjectChat>());
+    const get = vi.mocked(api.projectChat).mockReset().mockResolvedValueOnce(snapshot("initial"));
+    for (const read of reads) get.mockReturnValueOnce(read.promise);
+    app.view = { kind: "project", section: "chat", id: "P" };
+    await projects.openChat("P");
+    const activity = async () => {
+      emit({ kind: "status", thread_id: "seat", status: "working" });
+      await vi.advanceTimersByTimeAsync(160);
+    };
+    await activity();
+    for (let i = 0; i < reads.length; i++) {
+      if (i < reads.length - 1) {
+        await activity();
+        await activity();
+      }
+      expect(get).toHaveBeenCalledTimes(i + 2);
+      reads[i].resolve(snapshot(String(i)));
+      await vi.advanceTimersByTimeAsync(160);
+      expect(projects.chat?.coordinator?.title).toBe(String(i));
+    }
+    await vi.advanceTimersByTimeAsync(500);
+    expect(get).toHaveBeenCalledTimes(5);
+  } finally {
+    await projects.openChat(null);
+    vi.useRealTimers();
+  }
+});
