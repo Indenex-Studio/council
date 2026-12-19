@@ -170,6 +170,11 @@ pub(crate) struct Prepared {
 
 impl VerifiedOperation {
     pub(crate) fn supported(&self) -> bool {
+        self.eligible()
+            && (self.changes[0].path.parent() == Some(&self.root) || landlock::available())
+    }
+
+    fn eligible(&self) -> bool {
         let [c] = self.changes.as_slice() else {
             return false;
         };
@@ -196,11 +201,10 @@ impl VerifiedOperation {
             return false;
         }
         let nested = rel.components().count() > 1;
-        if nested && !landlock::available() {
-            return false;
-        }
         let first = rel.iter().next().and_then(|p| p.to_str());
-        let fixture = rel.starts_with("tests/fixtures") || rel.starts_with("fixtures");
+        let fixture = rel.starts_with("tests/fixtures")
+            || rel.starts_with("src-tauri/tests/fixtures")
+            || rel.starts_with("fixtures");
         match rel.extension().and_then(|s| s.to_str()) {
             Some("md" | "txt" | "rst") => {
                 !nested || matches!(first, Some("docs" | "src" | "tests" | "fixtures"))
@@ -221,6 +225,18 @@ impl VerifiedOperation {
 
     pub(crate) fn prepare(&self) -> Result<Prepared> {
         ensure!(self.supported(), "unsupported target");
+        let patch = self.read_patch()?;
+        if patch.parent.is_some() {
+            // A VERSION response alone does not prove restriction is allowed.
+            landlock::run(&patch.dir, || Ok(()))?;
+        }
+        Ok(patch)
+    }
+
+    // Read and validate the exact preimage independently of the publication
+    // capability. Every nested transfer still installs a fresh kernel rule.
+    fn read_patch(&self) -> Result<Prepared> {
+        ensure!(self.eligible(), "unsupported target");
         let change = &self.changes[0];
         let ids = &self.identities[0];
         let index = ids
@@ -258,8 +274,6 @@ impl VerifiedOperation {
                 (m.dev(), m.ino()) == (ids[index].0, ids[index].1),
                 "parent changed"
             );
-            // A VERSION response alone does not prove restriction is allowed.
-            landlock::run(&dir, || Ok(()))?;
             Some(Parent { relative, pinned })
         };
         let target = parent.as_ref().map_or(&dir, |p| &p.pinned);
@@ -473,6 +487,43 @@ mod tests {
             fs::read_to_string(root.join("main.rs")).unwrap(),
             "fn new() {}\n"
         );
+    }
+
+    #[test]
+    fn managed_nested_preimage_and_concurrent_parent_replacement() {
+        for name in [
+            "src/lib/code.rs",
+            "docs/api/intro.md",
+            "tests/fixtures/data.json",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("root");
+            let target = root.join(name);
+            let parent = target.parent().unwrap();
+            let outside = d.path().join("moved");
+            fs::create_dir_all(parent).unwrap();
+            fs::write(&target, "1\n").unwrap();
+            let edit = op(&root, name, "@@ -1 +1 @@\n-1\n+2\n", "update");
+            let patch = edit.read_patch().unwrap();
+            assert_eq!(patch.bytes, "2\n");
+            patch.current_parent().unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    fs::rename(parent, &outside).unwrap();
+                    fs::create_dir(parent).unwrap();
+                    fs::write(&target, "1\n").unwrap();
+                })
+                .join()
+                .unwrap()
+            });
+            assert!(patch.current_parent().is_err());
+            assert!(edit.read_patch().is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "1\n");
+            assert_eq!(
+                fs::read_to_string(outside.join(target.file_name().unwrap())).unwrap(),
+                "1\n"
+            );
+        }
     }
 
     #[test]
