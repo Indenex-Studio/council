@@ -4,6 +4,9 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
+/// Largest timestamp representable by the desktop UI's JavaScript Date.
+pub(crate) const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
+
 #[derive(Serialize, Debug)]
 pub struct Window {
     pub id: String,
@@ -67,7 +70,7 @@ impl Store {
     }
 
     pub fn schedule_window(&self, starts: i64, ends: i64, now: i64) -> Result<()> {
-        if starts < now || ends <= starts || ends > 8_640_000_000_000_000 {
+        if starts < now || ends <= starts || ends > MAX_DATE_MS {
             bail!("Choose a future end after the start");
         }
         if self.conn().execute(
@@ -153,7 +156,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{now_ms, ProjectInput};
+    use crate::store::ProjectInput;
 
     #[test]
     fn restart_dedupe_and_expire_once() {
@@ -179,8 +182,8 @@ mod tests {
                 "user",
             )
             .unwrap();
-        let start = now_ms();
-        let end = start + 60_000;
+        let start = 0;
+        let end = MAX_DATE_MS;
         s.schedule_window(start, end, start).unwrap();
         assert!(s.schedule_window(start, end, start).is_err());
         assert!(s.unattended_at(start - 1).unwrap().is_none());
@@ -211,6 +214,7 @@ mod tests {
         assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
         assert_eq!(s.thread(&t.id).unwrap().status, "stopped");
         assert_eq!(ask(&s).id, d.id);
+        assert_eq!(s.open_decisions().unwrap().len(), 1);
         assert!(!s
             .record_finding(start, &t.id, "stall:1", "No progress")
             .unwrap());
@@ -229,6 +233,66 @@ mod tests {
         let report = s.latest_window().unwrap().unwrap().report.unwrap();
         assert!(report.contains("Approval expired"));
         assert!(report.contains("Publish?") && report.contains("No progress"));
+        assert_eq!(s.open_decisions().unwrap().len(), 2);
+        assert_eq!(report.matches("No progress").count(), 1);
+        assert_eq!(report.matches("Approval expired").count(), 1);
+    }
+
+    #[test]
+    fn restart_dedupes_only_unanswered_decisions_for_the_same_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decisions.db");
+        let s = Store::open(&path).unwrap();
+        let p = s
+            .create_project(&ProjectInput {
+                name: "Demo".into(),
+                short: "demo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let task = |title: &str| {
+            s.create_thread(
+                &p.id,
+                title,
+                title,
+                "claude",
+                "a",
+                None,
+                "read_only",
+                "user",
+            )
+            .unwrap()
+        };
+        let a = task("Docs");
+        let b = task("Tests");
+        s.schedule_window(0, MAX_DATE_MS, 0).unwrap();
+        let ask = |s: &Store, thread: &str| {
+            let (card, parked) = s
+                .request_decision(
+                    &p.id,
+                    thread,
+                    "Worker",
+                    "Publish?",
+                    &["Allow".into(), "Deny".into()],
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(parked && card.answer.is_none());
+            card.id
+        };
+        let first = ask(&s, &a.id);
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(ask(&s, &a.id), first);
+        assert_ne!(ask(&s, &b.id), first);
+        assert_eq!(s.open_decisions().unwrap().len(), 2);
+        s.answer_decision(&first, "Allow").unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        let fresh = ask(&s, &a.id);
+        assert_ne!(fresh, first);
+        assert_eq!(ask(&s, &a.id), fresh);
         assert_eq!(s.open_decisions().unwrap().len(), 2);
     }
 

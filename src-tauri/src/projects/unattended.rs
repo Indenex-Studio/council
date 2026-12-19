@@ -79,24 +79,38 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     Ok(queue.into_iter().find(|t| eligible(t, &blocked)))
 }
 
-pub fn finish(st: &AppState) -> anyhow::Result<bool> {
-    let finished = st.store.finish_window(now_ms())?;
-    if finished {
-        coordinator::notify_desktop(
-            st,
-            "Council morning report",
-            "Open Settings → Workers for activity and pending decisions.",
-        );
+/// The scheduler derives its action from SQLite on every tick, including startup.
+/// Only the tick that commits the report may request a notification.
+#[derive(Debug, PartialEq)]
+enum Tick {
+    Idle,
+    Monitor,
+    Report,
+}
+
+fn poll(store: &Store, now: i64) -> anyhow::Result<Tick> {
+    if store.finish_window(now)? {
+        Ok(Tick::Report)
+    } else if store.unattended_at(now)?.is_some() {
+        Ok(Tick::Monitor)
+    } else {
+        Ok(Tick::Idle)
     }
-    Ok(finished)
 }
 
 pub async fn monitor(st: &Arc<AppState>, sink: &Sink) -> anyhow::Result<()> {
-    if finish(st)? {
-        coordinator::start_queued(st, sink).await;
-    }
-    if !active(st) {
-        return Ok(());
+    match poll(&st.store, now_ms())? {
+        Tick::Idle => return Ok(()),
+        Tick::Report => {
+            coordinator::notify_desktop(
+                st,
+                "Council morning report",
+                "Open Settings → Workers for activity and pending decisions.",
+            );
+            coordinator::start_queued(st, sink).await;
+            return Ok(());
+        }
+        Tick::Monitor => {}
     }
     for t in st
         .store
@@ -126,6 +140,66 @@ pub async fn monitor(st: &Arc<AppState>, sink: &Sink) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::unattended::MAX_DATE_MS;
+
+    #[test]
+    fn scheduler_reopens_before_start_and_catches_up_once_after_offline_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.db");
+        let open = || Store::open(&path).unwrap();
+        let s = open();
+        s.schedule_window(100, 200, 50).unwrap();
+        let id = s.latest_window().unwrap().unwrap().id;
+        drop(s);
+
+        let s = open();
+        assert_eq!(poll(&s, 99).unwrap(), Tick::Idle);
+        assert_eq!(poll(&s, 100).unwrap(), Tick::Monitor);
+        drop(s);
+        let s = open();
+        assert_eq!(poll(&s, 199).unwrap(), Tick::Monitor);
+        assert_eq!(s.unattended_at(199).unwrap().as_deref(), Some(id.as_str()));
+        assert!(s.latest_window().unwrap().unwrap().report.is_none());
+        drop(s);
+
+        // Council was closed at 200. Startup must catch up without reactivating work.
+        let s = open();
+        assert!(s.unattended_at(200).unwrap().is_none());
+        assert!(s.cancel_window(&id, 200).is_err());
+        assert_eq!(poll(&s, 350).unwrap(), Tick::Report);
+        let report = s.latest_window().unwrap().unwrap().report.unwrap();
+        assert!(!report.is_empty());
+        assert_eq!(poll(&s, 350).unwrap(), Tick::Idle);
+        drop(s);
+
+        let s = open();
+        assert_eq!(poll(&s, 351).unwrap(), Tick::Idle);
+        let window = s.latest_window().unwrap().unwrap();
+        assert_eq!(window.id, id);
+        assert_eq!(window.report.unwrap(), report);
+    }
+
+    #[test]
+    fn cancelled_windows_stay_idle_across_restart_and_expiry() {
+        for cancel_at in [90, 150] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cancel.db");
+            let s = Store::open(&path).unwrap();
+            s.schedule_window(100, 200, 50).unwrap();
+            let id = s.latest_window().unwrap().unwrap().id;
+            s.cancel_window(&id, cancel_at).unwrap();
+            drop(s);
+
+            let s = Store::open(&path).unwrap();
+            assert_eq!(poll(&s, 151).unwrap(), Tick::Idle);
+            assert!(!s.record_finding(151, "worker", "stall", "late").unwrap());
+            assert_eq!(poll(&s, 200).unwrap(), Tick::Idle);
+            let window = s.latest_window().unwrap().unwrap();
+            assert_eq!(window.cancelled, Some(cancel_at));
+            assert!(window.report.is_none());
+        }
+    }
+
     #[test]
     fn delegation_requires_current_project_policy_and_a_matching_open_request() {
         let s = Store::in_memory().unwrap();
@@ -147,8 +221,7 @@ mod tests {
                 "user",
             )
             .unwrap();
-        let now = now_ms();
-        s.schedule_window(now, now + 60000, now).unwrap();
+        s.schedule_window(0, MAX_DATE_MS, 0).unwrap();
         let card = |cmd: &str| {
             s.add_item(
                 &t.id,
@@ -176,8 +249,10 @@ mod tests {
     }
 
     #[test]
-    fn skip_a_blocked_project_without_mutating_or_reusing_its_queue() {
-        let s = Store::in_memory().unwrap();
+    fn restart_skips_a_blocked_project_without_mutating_or_reusing_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let s = Store::open(&path).unwrap();
         let project = |name: &str| {
             s.create_project(&crate::store::ProjectInput {
                 name: name.into(),
@@ -206,20 +281,25 @@ mod tests {
             s.set_thread_kind_status_queued(&t.id).unwrap();
             t.id
         };
+        // Cover any fixture creation time without a timing deadline.
+        s.schedule_window(0, MAX_DATE_MS, 0).unwrap();
         let blocked = task(&a.id, "blocked");
-        s.set_thread_status(&blocked, "idle", None).unwrap();
+        s.set_thread_status(&blocked, "working", None).unwrap();
         s.add_decision(&a.id, &blocked, "Worker", "Publish?", &[], None)
             .unwrap();
         let related = task(&a.id, "related");
         let independent = task(&b.id, "independent");
-        let now = now_ms();
-        s.schedule_window(now, now + 60000, now).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(s.mark_threads_interrupted().unwrap().is_empty());
+        assert_eq!(s.thread(&blocked).unwrap().status, "stopped");
+        assert_eq!(poll(&s, 150).unwrap(), Tick::Monitor);
         assert_eq!(next(&s).unwrap().unwrap().id, independent);
         assert_eq!(s.thread(&related).unwrap().status, "queued");
         s.set_thread_extra_allow(&independent, &["grant".into()])
             .unwrap();
         assert!(next(&s).unwrap().is_none());
-        s.cancel_window(&s.latest_window().unwrap().unwrap().id, now)
+        s.cancel_window(&s.latest_window().unwrap().unwrap().id, now_ms())
             .unwrap();
         assert_eq!(next(&s).unwrap().unwrap().id, related);
     }
