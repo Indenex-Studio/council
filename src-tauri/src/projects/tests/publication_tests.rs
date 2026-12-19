@@ -741,6 +741,7 @@ async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_
         } else {
             assert_eq!(result.unwrap(), URL);
             assert_eq!(delivery(), (true, 0));
+            assert!(delivery_of(&t).unwrap().summary().is_none());
             assert_eq!(
                 git::git(&wt, &["rev-parse", "refs/remotes/origin/codex/task"])
                     .unwrap()
@@ -749,4 +750,46 @@ async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_
             );
         }
     }
+}
+
+#[tokio::test]
+async fn concurrent_fetch_wins_over_publication_tracking() {
+    let (d, st, sink, t, _) = local_fixture();
+    st.settings.write().unwrap().github_enabled = true;
+    let wt = d.path().join("worker");
+    let bare = st.paths.runtime.join("test-origin.git");
+    git::git(&wt, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+    git::git(&wt, &["commit", "--allow-empty", "-qm", "reviewed"]).unwrap();
+    let sha = publication::local_head(&t).unwrap();
+    verdict(&st, &t, &sha, true);
+    let root = d.path();
+    fs::write(root.join("race"), "stable").unwrap();
+    fs::write(root.join("head"), &sha).unwrap();
+    fs::write(root.join("pause"), "pr view").unwrap();
+    let approved = review_gate(&st, &t).await.unwrap();
+    let tracking = "refs/remotes/origin/codex/task";
+    let fetch = async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !root.join("waiting").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        git::git(&wt, &["update-ref", tracking, "main"]).unwrap();
+        fs::write(root.join("release"), "").unwrap();
+    };
+    let (result, _) = tokio::join!(
+        publish_reviewed(&st, &sink, &t, &approved, "Work", false, None),
+        fetch
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("Tracking ref changed"));
+    assert_eq!(
+        git::git(&wt, &["rev-parse", tracking]).unwrap(),
+        git::git(&wt, &["rev-parse", "main"]).unwrap()
+    );
+    assert_eq!(delivery_of(&t).unwrap().unpushed, 1);
 }
