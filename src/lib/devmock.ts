@@ -1,13 +1,12 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, ProjectInput, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, ProjectInput, ProjectChat, Visual, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 mockProjects.push({
-  ...mockProjects[0], id: "p2", name: "Council", short: "co", instructions: "Linux desktop app built with Tauri and Svelte.",
+  ...structuredClone(mockProjects[0]), id: "p2", name: "Council", short: "co", instructions: "Linux desktop app built with Tauri and Svelte.",
   repo_path: "/home/user/council", github_repo: "Indenex-Studio/council", board: null,
-  worker_tools: { ...mockProjects[0].worker_tools },
 });
 const baseThread = { kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
@@ -21,7 +20,7 @@ const mockBoard = {
   cards: [card(5671, "Weapon grip and thumbs along the haft per race", "Todo", ["art"]), card(5605, "Dwarf man playable", "Todo", ["gameplay"], ["Indenex"]), card(5606, "Starter outfits and skin hidden under clothes", "In Progress", ["art", "clothing"]), card(5777, "Draft shared coordination rules", "In Progress", ["process"]), card(5500, "Fix login bug", "Done", ["bug"])],
   fetched_at: 0,
 };
-const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
+const mockDecisions = [{ id: "d1", images: [], signoff_for: null, project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -158,10 +157,83 @@ const indexMock: IndexTopic[] = [
   { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
+const visuals: Visual[] = [
+  { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
+  { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
+  { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
+];
+
+function projectChat(projectId: string): ProjectChat {
+  const decisions = mockDecisions.filter((d) => d.project_id === projectId);
+  // Only Hearthwood has a seeded conversation.
+  if (projectId !== "p1") {
+    return { coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, items: [], decisions };
+  }
+  return {
+    coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
+    reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+    coordinator_running: true, reviewer_running: false,
+    items: [
+      { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
+      { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
+      { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
+      { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+      { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
+    ],
+    decisions,
+  };
+}
+
+function projectById(id: unknown): Project {
+  const project = mockProjects.find((p) => p.id === id);
+  if (!project) throw new Error("Project not found");
+  return project;
+}
+
+function counts(values: string[]): [string, number][] {
+  const totals = new Map<string, number>();
+  for (const value of values) totals.set(value, (totals.get(value) ?? 0) + 1);
+  return [...totals];
+}
+
+const files = [{ project_id: "p1", name: "design.md", size: 2048, modified: Date.now(), kind: "markdown", content: "# Design\n\nThe plan." }];
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  // Mirror the IPC boundary so edits to form data cannot mutate stored mock records.
+  args = JSON.parse(JSON.stringify(args));
   await wait(150);
+  const scope = args.projectId == null ? null : projectById(args.projectId);
+  function project(): Project {
+    if (!scope) throw new Error("Project not found");
+    return scope;
+  }
+  function scoped<R extends { project_id: string | null }>(rows: R[]): R[] {
+    const id = project().id;
+    return rows.filter((row) => row.project_id === id);
+  }
+  // ID-only commands use globally unique IDs. A supplied project must also match.
+  function byId<R extends { id: string; project_id?: string | null }>(rows: R[], id = args.id): R {
+    const row = rows.find((x) => x.id === id);
+    if (!row || (scope && "project_id" in row && row.project_id !== scope.id)) throw new Error("Record not found");
+    return row;
+  }
+  function remove<R extends { id: string; project_id?: string | null }>(rows: R[]) {
+    rows.splice(rows.indexOf(byId(rows)), 1);
+    return null;
+  }
+  function checkSource(kind: unknown, id: unknown, owner: string) {
+    if (id != null && (kind === "thread" || kind === "chat")) {
+      const view = projectChat(owner);
+      const sources = kind === "thread" ? mockThreads : chats;
+      const source = [...sources, view.coordinator, view.reviewer].find((s) => s && s.id === id);
+      if (!source || (source.project_id != null && source.project_id !== owner)) throw new Error("Source not found");
+    }
+  }
+  if (cmd.startsWith("group_") || cmd === "project_group_to_coordinator" || (cmd === "ask_send" && args.chatId != null)) {
+    byId(chats, args.chatId);
+  }
   const r = ((): unknown => {
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
@@ -192,26 +264,39 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         })),
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
-      case "chats_recent": return [...chats].sort((a, b) => b.updated_at - a.updated_at);
+      case "chats_recent": return (scope ? scoped(chats) : [...chats]).sort((a, b) => b.updated_at - a.updated_at);
       case "chat_get": {
-        const chat = chats.find((c) => c.id === args.id);
-        if (!chat) throw new Error("no chat");
+        const chat = byId(chats);
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
       }
       case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
       case "voice_arm": case "voice_download": return null;
       case "voice_transcribe": return "This is dictated text from the mock.";
-      case "parked_list": return parkedMock;
-      case "parked_add": { const p = { id: crypto.randomUUID(), project_id: String(args.projectId), title: String(args.title), detail: String(args.detail), status: "parked", source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null, by_label: "You", created_at: Date.now(), updated_at: Date.now() } as Parked; parkedMock.unshift(p); return p; }
-      case "parked_update": { const p = parkedMock.find((x) => x.id === args.id)!; Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
-      case "parked_delete": parkedMock.splice(parkedMock.findIndex((x) => x.id === args.id), 1); return null;
-      case "parked_scan": return 1;
-      case "index_list": {
-        const f = args.filter as { q: string; category?: string | null; tag?: string | null };
-        const items = indexMock.filter((t) => (!f.category || t.category === f.category) && (!f.tag || t.tags.includes(f.tag)) && (t.title + " " + t.category + " " + t.tags.join(" ")).toLowerCase().includes((f.q || "").toLowerCase()));
-        return { items, categories: [["Gameplay", 2], ["Art", 1], ["Council", 1]], tags: [["loot", 2], ["shaders", 1], ["economy", 1], ["voice", 1]], unindexed: 12 };
+      case "parked_list": return scoped(parkedMock);
+      case "parked_add": {
+        const owner = project();
+        checkSource(args.sourceKind, args.sourceId, owner.id);
+        const card = {
+          id: crypto.randomUUID(), project_id: owner.id, title: String(args.title), detail: String(args.detail), status: "parked",
+          source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null,
+          by_label: "You", created_at: Date.now(), updated_at: Date.now(),
+        } as Parked;
+        parkedMock.unshift(card);
+        return card;
       }
-      case "index_update": case "index_delete": return null;
+      case "parked_update": { const p = byId(parkedMock); Object.assign(p, { title: args.title, detail: args.detail, status: args.status, updated_at: Date.now() }); return { ...p }; }
+      case "parked_delete": return remove(parkedMock);
+      case "parked_scan": return scoped(parkedMock).length ? 1 : 0;
+      case "index_list": {
+        const f = args.filter as { project_id?: string | null; q: string; category?: string | null; tag?: string | null };
+        const owner = f.project_id == null ? scope : projectById(f.project_id);
+        if (scope && owner !== scope) throw new Error("Project mismatch");
+        const topics = owner ? indexMock.filter((t) => t.project_id === owner.id) : indexMock;
+        const items = topics.filter((t) => (!f.category || t.category === f.category) && (!f.tag || t.tags.includes(f.tag)) && (t.title + " " + t.category + " " + t.tags.join(" ")).toLowerCase().includes((f.q || "").toLowerCase()));
+        return { items, categories: counts(topics.map((t) => t.category)), tags: counts(topics.flatMap((t) => t.tags)), unindexed: topics.length ? 12 : 0 };
+      }
+      case "index_update": return Object.assign(byId(indexMock), { title: args.title, category: args.category, tags: args.tags });
+      case "index_delete": return remove(indexMock);
       case "index_backfill": return 3;
       case "devices_set": case "devices_default": case "device_clone": { if (cmd === "devices_default") settings = { ...settings, default_device: String(args.device) }; if (cmd === "devices_set") settings = { ...settings, devices: args.devices as Settings["devices"], default_device: String(args.defaultDevice) }; return null; }
       case "device_check": return { ok: true, version: "0.1.26", host: "laptop", home: "/home/ky", programs: { claude: "/home/ky/.local/bin/claude", codex: "/home/ky/.local/bin/codex", git: "/usr/bin/git", gh: null } };
@@ -228,58 +313,117 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "backup_now": return { last_at: Date.now(), last_commit: "aa11bb22cc33", last_error: null, skipped: [], files: 312, bytes: 48_000_000, restored_from: null };
       case "backup_list": return [{ commit: "aa11bb22cc33dd44", at: Date.now() - 3_600_000, message: "Backup" }, { commit: "bb22cc33dd44ee55", at: Date.now() - 90_000_000, message: "Backup" }];
       case "backup_create_repo": return "example-user/" + args.name;
-      case "knowledge_overview": return { counts: kn.reduce((a, e) => { const f = a.find((x) => x[0] === e.kind); if (f) f[1]++; else a.push([e.kind, 1]); return a; }, [] as [string, number][]), recent: kn.filter((e) => e.kind !== "doc"), docs: [["docs/combat.md", 2], ["README.md", 1]] };
-      case "knowledge_list": return args.file ? kn.filter((e) => e.source_id === args.file) : kn.filter((e) => !args.kind || e.kind === args.kind);
-      case "knowledge_get": return kn.find((e) => e.id === args.id);
-      case "knowledge_search": return kn.filter((e) => (e.title + e.body).toLowerCase().includes(String(args.query).toLowerCase())).map((e) => ({ source: "entry", id: e.id, kind: e.kind, title: e.title, snippet: e.body.slice(0, 80).replace(String(args.query), `⟦${args.query}⟧`), parent_id: null, at: e.updated_at }));
-      case "knowledge_save": { const n = args.entry as KnowledgeEntry; const e = { ...knE(n.kind, n.title || n.body.split("\n")[0].slice(0, 80), n.body), tags: n.tags ?? [] }; kn.unshift(e); return e; }
-      case "knowledge_update": { const e = kn.find((x) => x.id === args.id)!; Object.assign(e, { title: args.title, body: args.body, tags: args.tags, pinned: args.pinned, updated_at: Date.now() }); return { ...e }; }
-      case "knowledge_delete": kn.splice(kn.findIndex((x) => x.id === args.id), 1); return null;
-      case "knowledge_ask": return { answer: "Loot rarity rolls once per drop, weighted by zone level [1]. Legendaries need a boss kill [2].", sources: [{ n: 1, id: kn[0].id, kind: kn[0].kind, title: kn[0].title }, { n: 2, id: kn[1].id, kind: kn[1].kind, title: kn[1].title }], account: "Claude" };
-      case "visuals_list": return [
-        { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
-        { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
-        { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
-      ];
-      case "visual_delete": return null;
-      case "visual_get": return { id: args.id, mime: "image/png" };
-      case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
-      case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
+      case "knowledge_overview": {
+        const entries = scoped(kn);
+        return {
+          counts: counts(entries.map((e) => e.kind)),
+          recent: entries.filter((e) => e.kind !== "doc"),
+          docs: counts(entries.flatMap((e) => e.kind === "doc" && e.source_id ? [e.source_id] : [])),
+        };
+      }
+      case "knowledge_list": return scoped(kn).filter((e) => (!args.file || e.source_id === args.file) && (!args.kind || e.kind === args.kind));
+      case "knowledge_get": return byId(kn);
+      case "knowledge_search": return scoped(kn).filter((e) => (e.title + e.body).toLowerCase().includes(String(args.query).toLowerCase())).map((e) => ({ source: "entry", id: e.id, kind: e.kind, title: e.title, snippet: e.body.slice(0, 80).replace(String(args.query), `⟦${args.query}⟧`), parent_id: null, at: e.updated_at }));
+      case "knowledge_save": {
+        const n = args.entry as KnowledgeEntry;
+        const owner = projectById(n.project_id);
+        if (scope && owner !== scope) throw new Error("Project mismatch");
+        checkSource(n.source_kind, n.source_id, owner.id);
+        const entry = knE(n.kind, n.title || n.body.split("\n")[0].slice(0, 80), n.body, {
+          project_id: owner.id, tags: n.tags ?? [], source_kind: n.source_kind ?? null, source_id: n.source_id ?? null,
+          created_at: Date.now(), updated_at: Date.now(), by_label: "You",
+        });
+        kn.unshift(entry);
+        return entry;
+      }
+      case "knowledge_update": { const e = byId(kn); Object.assign(e, { title: args.title, body: args.body, tags: args.tags, pinned: args.pinned, updated_at: Date.now() }); return { ...e }; }
+      case "knowledge_delete": return remove(kn);
+      case "knowledge_ask": {
+        const entries = scoped(kn).slice(0, 2);
+        const sources = entries.map(({ id, kind, title }, i) => ({ n: i + 1, id, kind, title }));
+        const answer = entries.map((e, i) => e.body + " [" + (i + 1) + "]").join("\n\n");
+        return { answer: answer || "No project knowledge yet.", sources, account: "Claude" };
+      }
+      case "visuals_list": return scoped(visuals).filter((v) => args.threadId == null || v.thread_id === args.threadId);
+      case "visual_delete": return remove(visuals);
+      case "visual_get": return byId(visuals);
+      case "visual_upload": {
+        const visual: Visual = {
+          id: crypto.randomUUID(), project_id: project().id, thread_id: null, kind: args.kind as Visual["kind"],
+          caption: String(args.caption), file: String(args.name), mime: "image/png", by_label: "You", by_backend: "user",
+          status: "new", feedback: null, created_at: Date.now(),
+        };
+        visuals.unshift(visual);
+        return visual;
+      }
+      case "project_group_chats": return scoped(chats).filter((c) => c.kind === "group");
       case "project_group_start": {
+        const owner = project();
+        const history = projectChat(owner.id).items.filter((m) => m.kind === "user" || m.kind === "assistant");
+        const requested = args.accountIds as string[] | undefined;
+        const ids = requested?.length ? requested : [owner.coordinator_account_id, owner.reviewer_account_id];
+        const participants = [...new Set(ids)].flatMap((id) => id ? [byId(accounts, id)] : []);
         const id = crypto.randomUUID();
-        chats.push({ id, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
-        seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: "a1", backend: "claude", label: "Claude", session_id: null, role: "group" } as never, { id: crypto.randomUUID(), chat_id: id, account_id: "a3", backend: "codex", label: "ChatGPT", session_id: null, role: "group" } as never);
-        messages.push({ id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "user", label: "You", text: "Plan the bridge level", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "seat", label: "Coordinator", text: "Two workers: terrain and props.", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "system", label: "", text: "Group chat opened from the project chat, with its last 2 messages. Everyone sees the project's instructions and files.", status: "done", exchange: 0, created_at: Date.now() } as never);
+        const title = owner.name + ": " + (history.find((m) => m.kind === "user")?.text ?? "Group chat");
+        chats.push({ id, project_id: owner.id, kind: "group", title, created_at: Date.now(), updated_at: Date.now() });
+        for (const a of participants) {
+          seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: a.id, backend: a.kind, label: a.name, session_id: null, role: "group" });
+        }
+        for (const m of history) addMsg({ chat_id: id, speaker: m.kind === "user" ? "user" : "seat", label: m.label, text: m.text });
+        addMsg({ chat_id: id, speaker: "system", text: "Group chat opened from " + owner.name + "." });
         return id;
       }
       case "project_group_to_coordinator": return null;
-      case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
-      case "chat_rename": return null;
+      case "chat_set_project": {
+        const chat = chats.find((c) => c.id === args.chatId);
+        if (!chat) throw new Error("Chat not found");
+        chat.project_id = scope?.id ?? null;
+        return null;
+      }
+      case "chat_delete": {
+        const chat = byId(chats);
+        engines.delete(chat.id);
+        for (const m of messages) if (m.chat_id === chat.id) clearTimeout(timers.get(m.id));
+        messages = messages.filter((m) => m.chat_id !== chat.id);
+        seats = seats.filter((s) => s.chat_id !== chat.id);
+        return remove(chats);
+      }
+      case "chat_rename": byId(chats).title = String(args.title); return null;
       case "account_limits": return [];
-      case "artifacts_list": return arts.map(artView).sort((a, b) => b.updated_at - a.updated_at);
+      case "artifacts_list": return (scope ? scoped(arts) : arts).map(artView).sort((a, b) => b.updated_at - a.updated_at);
       case "artifact_create": {
         const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null };
-        const m = messages.find((x) => x.id === r.message_id);
+        const m = r.message_id ? byId(messages, r.message_id) : null;
+        const owner = m ? byId(chats, m.chat_id).project_id : scope?.id ?? null;
         const seat = seats.find((s) => s.id === m?.seat_id);
-        const a = { id: crypto.randomUUID(), project_id: null, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
+        const a = { id: crypto.randomUUID(), project_id: owner, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
         arts.push(a);
         return artView(a);
       }
       case "artifact_get": {
-        const a = arts.find((x) => x.id === args.id)!;
+        const a = byId(arts);
         return { artifact: artView(a), versions: a.contents.map((_, i) => ({ n: i + 1, note: i ? "Edited by hand" : "Created", author: "You", created_at: Date.now() })) };
       }
-      case "artifact_read": return arts.find((x) => x.id === args.id)!.contents[Number(args.n) - 1];
-      case "artifact_save": { const a = arts.find((x) => x.id === args.id)!; a.contents.push(String(args.content)); a.updated_at = Date.now(); return a.contents.length; }
-      case "artifact_diff": { const a = arts.find((x) => x.id === args.id)!; const x = a.contents[Number(args.a) - 1].split("\n"), y = a.contents[Number(args.b) - 1].split("\n"); return [`--- v${args.a}`, `+++ v${args.b}`, "@@ mock @@", ...x.filter((l) => !y.includes(l)).map((l) => "-" + l), ...y.filter((l) => !x.includes(l)).map((l) => "+" + l)].join("\n"); }
-      case "artifact_preview_url": { const a = arts.find((x) => x.id === args.id)!; const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
+      case "artifact_read": return byId(arts).contents[Number(args.n) - 1];
+      case "artifact_save": { const a = byId(arts); a.contents.push(String(args.content)); a.updated_at = Date.now(); return a.contents.length; }
+      case "artifact_diff": { const a = byId(arts); const x = a.contents[Number(args.a) - 1].split("\n"), y = a.contents[Number(args.b) - 1].split("\n"); return [`--- v${args.a}`, `+++ v${args.b}`, "@@ mock @@", ...x.filter((l) => !y.includes(l)).map((l) => "-" + l), ...y.filter((l) => !x.includes(l)).map((l) => "+" + l)].join("\n"); }
+      case "artifact_preview_url": { const a = byId(arts); const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
       case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
-      case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
+      case "project_get": return projectById(args.id);
+      case "project_create": {
+        const input = args.project as ProjectInput;
+        const created = {
+          ...input, id: crypto.randomUUID(), coordinator_backend: input.coordinator_backend ?? "claude",
+          created_at: Date.now(), updated_at: Date.now(),
+        };
+        mockProjects.push(created);
+        return created;
+      }
       case "project_update": {
         const index = mockProjects.findIndex((project) => project.id === args.id);
-        if (index < 0) throw new Error("Project not found");
+        if (index < 0 || (scope && scope.id !== args.id)) throw new Error("Project not found");
         const previous = mockProjects[index];
         const input = args.project as ProjectInput;
         const updated = {
@@ -290,48 +434,49 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return updated;
       }
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
-      case "decisions_open": return mockDecisions.filter((d) => !d.answer);
-      case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
-      case "threads_list": return mockThreads.filter((thread) => thread.project_id === args.projectId);
-      case "project_chat": {
-        if (!mockProjects.some((p) => p.id === args.projectId)) throw new Error("Project not found");
-        const decisions = mockDecisions.filter((d) => d.project_id === args.projectId);
-        // Only Hearthwood has a seeded conversation.
-        if (args.projectId !== "p1") {
-          return { coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, items: [], decisions };
-        }
-        return {
-          coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-          reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
-          coordinator_running: true, reviewer_running: false,
-          items: [
-            { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
-            { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
-            { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
-            { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
-            { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-          ],
-          decisions,
-        };
-      }
+      case "decisions_open": return (scope ? scoped(mockDecisions) : mockDecisions).filter((d) => !d.answer);
+      case "decision_answer": { const d = byId(mockDecisions); d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
+      case "threads_list": return scoped(mockThreads);
+      case "project_chat": return projectChat(project().id);
       case "chat_image_add": return crypto.randomUUID();
-      case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
+      case "project_chat_send": case "seat_stop": case "seat_interrupt": project(); return null;
       case "board_get": case "board_set_status": {
-        if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
+        if (project().id !== "p1" || !project().board) throw new Error("Board not found");
+        if (cmd === "board_set_status") { const c = byId(mockBoard.cards, args.itemId); c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };
       }
-      case "github_issue": { const c = mockBoard.cards.find((x) => x.number === args.number)!; return { number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: "Make the grip follow the haft for every race.\n\n- [ ] Dwarf\n- [ ] Elf", comments: [{ author: "Indenex", body: "Starting with dwarves.", created_at: new Date().toISOString() }], updated_at: null }; }
-      case "github_issues": return mockBoard.cards.map((c) => ({ number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: null, comments: [], updated_at: null }));
-      case "github_issue_update": case "from_issue": case "open_github": case "thread_release": return null;
-      case "thread_pr_state": return null;
-      case "repo_check": return "/home/user/Hearthwood · on main";
-      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
-      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
-      case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
-      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
-      case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
-      case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
-      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
+      case "github_issue_update": case "from_issue": case "github_issue": {
+        const c = mockBoard.cards.find((x) => project().id === "p1" && x.number === args.number);
+        if (!c) throw new Error("Issue not found");
+        if (cmd !== "github_issue") return null;
+        return { number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: "Make the grip follow the haft for every race.\n\n- [ ] Dwarf\n- [ ] Elf", comments: [{ author: "Indenex", body: "Starting with dwarves.", created_at: new Date().toISOString() }], updated_at: null }; }
+      case "github_issues": return (project().id === "p1" ? mockBoard.cards : []).map((c) => ({ number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: null, comments: [], updated_at: null }));
+      case "open_github": return null;
+      case "thread_release":
+      case "thread_pr_state": byId(mockThreads); return null;
+      case "repo_check": return String(args.path) + " · on main";
+      case "workers_list": return (scope ? scoped(mockThreads) : mockThreads).map((t) => ({ thread: t, project_name: projectById(t.project_id).name, account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
+      case "thread_get": { const t = byId(mockThreads); return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
+      case "thread_changes": byId(mockThreads); return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
+      case "thread_answer": { const thread = byId(mockThreads); const it = byId(mockItems.filter((i) => i.thread_id === thread.id), args.itemId); it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
+      case "files_list": return scoped(files).map(({ name, size, modified, kind }) => ({ name, size, modified, kind }));
+      case "file_upload": {
+        const name = String(args.name);
+        const bytes = Uint8Array.from(atob(String(args.base64)), (c) => c.charCodeAt(0));
+        const file = { project_id: project().id, name, size: bytes.length, modified: Date.now(), kind: name.endsWith(".md") ? "markdown" : "text", content: new TextDecoder().decode(bytes) };
+        const existing = scoped(files).find((f) => f.name === name);
+        if (existing) Object.assign(existing, file);
+        else files.push(file);
+        return file;
+      }
+      case "file_delete": case "file_read": case "file_open_external": {
+        const file = scoped(files).find((f) => f.name === args.name);
+        if (!file) throw new Error("File not found");
+        if (cmd === "file_read") return { kind: file.kind, content: file.content, truncated: false };
+        if (cmd === "file_delete") files.splice(files.indexOf(file), 1);
+        return null;
+      }
+      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": byId(mockThreads); return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
@@ -350,22 +495,24 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return { chat_id: chat.id };
       }
       case "reply_stop": {
-        const m = messages.find((x) => x.id === args.messageId)!;
+        const m = byId(messages, args.messageId);
+        byId(chats, m.chat_id);
         clearTimeout(timers.get(m.id));
         Object.assign(m, { status: "stopped", elapsed_ms: Date.now() - m.created_at });
         fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id });
-        for (const [cid] of engines) engines.set(cid, false);
+        engines.delete(m.chat_id);
         return null;
       }
       case "reply_retry": {
-        const m = messages.find((x) => x.id === args.messageId)!;
+        const m = byId(messages, args.messageId);
+        byId(chats, m.chat_id);
         Object.assign(m, { status: "running", text: "", error: null, created_at: Date.now() });
         stream(m);
         fire("chat-event", { kind: "changed", chat_id: m.chat_id });
         return null;
       }
       case "group_start": {
-        const chat = chats.find((c) => c.id === args.chatId)!;
+        const chat = byId(chats, args.chatId);
         for (const s of seats.filter((x) => x.chat_id === chat.id && x.role === "ask")) seats.push({ ...s, id: crypto.randomUUID(), role: "group", session_id: null });
         chat.kind = "group";
         addMsg({ chat_id: chat.id, speaker: "system", text: "Group chat started. Everyone now sees the whole conversation." });
@@ -373,9 +520,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
       case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
-      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
+      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {
-        const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group")!;
+        const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group");
+        if (!s) throw new Error("Seat not found");
         const m = addMsg({ chat_id: String(args.chatId), seat_id: s.id, speaker: "summary", label: s.label, status: "running" });
         fire("chat-event", { kind: "changed", chat_id: args.chatId });
         stream(m);
@@ -384,5 +532,5 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();
-  return r as T;
+  return structuredClone(r) as T;
 }
