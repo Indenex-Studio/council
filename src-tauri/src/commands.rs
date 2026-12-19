@@ -528,8 +528,8 @@ pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>>
 }
 
 #[tauri::command]
-pub async fn thread_get(st: State<'_, Shared>, id: String) -> R<projects::ThreadView> {
-    projects::thread_view(&st, &id).await.map_err(err)
+pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>) -> R<projects::ThreadView> {
+    projects::thread_view(&st, &id, limit).await.map_err(err)
 }
 
 #[tauri::command]
@@ -779,9 +779,9 @@ mod real_tools {
 // ---- project chat ---------------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn project_chat(st: State<'_, Shared>, project_id: String) -> R<projects::coordinator::ChatView> {
+pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Option<u32>) -> R<projects::coordinator::ChatView> {
     st.store.project(&project_id).map_err(err)?;
-    projects::coordinator::chat_view(&st, &project_id).await.map_err(err)
+    projects::coordinator::chat_view(&st, &project_id, limit).await.map_err(err)
 }
 
 #[tauri::command]

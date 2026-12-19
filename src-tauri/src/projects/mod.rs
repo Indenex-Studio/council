@@ -950,17 +950,25 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
 pub struct ThreadView {
     pub thread: Thread,
     pub items: Vec<Item>,
+    pub has_older: bool,
     pub running: bool,
     pub dirty: Option<bool>,
     /// Where its commits stand (local workers with a branch).
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
-    let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
-    let delivery = delivery_of(&thread);
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    // A positive limit requests the fast timeline. Zero asks for Git metadata only.
+    let (items, has_older) = match limit {
+        Some(0) => (Vec::new(), false),
+        Some(n) => st.store.timeline(thread_id, n, false, None)?,
+        None => (st.store.items(thread_id, None)?, false),
+    };
+    let metadata = limit.unwrap_or(0) == 0;
+    let dirty = thread.worktree_path.as_deref().filter(|_| metadata && thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
+    let delivery = if metadata { delivery_of(&thread) } else { None };
+    Ok(ThreadView { items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).

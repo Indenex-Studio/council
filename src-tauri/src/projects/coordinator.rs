@@ -403,16 +403,26 @@ pub struct ChatView {
     pub reviewer_running: bool,
     /// Both seats' timelines merged in time order; a user message sent to both appears once.
     pub items: Vec<Item>,
+    pub has_older: bool,
     pub decisions: Vec<crate::store::Decision>,
 }
 
-pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>) -> Result<ChatView> {
     let coordinator = st.store.seat_thread(project_id, "coordinator")?;
     let reviewer = st.store.seat_thread(project_id, "reviewer")?;
     let mut items: Vec<Item> = vec![];
     let mut seen = std::collections::HashSet::new();
+    let mut has_older = false;
     for t in [&coordinator, &reviewer].into_iter().flatten() {
-        for i in st.store.items(&t.id, None)? {
+        let rows = if let Some(n) = limit {
+            let primary = coordinator.as_ref().filter(|c| c.id != t.id).map(|c| c.id.as_str());
+            let (rows, more) = st.store.timeline(&t.id, n, true, primary)?;
+            has_older |= more;
+            rows
+        } else {
+            st.store.items(&t.id, None)?
+        };
+        for i in rows {
             if let Some(cid) = i.data.as_ref().and_then(|d| d["chat"].as_str()) {
                 if !seen.insert(cid.to_string()) {
                     continue;
@@ -422,13 +432,23 @@ pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
         }
     }
     items.sort_by_key(|i| i.created_at);
+    if let Some(n) = limit {
+        let skip = items.len().saturating_sub(n as usize);
+        has_older |= skip > 0;
+        let mut index = 0;
+        items.retain(|i| {
+            index += 1;
+            index > skip || (i.kind == "approval" && i.status.as_deref() == Some("open"))
+        });
+    }
     Ok(ChatView {
+        has_older,
         coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
         reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
         coordinator,
         reviewer,
         items,
-        decisions: st.store.decisions(project_id)?,
+        decisions: st.store.project_decisions(project_id, limit.is_some())?,
     })
 }
 
