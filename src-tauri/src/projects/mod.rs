@@ -151,7 +151,33 @@ pub struct ProjectDeletion {
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
 pub async fn delete_project(st: &AppState, id: &str) -> Result<ProjectDeletion> {
-    delete_project_with_cleanup(st, id, |dir| std::fs::remove_dir_all(dir)).await
+    delete_project_with_cleanup(st, id, cleanup_project_folder).await
+}
+
+// A removed thread can leave an explicitly retained worktree with no DB row.
+// Never recurse through the project root or worktrees, even after a scan:
+// remove_dir itself refuses new, retained or unrecognized contents.
+fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "unexpected project folder type"));
+    }
+    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher"] {
+        let child = dir.join(name);
+        match fs::symlink_metadata(&child) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(child)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            _ => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
+        }
+    }
+    if let Err(e) = fs::remove_dir(dir.join("worktrees")) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(Error::new(e.kind(), format!("worktrees preserved ({e})")));
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 async fn delete_project_with_cleanup(st: &AppState, id: &str, cleanup: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<ProjectDeletion> {
@@ -968,17 +994,19 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     stop_and_wait(st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let project = st.store.project(&thread.project_id)?;
-    // A worker on another computer: remove its worktree there.
-    if let (Some((dev, dir)), Some(_)) = (thread.worktree_path.as_deref().and_then(crate::devices::split), &thread.branch) {
-        if delete_worktree {
+    if thread.branch.is_some() && !thread.cloud && delete_worktree {
+        let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        if let Some((dev, dir)) = crate::devices::split(path) {
             let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
             tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+        } else {
+            let repo = project.repo_path.as_deref().context("Missing project repository")?;
+            git::remove_worktree(Path::new(repo), Path::new(path), force)?;
         }
-    } else if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
-        match (&thread.branch, &project.repo_path) {
-            (Some(_), Some(repo)) if delete_worktree => git::remove_worktree(Path::new(repo), &wt, force)?,
-            (Some(_), Some(_)) => {}
-            _ => std::fs::remove_dir_all(&wt)?, // scratch folder
+    } else if thread.branch.is_none() && thread.kind == "worker" {
+        let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
+        if thread.worktree_path.as_deref().map(Path::new) == Some(scratch.as_path()) && scratch.try_exists()? {
+            std::fs::remove_dir_all(scratch)?;
         }
     }
     st.store.delete_thread(thread_id)
@@ -1088,6 +1116,29 @@ mod tests {
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn keeping_worktree_survives_thread_then_project_deletion() {
+        // This fixture never starts a CLI or accesses a repository.
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::new(Paths::under(tmp.path()), Store::in_memory().unwrap(), Settings::default());
+        let p = st.store.create_project(&ProjectInput { name: "Fixture".into(), short: "fx".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "Test", "test", "claude", "fixture", None, "edit_in_worktree", "user").unwrap();
+        let root = st.paths.projects().join(&p.id);
+        let wt = worktree_dir(&st, &p.id, "fixture/nested");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("sentinel"), b"retained").unwrap();
+        std::fs::write(root.join("unknown"), b"unrecognized").unwrap();
+        std::fs::create_dir(root.join("files")).unwrap();
+        st.store.set_thread_worktree(&t.id, &wt.to_string_lossy(), Some("fixture/nested"), Some("main")).unwrap();
+        remove_thread(&st, &t.id, false, false).await.unwrap();
+        assert!(st.store.thread(&t.id).is_err());
+        let deleted = delete_project(&st, &p.id).await.unwrap();
+        assert!(deleted.cleanup_warning.unwrap().contains("worktrees preserved"));
+        assert_eq!(std::fs::read(wt.join("sentinel")).unwrap(), b"retained");
+        assert_eq!(std::fs::read(root.join("unknown")).unwrap(), b"unrecognized");
+        assert!(!root.join("files").exists());
+    }
 
     #[tokio::test]
     async fn project_deletion_refuses_active_rounds_and_standalone_summaries() {
