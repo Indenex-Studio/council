@@ -47,6 +47,107 @@ async def setup(browser, width):
     return page
 
 
+async def large_shrink(browser, width):
+    page = await setup(browser, width)
+    await page.set_viewport_size({"width": width, "height": 1200})
+    await page.add_style_tag(content="""
+        .chat .scroll { flex: none !important; height: 600px !important; padding: 0 !important; gap: 0 !important; }
+        .chat .scroll > * { display: none !important; }
+        .chat .scroll > [data-item="row0"] { display: block !important; height: 1000px !important; }
+        .chat .scroll > .assistant:is(.live,[data-item^=case]) {
+            display: block !important; height: 2000px !important;
+        }
+        .chat .scroll > [data-item^=case][data-seat=c1] { height: var(--final) !important; }
+        .chat .scroll > :is([data-item],.live) { box-sizing: border-box; flex: none; margin: 0; overflow: hidden; }
+    """)
+    samples = await page.evaluate(r"""async () => {
+        const {snapshot, emit} = fixture;
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settle = async () => { await new Promise(resolve => setTimeout(resolve, 250)); await frame(); };
+        snapshot.reviewer_running = true;
+        snapshot.reviewer.status = "working";
+        emit({kind:"status",thread_id:"r1",status:"working"});
+        await settle();
+        const s = document.querySelector(".chat .scroll");
+        const samples = [];
+        for (const shrink of [1000,1500]) for (const first of ["c1","r1"])
+        for (const timing of ["before","pending","after"]) for (const separate of [false,true]) {
+            const round = samples.length;
+            const prefix = "case"+round+"-";
+            // Keep only this pair in the fixed geometry, even after a snapshot.
+            const style = document.createElement("style");
+            style.textContent = '.chat .scroll > .assistant[data-item^=case]:not([data-item^="'+prefix+'"]) {display:none !important}';
+            document.querySelector("#current-pair")?.remove();
+            style.id = "current-pair";
+            document.head.append(style);
+            s.style.setProperty("--final", (2000-shrink)+"px");
+            await frame();
+            s.dispatchEvent(new Event("latest"));
+            const replies = {};
+            for (const thread_id of ["c1","r1"]) {
+                const text = Array.from({length:40}, (_,i)=>thread_id+" line "+i).join("\n\n");
+                replies[thread_id] = {kind:"assistant", thread_id, id:prefix+thread_id, text, created_at:100+round*2};
+                emit({kind:"delta",thread_id,text});
+                await frame();
+            }
+            const edge = s.getBoundingClientRect().top;
+            const reviewer = () => {
+                const rows = s.querySelectorAll('.assistant:is(.live,[data-item^="'+prefix+'"])[data-seat=r1]');
+                if (rows.length !== 1) throw Error("Missing or duplicated reviewer");
+                return rows[0];
+            };
+            const y = () => reviewer().getBoundingClientRect().top-edge;
+            if (s.clientHeight!==600 || s.scrollHeight!==5000 || Math.abs(y()+s.scrollTop-3000)>1)
+                throw Error("Wrong geometry "+[s.clientHeight,s.scrollHeight,y()+s.scrollTop]);
+            // Delay delivery to the controller until ResizeObserver has run.
+            let queued = false;
+            const hold = e => { queued = true; e.stopImmediatePropagation(); };
+            if (timing==="after") s.addEventListener("scroll",hold,true);
+            s.scrollTop = 3510;
+            if (timing==="before") await frame();
+            const glyph = p => {
+                const range = document.createRange();
+                range.setStart(p.firstChild,0);
+                range.setEnd(p.firstChild,1);
+                return range.getBoundingClientRect().top-edge;
+            };
+            const line = [...reviewer().querySelectorAll("p")].findIndex(p => glyph(p)>=0);
+            const lineY = () => glyph(reviewer().querySelectorAll("p")[line]);
+            const initial = lineY();
+            if (initial>60 || Math.abs(y()+510)>1) throw Error("Invalid initial reading position");
+            const finish = thread_id => {
+                const item = {...replies[thread_id], created_at:100+snapshot.items.length};
+                if (thread_id==="c1") item.text = item.text.slice(0,60);
+                snapshot.items.push(item);
+                emit({kind:"item",thread_id,item});
+            };
+            let drift = 0;
+            const measure = async () => {
+                await frame();
+                if (timing==="after" && queued) {
+                    s.removeEventListener("scroll",hold,true);
+                    s.dispatchEvent(new Event("scroll"));
+                }
+                drift = Math.max(drift, Math.abs(lineY()-initial), Math.abs(y()+510));
+            };
+            finish(first);
+            if (separate) await measure();
+            finish(first==="c1"?"r1":"c1");
+            await measure();
+            await settle();
+            await measure();
+            if (timing==="after" && !queued) throw Error("Missing queued scroll");
+            if (s.scrollHeight!==5000-shrink) throw Error("Unexpected final height "+s.scrollHeight);
+            samples.push({shrink,first,timing,separate,drift});
+        }
+        return samples;
+    }""")
+    await page.close()
+    print(width, "large shrink", len(samples), "worst", max(samples, key=lambda s:s["drift"]),
+          "drift", [s["drift"] for s in samples], flush=True)
+    assert len(samples) == 24 and all(s["drift"] <= 1 for s in samples)
+
+
 async def first_lines(browser, width):
     page = await setup(browser, width)
     lines = await page.evaluate(r"""async () => {
@@ -81,6 +182,13 @@ async def first_lines(browser, width):
             const sample = () => {
                 const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.startsWith("First line"));
                 if (rows.length !== 1) throw Error(kind+" copies "+rows.length);
+                const row = rows[0].closest(".assistant");
+                const controls = row.querySelector(project ? ".who" : ".mact");
+                const buttons = controls.querySelectorAll("button");
+                if (buttons.length < (project ? 3 : 2) || !controls.offsetHeight ||
+                    [...buttons].some(b => !b.offsetHeight ||
+                        (getComputedStyle(b).visibility === "hidden") !== row.matches(".live")))
+                    throw Error("Missing or misplaced action controls in "+kind);
                 const node = document.createTreeWalker(rows[0], NodeFilter.SHOW_TEXT).nextNode();
                 const range = document.createRange();
                 range.setStart(node,0);
@@ -423,6 +531,7 @@ async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=which("chromium"))
         await asyncio.gather(*(first_lines(browser, width) for width in (1440, 720)))
+        await asyncio.gather(*(large_shrink(browser, width) for width in (1440, 720)))
         results = await asyncio.gather(*(measure(browser, width) for width in (1440, 720)))
         await browser.close()
     for r in results:
