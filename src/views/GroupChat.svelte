@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { follow } from "../lib/follow";
   import { draftFor } from "../lib/timeline.svelte";
   import { isSend } from "../lib/enter";
@@ -18,7 +19,10 @@
   const seats = $derived(v.seats.filter((s) => s.role === "group"));
   const running = $derived((chat.group?.running ?? v.running_group) || v.messages.some((m) => m.status === "running"));
   let rounds = $state(2);
-  const draft = $derived(draftFor("group:" + v.chat.id));
+  // Both parents key this composer by chat. Deferred textarea reads and mic
+  // callbacks must still point at the same draft after the component unmounts.
+  const id = untrack(() => v.chat.id);
+  const draft = draftFor("group:" + id);
   let summarizer = $state<string>("");
   let scroller: HTMLElement | undefined = $state();
 
@@ -49,7 +53,7 @@
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
     const only = named?.id ?? (to || null);
-    void chat.postGroup(v.chat.id, only, running);
+    void chat.postGroup(id, only, running);
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
