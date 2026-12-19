@@ -543,6 +543,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let approved = projects::review_gate(st, &t).await?;
             let sha = &approved.commit;
             let repo = &approved.repo;
+            let branch = t.branch.as_deref().context("Missing branch")?;
+            let base = t.base.as_deref().context("Missing base")?;
             if let Some(url) = t.pr_url.as_deref() {
                 crate::github::check_pr_url(repo, url)?;
                 let pr = crate::github::pr_state(st, url).await?;
@@ -550,8 +552,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Unexpected pull request state or destination");
                 }
                 if pr.state == "OPEN" {
-                    let action = if t.cloud { "Verify cloud draft" } else { "Push reviewed commit to" };
-                    if !confirm(st, g, &format!("{action} {url} at {sha}?")).await? {
+                    let action = if t.cloud { "Verify cloud draft" } else { "Push reviewed commit to draft" };
+                    if !confirm(st, g, &format!("{action} {url} at {sha} ({branch} into {base})?")).await? {
                         bail!("The user declined");
                     }
                     projects::publish_reviewed(st, &sink, &t, &approved, "", false, Some(url)).await?;
@@ -559,17 +561,19 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
             }
             let title = args["title"].as_str().unwrap_or("");
-            let branch = t.branch.as_deref().unwrap_or_default();
-            let subject = if title.trim().is_empty() { &t.title } else { title };
-            let question = if t.cloud {
-                format!("Open a draft pull request for {repo} at {sha} on cloud branch `{branch}` ({subject})? Check its head on GitHub before marking ready.")
-            } else {
-                format!("Push {sha} to {repo} on branch `{branch}` and open a draft pull request “{subject}”?")
+            let subject = if title.trim().is_empty() { &t.title } else { title.trim() };
+            let closes = args["closes"].as_bool().unwrap_or(false);
+            let issue = match t.issue {
+                Some(n) if closes => format!(" Merge will close #{n}."),
+                Some(n) => format!(" Link to #{n}."),
+                None => String::new(),
             };
+            let action = if t.cloud { "Open a draft" } else { "Push the reviewed commit and open a draft" };
+            let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue} Title: {subject}");
             if !confirm(st, g, &question).await? {
                 bail!("The user declined");
             }
-            let url = projects::publish_reviewed(st, &sink, &t, &approved, title, args["closes"].as_bool().unwrap_or(false), None).await?;
+            let url = projects::publish_reviewed(st, &sink, &t, &approved, title, closes, None).await?;
             Ok(format!("Verified draft {url}. Leave promotion to the user."))
         }
         "approve_worker_request" => {
@@ -736,11 +740,19 @@ async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::gith
     crate::github::board::fetch(st, &g.project_id, &bref).await
 }
 
-/// Ask the user to allow a GitHub change the coordinator wants to make.
-/// Always ask (setup changes), whatever the GitHub confirmation setting says.
+/// Authorize this specific decision only. Never infer consent from a
+/// human-readable response prefix, a different card, or a timeout.
 async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
-    let a = ask_user(st, g, &json!({"question": question, "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    anyhow::ensure!(question.chars().count() <= 2000, "Operation too long to confirm in full");
+    let (_, label) = author(st, g);
+    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, question, &["Allow".into(), "Deny".into()], Some(0))?;
+    let id = d.id.clone();
+    if wait_answer(st, g, d, question).await.as_deref() != Some("Allow") {
+        return Ok(false);
+    }
+    let saved = st.store.decision(&id)?;
+    Ok(saved.project_id == g.project_id && saved.thread_id == g.thread_id
+        && saved.question == question && saved.answer.as_deref() == Some("Allow"))
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
@@ -748,8 +760,7 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
         return Ok(true);
     }
     let (_, who) = author(st, g);
-    let a = ask_user(st, g, &json!({"question": format!("{who} wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    ask_allow(st, g, &format!("{who} wants to change GitHub. {what}")).await
 }
 
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
@@ -766,6 +777,13 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
 
 /// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
 async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
+    match wait_answer(st, g, d, question).await {
+        Some(a) => Ok(format!("The user answered: {a}")),
+        None => Ok("The user hasn't answered yet. Their answer will be sent to you as a message when they reply. Stop here and wait for it.".into()),
+    }
+}
+
+async fn wait_answer(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();
@@ -780,10 +798,7 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
     let _ = st.store.set_thread_status(&g.thread_id, "working", None);
     emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
     projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
-    match answer {
-        Ok(Ok(a)) => Ok(format!("The user answered: {a}")),
-        _ => Ok("The user hasn't answered yet. Their answer will be sent to you as a message when they reply. Stop here and wait for it.".into()),
-    }
+    answer.ok()?.ok()
 }
 
 #[cfg(test)]
@@ -854,6 +869,17 @@ mod github_tool_tests {
         h.await.unwrap();
         assert!(out.contains("declined"));
         assert!(!std::fs::read_to_string(&log).unwrap().contains("--add-label|art"));
+
+        // A condition on consent must never execute the original operation.
+        for response in ["Allow only after another review", "Allow once", "Allow\nDeny", "allow"] {
+            let (st2, pid) = (st.clone(), p.id.clone());
+            let h = tokio::spawn(async move { answer_next(st2, pid, response).await });
+            let out = call(&st, &g, "github_issue_update", &json!({"number":5671,"add_labels":["art"]})).await.unwrap();
+            h.await.unwrap();
+            assert!(out.contains("declined"));
+            assert!(!std::fs::read_to_string(&log).unwrap().contains("--add-label|art"));
+        }
+        assert!(ask_allow(&st, &g, &"x".repeat(2001)).await.is_err());
 
         // Allowed: it happens.
         let (st2, pid) = (st.clone(), p.id.clone());
