@@ -107,6 +107,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   active = true;
   private request = 0;
   private gitRequest = 0;
+  private gitPending = false;
   private progress?: Map<string, Pending>;
   private changes = new Map<string, { event: ThreadEvent; item: Item; append: boolean }>();
   private followup = false;
@@ -289,6 +290,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   private async metadata() {
     const request = ++this.gitRequest;
+    this.gitPending = true;
+    this.gitReady = false;
     try {
       const { dirty, delivery } = await api.threadGet(this.id, 0);
       if (!this.active || request !== this.gitRequest) return;
@@ -297,6 +300,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.gitReady = true;
     } catch (e) {
       if (this.active && request === this.gitRequest) this.error = String(e);
+    } finally {
+      if (request === this.gitRequest) this.gitPending = false;
     }
   }
 
@@ -393,7 +398,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         }
       }
       this.view = safe ? { ...v, ...this.git } as T : this.preview(v as T);
-      if (this.worker && !this.gitRequest) void this.metadata();
+      if (this.worker && !this.gitReady && !this.gitPending) void this.metadata();
       if (restore) {
         await tick();
         restore();
