@@ -126,7 +126,8 @@
 
   $effect(() => {
     void c?.items.length;
-    void Object.values(timeline.live).join("").length;
+    if (c?.coordinator) void timeline.live[c.coordinator.id];
+    if (c?.reviewer) void timeline.live[c.reviewer.id];
     queueMicrotask(() => follow(scroller));
   });
 
@@ -340,7 +341,7 @@
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
-    <JumpNav {scroller} reveal={() => timeline.older(true)} key={project.id} mine=".user" />
+    {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={project.id} mine=".user" />{/if}
     </div>
 
   {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}

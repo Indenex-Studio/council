@@ -519,7 +519,8 @@ impl Store {
             WHERE thread_id = ?1 AND created_at >= 0
             AND (?3 IS NULL OR kind != 'user' OR NOT EXISTS (
                 SELECT 1 FROM thread_items AS other WHERE other.thread_id = ?3 AND other.kind = 'user'
-                AND json_extract(other.data, '$.chat') = json_extract(t.data, '$.chat')
+                AND json_extract(CASE WHEN json_valid(other.data) THEN other.data END, '$.chat')
+                    = json_extract(CASE WHEN json_valid(t.data) THEN t.data END, '$.chat')
             )) ORDER BY {order} LIMIT ?2");
         let mut st = c.prepare(&sql)?;
         let mut items = st.query_map(params![id, i64::from(limit) + 1, coordinator], item_row)?

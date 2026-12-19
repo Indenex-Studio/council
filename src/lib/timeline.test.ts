@@ -4,9 +4,13 @@ import { api, type ProjectChat, type ThreadView } from "./api.svelte";
 import { chat } from "./chat.svelte";
 import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
+const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
   api: { chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
-  onEvent: async () => () => {},
+  onEvent: async (name: string, cb: (e: unknown) => void) => {
+    listeners.set(name, cb);
+    return () => listeners.delete(name);
+  },
 }));
 
 const project = (id: string) => ({ coordinator: { id }, items: [], has_older: true } as unknown as ProjectChat);
@@ -97,4 +101,27 @@ it("rejects a stale Ask result after switching A → B → A and closing", async
   await older;
   expect(chat.view).toBeNull();
   expect(get).toHaveBeenLastCalledWith("A", PAGE * 2);
+});
+
+it("resumes only the matching seat's unfinished stream after switching away", async () => {
+  vi.mocked(api.projectChat).mockResolvedValueOnce(project("A")).mockResolvedValueOnce(project("B")).mockResolvedValueOnce(project("A"));
+  const visit = (id: string) => new Timeline<ProjectChat>(id, false, () => undefined);
+  const first = visit("A");
+  const leave = first.start();
+  await vi.waitFor(() => expect(first.view).toBeTruthy());
+  const emit = listeners.get("thread-event")!;
+  emit({ kind: "delta", thread_id: "A", text: "first" });
+  leave();
+  const other = visit("B");
+  const stop = other.start();
+  emit({ kind: "delta", thread_id: "A", text: " second" });
+  await vi.waitFor(() => expect(other.view).toBeTruthy());
+  expect(other.live).toEqual({});
+  stop();
+  const back = visit("A");
+  const close = back.start();
+  await vi.waitFor(() => expect(back.live.A).toBe("first second"));
+  emit({ kind: "item", thread_id: "A", item: { kind: "assistant", id: "done" } });
+  expect(back.live).toEqual({});
+  close();
 });

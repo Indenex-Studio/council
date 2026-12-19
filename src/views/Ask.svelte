@@ -121,7 +121,7 @@
           </div>
         {/each}
       {/if}
-      <JumpNav {scroller} reveal={() => chat.older(undefined, true)} key={v?.chat.id ?? ""} mine=".prompt" />
+      {#if v}<JumpNav {scroller} reveal={() => v?.has_older && chat.older(undefined, true)} key={v.chat.id} mine=".prompt" />{/if}
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}

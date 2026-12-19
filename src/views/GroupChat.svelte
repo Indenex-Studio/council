@@ -28,7 +28,7 @@
   // Follow new messages.
   $effect(() => {
     void v.messages.length;
-    void Object.values(chat.live).join("").length;
+    for (const m of v.messages) if (m.status === "running") void chat.live[m.id];
     queueMicrotask(() => follow(scroller));
   });
 
@@ -127,7 +127,7 @@
         <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
-    <JumpNav {scroller} reveal={() => chat.older(undefined, true)} key={v.chat.id} mine=".user" />
+    <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={v.chat.id} mine=".user" />
     </div>
 
   {#if chat.group?.trimmed}

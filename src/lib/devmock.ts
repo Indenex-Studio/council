@@ -318,7 +318,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
-      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, ...timeline(mockItems.filter((i) => i.thread_id === t.id)), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
+      case "thread_get": {
+        const thread = mockThreads.find(t => t.id === args.id)!;
+        return {
+          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), running: true,
+          dirty: args.limit ? null : true,
+          delivery: args.limit ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },
+        };
+      }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];

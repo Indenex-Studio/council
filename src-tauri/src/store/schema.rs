@@ -252,7 +252,7 @@ const MIGRATIONS: &[&str] = &[
     // Recent seat timelines, mirrored user prompts and outstanding actions.
     r#"
     CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
-    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(data, '$.chat')) WHERE kind = 'user';
+    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(CASE WHEN json_valid(data) THEN data END, '$.chat')) WHERE kind = 'user';
     CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
     CREATE INDEX messages_running ON messages(chat_id) WHERE status = 'running';
     CREATE INDEX messages_summary ON messages(chat_id) WHERE speaker = 'summary' AND status = 'done';
