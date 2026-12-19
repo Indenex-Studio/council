@@ -41,8 +41,21 @@ export function anchor(s?: HTMLElement) {
 // The backend only persists completed replies. Keep unfinished text across switches,
 // even while the originating component is unmounted. Only copy matching thread IDs
 // into a view once its snapshot establishes which seats belong to it.
-type Stream = { generation?: number; account_id?: string | null; project_id?: string; text: string };
+type Stream = { generation?: number; account_id?: string | null; project_id?: string; text: string; turn: symbol };
 const streams = new Map<string, Stream>();
+// An idle read can retire only the prefix it started with. A pause or
+// restart protects the whole reply, even when the text is identical.
+export function idleSnapshot() {
+  const before = new Map(streams);
+  return (id: string) => {
+    const prior = before.get(id);
+    const current = streams.get(id);
+    if (!prior || current?.turn !== prior.turn) return;
+    const text = current.text.slice(prior.text.length);
+    if (text) streams.set(id, { ...current, text, turn: Symbol() });
+    else streams.delete(id);
+  };
+}
 type Pending = { generation?: number; account?: string | null; patch: Progress; refresh: boolean; status?: ThreadEvent };
 // Filter process events before they can clear a newer stream or patch any
 // observer. A snapshot only needs overrides that arrived during its read.
@@ -103,8 +116,10 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
       if (prior && (e.generation ?? -1) < (prior.generation ?? -1) && e.generation !== undefined) return;
       if (e.kind === "delta") {
         const prefix = prior && prior.generation === e.generation ? prior.text : "";
-        streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id, text: prefix + e.text });
+        const turn = prior && prior.generation === e.generation ? prior.turn : Symbol();
+        streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id, text: prefix + e.text, turn });
       } else if (endsReply(e) || (prior && (e.generation ?? -1) > (prior.generation ?? -1))) streams.delete(e.thread_id);
+      else if (prior && e.kind === "status" && e.status === "waiting_for_you") streams.set(e.thread_id, { ...prior, turn: Symbol() });
       if (e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
       else historyCache.item(e);
       for (const notify of observers) notify(e);
@@ -352,6 +367,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const request = ++this.request;
     const changed = processSnapshot();
     const opening = this.opening = this.worker ? new OpeningThread(this.id) : undefined;
+    const reconcile = idleSnapshot();
     // Rust persists progress before emitting it. Only events received after this
     // read began need to override its snapshot, including on a cold mount.
     const progress = this.progress = new Map<string, Pending>();
@@ -402,6 +418,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
       // On reconnect, a missed process exit must not leave ghost replies.
+      for (const seat of seats) {
+        if (seat?.status === "idle" && seatFor(v, seat.id)?.status !== "waiting_for_you") reconcile(seat.id);
+      }
       // Check the merged snapshot, never the provisional cache preview.
       if ("thread" in v) {
         if (v.running === false) clearStream(v.thread.id);

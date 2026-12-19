@@ -1,6 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
-import { clearStream, observeThreads, processSnapshot, streamText } from "./timeline.svelte";
+import { clearStream, idleSnapshot, observeThreads, processSnapshot, streamText } from "./timeline.svelte";
 import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
@@ -162,6 +162,7 @@ class ProjectStore {
     }
     const visit = this.chatVisit;
     const changed = processSnapshot();
+    const reconcile = idleSnapshot();
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
@@ -176,6 +177,7 @@ class ProjectStore {
         }
         const seated = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
         if (!seated) this.clearStream(seat.id);
+        else if (seat.status === "idle") reconcile(seat.id);
         const text = streamText(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -225,15 +227,18 @@ class ProjectStore {
     this.view = null;
     if (!id) return;
     const opening = new OpeningThread(id);
+    const reconcile = idleSnapshot();
     this.opening = opening;
     try {
       const view = await api.threadGet(id);
       if (this.opening !== opening) return;
+      const wasIdle = view.thread.status === "idle";
       this.itemPositions = opening.merge(view);
       this.view = view;
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
+      else if (wasIdle && view.thread.status !== "waiting_for_you") reconcile(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
@@ -265,6 +270,7 @@ class ProjectStore {
     const running = scope === "header" ? ++this.runningRequest : null;
     const activity = this.activityRevision;
     const plan = this.planRevision;
+    const reconcile = idleSnapshot();
     try {
       const fresh = await api.threadGet(view.thread.id, 0);
       if (this.view !== view || request !== this.headerRequest) return;
@@ -277,6 +283,10 @@ class ProjectStore {
       if (running === null) return;
       this.applyRunning(view, running, fresh.running);
       const current = view.thread;
+      if (fresh.thread.status === "idle" && current.status !== "waiting_for_you") {
+        reconcile(current.id);
+        this.live = streamText(current.id) ?? "";
+      }
       view.thread = {
         ...fresh.thread,
         status: current.status,
