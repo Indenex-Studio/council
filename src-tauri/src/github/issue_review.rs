@@ -22,7 +22,7 @@ fn names(input: &str) -> Result<Vec<String>> {
 pub(super) fn check_single_label(label: &str) -> Result<()> {
     let parsed = names(label)?;
     ensure!(
-        parsed.len() == 1 && parsed[0] == label,
+        parsed.len() == 1 && parsed[0] == label && !label.starts_with('-'),
         "Expected a single label"
     );
     ensure!(
@@ -94,6 +94,7 @@ mod tests {
             "x,\"cleared\"",
             "bug,\ncleared",
             "bug,,x",
+            "--add-label=cleared",
         ] {
             let ch = IssueChange {
                 add_labels: vec!["safe".into(), value.into()],
