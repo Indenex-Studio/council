@@ -181,7 +181,7 @@ def read():
         sys.exit(0)
     return json.loads(line)
 
-if mode == "claude-block-eof":
+if mode in ("claude-block-eof", "claude-block-interrupt"):
     with Path("launches").open("a") as log:
         print(os.getpid(), file=log)
     block_input()

@@ -1230,19 +1230,33 @@ async fn t74_exited_launcher_drains_final_frames_and_kills_stdout_holder() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn t74_stop_cancels_full_pipe_start_and_steer_without_replay() {
-    full_pipe(false).await;
+    full_pipe(PipeEnd::Stop).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_interrupt_cancels_full_pipe_start_and_steer_without_replay() {
+    full_pipe(PipeEnd::Interrupt).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn t74_launcher_exit_during_partial_write_kills_stdin_holder_without_replay() {
     if in_subreaper() {
-        full_pipe(true).await;
+        full_pipe(PipeEnd::Exit).await;
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn full_pipe(launcher_exit: bool) {
+enum PipeEnd {
+    Stop,
+    Interrupt,
+    Exit,
+}
+
+#[cfg(target_os = "linux")]
+async fn full_pipe(end: PipeEnd) {
+    let launcher_exit = matches!(end, PipeEnd::Exit);
     use crate::projects::{self, worker::Cmd};
     use std::time::Duration;
     for steer in [false, true] {
@@ -1285,6 +1299,8 @@ async fn full_pipe(launcher_exit: bool) {
             .unwrap();
         if launcher_exit {
             std::fs::write(folder.path().join("release"), "").unwrap();
+        } else if matches!(end, PipeEnd::Interrupt) {
+            projects::interrupt(&st, &t.id).await.unwrap();
         } else {
             projects::stop(&st, &t.id).await.unwrap();
         }
@@ -1314,6 +1330,9 @@ async fn full_pipe(launcher_exit: bool) {
             .filter(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"))
             .collect();
         assert_eq!(warnings.len(), 1);
+        if matches!(end, PipeEnd::Interrupt) {
+            assert!(warnings[0].text.contains("Interrupted during input write"));
+        }
         assert!(warnings[0].text.contains("One queued message was not sent"));
         assert!(warnings[0].text.contains("did not replay"));
         let log = std::fs::read_to_string(requests).unwrap();
@@ -1589,9 +1608,24 @@ async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
+    claude_blocked_write(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_claude_interrupt_aborts_partial_write_without_replay() {
+    claude_blocked_write(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn claude_blocked_write(interrupt: bool) {
     use crate::projects::{self, worker::Cmd};
     use std::time::Duration;
-    let (folder, st, t) = claude_fixture("claude-block-eof");
+    let (folder, st, t) = claude_fixture(if interrupt {
+        "claude-block-interrupt"
+    } else {
+        "claude-block-eof"
+    });
     let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
     *st.status_tx.lock().unwrap() = Some(tx);
     projects::worker::spawn(
@@ -1616,26 +1650,43 @@ async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
     projects::command(&st, &t.id, Cmd::Send("tail".into()))
         .await
         .unwrap();
-    std::fs::write(dir.join("release"), "").unwrap();
+    if interrupt {
+        projects::interrupt(&st, &t.id).await.unwrap();
+    } else {
+        std::fs::write(dir.join("release"), "").unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(2), async {
         while projects::is_running(&st, &t.id).await {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("stdout EOF did not wake a full stdin pipe");
+    .expect("worker did not wake from a full stdin pipe");
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
     let thread = st.store.thread(&t.id).unwrap();
-    assert_eq!(thread.status, "failed");
-    let warning = thread.error.unwrap();
-    assert!(
-        warning.contains("stdout closed during input write"),
-        "{warning}"
-    );
+    let warning = if interrupt {
+        assert_eq!(thread.status, "stopped");
+        let items = st.store.items(&t.id, None).unwrap();
+        let warnings: Vec<_> = items
+            .iter()
+            .filter(|i| i.text.contains("Delivery is uncertain"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].text.contains("Interrupted during input write"));
+        warnings[0].text.clone()
+    } else {
+        assert_eq!(thread.status, "failed");
+        let warning = thread.error.unwrap();
+        assert!(
+            warning.contains("stdout closed during input write"),
+            "{warning}"
+        );
+        warning
+    };
     assert!(warning.contains("One queued message was not sent"));
     assert!(warning.contains("One in-flight request may have been delivered"));
     assert!(warning.contains("did not replay"));

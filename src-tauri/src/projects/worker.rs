@@ -31,11 +31,12 @@ pub enum Cmd {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Commands>>;
 
-/// Stop must wake a session even while a pipe write is pending. Interrupt
-/// cancels startup only, then stays ordered with other runtime commands.
+/// Stop cancels the entire session. Interrupt normally stays ordered with
+/// commands, but also wakes startup and any pending prompt write.
 #[derive(Clone, Default)]
 struct Signals {
     startup: CancellationToken,
+    write_interrupt: Arc<StdMutex<CancellationToken>>,
     stop: CancellationToken,
 }
 
@@ -47,13 +48,19 @@ pub struct Commands {
 impl Commands {
     pub fn send(&self, cmd: Cmd) -> Result<(), mpsc::error::SendError<Cmd>> {
         let stop = matches!(cmd, Cmd::Stop);
-        let cancel = stop || matches!(cmd, Cmd::Interrupt);
-        self.tx.send(cmd)?;
-        if cancel {
+        if matches!(cmd, Cmd::Interrupt) {
+            // Publish the command and rotate the token together. A later
+            // prompt cannot inherit a previous turn's cancellation.
+            let mut token = self.signals.write_interrupt.lock().unwrap_or_else(|p| p.into_inner());
+            self.tx.send(cmd)?;
+            std::mem::take(&mut *token).cancel();
             self.signals.startup.cancel();
-        }
-        if stop {
-            self.signals.stop.cancel();
+        } else {
+            self.tx.send(cmd)?;
+            if stop {
+                self.signals.startup.cancel();
+                self.signals.stop.cancel();
+            }
         }
         Ok(())
     }
@@ -494,7 +501,7 @@ async fn write_line(stdin: &mut GroupInput<'_>, line: &str) -> Result<()> {
 
 // Return the pre-limit status when publication must wait for unregistration.
 async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, signals: Signals) -> Result<Option<String>> {
-    let Signals { startup, stop } = signals;
+    let Signals { startup, stop, write_interrupt } = signals;
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     if account != spec.account { bail!("Worker account changed after discovery"); }
@@ -672,7 +679,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         _ => break,
                     },
                     _ = std::future::ready(()), if !closing && !child.draining() && ctx.ready_to_send() => {
-                        // recv can yield for Tokio's cooperative budget with commands pending.
+                        // Snapshot before the final queue check. An Interrupt
+                        // must either be visible there or cancel this token.
+                        let interrupt = write_interrupt.lock().unwrap_or_else(|p| p.into_inner()).clone();
                         if !rx.is_empty() {
                             tokio::task::yield_now().await;
                             continue;
@@ -680,7 +689,20 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         closing = output_closed(lines.get_ref().get_ref())?;
                         if closing || !child.can_dispatch()? { continue; }
                         let text = ctx.retry.take().map(|(_, text)| text).unwrap_or_else(|| ctx.queued.remove(0));
-                        send(&mut ctx, &mut stdin, text).await?;
+                        // Record even a cancellation before the first poll as
+                        // unsent. A positive write makes delivery uncertain.
+                        stdin.begin_prompt();
+                        ctx.writing_prompt = true;
+                        tokio::select! {
+                            biased;
+                            _ = interrupt.cancelled() => {
+                                // Never append an interrupt frame to partial JSON.
+                                ctx.interrupting = true;
+                                ctx.stopping = true;
+                                break;
+                            }
+                            result = send(&mut ctx, &mut stdin, text) => result?,
+                        }
                     }
                 }
             }
@@ -726,7 +748,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             bail!("{error:#}{warning}");
         }
         if ctx.stopping && report {
-            ctx.add("error", "Council", &format!("Stopped before delivery was confirmed.{warning}"), None, None, None);
+            let reason = if ctx.interrupting && ctx.writing_prompt { "Interrupted during input write" } else { "Stopped before delivery was confirmed" };
+            ctx.add("error", "Council", &format!("{reason}.{warning}"), None, None, None);
         } else if ctx.stopping && unsent > 0 {
             ctx.add("system", "Council", &format!("Stopped.{}", unsent_count(unsent)), None, None, None);
         }
@@ -797,9 +820,6 @@ fn delivery_warning(unsent: usize, uncertain: usize) -> String {
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, text: String) -> Result<()> {
-    // Only a positive write can make this prompt's delivery uncertain.
-    stdin.begin_prompt();
-    ctx.writing_prompt = true;
     match ctx.kind {
         BackendKind::Claude => {
             ctx.completion = None;
