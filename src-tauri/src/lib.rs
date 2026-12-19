@@ -171,6 +171,7 @@ pub fn run() {
             commands::thread_stop,
             commands::abandon_cloud_capture,
             commands::recover_cloud_base,
+            commands::recover_cloud_session,
             commands::thread_resume,
             commands::thread_switch,
             commands::thread_mark_done,

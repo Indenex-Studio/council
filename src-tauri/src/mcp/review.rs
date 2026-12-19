@@ -73,6 +73,27 @@ pub(crate) fn bind_session(data: &Path, t: &Thread, session: &str) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn valid_session(s: &str) -> bool {
+    (1..=160).contains(&s.len()) && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// Only called by the native owner confirmation. A crash between databases
+/// leaves the dispatch guard closed and permits retry with the same ID only.
+pub(crate) fn restore_session(st: &AppState, t: &Thread, ticket: &str, repo: &str, session: &str) -> Result<()> {
+    ensure!(t.cloud && t.session_id.is_none() && valid_session(session), "Invalid session recovery");
+    let mut db = private::open(&st.paths.data)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(tx.execute("UPDATE worker_launches SET session=?1 WHERE project=?2 AND author=?3
+        AND repo=?4 COLLATE NOCASE AND branch=?5 AND worker_branch=?6 AND (session IS NULL OR session=?1)
+        AND EXISTS(SELECT 1 FROM captures WHERE ticket=?7 AND project=?2 AND author=?3 AND acknowledged=0)",
+        params![session,t.project_id,t.id,repo,t.base,t.branch,ticket])? == 1, "Capture or launch identity changed");
+    tx.execute("INSERT OR IGNORE INTO recovered_sessions VALUES(?,?)",params![ticket,crate::store::now_ms()])?;
+    tx.commit()?;
+    st.store.set_thread_session(&t.id,Some(session))?;
+    Ok(())
+}
+
 /// Keep raw session identifiers out of MCP and the review timeline.
 pub(super) fn identity(db: &Connection, g: &Grant) -> Result<Option<String>> {
     let row = db.query_row("SELECT repo,branch,worker_branch,session,oid FROM worker_launches

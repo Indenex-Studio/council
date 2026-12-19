@@ -553,6 +553,37 @@ pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
     projects::stop(&st, &id).await.map_err(err)
 }
 
+#[tauri::command]
+pub async fn recover_cloud_session(st: State<'_, Shared>, window: tauri::WebviewWindow,
+    app: AppHandle, id: String, session: String) -> R<()> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    use crate::mcp::{capture,review};
+    if window.label() != "main" || !review::valid_session(&session) {
+        return Err("Enter the original cloud session ID in the main desktop window".into());
+    }
+    let t = st.store.thread(&id).map_err(err)?;
+    if !t.cloud || t.session_id.is_some() || projects::is_running(&st,&id).await {
+        return Err("Requires a stopped cloud worker missing its session ID".into());
+    }
+    let repo = st.store.project(&t.project_id).map_err(err)?.github_repo.ok_or("Missing repository")?;
+    let pending = capture::pending(&st.paths.data,&t.project_id,&id).map_err(err)?.ok_or("No pending capture")?;
+    let prompt = format!("Restore session {session} for worker #{} in {repo} on {}?\n\nConfirm only if you independently verified this is the original cloud task for capture {}. Resume will contact this session to recover private files.",t.number,t.branch.as_deref().unwrap_or(""),pending.ticket());
+    let confirmed = tokio::task::spawn_blocking(move || {
+        app.dialog().message(prompt).buttons(MessageDialogButtons::OkCancel).blocking_show()
+    }).await.map_err(err)?;
+    if !confirmed { return Ok(()); }
+    let workers = st.workers.lock().await;
+    let current = st.store.thread(&id).map_err(err)?;
+    if workers.contains_key(&id) || current.project_id != t.project_id || current.base != t.base
+        || current.branch != t.branch || st.store.project(&t.project_id).map_err(err)?.github_repo.as_ref() != Some(&repo) {
+        return Err("Cloud launch changed during confirmation".into());
+    }
+    review::restore_session(&st,&current,pending.ticket(),&repo,&session).map_err(err)?;
+    drop(workers);
+    projects::note(&st,&st.sink(),&id,"Desktop owner restored the original cloud session. Resume to retry capture.");
+    Ok(())
+}
+
 /// Desktop attestation for launches predating trustworthy thread-specific pins.
 #[tauri::command]
 pub async fn recover_cloud_base(st: State<'_, Shared>, window: tauri::WebviewWindow,

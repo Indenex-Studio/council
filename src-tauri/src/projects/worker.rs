@@ -664,6 +664,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     anyhow::ensure!(thread.cloud && thread.kind == "worker", "invalid cloud source");
+    capture::dispatchable(&st.paths.data,&thread)?;
     let mut active = capture::pending(&st.paths.data,&thread.project_id,&thread_id)?;
     if active.is_some() && ctx.codex_thread.is_some() && ctx.queued.first().is_some_and(|s| s == CLOUD_CHECK_IN) {
         ctx.queued.remove(0);
@@ -699,7 +700,13 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         ctx.set_status("working", None);
         if active.is_none() {
-            active = Some(capture::begin(&st.paths.data,&thread.project_id,&thread_id)?);
+            active = Some(if ctx.codex_thread.is_none() {
+                capture::first_dispatch(&st.paths.data,&thread.project_id,&thread_id)?
+            } else {
+                capture::begin(&st.paths.data,&thread.project_id,&thread_id)?
+            });
+        } else if ctx.codex_thread.is_none() {
+            bail!("A pending capture cannot be dispatched as a new cloud task");
         }
         let ticket = active.as_ref().context("missing capture")?;
         let request = format!("{}\n{}",msg,ticket.prompt(thread.base.as_deref().unwrap_or("main"))?);
@@ -708,11 +715,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
             Err(e) => return Err(e),
         };
+        if ctx.codex_thread.is_none() && !matches!(&turn, CloudTurn::Stopped) {
+            bail!("Capture pending. The stream ended without a cloud session ID. Desktop owner recovery required.");
+        }
         let acknowledged = ticket.acknowledged()?;
         if !acknowledged && matches!(&turn, CloudTurn::Done | CloudTurn::Dropped | CloudTurn::Failed(_)) {
-            if ctx.codex_thread.is_none() {
-                bail!("Capture pending. The stream ended without a cloud session id.");
-            }
             if retries >= 3 {
                 bail!("Private cloud capture remains incomplete after three retries. Resume to retry while the workspace exists.");
             }
@@ -858,6 +865,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     if capture::marked(&l) {
+                        if ctx.codex_thread.is_none() { continue; }
                         let capture = ticket.clone();
                         let received = tokio::task::spawn_blocking(move || capture.event(&l)).await;
                         match received {

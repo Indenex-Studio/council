@@ -113,6 +113,10 @@
       void send();
     }
   }
+  async function recoverSession() {
+    const session = prompt("Enter the independently verified original cloud task session ID. Leave blank if unknown.")?.trim();
+    if (session) await projects.run(() => api.recoverCloudSession(id, session));
+  }
   async function recoverBase() {
     const oid = prompt("Enter the full original launch SHA from independent records for this worker. Leave blank if unknown.")?.trim().toLowerCase();
     if (oid) await projects.run(() => api.recoverCloudBase(id, oid));
@@ -196,7 +200,11 @@
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
         {#if t.cloud && !v.running && !isRemote}
-          {#if t.session_id}<button class="ghost" onclick={recoverBase}>Recover launch base…</button>{/if}
+          {#if t.session_id}
+            <button class="ghost" onclick={recoverBase}>Recover launch base…</button>
+          {:else}
+            <button class="ghost" onclick={recoverSession}>Recover cloud session…</button>
+          {/if}
           <button class="ghost danger" onclick={abandonCapture}>Abandon capture recovery…</button>
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>

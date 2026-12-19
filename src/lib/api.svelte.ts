@@ -763,6 +763,7 @@ export const api = {
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),
+  recoverCloudSession: (id: string, session: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("recover_cloud_session", { id, session }),
   recoverCloudBase: (id: string, oid: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("recover_cloud_base", { id, oid }),
   abandonCloudCapture: (id: string, reason: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("abandon_cloud_capture", { id, reason }),
   threadResume: (id: string, message: string | null) => invoke<void>("thread_resume", { id, message }),

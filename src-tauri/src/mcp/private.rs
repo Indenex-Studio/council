@@ -78,6 +78,8 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
           PRIMARY KEY(project,author));
         CREATE TABLE IF NOT EXISTS sealed_launches(
           ticket TEXT PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS recovered_sessions(
+          ticket TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL);
         -- Older verified_reviews may have relied on unrelated launcher objects.
         -- Keep the old evidence intact, but only isolated checks authorize review.
         CREATE TABLE IF NOT EXISTS isolated_reviews(

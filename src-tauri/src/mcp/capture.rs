@@ -60,6 +60,27 @@ pub(crate) fn pending(data: &Path, project: &str, thread: &str) -> Result<Option
     }))
 }
 
+/// A sessionless worker can dispatch exactly once. Even abandonment must not
+/// turn a restart or queued message into a second execution of the brief.
+pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> {
+    if t.session_id.is_none() {
+        let prior: bool = private::open(data)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM captures WHERE project=? AND author=?)",
+            params![t.project_id,t.id],|r|r.get(0))?;
+        ensure!(!prior, "Cloud dispatch already attempted without a session ID. Recover the original session on the desktop or start a separate worker after resolving the capture.");
+    }
+    Ok(())
+}
+
+pub(crate) fn first_dispatch(data: &Path, project: &str, thread: &str) -> Result<Capture> {
+    let ticket = uuid::Uuid::new_v4().simple().to_string();
+    ensure!(private::open(data)?.execute("INSERT INTO captures(project,author,ticket)
+        SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2)",
+        params![project,thread,ticket])? == 1,"A previous cloud dispatch requires owner recovery");
+    Ok(Capture { data:data.into(),ticket,source:Grant {
+        owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
+}
+
 pub(crate) fn begin(data: &Path, project: &str, thread: &str) -> Result<Capture> {
     let ticket = uuid::Uuid::new_v4().simple().to_string();
     private::open(data)?.execute("INSERT INTO captures(project,author,ticket) VALUES(?,?,?)",

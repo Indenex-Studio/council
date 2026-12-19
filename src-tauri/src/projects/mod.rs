@@ -582,6 +582,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    crate::mcp::capture::dispatchable(&st.paths.data,thread)?;
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -837,6 +838,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud { crate::mcp::capture::dispatchable(&st.paths.data,&thread)?; }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -1222,6 +1224,41 @@ mod tests {
         remove_thread(&st,&t.id,false,false).await?;
         delete_project(&st,&project.id).await?;
         assert!(capture::abandoned(&st.paths.data,&project.id,&t.id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_session_never_redispatches_the_brief() -> Result<()> {
+        use crate::mcp::{capture,review};
+        let (root,st,sink,_events,p) = setup(false);
+        st.store.conn().execute("UPDATE projects SET github_repo='example/fixture' WHERE id=?",[&p.id])?;
+        let account = st.store.accounts()?.into_iter().find(|a|a.kind==BackendKind::Codex).unwrap();
+        let t = st.store.create_thread(&p.id,"Lost","Original brief","codex",&account.id,None,"edit_in_worktree","user")?;
+        st.store.set_thread_cloud(&t.id,None,"work","main")?;
+        let t = st.store.thread(&t.id)?;
+        review::record_pin(&st.paths.data,&t,"example/fixture",&"a".repeat(40),false)?;
+        let launch = worker::CloudLaunch { program:"/bin/false".into(),account,
+            cwd:root.path().into(),env:None,model:None };
+        worker::spawn_cloud(st.clone(),sink.clone(),t.id.clone(),launch,Some(t.task.clone())).await?;
+        wait_status(&st,&t.id,&["failed"]).await;
+        let lost = capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap();
+        assert!(st.store.thread(&t.id)?.session_id.is_none());
+        for message in [None,Some("retry".to_string())] {
+            let err = resume(st.clone(),sink.clone(),&t.id,message).await.unwrap_err();
+            assert!(err.to_string().contains("dispatch already attempted"));
+        }
+        assert!(capture::first_dispatch(&st.paths.data,&p.id,&t.id).is_err());
+        assert!(review::restore_session(&st,&t,"wrong","example/fixture","original").is_err());
+        assert!(review::restore_session(&st,&t,lost.ticket(),"fork/fixture","original").is_err());
+        assert!(review::restore_session(&st,&t,lost.ticket(),"example/fixture","--option").is_err());
+        assert!(!crate::remote::REMOTE_COMMANDS.contains(&"recover_cloud_session"));
+        review::restore_session(&st,&t,lost.ticket(),"example/fixture","original")?;
+        assert!(review::restore_session(&st,&t,lost.ticket(),"example/fixture","different").is_err());
+        let recovered = st.store.thread(&t.id)?;
+        capture::dispatchable(&st.paths.data,&recovered)?;
+        assert_eq!(recovered.session_id.as_deref(),Some("original"));
+        assert_eq!(capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap().ticket(),lost.ticket());
+        assert!(!lost.acknowledged()?);
         Ok(())
     }
 
