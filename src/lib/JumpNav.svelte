@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { app } from "./state.svelte";
   // Goes inside a chat's scroll area (as its last child). Opens the chat at the bottom, and floats
   // ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
 
-  let { scroller, mine = ".user", key = "" }: { scroller: HTMLElement | undefined; mine?: string; key?: string } = $props();
+  let { scroller, mine = ".user", key = "", reveal }: { scroller: HTMLElement | undefined; mine?: string; key?: string; reveal?: () => void } = $props();
   let atBottom = $state(true);
   let hasMine = $state(false);
   let pinUntil = 0;
@@ -38,8 +39,9 @@
       wantUntil = Date.now() + 4000;
       app.focusItem = null;
       pinUntil = 0;
+      untrack(() => reveal?.());
       queueMicrotask(seek);
-    } else {
+    } else if (!want) {
       pinUntil = Date.now() + 2500;
       queueMicrotask(() => bottom());
     }
@@ -66,12 +68,14 @@
     });
     mo.observe(s, { childList: true, subtree: true, characterData: true });
     s.addEventListener("scroll", refresh, { passive: true });
+    s.addEventListener("unpin", stopPin);
     s.addEventListener("wheel", stopPin, { passive: true });
     s.addEventListener("touchmove", stopPin, { passive: true });
     refresh();
     return () => {
       mo.disconnect();
       s.removeEventListener("scroll", refresh);
+      s.removeEventListener("unpin", stopPin);
       s.removeEventListener("wheel", stopPin);
       s.removeEventListener("touchmove", stopPin);
     };

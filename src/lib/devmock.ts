@@ -157,6 +157,13 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
+  function timeline(items: Item[]) {
+    const limit = typeof args.limit === "number" ? args.limit : items.length;
+    return {
+      has_older: limit > 0 && items.length > limit,
+      items: limit === 0 ? [] : items.filter((i, k) => k >= items.length - limit || (i.kind === "approval" && i.status === "open")),
+    };
+  }
   const r = ((): unknown => {
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
@@ -276,18 +283,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
-      case "project_chat": return {
+      case "project_chat": return args.projectId !== "p1" ? {
+        coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
+      } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
-        items: [
+        ...timeline([
           { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
           { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
           { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-        ],
-        decisions: mockDecisions,
+        ]),
+        decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
       case "chat_image_add": return crypto.randomUUID();
       case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
@@ -301,7 +310,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
-      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
+      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, ...timeline(mockItems.filter((i) => i.thread_id === t.id)), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
