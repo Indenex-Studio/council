@@ -5,6 +5,9 @@
 n=0
 while IFS= read -r line; do
   case "$line" in
+    *'"request_id":"council-ready"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"council-ready","response":{}}}'
+      ;;
     *control_response*)
       case "$line" in *'"allow"'*) out="allowed" ;; *) out="denied" ;; esac
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_'$n'","content":"'$out'"}]}}'

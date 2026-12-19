@@ -273,6 +273,19 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
+// Bubblewrap diagnostics can include paths and command arguments. Keep the reason,
+// never echo that line or unrelated stderr into a thread on isolation failure.
+fn isolation_error(stderr: &str) -> Option<&'static str> {
+    let line = stderr.lines().find(|s| s.trim_start().starts_with("bwrap:"))?;
+    Some(if line.contains("option") || line.contains("--bind-fd") || line.contains("--perms") {
+        "Worker isolation failed. Bubblewrap must support --bind-fd, --perms and --tmpfs."
+    } else if line.contains("namespace") || line.contains("Operation not permitted") || line.contains("uid map") {
+        "Worker isolation failed. Bubblewrap could not create the required namespaces on the execution host."
+    } else {
+        "Bubblewrap could not start the worker in its private workspace."
+    })
+}
+
 async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -316,28 +329,60 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                 let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
                 s.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if s.len() > 64_000 {
-                    let cut = s.len() - 32_000;
+                    let mut cut = s.len() - 32_000;
+                    while !s.is_char_boundary(cut) { cut += 1; }
                     s.drain(..cut);
                 }
             }
         });
 
-        if account.kind == BackendKind::Codex {
+        // A successful spawn only proves that the wrapper started. On a silent
+        // Claude resume, use the stream control protocol without sending a user turn.
+        let mut awaiting_ready = account.kind == BackendKind::Claude && !has_first;
+        let init = if awaiting_ready {
+            Some(json!({"type":"control_request", "request_id":"council-ready", "request":{"subtype":"initialize"}}).to_string())
+        } else if account.kind == BackendKind::Codex {
             ctx.rpc_next = 1;
             ctx.init_id = 1;
-            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
+            Some(codex::rpc_request(1, "initialize", codex::initialize_params()))
+        } else {
+            None
+        };
+        let mut startup_error = None;
+        if let Some(line) = init {
+            if write_line(&mut stdin, &line).await.is_err() {
+                // Collect the wrapper's diagnostic even when it exited before the first write.
+                startup_error = Some("Worker closed its input during initialization.");
+            }
         }
 
         let mut lines = BufReader::new(stdout).lines();
         let mut initialized = account.kind == BackendKind::Claude;
-        if account.kind == BackendKind::Claude && !has_first {
-            // Claude prints nothing until it gets a message: it is ready and waiting.
-            ctx.set_status("idle", None);
-        }
-        loop {
+        let mut saw_output = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while startup_error.is_none() {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if awaiting_ready => {
+                    startup_error = Some("Claude did not confirm initialization within 60 seconds.");
+                },
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
+                        saw_output = true;
+                        if awaiting_ready {
+                            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                                if v["type"] == "control_response" && v["response"]["request_id"] == "council-ready" {
+                                    if v["response"]["subtype"] != "success" {
+                                        startup_error = Some("Claude rejected the initialization request.");
+                                        break;
+                                    }
+                                    awaiting_ready = false;
+                                    if ctx.status == "starting" {
+                                        ctx.set_status("idle", None);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         ctx.raw.push(l.clone());
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
@@ -361,7 +406,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         terminate(pid);
                         break;
                     }
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Send(text)) => {
+                        if let Err(e) = send(&mut ctx, &mut stdin, text).await {
+                            if ctx.status != "starting" { return Err(e); }
+                            startup_error = Some("Worker closed its input during startup.");
+                        }
+                    }
                     Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
@@ -397,8 +447,18 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         }
 
         let _ = st.store.close_open_approvals(&thread_id);
-        let final_status = status::after_exit(&ctx.status, ctx.stopping);
-        let why = if final_status == "failed" {
+        // A later nested tool can also print bwrap errors. Only classify wrapper
+        // failures before the CLI has produced output.
+        let wrapper_error = if saw_output { None } else { isolation_error(&err_text) };
+        let failure = wrapper_error.or(startup_error);
+        let final_status = if !ctx.stopping && (failure.is_some() || awaiting_ready) {
+            "failed"
+        } else {
+            status::after_exit(&ctx.status, ctx.stopping)
+        };
+        let why = if final_status == "failed" && failure.is_some() {
+            failure.map(str::to_owned)
+        } else if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
             Some(format!("The {} process ended: {last}", account.kind.as_str()))
         } else {

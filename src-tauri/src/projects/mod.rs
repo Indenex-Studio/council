@@ -1127,6 +1127,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_claude_resume_waits_for_confirmation_and_reports_wrapper_failures() {
+        for (program, reason) in [
+            (workspace::BWRAP.to_owned(), Some("--bind-fd")),
+            (fake("fake_namespace_failure.py"), Some("namespaces")),
+            (fake("fake_claude_worker.sh"), None),
+        ] {
+            let (_home, st, sink, events, project) = setup(false);
+            let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+            let th = st.store.create_thread(&project.id, "Resume", "Task", "claude", &account.id, None, "edit_in_worktree", "user").unwrap();
+            let cwd = st.paths.data.join("projects").join(&project.id).join("scratch").join(&th.id);
+            std::fs::create_dir_all(&cwd).unwrap();
+            st.store.set_thread_worktree(&th.id, cwd.to_str().unwrap(), None, None).unwrap();
+            st.store.set_thread_session(&th.id, Some("sess-fake")).unwrap();
+            let mut spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+            // Running Bubblewrap as the inner program produces a real unsupported
+            // option diagnostic for Claude's -p without modifying the host.
+            spec.program = program.into();
+            worker::spawn(st.clone(), sink, th.id.clone(), spec, None).await.unwrap();
+            let status = wait_status(&st, &th.id, &["idle", "failed", "stopped"]).await;
+            if let Some(reason) = reason {
+                assert_eq!(status, "failed");
+                assert!(!events.lock().unwrap().iter().any(|(_, v)| v["status"] == "idle"));
+                let items = st.store.items(&th.id, None).unwrap();
+                let error = items.iter().find(|i| i.kind == "error").unwrap();
+                assert!(error.text.contains(reason), "{}", error.text);
+                assert!(!error.text.contains("private-fixture"));
+            } else {
+                assert_eq!(status, "idle");
+                stop(&st, &th.id).await.unwrap();
+                wait_status(&st, &th.id, &["stopped"]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn claude_worker_in_its_own_worktree_with_approvals() {
         let (_t, st, sink, ev, proj) = setup(true);
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Fix login")).await.unwrap();
