@@ -6,6 +6,80 @@ from playwright.sync_api import sync_playwright
 SAMPLE = ("Readable prose. " * 80 + "\n\n~~~\n" + "x" * 500 + "\n~~~\n\n"
           + "|Column" * 18 + "|\n" + "|---" * 18 + "|\n" + "|long_identifier" * 18 + "|")
 
+
+def composer_geometry(page, root):
+    # Measure before any clicks, focus changes or scrolling. Also catch clipping by
+    # ancestors and controls obscured by another layer inside the window.
+    return page.locator(root).evaluate("""el => {
+        const box = el.querySelector('.composer, .controls');
+        const pane = el.getBoundingClientRect();
+        for (const node of [el, el.parentElement, document.documentElement]) {
+            if (node.scrollTop || node.scrollHeight > node.clientHeight + 1)
+                throw Error('Outer scroll on ' + node.className);
+        }
+        for (const node of [box, box.querySelector('textarea'), box.querySelector('.primary')]) {
+            const r = node.getBoundingClientRect();
+            if (!r.width || !r.height || r.left < pane.left || r.right > pane.right + 1 ||
+                r.top < pane.top || r.bottom > Math.min(innerHeight, pane.bottom) + 1 ||
+                !node.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)))
+                throw Error('Composer clipped or obscured: ' + JSON.stringify(r));
+        }
+        return box.getBoundingClientRect().toJSON();
+    }""")
+
+
+def check_menu(page, edge):
+    trigger = page.locator(".chat .more")
+    # Both cases have multiple header rows. Locate the actual trigger after wrapping.
+    position = trigger.evaluate("""button => {
+        const header = button.closest('header').getBoundingClientRect();
+        const r = button.getBoundingClientRect();
+        return [header.height, (r.x + r.width / 2 - header.x) / header.width];
+    }""")
+    assert position[0] > 55 and (position[1] < .2 if edge == "left" else position[1] > .7), position
+    trigger.click()
+    actions = page.get_by_role("menuitem")
+    assert actions.count() >= 2
+    for action in actions.all():
+        assert action.evaluate("""node => {
+            const pane = node.closest('.chat').getBoundingClientRect();
+            const r = node.getBoundingClientRect();
+            return r.left >= pane.left && r.right <= pane.right && r.top >= pane.top &&
+                r.bottom <= pane.bottom && node.scrollWidth <= node.clientWidth &&
+                [r.left + 3, r.right - 3].every(x =>
+                    node.contains(document.elementFromPoint(x, r.top + r.height / 2)));
+        }"""), action.text_content()
+        action.click(trial=True)
+    page.mouse.click(5, 5)
+    page.wait_for_selector(".chat .menu", state="hidden")
+
+
+def check_stream(page, root):
+    before = composer_geometry(page, root)
+    timeline = page.locator(root + " .scroll")
+    # End the initial load pin like a reader using the wheel. Only the transcript moves.
+    timeline.dispatch_event("wheel")
+    timeline.evaluate("s => s.scrollTop = s.scrollHeight")
+    for lines in (1, 3, 10, 40, 80):
+        page.evaluate("""lines => {
+            const text = 'Streaming a reply.\\n\\n'.repeat(lines);
+            if (state.view.kind === 'project') projects.chatLive.c1 = text;
+            else projects.live = text;
+        }""", lines)
+        page.wait_for_selector(root + " .assistant.live")
+        assert composer_geometry(page, root) == before
+    start = timeline.evaluate("""s => s.querySelector('.assistant.live').getBoundingClientRect().top
+        - s.getBoundingClientRect().top""")
+    assert 0 <= start <= 20, start
+    timeline.evaluate("s => s.scrollTop = 0")
+    page.evaluate("""() => {
+        if (state.view.kind === 'project') projects.chatLive.c1 += 'More';
+        else projects.live += 'More';
+    }""")
+    assert timeline.evaluate("s => s.scrollTop") == 0
+    assert composer_geometry(page, root) == before
+
+
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=which("chromium"))
     page = browser.new_page()
@@ -16,6 +90,7 @@ with sync_playwright() as playwright:
       window.state = (await import('/src/lib/state.svelte.ts')).app;
       window.projects = (await import('/src/lib/projects.svelte.ts')).projects;
       window.chat = (await import('/src/lib/chat.svelte.ts')).chat;
+      window.updates = (await import('/src/lib/updates.svelte.ts')).updates;
       window.layout = (await import('/src/lib/remote.svelte.ts')).layout;
     }""")
     page.wait_for_function("projects.list.some(p => p.id === 'p1')")
@@ -26,6 +101,8 @@ with sync_playwright() as playwright:
             page.wait_for_selector(".centre .assistant")
             page.evaluate("""text => {
                 const data = state.view.kind === 'project' ? projects.chat : projects.view;
+                if (state.view.kind === 'project') window.decision = {...data.decisions[0]};
+                else projects.openDecisions = [{...decision, thread_id:'t1'}];
                 data.items.find(i => i.kind === 'assistant').text = text;
             }""", SAMPLE)
         else:
@@ -36,35 +113,68 @@ with sync_playwright() as playwright:
             }""", [view, SAMPLE])
         root = ".chat" if view == "project" else "." + view
         page.wait_for_selector(root + " .md table")
-        for width, height, pane in [(1920, 1080, True), (1440, 900, False), (390, 844, False)]:
+        for width, height, pane in [
+            (1920, 1080, True), (1080, 650, True), (1024, 600, True),
+            (960, 540, True), (1440, 900, False), (390, 844, False), (320, 568, False),
+        ]:
             page.set_viewport_size({"width": width, "height": height})
             page.evaluate("pane => { layout.narrow = innerWidth <= 760; state.rightOpen = pane }", pane)
             page.evaluate("document.fonts.ready")
-            # A project with banners and pending decisions may need vertical scrolling.
-            page.locator(root + " :is(.composer, .controls)").scroll_into_view_if_needed()
+            if width <= 760:
+                page.wait_for_function("document.querySelector('.sidebar').getBoundingClientRect().right <= 0")
+            assert bool(page.locator(".shell > .pane").count()) == pane
+            before = composer_geometry(page, root)
+            if view == "project" and width in (320, 1024, 1080):
+                check_menu(page, "left" if width != 1080 else "right")
+                assert composer_geometry(page, root) == before
             result = page.locator(root).evaluate("""el => {
                 const scroll = el.querySelector('.scroll');
                 const md = scroll.querySelector('table').closest('.md');
                 const code = md.querySelector('pre');
                 const table = md.querySelector('table');
-                const input = el.querySelector('.composer, .controls').getBoundingClientRect();
                 return {
                     height: scroll.clientHeight, pane: scroll.clientWidth, code: code.clientWidth, table: table.clientWidth,
                     prose: md.querySelector('p').clientWidth,
                     overflow: [document.documentElement, el.parentElement, el, scroll, md]
                         .map(node => node.scrollWidth - node.clientWidth),
-                    composer: input.top >= el.getBoundingClientRect().top - 1 && input.bottom <= innerHeight + 1,
                     tool: el.querySelector('.run')?.offsetWidth,
                 };
             }""")
-            print(view, width, result)
+            print(f"{view} {width}x{height} code={result['code']} transcript={result['height']}")
             assert max(result["overflow"]) <= 1
-            assert result["composer"] and result["height"] >= 100
+            assert result["height"] >= 70
             assert result["pane"] - 45 <= result["code"] == result["table"] <= result["pane"]
             if view in ("project", "thread"):
                 assert result["tool"] == result["pane"]
             if width >= 1440:
                 assert result["code"] > 1000 and result["prose"] < 900
+
+        if view in ("project", "thread"):
+            assert page.locator(".centre .banner").count()
+            assert page.locator(root + " .decision.open").count()
+            check_stream(page, root)
+            # Keep the live reply and pending decision mounted across desktop resizes.
+            page.set_viewport_size({"width": 1920, "height": 1080})
+            page.evaluate("() => { layout.narrow = false; state.rightOpen = true }")
+            for width, height in [(1920, 1080), (1024, 600), (1440, 900)]:
+                page.set_viewport_size({"width": width, "height": height})
+                before = composer_geometry(page, root)
+                page.evaluate("""() => {
+                    if (state.view.kind === 'project') projects.chatLive.c1 += ' Still streaming.';
+                    else projects.live += ' Still streaming.';
+                }""")
+                assert composer_geometry(page, root) == before
+            handle = page.get_by_role("separator", name="Resize side pane")
+            initial = composer_geometry(page, root)
+            for key, delta in [("ArrowLeft", 20), ("ArrowRight", 0)]:
+                handle.press(key)
+                resized = composer_geometry(page, root)
+                assert resized["width"] == initial["width"] - delta
+                assert resized["bottom"] == initial["bottom"]
+            page.evaluate("updates.dismissed = updates.status.ready || updates.status.available.version")
+            page.wait_for_selector(".centre .banner", state="hidden")
+            composer_geometry(page, root)
+            page.evaluate("updates.dismissed = null")
 
         if view == "ask":
             page.evaluate("""() => {
