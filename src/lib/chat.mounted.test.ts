@@ -659,3 +659,34 @@ it("pages 81 simultaneous retries in an expanded Ask without stale buttons or te
     expect(target.textContent).not.toContain("prior answer");
   } finally { await unmount(component); }
 });
+
+it.each([[0, 75, 2], [10, 75, 6], [50, 75, 26], [10, 250, 5]])("publishes sidebar snapshots during 100 notifications spaced %i ms apart with %i ms reads", async (spacing, latency, reads) => {
+  vi.useFakeTimers();
+  await chat.init();
+  const component = mount(Sidebar, { target });
+  let version = 0;
+  let active = 0;
+  let peak = 0;
+  const recent = vi.spyOn(api, "chatsRecent").mockImplementation(async () => {
+    const title = "Snapshot " + version;
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, latency));
+    active--;
+    return [{ id: "away", title, kind: "ask" } as Chat];
+  });
+  try {
+    for (version = 1; version <= 100; version++) {
+      events.get("chat-event")!({ kind: "changed", chat_id: "away" });
+      if (spacing) await vi.advanceTimersByTimeAsync(spacing);
+      if (spacing && version === 30) expect(target.textContent).toContain("Snapshot ");
+    }
+    version = 100;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(target.textContent).toContain("Snapshot 100");
+    expect(recent).toHaveBeenCalledTimes(reads);
+    expect(peak).toBe(1);
+  } finally {
+    await unmount(component);
+    vi.useRealTimers();
+  }
+});
