@@ -553,6 +553,30 @@ pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
     projects::stop(&st, &id).await.map_err(err)
 }
 
+/// Deliberately absent from Remote, MCP and the automatic approval rules.
+#[tauri::command]
+pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::WebviewWindow, app: AppHandle, id: String, reason: String) -> R<()> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    if window.label() != "main" { return Err("Only the main desktop window can abandon a capture".into()); }
+    let t = st.store.thread(&id).map_err(err)?;
+    if !t.cloud || projects::is_running(&st,&id).await {
+        return Err("Stop the cloud worker before abandoning capture".into());
+    }
+    let capture = crate::mcp::capture::pending(&st.paths.data,&t.project_id,&id).map_err(err)?
+        .ok_or("No pending cloud capture")?;
+    let prompt = format!("Abandon capture {} for worker #{}?\n\nOnly continue if recovery is impossible. This permanently discards partial files and allows removal. Verified files are kept. No success or review will be recorded.", capture.ticket(),t.number);
+    let confirmed = tokio::task::spawn_blocking(move || {
+        app.dialog().message(prompt).buttons(MessageDialogButtons::OkCancel).blocking_show()
+    }).await.map_err(err)?;
+    if !confirmed { return Ok(()); }
+    let workers = st.workers.lock().await;
+    if workers.contains_key(&id) { return Err("Worker resumed during confirmation".into()); }
+    let discarded = capture.abandon(&reason).map_err(err)?;
+    drop(workers);
+    projects::note(&st,&st.sink(),&id,&format!("Desktop owner abandoned capture {}. Discarded {discarded} incomplete files. Reason: {}",capture.ticket(),reason.trim()));
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn thread_resume(st: State<'_, Shared>, app: AppHandle, id: String, message: Option<String>) -> R<()> {
     projects::resume(st.inner().clone(), chats::tauri_sink(app), &id, message).await.map_err(err)

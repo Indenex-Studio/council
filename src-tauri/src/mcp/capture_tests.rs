@@ -16,13 +16,31 @@ fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-#[test]
-fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
+#[tokio::test]
+async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
+    use crate::{mcp::{tools::call,transfer},paths::Paths,state::AppState,store::{ProjectInput,Store}};
     let host = tempfile::tempdir()?;
+    let paths = Paths::under(host.path());
+    paths.ensure()?;
+    let st = std::sync::Arc::new(AppState::new(paths,Store::in_memory()?,Default::default()));
+    let p = st.store.create_project(&ProjectInput { name:"Review".into(),short:"rv".into(),instructions:String::new(),
+        repo_path:None,base_branch:None,github_repo:None,coordinator_backend:None,coordinator_account_id:None,
+        default_worker_accounts:vec![],worker_tools:Default::default(),coordinator_prompt:String::new(),
+        coordinator_rules:String::new(),reviewer_account_id:None,both_reply:false,board:None })?;
+    let producer = st.store.create_thread(&p.id,"Producer","Work","codex","a",None,"edit_in_worktree","user")?;
+    st.store.set_thread_cloud(&producer.id,None,"unpublished","main")?;
+    let reviewer = st.store.create_thread(&p.id,"Reviewer","Review","codex","b",None,"read_only","user")?;
+    let admin = Grant { owner:Owner::Coordinator,project_id:p.id.clone(),thread_id:"coordinator".into() };
+    let reader = Grant { owner:Owner::Worker,project_id:p.id.clone(),thread_id:reviewer.id.clone() };
+    let data = &st.paths.data;
     let cloud = tempfile::tempdir()?;
     let repo = cloud.path();
     git(repo,&["init","-q","-b","main"]);
     git(repo,&["commit","--allow-empty","-qm","base"]);
+    let launcher = crate::projects::cloud::launcher_dir(&st,&p.id);
+    std::fs::create_dir_all(launcher.parent().unwrap())?;
+    git(repo,&["clone","--no-local","--depth=1",".",launcher.to_str().unwrap()]);
+    review::pin(data,&p.id,&producer.id,&launcher)?;
     git(repo,&["switch","-qc","unpublished"]);
     let bytes: Vec<u8> = (0..384u32).flat_map(|i| Sha256::digest(i.to_le_bytes()).to_vec()).collect();
     std::fs::write(repo.join("binary.dat"),&bytes)?;
@@ -32,7 +50,7 @@ fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     assert!(expected.len() > 3072);
     std::fs::create_dir(repo.join(".council-tmp"))?;
     std::fs::write(repo.join(".council-tmp/results.log"),b"benchmark\n")?;
-    let c = begin(host.path(),"project","worker")?;
+    let c = begin(data,&p.id,&producer.id)?;
     let ticket = c.ticket.clone();
     let send = |start: &str,count: &str| {
         let output = Command::new("python3").current_dir(repo)
@@ -42,10 +60,10 @@ fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     };
     let first = send("0","1");
     assert!(c.event(&event(&first))?.is_none());
-    assert!(!can_close(host.path(),"project","worker",true)?);
+    assert!(!can_close(data,&p.id,&producer.id,true)?);
     assert!(!can_close(host.path(),"other","worker",true)?);
     drop(c);
-    let resumed = pending(host.path(),"project","worker")?.unwrap();
+    let resumed = pending(data,&p.id,&producer.id)?.unwrap();
     assert_eq!(resumed.ticket,ticket);
     assert!(resumed.prompt("main")?.contains(" 1 4 for the first invocation"));
     let rest = send("1","12");
@@ -57,20 +75,48 @@ fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     assert!(resumed.event(&event(&rest))?.is_some());
     drop(cloud);
     drop(resumed);
-    assert!(pending(host.path(),"project","worker")?.is_none());
-    assert!(can_close(host.path(),"project","worker",true)?);
-    let db = private::open(host.path())?;
-    let reader = Grant { owner:Owner::Coordinator, project_id:"project".into(),thread_id:"coordinator".into() };
-    let files = private::list(&db,&reader,None,0)?;
-    let files = files.as_array().unwrap();
-    assert_eq!(files.len(),2);
-    let patch = files.iter().find(|v| v["file"]["name"] == "changes.patch").unwrap();
-    let mut recovered = vec![];
-    while recovered.len() < expected.len() {
-        let v = private::get(&db,&reader,patch["id"].as_str().unwrap(),recovered.len() as u64)?;
-        recovered.extend(STANDARD.decode(v["data"].as_str().unwrap())?);
+    assert!(pending(data,&p.id,&producer.id)?.is_none());
+    assert!(can_close(data,&p.id,&producer.id,true)?);
+    let args = json!({"id":producer.id});
+    let receipt: Value = serde_json::from_str(&call(&st,&admin,"worker_review_receipt",&args).await?)?;
+    assert!(call(&st,&reader,"worker_review_receipt",&args).await.is_err());
+    assert!(call(&st,&admin,"share_worker_artifact",&json!({"id":receipt["patch"],"worker":producer.id,"allow":true})).await.is_err());
+    for key in ["patch","bundle"] {
+        call(&st,&admin,"share_worker_artifact",&json!({"id":receipt[key],"worker":reviewer.id,"allow":true})).await?;
     }
+    let visible: Value = serde_json::from_str(&call(&st,&reader,"list_worker_artifacts",&json!({})).await?)?;
+    assert_eq!(visible.as_array().unwrap().len(),2);
+    assert_eq!(serde_json::from_str::<Value>(&call(&st,&reader,"worker_review_receipt",&args).await?)?,receipt);
+    let device = tempfile::tempdir()?;
+    let download = |key: &str| -> Result<Vec<u8>> {
+        let file = transfer::download(device.path(),receipt[key].as_str().unwrap(),|v| transfer::receive(data,&reader,v))?;
+        Ok(std::fs::read(file["path"].as_str().unwrap())?)
+    };
+    let recovered = download("patch")?;
     assert_eq!(recovered,expected);
+    let mut bundle = download("bundle")?;
+    let base = receipt["base"].as_str().unwrap();
+    let head = receipt["head"].as_str().unwrap();
+    assert!(review::verify(data,&reader,base,head,b"wrong",&bundle).is_err());
+    assert!(review::verify(data,&reader,&"1".repeat(40),head,&expected,&bundle).is_err());
+    assert!(review::verify(data,&reader,base,&"2".repeat(40),&expected,&bundle).is_err());
+    *bundle.last_mut().unwrap() ^= 1;
+    assert!(review::verify(data,&reader,base,head,&expected,&bundle).is_err());
+    let verdict = json!({"id":producer.id,"ticket":ticket,"reviewed_base":base,"reviewed_commit":head,
+        "passed":true,"summary":"Reviewed the binary change."});
+    for key in ["ticket","reviewed_base","reviewed_commit"] {
+        let mut bad = verdict.clone();
+        bad[key] = json!("wrong");
+        assert!(call(&st,&reader,"record_review",&bad).await.is_err());
+    }
+    call(&st,&reader,"record_review",&verdict).await?;
+    assert!(st.store.items(&producer.id,None)?.iter().any(|i| i.kind=="review" && i.data.as_ref().unwrap()["receipt"]==receipt));
+    assert!(crate::projects::review_gate(&st,&st.store.thread(&producer.id)?).await.is_err());
+    call(&st,&admin,"share_worker_artifact",&json!({"id":receipt["bundle"],"worker":reviewer.id,"allow":false})).await?;
+    assert!(download("bundle").is_err());
+    assert!(call(&st,&reader,"record_review",&verdict).await.is_err());
+    begin(data,&p.id,&producer.id)?;
+    assert!(call(&st,&admin,"worker_review_receipt",&args).await.is_err());
     let local = tempfile::tempdir()?;
     git(local.path(),&["init","-q"]);
     let path = host.path().join("review.patch");
@@ -100,5 +146,43 @@ fn wrong_digest_stale_ticket_and_missing_seal_never_acknowledge() -> Result<()> 
     assert!(next.event(&event(&complete)).is_err());
     assert!(!next.acknowledged()?);
     assert!(!can_close(host.path(),"p","w",true)?);
+    Ok(())
+}
+
+#[test]
+fn expiry_never_succeeds_and_owner_abandonment_is_scoped() -> Result<()> {
+    let host = tempfile::tempdir()?;
+    let root = host.path();
+    let c = begin(root,"p","w")?;
+    let other = begin(root,"q","w")?;
+    let mut db = private::open(root)?;
+    let data: Vec<u8> = (0..134232).map(|n| n as u8).collect();
+    let info = private::FileInfo { name:"model.bin".into(),size:data.len() as u64,
+        sha256:format!("{:x}",Sha256::digest(&data)) };
+    let part = STANDARD.encode(&data[..3072]);
+    private::put(&mut db,&c.source,&info,0,&part)?;
+    private::put(&mut db,&other.source,&info,0,&part)?;
+    db.execute("UPDATE files SET updated=0",[])?;
+    let keep = private::FileInfo { name:"keep.bin".into(),..info };
+    let done = private::put(&mut db,&c.source,&keep,0,&STANDARD.encode(&data))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM files WHERE project='p' AND complete=0",[],|r| r.get::<_,i64>(0))?,0);
+    assert!(!can_close(root,"p","w",true)?);
+    assert!(!c.acknowledged()?);
+    let retry = private::FileInfo { name:"retry.bin".into(),..keep };
+    private::put(&mut db,&c.source,&retry,0,&part)?;
+    assert!(c.abandon("").is_err());
+    assert_eq!(c.abandon("Workspace expired")?,1);
+    assert!(c.abandon("again").is_err());
+    assert!(!c.acknowledged()?);
+    assert!(abandoned(root,"p","w")? && can_close(root,"p","w",true)?);
+    assert!(!can_close(root,"q","w",true)?);
+    assert_eq!(db.query_row("SELECT count(*) FROM blocks",[],|r|r.get::<_,i64>(0))?,2);
+    assert_eq!(db.query_row("SELECT reason FROM abandoned_captures WHERE ticket=?",[c.ticket()],|r|r.get::<_,String>(0))?,"Workspace expired");
+    let recovered = private::get(&db,&c.source,done["id"].as_str().unwrap(),0)?;
+    assert_eq!(STANDARD.decode(recovered["data"].as_str().unwrap())?,data);
+    assert!(!crate::remote::REMOTE_COMMANDS.contains(&"abandon_cloud_capture"));
+    for owner in [Owner::Coordinator,Owner::Reviewer,Owner::Worker] {
+        assert!(!crate::mcp::tools::list(owner).iter().any(|v| v["name"]=="abandon_cloud_capture"));
+    }
     Ok(())
 }

@@ -89,7 +89,7 @@
     <span>Runs</span>
     <div class="accts">
       {#if canCloud}
-        <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex cloud task: builds and tests on OpenAI's machines; pushes its branch</span></span></label>
+        <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex can send private captures. Choose a local or SSH worker to receive and review them.</span></span></label>
         <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
       {:else}
         <span class="small muted">Locally{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work runs on your computers)"}</span>

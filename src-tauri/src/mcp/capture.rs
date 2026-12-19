@@ -72,16 +72,49 @@ pub(crate) fn marked(line: &str) -> bool {
 }
 
 pub(crate) fn can_close(data: &Path, project: &str, thread: &str, has_session: bool) -> Result<bool> {
-    let latest: Option<bool> = private::open(data)?.query_row(
+    let latest: Option<i64> = private::open(data)?.query_row(
         "SELECT acknowledged FROM captures WHERE project=? AND author=? ORDER BY rowid DESC LIMIT 1",
         params![project,thread], |r| r.get(0)).optional()?;
-    Ok(latest.unwrap_or(!has_session))
+    Ok(match latest {
+        Some(1 | -1) => true,
+        None => !has_session,
+        _ => false,
+    })
+}
+
+pub(crate) fn abandoned(data: &Path, project: &str, thread: &str) -> Result<bool> {
+    Ok(private::open(data)?.query_row("SELECT acknowledged=-1 FROM captures
+        WHERE project=? AND author=? ORDER BY rowid DESC LIMIT 1",
+        params![project,thread], |r| r.get::<_,bool>(0)).optional()?.unwrap_or(false))
 }
 
 impl Capture {
+    pub(crate) fn ticket(&self) -> &str { &self.ticket }
+
+    /// Called only after local owner confirmation, while holding the worker registry lock.
+    /// -1 permits removal but is neither a verified receipt nor a passing review.
+    pub(crate) fn abandon(&self, reason: &str) -> Result<usize> {
+        ensure!((1..=300).contains(&reason.trim().chars().count()), "Give a reason of 1 to 300 characters");
+        let mut db = private::open(&self.data)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let g = &self.source;
+        ensure!(tx.execute("UPDATE captures SET acknowledged=-1,manifest=NULL
+            WHERE ticket=? AND project=? AND author=? AND acknowledged=0",
+            params![self.ticket,g.project_id,g.thread_id])? == 1, "capture changed during confirmation");
+        // Only one pending capture per cloud producer. Never remove completed or shared files.
+        tx.execute("DELETE FROM blocks WHERE file IN (SELECT id FROM files WHERE project=? AND author=? AND complete=0)",
+            params![g.project_id,g.thread_id])?;
+        let n = tx.execute("DELETE FROM files WHERE project=? AND author=? AND complete=0",
+            params![g.project_id,g.thread_id])?;
+        tx.execute("INSERT INTO abandoned_captures VALUES(?,?,?,?,?,?)",
+            params![self.ticket,g.project_id,g.thread_id,crate::store::now_ms(),reason.trim(),n])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub(crate) fn acknowledged(&self) -> Result<bool> {
         Ok(private::open(&self.data)?.query_row(
-            "SELECT acknowledged FROM captures WHERE ticket=? AND project=? AND author=?",
+            "SELECT acknowledged=1 FROM captures WHERE ticket=? AND project=? AND author=?",
             params![self.ticket,self.source.project_id,self.source.thread_id], |r| r.get(0))?)
     }
 

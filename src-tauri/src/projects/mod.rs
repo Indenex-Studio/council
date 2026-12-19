@@ -923,7 +923,11 @@ async fn stop_for_close(st: &AppState, thread_id: &str) -> Result<()> {
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_for_close(st, thread_id).await?;
-    let old = st.store.thread(thread_id)?.status;
+    let t = st.store.thread(thread_id)?;
+    if t.cloud && crate::mcp::capture::abandoned(&st.paths.data,&t.project_id,thread_id)? {
+        bail!("Capture was abandoned. Remove the thread or resume for a new capture.");
+    }
+    let old = t.status;
     st.store.set_thread_status(thread_id, "done", None)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
     status_changed(st, thread_id, &old, "done");

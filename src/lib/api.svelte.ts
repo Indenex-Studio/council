@@ -763,6 +763,7 @@ export const api = {
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),
+  abandonCloudCapture: (id: string, reason: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("abandon_cloud_capture", { id, reason }),
   threadResume: (id: string, message: string | null) => invoke<void>("thread_resume", { id, message }),
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),

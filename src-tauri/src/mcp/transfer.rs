@@ -65,7 +65,7 @@ fn upload(root: &Path, name: &str, mut send: impl FnMut(Value) -> Result<Value>)
     }
 }
 
-fn download(data: &Path, id: &str, mut send: impl FnMut(Value) -> Result<Value>) -> Result<Value> {
+pub(super) fn download(data: &Path, id: &str, mut send: impl FnMut(Value) -> Result<Value>) -> Result<Value> {
     let mut reply = send(json!({"op":"get","id":id,"offset":0}))?;
     let info: FileInfo = serde_json::from_value(reply["file"].clone())?;
     ensure!(valid_name(&info.name) && info.size <= LIMIT, "invalid file descriptor");

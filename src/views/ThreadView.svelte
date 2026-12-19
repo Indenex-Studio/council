@@ -11,7 +11,7 @@
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
-  import { api, type FileChange, type Item } from "../lib/api.svelte";
+  import { api, isRemote, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
@@ -113,6 +113,10 @@
       void send();
     }
   }
+  async function abandonCapture() {
+    const reason = prompt("Why is this capture irrecoverable? Council keeps the reason in its audit log.")?.trim();
+    if (reason) await projects.run(() => api.abandonCloudCapture(id, reason));
+  }
   async function remove() {
     if (!t) return;
     const hasWt = !!t.branch;
@@ -186,6 +190,9 @@
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if !v.running && t.status !== "done"}
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
+          {#if t.cloud && !isRemote}
+            <button class="ghost danger" onclick={abandonCapture}>Abandon pending capture…</button>
+          {/if}
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
