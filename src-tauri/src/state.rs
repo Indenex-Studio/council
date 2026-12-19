@@ -37,8 +37,8 @@ pub struct AppState {
     pub sink_cell: std::sync::OnceLock<crate::chats::Sink>,
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
-    /// Notes for each project's coordinator, held until it can take them.
-    pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Notes pinned to (project, coordinator account), even across a seat change.
+    pub pending_notes: Mutex<HashMap<(String, Option<String>), Vec<String>>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes starting queued workers.
