@@ -4,6 +4,13 @@ use anyhow::Result;
 use rusqlite::params;
 
 impl Store {
+    pub fn finish_decision_wait(&self, thread: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='working' WHERE id=?1 AND manual_resume=0
+             AND status='waiting_for_you' AND NOT EXISTS (SELECT 1 FROM thread_items
+             WHERE thread_id=?1 AND kind='approval' AND status='open')", [thread])? == 1)
+    }
+
     pub fn route_answer(
         &self,
         recipient: &str,

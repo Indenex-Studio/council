@@ -513,8 +513,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     let answer = d.answer.as_deref().context("Missing decision result")?;
     sink("decision", json!({"decision": d}));
     if !d.owner_review {
-        let waiter = st.decision_waiters.lock().await.remove(id);
-        let received = waiter.is_some_and(|tx| tx.send(answer.to_string()).is_ok());
+        let received = super::waiters::deliver(&st, &d.thread_id, id, answer).await?;
         if let Some(item) = st.store.route_answer(&d.thread_id, id, received)? {
             emit_item(&sink, &item);
         }

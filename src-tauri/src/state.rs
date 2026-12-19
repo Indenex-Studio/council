@@ -32,7 +32,7 @@ pub struct AppState {
     /// The `council` binary the CLIs start as their MCP helper (None: no Council tools, e.g. unit tests).
     pub mcp_helper: Option<PathBuf>,
     /// Open `ask_user` questions waiting for the user.
-    pub decision_waiters: tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    pub(crate) decision_waiters: tokio::sync::Mutex<HashMap<String, crate::projects::waiters::Waiter>>,
     /// Where events go (the window, or a collector in tests). Set once at start-up.
     pub sink_cell: std::sync::OnceLock<crate::chats::Sink>,
     /// Worker status changes for the supervisor (notes, queue, notifications).

@@ -66,6 +66,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
+        let _ = super::waiters::cancel(&st, &thread_id, false).await;
         st.workers.lock().await.remove(&thread_id);
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {

@@ -743,20 +743,20 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
         }
         return Ok(PARKED.into());
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();
-    let before = st.store.thread(&g.thread_id).map(|t| t.status).unwrap_or_default();
-    let _ = st.store.set_thread_status(&g.thread_id, "waiting_for_you", None);
+    let Some((before, rx)) = projects::waiters::register(st, &g.thread_id, &d.id).await? else {
+        sink("decision", json!({"decision": d}));
+        return Ok(PARKED.into());
+    };
     emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you"}));
     projects::status_changed(st, &g.thread_id, &before, "waiting_for_you");
     sink("decision", json!({"decision": d}));
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
     let answer = tokio::time::timeout(ASK_WAIT, rx).await;
-    st.decision_waiters.lock().await.remove(&d.id);
-    let _ = st.store.set_thread_status(&g.thread_id, "working", None);
-    emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
-    projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
+    if projects::waiters::finish(st, &g.thread_id, &d.id).await? {
+        emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
+        projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
+    }
     match answer {
         Ok(Ok(a)) => Ok(format!("The user answered: {a}")),
         _ => Ok("The user hasn't answered yet. Their answer will be sent to you as a message when they reply. Stop here and wait for it.".into()),

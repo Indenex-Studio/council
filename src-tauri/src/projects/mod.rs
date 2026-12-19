@@ -3,6 +3,7 @@
 pub mod cloud;
 pub mod coordinator;
 mod dispatch;
+pub(crate) mod waiters;
 mod approvals;
 pub mod files;
 pub mod git;
@@ -784,12 +785,13 @@ pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {
     // Persist before enqueueing: a concurrent idle event or restart must
     // not race the user and redispatch the interrupted delivery.
     if !st.store.thread(thread_id)?.cloud && is_running(st, thread_id).await {
-        st.store.set_delivery_paused(thread_id, true)?;
+        waiters::cancel(st, thread_id, true).await?;
     }
     command(st, thread_id, Cmd::Interrupt).await
 }
 
 pub async fn stop(st: &AppState, thread_id: &str) -> Result<()> {
+    waiters::cancel(st, thread_id, false).await?;
     command(st, thread_id, Cmd::Stop).await
 }
 
@@ -1137,6 +1139,30 @@ mod tests {
             st.store.require_dispatch_clear(&t.id).unwrap();
             assert_eq!(st.store.answer_batch(&t.id).unwrap().len(),1);
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_waiter_keeps_late_answer_until_resume_and_cannot_restore_working() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Task","Task","claude","a",None,"read_only","user").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        let d = st.store.add_decision(&p.id,&t.id,"Worker","Which?",&[],None).unwrap();
+        let (_, waiter) = waiters::register(&st,&t.id,&d.id).await.unwrap().unwrap();
+        interrupt(&st,&t.id).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        coordinator::answer_decision(st.clone(),sink.clone(),&d.id,"Late").await.unwrap();
+        assert!(waiter.await.is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(st.store.answer_recipients().unwrap(),[t.id.clone()]);
+        resume(st.clone(),sink.clone(),&t.id,None).await.unwrap();
+        assert!(!waiters::finish(&st,&t.id,&d.id).await.unwrap());
+        assert_eq!(st.store.thread(&t.id).unwrap().status,"idle");
+        let id = t.id;
+        let wire = worker::capture_answer_turn(&st,&sink,&id,rx).await;
+        assert_eq!(String::from_utf8(wire).unwrap().matches("Late").count(),1);
+        assert!(st.store.answer_recipients().unwrap().is_empty());
     }
 
     #[tokio::test]
