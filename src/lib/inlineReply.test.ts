@@ -206,3 +206,35 @@ test("edits after a failure start a new attempt", async () => {
   await fail();
   expect(ids.size).toBe(3);
 });
+
+test("ProjectChat quote clicks expand a paginated view before locating the original", async () => {
+  const { default: ProjectChatView } = await import("../views/ProjectChat.svelte");
+  const { api } = await import("./api.svelte");
+  const [project] = await api.projectsList();
+  const full = await api.projectChat(project.id);
+  const original = full.items.find(i => i.id === "c3")!;
+  const reply = { ...full.items[0], id: "page-end", text: "follow up", data: { reply: original.reply_source } };
+  const load = vi.spyOn(api, "projectChat")
+    .mockResolvedValueOnce({ ...full, items: [reply], has_older: true })
+    .mockResolvedValue({ ...full, items: [original, reply], has_older: false });
+  const target = document.createElement("main");
+  document.body.append(target);
+  const { scrollTo, scrollIntoView } = HTMLElement.prototype;
+  HTMLElement.prototype.scrollTo = vi.fn();
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  const view = mount(ProjectChatView, { target, props: { project } });
+  try {
+    const quote = () => target.querySelector<HTMLButtonElement>('[title="Jump to original message"]');
+    await vi.waitFor(() => expect(quote()).toBeTruthy());
+    expect(target.querySelector('[data-item="c3"]')).toBeNull();
+    quote()!.click();
+    await vi.waitFor(() => expect(target.querySelector('[data-item="c3"].flash')).toBeTruthy());
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledOnce();
+  } finally {
+    await unmount(view);
+    load.mockRestore();
+    Object.assign(HTMLElement.prototype, { scrollTo, scrollIntoView });
+    target.remove();
+  }
+});

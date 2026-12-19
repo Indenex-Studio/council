@@ -322,7 +322,7 @@
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
-    <JumpNav {scroller} key={project.id} mine=".user" />
+    <JumpNav {scroller} reveal={() => c?.has_older && projects.openChat(project.id)} key={project.id} mine=".user" />
     </div>
 
   {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}

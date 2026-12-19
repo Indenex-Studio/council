@@ -268,6 +268,7 @@ export interface Message {
 }
 
 export interface ChatView {
+  has_older?: boolean;
   chat: Chat;
   seats: Seat[];
   messages: Message[];
@@ -449,6 +450,7 @@ export function visualUrl(id: string): string {
 }
 
 export interface ProjectChat {
+  has_older?: boolean;
   coordinator: Thread | null;
   reviewer: Thread | null;
   coordinator_running: boolean;
@@ -505,6 +507,7 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  has_older?: boolean;
   thread: Thread;
   items: Item[];
   running: boolean;

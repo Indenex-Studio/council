@@ -316,7 +316,7 @@
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
-        <JumpNav {scroller} key={id} mine=".user" />
+        <JumpNav {scroller} reveal={() => v?.has_older && projects.openThread(id)} key={id} mine=".user" />
     </div>
     {:else}
       <div class="scroll">
