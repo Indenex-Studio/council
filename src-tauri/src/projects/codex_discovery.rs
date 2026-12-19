@@ -3,7 +3,11 @@
 use crate::backends::{codex, CommandPlan, LaunchSpec};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use std::{collections::HashSet, process::Stdio, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Deserialize)]
@@ -94,28 +98,54 @@ async fn native(spec: &LaunchSpec, verify: bool) -> Result<Vec<String>> {
     Ok(names)
 }
 
-pub(super) async fn inventory(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
-    let bytes = probe(probe_plan(spec, &["features", "list"], false)).await?;
+async fn features(spec: &LaunchSpec, verify: bool) -> Result<HashMap<String, bool>> {
+    let bytes = probe(probe_plan(spec, &["features", "list"], verify)).await?;
     let text = std::str::from_utf8(&bytes).context("Invalid Codex feature list")?;
-    let mut features = Vec::new();
+    let mut features = HashMap::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
         let mut words = line.split_whitespace();
         let name = words.next().context("Missing Codex feature")?;
+        // The stage between the name and boolean may contain multiple words.
         ensure!(
-            valid_name(name)
-                && words.next().is_some()
-                && matches!(words.last(), Some("true" | "false")),
+            valid_name(name) && words.next().is_some(),
             "Malformed Codex feature list"
         );
-        features.push(name.to_owned());
+        let enabled = words
+            .last()
+            .and_then(|value| value.parse::<bool>().ok())
+            .context("Missing Codex feature state")?;
+        ensure!(
+            features.insert(name.to_owned(), enabled).is_none(),
+            "Duplicate Codex feature"
+        );
     }
     ensure!(!features.is_empty(), "Empty Codex feature list");
-    Ok((features, native(spec, false).await?))
+    Ok(features)
+}
+
+pub(super) async fn inventory(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
+    let known = features(spec, false).await?.into_keys().collect();
+    Ok((known, native(spec, false).await?))
 }
 
 /// A successful exit alone does not show that Codex honored the overrides.
 /// Reject newly appeared servers too, even if there was nothing to disable.
-pub(super) async fn verify(spec: &LaunchSpec, discovered: &[String]) -> Result<Vec<String>> {
+pub(super) async fn verify(
+    spec: &LaunchSpec,
+    known: &[String],
+    discovered: &[String],
+) -> Result<Vec<String>> {
+    let states = features(spec, true).await?;
+    ensure!(
+        states.len() == known.len() && known.iter().all(|name| states.contains_key(name)),
+        "Codex feature inventory changed during isolation checks"
+    );
+    ensure!(
+        spec.disable_features
+            .iter()
+            .all(|name| states.get(name) == Some(&false)),
+        "Codex could not verify disabled worker features"
+    );
     let effective = native(spec, true).await?;
     ensure!(
         effective.iter().all(|name| discovered.contains(name)

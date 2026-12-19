@@ -19,9 +19,23 @@ if sys.argv[1:3] == ["features", "list"]:
     if mode == "feature-invalid":
         print("not a feature")
         sys.exit(0)
-    print("apps  stable  true\nshell_tool  stable  true")
+    checking = len(sys.argv) > 3
+    disabled = {value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "--disable"}
+    if checking and mode == "feature-verify-error":
+        sys.exit(1)
+    if checking and mode == "feature-ignored":
+        disabled.discard("apps")
+    print("shell_tool stable true")
+    if not checking or mode != "feature-missing":
+        print("apps stable", "false" if "apps" in disabled else "true")
     if account == "second":
-        print("hooks stable true")
+        print("hooks under development", "false" if "hooks" in disabled else "true")
+    if checking and mode == "feature-duplicate":
+        print("apps stable false")
+    if checking and mode == "feature-drift":
+        print("computer_use experimental true")
+    if checking and mode == "feature-bad-value":
+        print("hooks stable unknown")
     sys.exit(0)
 if sys.argv[1:4] == ["mcp", "list", "--json"]:
     checking = len(sys.argv) > 4

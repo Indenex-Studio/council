@@ -561,3 +561,28 @@ async fn t74_app_server_session_must_confirm_isolation_before_first_turn() {
         }
     }
 }
+
+#[tokio::test]
+async fn t74_effective_feature_disables_require_explicit_false() {
+    let (folder, st, t) = discovery("normal");
+    let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
+    assert_eq!(spec.disable_features, ["apps"]);
+    for mode in [
+        "feature-ignored",
+        "feature-verify-error",
+        "feature-missing",
+        "feature-duplicate",
+        "feature-drift",
+        "feature-bad-value",
+    ] {
+        std::fs::write(folder.path().join("discovery-mode"), mode).unwrap();
+        let err = crate::projects::worker_spec(&st, &t)
+            .await
+            .err()
+            .expect(mode);
+        if mode == "feature-ignored" {
+            assert!(err.to_string().contains("disabled worker features"));
+        }
+        assert!(!crate::projects::is_running(&st, &t.id).await);
+    }
+}

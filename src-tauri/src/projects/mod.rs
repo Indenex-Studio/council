@@ -343,7 +343,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
-            spec.verified_native_mcp = codex_discovery::verify(&spec, &codex_servers).await?;
+            spec.verified_native_mcp = codex_discovery::verify(&spec, &known, &codex_servers).await?;
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
