@@ -248,7 +248,8 @@ async def measure(browser, width):
         for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"idle"});
         await settle();
         const samples = [];
-        for (const first of ["c1","r1"]) for (const reading of ["c1","r1","auto"]) {
+        for (const layout of ["same","separate"]) for (const first of ["c1","r1"])
+        for (const reading of ["c1","r1","auto"]) {
             const round = samples.length;
             const replies = {};
             s.dispatchEvent(new Event("latest"));
@@ -274,23 +275,35 @@ async def measure(browser, width):
             if (!auto) s.scrollTop += y()-s.getBoundingClientRect().top+510;
             await frame();
             const before = y();
+            const start = before-s.getBoundingClientRect().top;
+            if (auto ? start < 0 || start > 80 : Math.abs(start+510) > 1)
+                throw Error("Wrong initial anchor: "+start);
             let drift = 0;
-            for (const id of [first, first==="c1"?"r1":"c1"]) {
+            const finish = id => {
                 const item = {...replies[id], created_at:100+snapshot.items.length};
                 snapshot.items.push(item);
                 emit({kind:"item", thread_id:id, item});
+            };
+            const measureFinish = async () => {
                 await frame();
                 drift = Math.max(drift, Math.abs(y()-before));
                 await settle();
                 drift = Math.max(drift, Math.abs(y()-before));
-            }
-            samples.push({first,reading,drift,typingDrift,focus:document.activeElement===input &&
+            };
+            // The same-layout case must emit both finals synchronously, with
+            // no DOM reads, microtask or frame between them.
+            finish(first);
+            if (layout==="separate") await measureFinish();
+            finish(first==="c1"?"r1":"c1");
+            await measureFinish();
+            samples.push({layout,first,reading,drift,typingDrift,focus:document.activeElement===input &&
                 (auto || (input.selectionStart===3 && input.value==="compose"))});
         }
         return samples;
     }""")
     print(width, seats, flush=True)
     assert abs(surfaces["ask"]["nested"]) <= 1
+    assert len(seats) == 12
     for sample in seats:
         assert sample["drift"] <= 1 and abs(sample["typingDrift"]) <= 1 and sample["focus"]
     for surface in surfaces.values():
