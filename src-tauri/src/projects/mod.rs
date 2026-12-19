@@ -1039,6 +1039,27 @@ impl Account {
     }
 }
 
+// Probe decisions must never infer safety from a redacted history row.
+// Commands and additional permissions are outside the probe allowlist.
+#[cfg(test)]
+fn probe_approval(st: &AppState, thread: &str, row: &Item, web: bool) -> bool {
+    let card = worker::inspect(st, row.clone());
+    let Some(data) = card.data else { return false };
+    if card.thread_id != thread || card.kind != "approval" || card.status.as_deref() != Some("open")
+        || data["live"] != true || data["tool"] != card.label { return false; }
+    match card.label.as_str() {
+        "WebFetch" => web && data["input"]["url"] == "https://example.com",
+        "fileChange" => {
+            let file = &data["fileChange"];
+            file["verified"] == true && file["managed"] == true &&
+                file["changes"].as_array().is_some_and(|changes| matches!(changes.as_slice(),
+                    [change] if change["kind"]["type"] == "add" && change["path"] == "hello.txt"
+                        && matches!(change["diff"].as_str(), Some("hi" | "hi\n"))))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,6 +1362,27 @@ mod tests {
         assert!(!wt.exists());
         let repo = PathBuf::from(proj.repo_path.unwrap());
         assert!(git::git(&repo, &["rev-parse", "--verify", "refs/heads/claude/dm-t1-fix-login"]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn probe_approval_denies_missing_or_prohibited_live_evidence() {
+        let (_dir, st, sink, _events, proj) = setup(true);
+        for mode in ["missing", "blank", "outside", "network"] {
+            let mut launch = new(&proj, &st, BackendKind::Codex, "Probe");
+            launch.task = format!("probe-approval-fixture {mode}");
+            let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+            wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            let card = open_approval(&st, &th.id);
+            let row = st.store.item(&card.id).unwrap();
+            assert!(row.data.is_none());
+            for web in [true, false] {
+                assert!(!probe_approval(&st, &th.id, &row, web));
+            }
+            answer(&st, &th.id, &row.id, false, false).await.unwrap();
+            wait_status(&st, &th.id, &["idle"]).await;
+            assert!(!probe_approval(&st, &th.id, &row, true));
+            stop_and_wait(&st, &th.id).await;
+        }
     }
 
     #[tokio::test]
@@ -2254,9 +2296,7 @@ mod real {
             for id in &ids {
                 for i in st.store.items(id, None).unwrap() {
                     if i.kind == "approval" && i.status.as_deref() == Some("open") {
-                        let d = i.data.as_ref().map(|d| d.to_string()).unwrap_or_default();
-                        let allow = !d.contains("github.com");
-                        println!("APPROVAL [{}] {} | {} -> {}", st.store.thread(id).unwrap().backend, i.text, d.chars().take(300).collect::<String>(), if allow { "allow" } else { "deny" });
+                        let allow = probe_approval(&st, id, &i, true);
                         let _ = answer(&st, id, &i.id, allow, false).await;
                     }
                 }
@@ -2316,9 +2356,7 @@ mod real {
             for id in &ids {
                 for i in st.store.items(id, None).unwrap() {
                     if i.kind == "approval" && i.status.as_deref() == Some("open") {
-                        // Allow work inside the worktree; deny anything touching /tmp.
-                        let allow = !i.data.as_ref().map(|d| d.to_string()).unwrap_or_default().contains("council-real-probe");
-                        println!("APPROVAL [{}] {} | {} -> {}", st.store.thread(id).unwrap().backend, i.text, i.data.as_ref().map(|d| d["input"]["command"].to_string()).unwrap_or_default(), if allow { "allow" } else { "deny" });
+                        let allow = probe_approval(&st, id, &i, false);
                         let _ = answer(&st, id, &i.id, allow, false).await;
                     }
                 }

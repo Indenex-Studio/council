@@ -111,6 +111,17 @@ while True:
                     note("serverRequest/resolved", {"threadId": TID, "requestId": rpc})
             note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
             continue
+        if "probe-approval-fixture" in text:
+            params = {"threadId": TID, "turnId": tid, "itemId": "cmd"}
+            for mode, cmd in [("blank", "  "), ("outside", "touch /tmp/council-real-probe"),
+                              ("network", "curl https://github.com")]:
+                if mode in text:
+                    params["command"] = cmd
+            send({"jsonrpc": "2.0", "id": "probe", "method": "item/commandExecution/requestApproval", "params": params})
+            response = read()
+            assert response["id"] == "probe" and response["result"] == {"decision": "decline"}
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+            continue
         if "private-approval" in text:
             scope = {"threadId": TID, "turnId": tid, "itemId": "cmd"}
             cmd = "cargo test confidential-argv"
