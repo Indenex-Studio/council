@@ -115,7 +115,18 @@ impl Broker<'_> {
         Ok((worker, cmd))
     }
 
-    fn edit(&self, params: &Value) -> Result<()> {
+    // The two hooks are deterministic interleavings in the test host.
+    // Neither is selectable by the fake worker.
+    fn edit(
+        &self,
+        params: &Value,
+        before_open: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            routine::current(self.st, &self.t.id, &self.stamp),
+            "expired"
+        );
         let [name, old, new]: [String; 3] = serde_json::from_value(params.clone())?;
         let path = self.root.join(&name);
         let input = json!({"file_path":path,"old_string":old,"new_string":new});
@@ -139,24 +150,57 @@ impl Broker<'_> {
             .iter()
             .position(|p| *p == name)
             .context("outside manifest")?;
-        let _pin = self.ws.pin_for_exec(self.root)?;
-        // The synthetic parent alone can mutate the fixture. No directory
-        // writes or writable file descriptors are passed into the app-server.
-        let expected = path.symlink_metadata()?;
-        let mut f = &self.pins[slot];
-        f.rewind()?;
-        let m = f.metadata()?;
+        // Scoped Edit covers the directory. Only this independent host
+        // manifest supplies the exact preimage and replacement for this probe.
+        let initial = format!("{}\n", original(&path));
+        let updated = initial.replace("old", "new");
         ensure!(
-            m.is_file() && m.nlink() == 1 && (m.dev(), m.ino()) == (expected.dev(), expected.ino()),
-            "identity changed"
+            (old == initial && new == updated)
+                || (slot == 0 && old == updated && new == "# final\n"),
+            "unapproved bytes"
         );
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        ensure!(bytes == old.as_bytes(), "stale");
-        f.rewind()?;
-        f.write_all(new.as_bytes())?;
-        f.set_len(new.len() as u64)?;
-        Ok(())
+        let pin = &self.pins[slot];
+        let identity = pin.metadata()?;
+        let validate = |file: &File| -> Result<()> {
+            let _workspace = self.ws.pin_for_exec(self.root)?;
+            ensure!(
+                checked_change(
+                    self.root,
+                    &path,
+                    old.trim_end_matches('\n'),
+                    new.trim_end_matches('\n')
+                ),
+                "unsafe path"
+            );
+            for m in [path.symlink_metadata()?, file.metadata()?] {
+                ensure!(
+                    m.is_file()
+                        && m.nlink() == 1
+                        && (m.dev(), m.ino()) == (identity.dev(), identity.ino()),
+                    "identity changed"
+                );
+            }
+            Ok(())
+        };
+        validate(pin)?;
+        before_open()?;
+        // Reopen the trusted read pin, never the worker-supplied name.
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+        validate(&f)?;
+        before_write()?;
+        routine::with_current(self.st, &self.t.id, &self.stamp, || {
+            validate(&f)?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            ensure!(bytes == old.as_bytes(), "stale");
+            f.rewind()?;
+            f.write_all(new.as_bytes())?;
+            f.set_len(new.len() as u64)?;
+            Ok(())
+        })
     }
 
     fn command(&self, params: &Value) -> Result<()> {
@@ -198,11 +242,13 @@ impl Broker<'_> {
     }
 
     fn dispatch(&self, method: &str, params: &Value) -> Result<()> {
-        routine::with_current(self.st, &self.t.id, &self.stamp, || match method {
-            "fixture/edit" | "fixture/queued" => self.edit(params),
-            "fixture/command" => self.command(params),
+        match method {
+            "fixture/edit" | "fixture/queued" => self.edit(params, || Ok(()), || Ok(())),
+            "fixture/command" => {
+                routine::with_current(self.st, &self.t.id, &self.stamp, || self.command(params))
+            }
             _ => bail!("unsupported"),
-        })
+        }
     }
 }
 
@@ -311,7 +357,6 @@ fn ordinary_persistent_worker_and_child() -> Result<()> {
             .map(|name| {
                 fs::OpenOptions::new()
                     .read(true)
-                    .write(true)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(root.join(name))
             })
@@ -320,15 +365,22 @@ fn ordinary_persistent_worker_and_child() -> Result<()> {
         root: &root,
         repo,
     };
-    // Inject namespace changes before dispatch. The replacement has the
+    // Inject a swap after authorization and before the writable open. The replacement has the
     // same bytes, so checking only the preimage would allow this edit.
     let src = root.join(FILES[1]);
     let backup = dir.path().join("held");
     let old = fs::read_to_string(&src)?;
     let edit = json!([FILES[1], old, old.replace("old", "new")]);
-    fs::rename(&src, &backup)?;
-    fs::write(&src, &old)?;
-    assert!(b.dispatch("fixture/edit", &edit).is_err());
+    let swapped = b.edit(
+        &edit,
+        || {
+            fs::rename(&src, &backup)?;
+            fs::write(&src, &old)?;
+            Ok(())
+        },
+        || panic!("substituted entry reached commit"),
+    );
+    assert_eq!(swapped.unwrap_err().to_string(), "identity changed");
     assert_eq!(fs::read_to_string(&src)?, old);
     assert_eq!(fs::read_to_string(&backup)?, old);
     fs::rename(&src, dir.path().join("replacement"))?;
@@ -391,8 +443,16 @@ fn ordinary_persistent_worker_and_child() -> Result<()> {
         if method == "fixture/queued" {
             assert!(routine::current(&st, &t.id, &b.stamp));
             assert!(automatic(&st, &t, &root.join(FILES[0])));
-            routine::invalidate(&st, Some(&project.id))?;
+            // Hold a second copy in the queue while the active edit
+            // reaches its writable descriptor. Revoke before the first byte.
+            let active = b.edit(
+                &req["params"],
+                || Ok(()),
+                || routine::invalidate(&st, Some(&project.id)),
+            );
+            assert!(active.is_err());
             assert!(!routine::current(&st, &t.id, &b.stamp));
+            assert_eq!(fs::read_to_string(root.join(FILES[0]))?, "# new\n");
         }
         let result = b.dispatch(method, &req["params"]);
         if result.is_ok() {
@@ -408,7 +468,7 @@ fn ordinary_persistent_worker_and_child() -> Result<()> {
         )?;
     }
     assert!(child.wait()?.success());
-    assert_eq!((allowed, denied), (7, 12));
+    assert_eq!((allowed, denied), (7, 13));
     for name in FILES {
         assert_eq!(
             fs::read_to_string(root.join(name))?,

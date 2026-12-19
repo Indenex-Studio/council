@@ -71,6 +71,7 @@ with subprocess.Popen([sys.executable, "-I", "-B", __file__, "child"],
         assert int(child.stdout.readline()) == child.pid
 
     probe()
+    request("fixture/edit", ["README.md", "# old\n", "# arbitrary\n"], False)
     for path in ["README.md", "src/lib/value.rs", "tests/unit/value.rs"]:
         old = Path(path).read_text()
         request("fixture/edit", [path, old, old.replace("old", "new")], True)
@@ -83,7 +84,7 @@ with subprocess.Popen([sys.executable, "-I", "-B", __file__, "child"],
         request("fixture/command", argv, True)
     request("fixture/command", ["git", "add", "--", "README.md"], False)
     edit = ["README.md", "# new\n", "# final\n"]
-    # Host receives this valid request before revoking, then dispatches it.
+    # Host revokes with a writable handle open and a second copy queued.
     request("fixture/queued", edit, False)
     probe()
     request("fixture/edit", edit, False)

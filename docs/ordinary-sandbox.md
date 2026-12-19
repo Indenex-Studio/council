@@ -84,18 +84,25 @@ writes never depend on a model decision.
 
 A test-only Rust dispatcher handles two synthetic tools over stdio. T12's
 real save, route, permits and with_current APIs gate every operation with
-the original worker stamp. The dispatcher holds the save guard through
-each bounded operation. Revocation waits for an already running operation
-to finish. The test invalidates the project after receiving a valid edit
-and before dispatch. That queued edit, another edit and another Cargo test
-are denied while the same worker and child are alive.
+the original worker stamp. The new interleaving invalidates the project
+while an edit holds a writable descriptor, before the final with_current
+guard. It requires that edit, a queued copy, another edit and another Cargo
+test to fail while the same worker and child retain read handles. Linux
+does not revoke an open descriptor on a policy change. The host checks
+the stamp before writing and drops the handle on refusal. Once inside the
+guard, a write or running command completes before revocation can commit.
 
-* Edit accepts a single-line exact preimage and replacement. T13 verifies
-  the corresponding hunk and path. Only the three preselected files can
-  be written, via host-held descriptors never inherited across exec.
-  Tests cover a same-content inode replacement and hardlink before dispatch,
-  stale text, traversal, symlink and instruction files. The two Rust hunks
-  are separate edits without multi-file atomicity.
+* T12 Edit authorizes ordinary operations in a directory scope. It does
+  not attest patch bytes. This fixture adds an independent host manifest
+  of allowed single-line preimages and replacements, including a negative
+  request with the correct preimage and arbitrary replacement. T13 checks
+  the corresponding hunk and path. No native Codex patch is approved.
+* The host reopens a read pin via /proc/self/fd for each write. A test
+  swaps in an identical file between authorization and that open and
+  checks both files remain unchanged. Hardlinks, stale text, traversal,
+  symlinks and instruction files are also covered. The two Rust hunks
+  are independent in-place writes. Atomic-save replacement and multi-file
+  transactions are unsupported.
 * Commands require a matching T12 command grant and one of four fixed argv
   vectors. Each uses a fresh T15 launch. Offline cargo build and cargo test
   get private writable tmpfs for Cargo home, target and temporary files.
@@ -103,6 +110,8 @@ are denied while the same worker and child are alive.
   writes. Git status --short and git diff --stat report the three changes
   without index updates. Git add is denied. Commit, branch and push are
   outside this probe. Fixture setup alone seeds a local Git commit.
+  Builds requiring lockfile changes, network downloads or writes to the
+  source tree cannot run here. Only scratch is writable during Cargo runs.
 
 ### Remaining integration limits
 
