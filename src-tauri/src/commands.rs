@@ -1349,7 +1349,7 @@ pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id
     }
     st.store.set_chat_project_opt(&chat_id, project_id.as_deref(), expected_project.as_deref(), expected_generation).map_err(err)?;
     let generation = st.store.chat(&chat_id).map_err(err)?.association_generation;
-    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "project_id": project_id, "association_generation": generation}));
+    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "previous_project_id": expected_project, "project_id": project_id, "association_generation": generation}));
     Ok(())
 }
 
