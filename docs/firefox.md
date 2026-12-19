@@ -34,10 +34,18 @@ a startup check, not continuous monitoring. Older CLI versions, unsupported
 names, failed discovery, incomplete replies and refused overrides can block
 launch. Council never removes a rejected disable flag to retry.
 
-Stop and Interrupt during session verification discard queued prompts and
-stop the unverified process. Once verified, Council checks commands before
-each queued prompt. Interrupt clears pending prompts while leaving the
+Council registers the worker before the first discovery probe on every launch
+and resume. Stop and Interrupt cancel discovery, spawn retries and session
+verification, discarding queued prompts. Once verified, Council checks commands
+before each queued prompt. Interrupt clears pending prompts and leaves the
 verified session available.
+
+Only one `turn/start` may be outstanding. An Interrupt during that request
+waits for its reply or the session's `turn/started` event. Council sends one
+`turn/interrupt` for that ID and holds new work until completion. A refused
+start clears the interrupt. This relies on a dedicated app-server session
+with unique turn IDs. If the server never returns an ID or completion, use
+Stop to end the worker.
 
 ## Worker interface
 
@@ -116,6 +124,20 @@ T52 review regressions also run with the T74 filter.
 - Stop and Interrupt each run during a withheld inventory response and again
   at the dispatch boundary. The fixture drains stdin to EOF and records zero
   `turn/start` and `turn/steer` requests in all four cases.
+
+T64 regressions use the same filter.
+
+- `stop_cancels_each_discovery_probe_and_resume` and
+  `interrupt_cancels_each_discovery_probe_and_resume` block each of the four
+  probes in turn, on both initial launch and resume. No app-server starts.
+- `pending_interrupt_matches_delayed_start_response_only_once` and
+  `pending_interrupt_matches_delayed_started_event_only_once` verify two
+  Interrupt commands produce one RPC for the first turn and none for the next.
+  `failed_start_drops_pending_interrupt_before_next_turn` expects zero RPCs
+  to interrupt either turn.
+- `feature_rows_have_exactly_one_unambiguous_state` requires a known stage
+  and exactly one boolean. The effective-feature fixture also rejects
+  `apps stable true false` during verification.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
