@@ -8,6 +8,7 @@
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
 use super::status;
+use super::cloud_delivery;
 use crate::mcp::capture;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
@@ -23,6 +24,7 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    CloudWake,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     Interrupt,
@@ -363,6 +365,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         break;
                     }
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::CloudWake) => {}
                     Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
@@ -625,6 +628,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
+        let _ = cloud_delivery::interrupted(&st.store,&sink,&thread_id);
         st.workers.lock().await.remove(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -664,6 +668,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     anyhow::ensure!(thread.cloud && thread.kind == "worker", "invalid cloud source");
+    cloud_delivery::interrupted(&st.store,&sink,&thread_id)?;
     capture::dispatchable(&st.paths.data,&thread)?;
     let mut active = capture::pending(&st.paths.data,&thread.project_id,&thread_id)?;
     if active.is_some() && ctx.codex_thread.is_some() && ctx.queued.first().is_some_and(|s| s == CLOUD_CHECK_IN) {
@@ -674,7 +679,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
     // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
     let mut quiet_since: Option<std::time::Instant> = None;
     let mut warned = false;
-    if active.is_none() && ctx.queued.first().map_or(true,|s|s == CLOUD_CHECK_IN) {
+    if active.is_none() && cloud_delivery::next(&st.store,&thread_id)?.is_none()
+        && ctx.queued.first().map_or(true,|s|s == CLOUD_CHECK_IN) {
         if let Some(error) = capture::last_failure(&st.paths.data,&thread.project_id,&thread_id)? {
             ctx.queued.clear();
             ctx.set_status("failed",Some(&error));
@@ -683,16 +689,20 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         }
     }
     loop {
-        let (msg,work) = if let Some(previous) = busy.take() {
+        let (msg,work,delivery) = if let Some(previous) = busy.take() {
             previous
         } else if active.is_some() && ctx.codex_thread.is_some() {
-            (format!("Council check-in: {}",capture::RETRY),false)
+            (format!("Council check-in: {}",capture::RETRY),false,None)
+        } else if let Some(item) = cloud_delivery::next(&st.store,&thread_id)? {
+            ctx.queued.retain(|s|s != CLOUD_CHECK_IN);
+            (cloud_delivery::message(&st,&thread,&item)?,true,Some(item.id))
         } else if !ctx.queued.is_empty() {
-            (ctx.queued.remove(0),true)
+            (ctx.queued.remove(0),true,None)
         } else {
             match rx.recv().await {
+                Some(Cmd::CloudWake) => continue,
                 Some(Cmd::Send(m)) => {
-                    ctx.queued.push(m);
+                    cloud_delivery::enqueue(&st,&sink,&thread_id,"Council",&m,false)?;
                     continue;
                 }
                 Some(Cmd::Stop) | None => break,
@@ -715,6 +725,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         }
         let ticket = active.as_ref().context("missing capture")?;
         let request = format!("{}\n{}",msg,ticket.prompt(thread.base.as_deref().unwrap_or("main"))?);
+        if let Some(id) = &delivery {
+            cloud_delivery::reserve(&st.store,&sink,id,ticket.ticket())?;
+        }
         let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work).await {
             Ok(turn) => turn,
             Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
@@ -723,6 +736,14 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 return Err(e);
             }
         };
+        if let Some(id) = &delivery {
+            let state = match &turn {
+                CloudTurn::Busy => "queued",
+                CloudTurn::Done => "delivered",
+                _ => "uncertain",
+            };
+            cloud_delivery::finish(&st.store,&sink,id,ticket.ticket(),state)?;
+        }
         if work {
             match &turn {
                 CloudTurn::Done => ticket.record_task(None)?,
@@ -746,7 +767,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             };
             ctx.add("system","Council",&format!("{why} Private capture pending. Retrying ({retries}/3)."),None,None,None);
             cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Waiting for private cloud capture").await;
-            if !wait_or_cmd(&mut ctx, &mut rx).await { break }
+            if !wait_or_cmd(&mut ctx, &mut rx).await? { break }
             continue;
         }
         let turn = if acknowledged && !matches!(&turn,CloudTurn::Stopped) {
@@ -767,9 +788,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                busy = Some((msg,work));
+                busy = Some((msg,work,delivery));
                 cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
+                if !wait_or_cmd(&mut ctx, &mut rx).await? {
                     break;
                 }
             }
@@ -823,15 +844,16 @@ async fn cloud_quiet(ctx: &Ctx, since: &mut Option<std::time::Instant>, warned: 
 }
 
 /// Wait before checking back, still taking commands. false = stop.
-async fn wait_or_cmd(ctx: &mut Ctx, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
+async fn wait_or_cmd(ctx: &mut Ctx, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<bool> {
     let sleep = tokio::time::sleep(cloud_retry());
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return true,
+            _ = &mut sleep => return Ok(true),
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
-                Some(Cmd::Stop) | None => return false,
+                Some(Cmd::CloudWake) => {}
+                Some(Cmd::Send(m)) => cloud_delivery::enqueue(&ctx.st,&ctx.sink,&ctx.thread_id,"Council",&m,false)?,
+                Some(Cmd::Stop) | None => return Ok(false),
                 _ => {}
             }
         }
@@ -929,7 +951,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 _ => break,
             },
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
+                Some(Cmd::CloudWake) => {}
+                Some(Cmd::Send(m)) => cloud_delivery::enqueue(&ctx.st,&ctx.sink,&ctx.thread_id,"Council",&m,false)?,
                 Some(Cmd::Stop) | None => {
                     terminate(pid);
                     let _ = child.wait().await;

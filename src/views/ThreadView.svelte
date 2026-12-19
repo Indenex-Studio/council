@@ -265,7 +265,16 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}>
+              <div class="who small muted row">
+                <span class="grow">{i.label}</span>
+                {#if t.cloud && i.status}
+                  <span class:warn-text={i.status === "uncertain"}>{i.status === "uncertain" ? "Delivery unknown · won’t resend automatically" : i.status === "sending" && !v.running ? "Delivery unknown" : i.status}</span>
+                {/if}
+                <span class="hov"><CopyButton text={i.text} /></span>
+              </div>
+              <Markdown text={i.text} />
+            </div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}

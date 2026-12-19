@@ -1,6 +1,7 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
 pub mod cloud;
+mod cloud_delivery;
 pub mod coordinator;
 pub mod files;
 pub mod git;
@@ -573,10 +574,8 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         }
     }
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
-    let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
-    emit_item(&sink, &it);
-    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
-    start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
+    cloud_delivery::enqueue(&st,&sink,&thread.id,&label,&thread.task,true)?;
+    start_cloud(st.clone(), sink, &thread, None).await?;
     st.store.thread(&thread.id)
 }
 
@@ -760,6 +759,13 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 }
 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
+    let cmd = match cmd {
+        Cmd::Send(text) if st.store.thread(thread_id)?.cloud => {
+            cloud_delivery::enqueue(st,&st.sink(),thread_id,"Council",&text,false)?;
+            Cmd::CloudWake
+        }
+        other => other,
+    };
     let w = st.workers.lock().await;
     let tx = w.get(thread_id).context("This worker isn't running")?;
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
@@ -772,17 +778,27 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
-    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
-    emit_item(&sink, &it);
+    if thread.cloud {
+        cloud_delivery::enqueue(&st,&sink,thread_id,from,text,false)?;
+    } else {
+        let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
+        emit_item(&sink, &it);
+    }
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
-    if is_running(&st, thread_id).await {
+    if thread.cloud {
+        // Once committed, a failed wake is a queued message, not a rejected send.
+        if command(&st,thread_id,Cmd::CloudWake).await.is_err() {
+            if let Err(e) = start_cloud(st.clone(),sink.clone(),&thread,None).await {
+                note(&st,&sink,thread_id,&format!("Message saved in queue. Resume to deliver it. {e:#}"));
+            }
+        }
+        Ok(())
+    } else if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
-    } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
         worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
@@ -842,18 +858,29 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
-        let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
-        emit_item(&sink, &it);
+        if thread.cloud {
+            cloud_delivery::enqueue(&st,&sink,thread_id,&label,m,false)?;
+        } else {
+            let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
+            emit_item(&sink, &it);
+        }
     }
     note(&st, &sink, thread_id, "Resumed.");
     if thread.cloud {
         // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
-        let first = match (msg, &thread.session_id) {
-            (Some(m), _) => Some(m),
+        let first = match (cloud_delivery::next(&st.store,thread_id)?, &thread.session_id) {
+            (Some(_), _) => None,
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
             (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
         };
-        return start_cloud(st.clone(), sink, &thread, first).await;
+        let started = start_cloud(st.clone(),sink.clone(),&thread,first).await;
+        if msg.is_some() {
+            if let Err(e) = &started {
+                note(&st,&sink,thread_id,&format!("Message saved in queue. Resume to deliver it. {e:#}"));
+                return Ok(());
+            }
+        }
+        return started;
     }
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
@@ -929,6 +956,9 @@ async fn stop_for_close(st: &AppState, thread_id: &str) -> Result<()> {
 }
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+    if cloud_delivery::next(&st.store,thread_id)?.is_some() {
+        bail!("This worker has queued messages. Resume to deliver them before marking done.");
+    }
     stop_for_close(st, thread_id).await?;
     let t = st.store.thread(thread_id)?;
     if t.cloud && crate::mcp::capture::abandoned(&st.paths.data,&t.project_id,thread_id)? {
