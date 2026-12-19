@@ -52,7 +52,13 @@ impl Transport {
             Ok(Self::Http(client, url, None))
         }
     }
+}
 
+trait Rpc {
+    async fn rpc(&mut self, id: u32, method: &str, params: Value) -> Result<Value>;
+}
+
+impl Rpc for Transport {
     async fn rpc(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
         let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
         if id != 0 {
@@ -125,7 +131,8 @@ impl Transport {
 }
 
 // Never accept a probe command or arguments from the model.
-fn harmless(tools: &[Value]) -> Option<&str> {
+fn harmless(server: &str, tools: &[Value]) -> Option<&'static str> {
+    let server = server.to_ascii_lowercase();
     [
         "tabs_context_mcp",
         "list_tabs",
@@ -137,6 +144,18 @@ fn harmless(tools: &[Value]) -> Option<&str> {
     ]
     .into_iter()
     .find(|name| {
+        // A generic adapter ping doesn't prove the browser or Blender answered.
+        if server.contains("firefox")
+            && !matches!(
+                *name,
+                "tabs_context_mcp" | "list_tabs" | "browser_tabs_list"
+            )
+        {
+            return false;
+        }
+        if server.contains("blender") && *name != "get_scene_info" {
+            return false;
+        }
         tools.iter().any(|t| {
             t["name"].as_str() == Some(*name)
                 && t["inputSchema"]["required"]
@@ -148,6 +167,7 @@ fn harmless(tools: &[Value]) -> Option<&str> {
 
 fn successful(reply: &Value) -> bool {
     if reply["isError"] == true
+        || reply["structuredContent"]["connected"] == false
         || reply["structuredContent"]["success"] == false
         || !reply["structuredContent"]["error"].is_null()
     {
@@ -165,6 +185,9 @@ fn successful(reply: &Value) -> bool {
             !lower.is_empty()
                 && ![
                     "error:",
+                    "not available",
+                    "not installed",
+                    "unable to connect",
                     "failed to",
                     "not connected",
                     "no connection",
@@ -182,8 +205,7 @@ fn successful(reply: &Value) -> bool {
         })
 }
 
-async fn check(m: &McpServer, status: &mut Status) -> Result<()> {
-    let mut io = Transport::open(m)?;
+async fn check(io: &mut impl Rpc, status: &mut Status) -> Result<()> {
     io.rpc(1,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Council","version":env!("CARGO_PKG_VERSION")}})).await?;
     io.rpc(0, "notifications/initialized", json!({})).await?;
     let list = io.rpc(2, "tools/list", json!({})).await?;
@@ -197,7 +219,7 @@ async fn check(m: &McpServer, status: &mut Status) -> Result<()> {
         }
         .into(),
     );
-    let Some(name) = harmless(tools) else {
+    let Some(name) = harmless(&status.name, tools) else {
         return Ok(());
     };
     status.probe = Some(name.into());
@@ -218,7 +240,10 @@ pub async fn inspect(m: McpServer) -> Status {
         probe: None,
         error: Some("MCP handshake failed".into()),
     };
-    if tokio::time::timeout(Duration::from_secs(10), check(&m, &mut s))
+    let Ok(mut io) = Transport::open(&m) else {
+        return s;
+    };
+    if tokio::time::timeout(Duration::from_secs(10), check(&mut io, &mut s))
         .await
         .is_err()
     {
@@ -232,18 +257,67 @@ mod tests {
     use super::*;
     #[test]
     fn only_read_only_zero_argument_probes() {
-        assert_eq!(harmless(&[]), None);
+        assert_eq!(harmless("blender", &[]), None);
         assert_eq!(
-            harmless(&[
-                json!({"name":"execute_blender_code"}),
-                json!({"name":"ping","inputSchema":{"required":["url"]}})
-            ]),
+            harmless("claude-in-firefox", &[json!({"name":"ping"})]),
+            None
+        );
+        assert_eq!(harmless("blender", &[json!({"name":"ping"})]), None);
+        assert_eq!(
+            harmless(
+                "blender",
+                &[
+                    json!({"name":"execute_blender_code"}),
+                    json!({"name":"ping","inputSchema":{"required":["url"]}})
+                ]
+            ),
             None
         );
         assert_eq!(
-            harmless(&[json!({"name":"get_scene_info"})]),
+            harmless("blender", &[json!({"name":"get_scene_info"})]),
             Some("get_scene_info")
         );
+    }
+
+    #[tokio::test]
+    async fn enabled_requires_a_successful_call_not_just_tool_discovery() {
+        struct Fake {
+            empty: bool,
+            fail: bool,
+            calls: usize,
+        }
+        impl Rpc for Fake {
+            async fn rpc(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
+                Ok(match (id, method) {
+                    (1, "initialize") | (0, "notifications/initialized") => json!({}),
+                    (2, "tools/list") if self.empty => json!({"tools":[]}),
+                    (2, "tools/list") => json!({"tools":[{"name":"tabs_context_mcp"}]}),
+                    (3, "tools/call") => {
+                        self.calls += 1;
+                        assert_eq!(params, json!({"name":"tabs_context_mcp","arguments":{}}));
+                        json!({"content":[{"text":"private tab title"}],"isError":self.fail})
+                    }
+                    _ => panic!("unexpected probe"),
+                })
+            }
+        }
+        for (empty, fail) in [(true, false), (false, true), (false, false)] {
+            let mut fake = Fake {
+                empty,
+                fail,
+                calls: 0,
+            };
+            let mut s = Status {
+                name: "firefox".into(),
+                tools: 0,
+                probe: None,
+                error: None,
+            };
+            check(&mut fake, &mut s).await.unwrap();
+            assert_eq!(fake.calls, usize::from(!empty));
+            assert_eq!(s.error.is_some(), empty || fail);
+            assert!(!serde_json::to_string(&s).unwrap().contains("private"));
+        }
     }
 
     #[test]

@@ -330,6 +330,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 
         let mut lines = BufReader::new(stdout).lines();
         let mut initialized = account.kind == BackendKind::Claude;
+        if initialized {
+            crate::capabilities::session::verify(&ctx.spec, None, &mut stdin, &mut lines).await?;
+        }
         if account.kind == BackendKind::Claude && !has_first {
             // Claude prints nothing until it gets a message: it is ready and waiting.
             ctx.set_status("idle", None);
@@ -349,7 +352,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
-                                codex_line(&mut ctx, &mut stdin, v).await?;
+                                codex_line(&mut ctx, &mut stdin, &mut lines, v).await?;
                             }
                         }
                     }
@@ -377,6 +380,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 
         if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
+                if spec.remote.is_some() { bail!("Device Codex refused MCP policy for {name}. Check device configuration."); }
                 spec.disable_mcp.retain(|n| *n != name);
                 // Put back the messages that were waiting, then retry.
                 while let Ok(c) = rx.try_recv() {
@@ -487,7 +491,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -521,6 +525,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
                 let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
+                crate::capabilities::session::verify(&ctx.spec, Some(&tid), stdin, lines).await?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
                 if ctx.queued.is_empty() {

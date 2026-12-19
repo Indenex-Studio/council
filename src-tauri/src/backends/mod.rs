@@ -370,6 +370,33 @@ mod tests {
         s
     }
 
+    #[test]
+    fn remote_mcp_request_uses_only_device_names_and_session_forward() {
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            let mut s = spec(kind, Some("/host/private-account"), Role::Worker, PermissionProfile::EditInWorktree);
+            s.input = InputMode::Streaming;
+            s.cwd = "/device/work".into();
+            s.mcp = Some(McpLaunch { command: "/device/council".into(), args: vec!["mcp".into()], env: vec![("COUNCIL_SOCKET".into(), "/device/fwd".into()), ("COUNCIL_TOKEN".into(), "fixture".into())] });
+            s.remote = Some(RemoteTarget {
+                device: crate::devices::DeviceConfig { host: "fixture".into(), ..Default::default() },
+                servers: vec!["blender".into()],
+                cwd: "~/work".into(),
+                forwards: vec![("/device/fwd".into(), "/host/mcp".into())],
+            });
+            let p = plan(&s);
+            let request = p.preamble.unwrap();
+            assert!(!request.contains("/host/"));
+            assert!(request.contains("/device/council") && request.contains("/device/fwd"));
+            let v: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(v["worker_mcp"], serde_json::json!(["blender"]));
+            assert!(p.args.iter().any(|a| a == "-R"));
+            assert!(!p.args.iter().any(|a| a.to_string_lossy().contains("COUNCIL_TOKEN")));
+            if kind == BackendKind::Codex {
+                assert_eq!(codex::thread_resume_params(&s, "saved")["cwd"], "/device/work");
+            }
+        }
+    }
+
     /// No plan, for any backend, role, profile or input mode, may contain a bypass flag.
     #[test]
     fn no_plan_ever_bypasses_permissions() {

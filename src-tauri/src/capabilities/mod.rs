@@ -1,5 +1,6 @@
 //! Device-local MCP selection. Only names and probe outcomes cross the SSH boundary.
 mod probe;
+pub mod session;
 use crate::{
     backends::{claude, codex, BackendKind},
     settings::{McpServer, Settings},
@@ -152,7 +153,8 @@ pub async fn device_inventory(
         let native: Vec<Value> = serde_json::from_slice(&run(&["mcp", "list", "--json"]).await?)?;
         for item in native {
             let name = item["name"].as_str().context("Unnamed Codex MCP")?;
-            if name == "council"
+            if name.is_empty()
+                || name == "council"
                 || !name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
@@ -251,7 +253,7 @@ pub fn verify_session(rows: &Value, expected: &[(String, String)]) -> Result<()>
             .find(|r| r["name"] == *server)
             .with_context(|| format!("MCP '{server}' was not injected into the worker session"))?;
         let tools = &row["tools"];
-        let present = tools.get(tool).is_some()
+        let present = tools.get(tool).is_some_and(Value::is_object)
             || tools.as_array().is_some_and(|a| {
                 a.iter()
                     .any(|v| v["name"] == *tool || v["name"] == format!("mcp__{server}__{tool}"))

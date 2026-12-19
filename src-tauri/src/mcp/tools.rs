@@ -252,6 +252,10 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+pub fn worker_github(st: &AppState, repo: Option<&str>) -> bool {
+    st.settings().github_enabled && repo.is_some_and(|r| crate::github::check_repo(r).is_ok()) && crate::github::gh_program(st).is_ok()
+}
+
 pub fn worker_tools(github: bool, writable: bool) -> Vec<Value> {
     list(Owner::Worker).into_iter().filter(|tool| {
         let name = tool["name"].as_str().unwrap_or_default();
@@ -267,7 +271,7 @@ pub fn effective(st: &AppState, g: &Grant) -> Vec<Value> {
     if g.owner != Owner::Worker { return list(g.owner); }
     let Ok(t) = st.store.thread(&g.thread_id) else { return vec![] };
     if t.project_id != g.project_id || t.kind != "worker" { return vec![]; }
-    let github = st.settings().github_enabled && repo_of(st, g).is_ok();
+    let github = worker_github(st, repo_of(st, g).ok().as_deref());
     worker_tools(github, t.branch.is_some() && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push"))
 }
 
@@ -287,13 +291,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 "this" | "here" => "",
                 d => d,
             };
+            if device.is_empty() { crate::setup::find_cli(kind, &settings, &st.paths.home)?; }
             let inventory = crate::capabilities::inspect(st, &p, kind, device, None).await?;
-            let github = settings.github_enabled && p.github_repo.is_some();
+            let github = worker_github(st, p.github_repo.as_deref());
             let writable = args["permission_profile"] != "read_only" && (!device.is_empty() || p.repo_path.is_some());
             let tools: Vec<_> = worker_tools(github, writable).into_iter().map(|v| v["name"].clone()).collect();
             Ok(json!({"device":if device.is_empty() {"this"} else {device}, "backend":kind, "shared":inventory.servers,
                 "council_if_connected":if st.mcp_helper.is_some() {tools} else {vec![]},
-                "github_enabled_for_project":github, "cloud":false,
+                "github_enabled_for_project":github, "github_auth":"not probed", "cloud":false,
                 "gates":"Only shared servers with a successful probe can be required. open_pr requires current review, visual approval when applicable and configured confirmation."}).to_string())
         }
         "spawn_worker" => {
@@ -788,6 +793,18 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_capabilities_respect_github_and_profile() {
+        for (github, writable) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tools = worker_tools(github, writable);
+            let has = |name: &str| tools.iter().any(|t| t["name"] == name);
+            assert!(has("share_media") && has("request_visual_signoff"));
+            assert_eq!(has("open_pr"), github && writable);
+            assert_eq!(has("github_pr_view"), github);
+            assert!(!has("github_issue_update") && !has("worker_capabilities"));
+        }
+    }
 
     #[test]
     fn tool_sets_per_owner() {

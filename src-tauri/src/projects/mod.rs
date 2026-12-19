@@ -326,7 +326,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 .iter()
                 .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
                 .filter(|n| !inventory.servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                .filter(|n| tools.mcp_off.contains(*n) || !(tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
             spec.mcp_servers.retain(|m| required.contains(&m.name) || !codex_servers.contains(&m.name));
@@ -371,7 +371,14 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         spec.extra_dirs.clear();
-        let servers = inventory.servers.into_iter().map(|m| m.name).collect();
+        let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).collect() };
+        let github = crate::mcp::tools::worker_github(st, project.github_repo.as_deref());
+        for tool in crate::mcp::tools::worker_tools(github, thread.branch.is_some() && profile != PermissionProfile::ReadOnly) {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if matches!(name, "share_media" | "request_visual_signoff" | "open_pr") || name.starts_with("github_") {
+                spec.required_probes.push(("council".into(), name.into()));
+            }
+        }
         spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)
@@ -645,6 +652,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let url = if crate::devices::split(&wt.to_string_lossy()).is_some() {
         crate::github::enabled(st)?;
         crate::github::check_repo(&repo)?;
+        crate::github::gh_program(st)?;
         git::git(&wt, &["push", "origin", &branch])?;
         crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?
     } else {
