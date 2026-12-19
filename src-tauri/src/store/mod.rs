@@ -9,6 +9,7 @@ mod devices;
 mod followups;
 mod heartbeat;
 mod answers;
+mod approvals;
 mod knowledge;
 mod parked;
 mod topics;

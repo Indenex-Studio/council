@@ -26,7 +26,7 @@ pub enum Cmd {
     Heartbeat,
     PendingAnswers,
     /// `remember`: also allow the same thing for the rest of this thread.
-    Answer { item_id: String, allow: bool, remember: bool },
+    Answer { item_id: String, allow: bool, remember: bool, reply: tokio::sync::oneshot::Sender<Result<()>> },
     Interrupt,
     Stop,
 }
@@ -93,8 +93,8 @@ struct Ctx {
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
-    /// approval item id → (CLI request id, tool input)
-    approvals: HashMap<String, (Value, Value)>,
+    /// Timeline item ID to the originating CLI request.
+    approvals: HashMap<String, super::approvals::Request>,
     /// Codex protocol state
     rpc_next: u64,
     init_id: u64,
@@ -157,13 +157,28 @@ impl Ctx {
         }
     }
 
+    // A surviving process can withdraw one request or finish one turn.
+    // Only process exit uses expire_all and creates an orphan review.
+    fn retire(&mut self, rpc: Option<&Value>, item: Option<&Value>) -> Result<()> {
+        let updates = super::approvals::retire(&self.st.store, &self.thread_id,
+            &mut self.approvals, self.codex_turn.as_deref(), rpc, item)?;
+        if updates.is_empty() { return Ok(()); }
+        for card in updates {
+            emit(&self.sink, &self.thread_id, "item_updated", json!({"item":card}));
+        }
+        if (rpc.is_some() || item.is_some()) && self.approvals.is_empty() && self.status == "waiting_for_you" {
+            self.set_status("working", None);
+        }
+        Ok(())
+    }
+
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
-        super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        super::status_changed(&self.st, &self.thread_id, &old, s);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }
 
@@ -244,7 +259,9 @@ impl Ctx {
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
-                    self.approvals.insert(it.id.clone(), (req_id, input.clone()));
+                    self.approvals.insert(it.id.clone(), super::approvals::Request {
+                        rpc: req_id, input: input.clone(), turn: self.codex_turn.clone(),
+                    });
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
@@ -408,7 +425,17 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
                             BackendKind::Claude => {
-                                for e in claude::parse_line(&l) { ctx.apply(e); }
+                                if l.contains("control_cancel_request") {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                                        if v["type"] == "control_cancel_request" && v["request_id"].is_string() {
+                                            ctx.retire(Some(&v["request_id"]), None)?;
+                                        }
+                                    }
+                                }
+                                for e in claude::parse_line(&l) {
+                                    if matches!(e, BackendEvent::TurnDone { .. }) { ctx.retire(None, None)?; }
+                                    ctx.apply(e);
+                                }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
@@ -430,7 +457,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Answer { item_id, allow, remember, reply }) => {
+                        let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember).await;
+                        let broken = result.as_ref().is_err_and(|e| e.is::<std::io::Error>());
+                        let _ = reply.send(result);
+                        if broken { bail!("Could not write the approval response to the worker"); }
+                    }
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
@@ -535,32 +567,26 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
 }
 
 async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
-    let Some((req, input)) = ctx.approvals.get(item_id).cloned() else {
+    let request = ctx.approvals.get(item_id).context("That request isn't open any more")?;
+    if ctx.interrupting || !request.matches(ctx.codex_turn.as_deref(), None, None) {
         bail!("That request isn't open any more");
-    };
-    match ctx.kind {
+    }
+    ctx.st.store.require_open_request(&ctx.thread_id, item_id)?;
+    let req = &request.rpc;
+    let input = &request.input;
+    let command = match ctx.kind {
         BackendKind::Claude => {
-            let id = req.as_str().unwrap_or_default();
-            write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
-            // Remember exactly this command for this worker (applies from its next session start too).
-            if allow && remember {
-                if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
-                    if let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) {
-                        let rule = format!("Bash({c})");
-                        if !t.extra_allow.contains(&rule) {
-                            t.extra_allow.push(rule);
-                            let _ = ctx.st.store.set_thread_extra_allow(&ctx.thread_id, &t.extra_allow);
-                        }
-                    }
-                }
-            }
+            let id = req.as_str().context("Missing approval request ID")?;
+            write_line(stdin, &claude::approval_line(id, allow, input, "The user denied this in Council")).await?;
+            input["command"].as_str()
         }
         BackendKind::Codex => {
-            let decision = codex::approval_decision(&input, allow, remember);
-            write_line(stdin, &codex::rpc_result(&req, decision)).await?
+            let decision = codex::approval_decision(input, allow, remember);
+            write_line(stdin, &codex::rpc_result(req, decision)).await?;
+            None
         }
-    }
-    let it = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" }))?;
+    };
+    let it = ctx.st.store.finish_request(&ctx.thread_id, item_id, allow, remember, command)?;
     ctx.approvals.remove(item_id);
     emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
     if ctx.approvals.is_empty() {
@@ -571,6 +597,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
 
 async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
     ctx.interrupting = true;
+    ctx.retire(None, None)?;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
         BackendKind::Codex => {
@@ -649,8 +676,26 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if !super::dispatch::active_completion(ctx.codex_turn.as_deref(), &v) {
                 return Ok(());
             }
+            let p = &v["params"];
+            let foreign = p.get("threadId").is_some_and(|t| t.as_str() != ctx.codex_thread.as_deref());
+            let wrong_turn = p.get("turnId").is_some_and(|t| t.as_str() != ctx.codex_turn.as_deref());
+            if matches!(m, "turn/started" | "turn/completed") && (foreign || has_id) { return Ok(()); }
             if m == "turn/started" {
-                ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+                let Some(turn) = p["turn"]["id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
+                if ctx.codex_turn.as_deref().is_some_and(|active| active != turn) { return Ok(()); }
+                ctx.codex_turn = Some(turn.to_owned());
+            }
+            if m == "serverRequest/resolved" && !has_id && !foreign && !wrong_turn {
+                ctx.retire(Some(&p["requestId"]), p.get("itemId"))?;
+            }
+            if m == "item/completed" && !has_id && !foreign && !wrong_turn && p["item"]["id"].is_string() {
+                ctx.retire(None, Some(&p["item"]["id"]))?;
+            }
+            if m == "turn/completed" { ctx.retire(None, None)?; }
+            if has_id && m.ends_with("/requestApproval")
+                && (foreign || wrong_turn || ctx.codex_turn.is_none() || ctx.interrupting) {
+                write_line(stdin, &json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32602,"message":"Inactive approval turn"}}).to_string()).await?;
+                return Ok(());
             }
             if m == "turn/completed" && v["params"]["turn"]["status"] == "interrupted" {
                 ctx.st.store.set_delivery_paused(&ctx.thread_id, true)?;

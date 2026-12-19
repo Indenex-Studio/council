@@ -3,6 +3,7 @@
 pub mod cloud;
 pub mod coordinator;
 mod dispatch;
+mod approvals;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
@@ -773,11 +774,10 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 }
 
 pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool) -> Result<()> {
-    let it = st.store.item(item_id)?;
-    if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
-        bail!("That request isn't open any more");
-    }
-    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember }).await
+    st.store.require_open_request(thread_id, item_id)?;
+    let (reply, result) = tokio::sync::oneshot::channel();
+    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember, reply }).await?;
+    result.await.context("Worker stopped before answering the request")?
 }
 
 pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {
