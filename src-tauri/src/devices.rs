@@ -140,6 +140,10 @@ fn finish_stream(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> R
 
 /// Run one request to completion (blocking, with a time limit) and return its stdout.
 pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Result<Vec<u8>> {
+    run_checked(d, request, timeout, false)
+}
+
+fn run_checked(d: &DeviceConfig, request: &Value, timeout: Duration, require_quiet: bool) -> Result<Vec<u8>> {
     let plan = node_plan(d, request, &[]);
     let mut c = std::process::Command::new(&plan.program);
     c.args(&plan.args).current_dir(&plan.cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -186,6 +190,13 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
         }
         bail!("{} ({}): {}", d.name, d.host, if msg.is_empty() { "failed" } else { msg });
     }
+    checked_output(stdout, &stderr, require_quiet)
+}
+
+fn checked_output(stdout: Vec<u8>, stderr: &str, require_quiet: bool) -> Result<Vec<u8>> {
+    if require_quiet && !stderr.is_empty() {
+        bail!("Cannot establish a complete device ref listing");
+    }
     Ok(stdout)
 }
 
@@ -200,7 +211,8 @@ pub(crate) fn git_on(d: &DeviceConfig, cwd: &str, args: &[&str]) -> Result<Strin
     if args.contains(&"--no-optional-locks") {
         env.push(["GIT_NO_LAZY_FETCH", "1"]);
     }
-    let out = run_blocking(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": env}), Duration::from_secs(120))?;
+    let out = run_checked(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": env}),
+        Duration::from_secs(120), args.first() == Some(&"for-each-ref"))?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -247,6 +259,14 @@ pub(crate) fn remove_worktree(d: &DeviceConfig, project_id: &str, dir: &str, for
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_device_listing_with_warnings_is_incomplete() {
+        let output = format!("HEAD {}\n", "1".repeat(40)).into_bytes();
+        assert!(checked_output(output.clone(), "warning: ignoring broken ref", true).is_err());
+        assert!(checked_output(output.clone(), "", true).is_ok());
+        assert!(checked_output(output, "progress", false).is_ok());
+    }
 
     #[test]
     fn partial_device_stream_fails_after_a_complete_record() {

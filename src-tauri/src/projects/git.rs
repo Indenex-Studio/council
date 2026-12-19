@@ -19,6 +19,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .stdin(std::process::Stdio::null())
         .output()
         .context("could not run git")?;
+    // for-each-ref can skip a broken ref with a warning and still exit 0.
+    if args.first() == Some(&"for-each-ref") && !out.stderr.is_empty() {
+        bail!("Cannot establish a complete ref listing");
+    }
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }

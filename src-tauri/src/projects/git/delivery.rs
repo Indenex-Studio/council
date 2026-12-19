@@ -221,6 +221,26 @@ mod tests {
     }
 
     #[test]
+    fn broken_remote_ref_preserves_dirty_state_without_a_publication_claim() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        git(r, &["checkout", "-qb", "worker"]).unwrap();
+        commit(r);
+        std::fs::write(r.join("dirty"), "keep").unwrap();
+        let dir = r.join(".git/refs/remotes/origin");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["worker", "main"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "broken\n").unwrap();
+            let d = delivery(r, "worker", "main", Some(&start)).unwrap();
+            assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
+            assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
     fn failed_ref_lookup_is_not_confirmed_absence() {
         let repo = temp_repo();
         let r = repo.path();
