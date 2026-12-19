@@ -30,13 +30,13 @@ fn allowed(g: &Grant, cmd: &str) -> bool {
             writable: true,
             now_ms: 50,
         },
-        "Bash",
-        &json!({"command":cmd}),
+        "commandExecution",
+        &json!({"command":cmd, "cwd":scope().workspace}),
     )
 }
 #[test]
 fn exact_scope_lifetime_and_revocation() {
-    let mut g = grant("Bash", Test, "");
+    let mut g = grant("commandExecution", Test, "");
     assert!(allowed(&g, "cargo test"));
     g.argv = vec!["cargo".into(), "test".into()];
     assert!(!allowed(&g, "cargo test --lib"));
@@ -81,7 +81,7 @@ fn no_shell_or_owner_action_escape() {
         (Branch, "git switch -c feature/foo"),
         (Build, "npm run build"),
     ] {
-        let g = grant("Bash", op, "");
+        let g = grant("commandExecution", op, "");
         assert!(allowed(&g, cmd), "{cmd}");
         for bad in [
             "git push",
@@ -103,6 +103,41 @@ fn no_shell_or_owner_action_escape() {
         }
     }
 }
+#[test]
+fn shell_requires_host_cwd_even_for_exact_argv() {
+    let c = Context {
+        scope: &scope(),
+        allowed_sites: &[],
+        writable: true,
+        now_ms: 1,
+    };
+    for (op, command) in [
+        (Read, "cat Cargo.toml"),
+        (Stage, "git add -- src/lib.rs"),
+        (Build, "cargo build"),
+        (Test, "cargo test"),
+        (Commit, "git commit -m reviewed"),
+        (Branch, "git branch topic"),
+    ] {
+        let mut old = grant("Bash", op, "");
+        old.argv = command.split_whitespace().map(String::from).collect();
+        let mut codex = old.clone();
+        codex.tool = "commandExecution".into();
+        let gs = [old, codex];
+        let mut input = json!({"command":command});
+        for tool in ["Bash", "commandExecution"] {
+            assert!(!approval(&gs, &c, tool, &input));
+        }
+        for cwd in ["", "/outside", &format!("{}/src", c.scope.workspace)] {
+            input["cwd"] = json!(cwd);
+            assert!(!approval(&gs, &c, "commandExecution", &input));
+        }
+        input["cwd"] = json!(c.scope.workspace);
+        assert!(!approval(&gs, &c, "Bash", &input));
+        assert!(approval(&gs, &c, "commandExecution", &input), "{command}");
+    }
+}
+
 #[test]
 fn provider_requests() {
     let c = Context {
@@ -387,10 +422,15 @@ fn even_persistent_or_exact_rows_cannot_grant_owner_actions() {
         "kill 1",
         "sh script",
     ] {
-        let mut exact = grant("Bash", Build, "");
+        let mut exact = grant("commandExecution", Build, "");
         exact.argv = cmd.split_whitespace().map(String::from).collect();
         assert!(!allowed(&exact, cmd));
-        assert!(!approval(&gs, &c, "Bash", &json!({"command":cmd})));
+        assert!(!approval(
+            &gs,
+            &c,
+            "commandExecution",
+            &json!({"command":cmd,"cwd":c.scope.workspace})
+        ));
     }
     let file = format!("{}/Cargo.toml", c.scope.workspace);
     assert!(!approval(
@@ -421,7 +461,7 @@ fn unsupported_devices_and_read_only_cannot_use_server_or_commands() {
             };
             let mut gs = [
                 grant("sandbox_server", Server, ""),
-                grant("Bash", Build, ""),
+                grant("commandExecution", Build, ""),
             ];
             for g in &mut gs {
                 g.scope = s.clone()
@@ -429,7 +469,12 @@ fn unsupported_devices_and_read_only_cannot_use_server_or_commands() {
             let ok = writable && device == "this";
             assert_eq!(evaluate(&gs, &c, Request::IsolatedServer), ok);
             assert_eq!(
-                approval(&gs, &c, "Bash", &json!({"command":"cargo build"})),
+                approval(
+                    &gs,
+                    &c,
+                    "commandExecution",
+                    &json!({"command":"cargo build","cwd":s.workspace})
+                ),
                 ok
             );
         }

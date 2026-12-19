@@ -231,7 +231,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             }
             s.push_str(". Never merge, and never add a `cleared` label.\n");
         }
-        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
+        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: first capture its full SHA using `git rev-parse --verify <branch>^{commit}`. Inspect `git diff <base>...<sha>` and the files at that SHA, run read-only checks, then call Council's `record_review` tool with expected_sha set to that captured SHA, passed true/false and a short summary (for a fail, exactly what must change).\n"),
         PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When committed, tell the coordinator it is ready for review. Only the coordinator can publish after review.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
@@ -743,6 +743,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<String> {
     if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
+    council_permissions::publication::verify_review(d["expected_sha"].as_str(), &head)?;
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
         if git::is_dirty(Path::new(wt))? {
             bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
@@ -1250,7 +1251,7 @@ mod tests {
         wait_status(&st, &t.id, &["waiting_for_you"]).await;
         let old = routine::stamp(&st, &t).unwrap();
         let row = routine::Grant {
-            scope: routine::scope(&t).unwrap(), tool: "Bash".into(), operation: council_permissions::Operation::Test,
+            scope: routine::scope(&t).unwrap(), tool: "Read".into(), operation: council_permissions::Operation::Read,
             target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false
         };
         let work = Path::new(&row.scope.workspace).join("unsaved.txt");
@@ -1261,8 +1262,9 @@ mod tests {
         wait_status(&st, &t.id, &["stopped"]).await;
         stop_and_wait(&st,&t.id).await;
         assert_ne!(st.store.item(&pending.id).unwrap().status.as_deref(),Some("open"));
-        let cmd = json!({"command":"cargo test"});
-        assert_eq!(routine::route(&st,&t,"Bash",&cmd),routine::Route::Automatic);
+        let input = json!({"file_path": work});
+        assert_eq!(routine::route(&st,&t,"Read",&input),routine::Route::Automatic);
+        assert_eq!(routine::route(&st,&t,"Bash",&json!({"command":"cargo test"})),routine::Route::Owner);
         let stamp = routine::stamp(&st,&t).unwrap();
         resume(st.clone(),sink,&t.id,Some("Continue".into())).await.unwrap();
         wait_status(&st,&t.id,&["waiting_for_you"]).await;
@@ -1272,7 +1274,7 @@ mod tests {
         assert!(!routine::current(&st,&t.id,&stamp));
         wait_status(&st,&t.id,&["stopped"]).await;
         update_project(&st,&project.id,project_input(&project)).unwrap();
-        assert_eq!(routine::route(&st,&t,"Bash",&cmd),routine::Route::Owner);
+        assert_eq!(routine::route(&st,&t,"Read",&input),routine::Route::Owner);
         assert_eq!(std::fs::read_to_string(work).unwrap(),"keep");
         assert!(st.store.items(&t.id,None).unwrap().iter().any(|i|i.text.contains("Paused for restart")));
         for cloud in [true,false] {
@@ -1396,7 +1398,7 @@ mod tests {
             let t = st.store.thread(&t.id).unwrap();
             if scoped {
                 routine::save(&st, vec![], vec![routine::Grant {
-                    scope: routine::scope(&t).unwrap(), tool: "Bash".into(), operation: council_permissions::Operation::Test,
+                    scope: routine::scope(&t).unwrap(), tool: "commandExecution".into(), operation: council_permissions::Operation::Test,
                     target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
                 }]).unwrap();
             }

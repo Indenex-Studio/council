@@ -289,7 +289,7 @@ pub fn route(st: &AppState, t: &Thread, tool: &str, input: &Value) -> Route {
         writable: t.profile != "read_only",
         now_ms: now_ms(),
     };
-    if t.visual || !council_permissions::approval(&grants, &ctx, tool, input) {
+    if (tool == "commandExecution" && t.backend != "codex") || t.visual || !council_permissions::approval(&grants, &ctx, tool, input) {
         return Route::Owner;
     }
     if tool.starts_with("mcp__browser__") {

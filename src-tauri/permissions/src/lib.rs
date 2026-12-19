@@ -63,7 +63,7 @@ impl Grant {
                 (true, None) | (false, Some(1..))
             )
             && (self.argv.is_empty()
-                || (matches!(tool, "Bash" | "commandExecution")
+                || (tool == "commandExecution"
                     && self
                         .argv
                         .iter()
@@ -79,10 +79,10 @@ impl Grant {
                     worker
                         && self.target.is_empty()
                         && match self.operation {
-                            Read => matches!(tool, "Read" | "Bash" | "commandExecution"),
+                            Read => matches!(tool, "Read" | "commandExecution"),
                             Edit => matches!(tool, "Edit" | "Write"),
                             Server => tool == "sandbox_server",
-                            _ => matches!(tool, "Bash" | "commandExecution"),
+                            _ => tool == "commandExecution",
                         }
                 }
             }
@@ -163,12 +163,28 @@ pub struct Context<'a> {
 }
 /// Only trusted adapters can attest isolation/review. Unknown and owner-only actions have no variant.
 pub enum Request<'a> {
-    File { tool: &'a str, path: &'a str },
-    Command { tool: &'a str, argv: &'a [String] },
+    File {
+        tool: &'a str,
+        path: &'a str,
+    },
+    /// cwd must be provided by the execution host for this command.
+    Command {
+        tool: &'a str,
+        argv: &'a [String],
+        cwd: &'a str,
+    },
     IsolatedServer,
-    Github { tool: &'a str, repo: &'a str },
-    Browser { tool: &'a str, url: &'a str },
-    ReviewedPublish { repo: &'a str },
+    Github {
+        tool: &'a str,
+        repo: &'a str,
+    },
+    Browser {
+        tool: &'a str,
+        url: &'a str,
+    },
+    ReviewedPublish {
+        repo: &'a str,
+    },
 }
 
 fn confined(root: &str, path: &str, create: bool) -> bool {
@@ -278,28 +294,24 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
         {
             (tool, if tool == "Read" { Read } else { Edit }, "", &[])
         }
-        Request::Command { tool, argv } => {
+        Request::Command { tool, argv, cwd } => {
             if argv
                 .iter()
                 .any(|a| a.is_empty() || a.chars().any(char::is_control))
             {
                 return false;
             }
-            if !matches!(tool, "Bash" | "commandExecution") {
+            if tool != "commandExecution"
+                || cwd != root
+                || ctx.scope.device != "this"
+                || !Path::new(cwd).is_dir()
+                || Path::new(cwd).canonicalize().ok().as_deref() != Some(Path::new(root))
+            {
                 return false;
             }
             let Some(op) = command(root, argv) else {
                 return false;
             };
-            if ctx.scope.device != "this"
-                && (op == Stage
-                    || matches!(
-                        argv.first().map(String::as_str),
-                        Some("cat" | "head" | "tail" | "wc")
-                    ))
-            {
-                return false;
-            }
             (tool, op, "", argv)
         }
         Request::IsolatedServer => ("sandbox_server", Server, "", &[]),
@@ -337,20 +349,18 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
 mod tests;
 
 /// Parse a single literal command. Reject expansions, redirection, nested shells and stdin.
-fn literal(mut cmd: &str, codex: bool) -> Option<Vec<String>> {
-    if codex {
-        for prefix in ["/usr/bin/bash -lc ", "/bin/bash -lc ", "/bin/sh -c "] {
-            if let Some(rest) = cmd.strip_prefix(prefix) {
-                let quote = rest.chars().next()?;
-                if !matches!(quote, '\'' | '"') {
-                    return None;
-                }
-                cmd = rest.strip_prefix(quote)?.strip_suffix(quote)?;
-                if cmd.contains(quote) {
-                    return None;
-                }
-                break;
+fn literal(mut cmd: &str) -> Option<Vec<String>> {
+    for prefix in ["/usr/bin/bash -lc ", "/bin/bash -lc ", "/bin/sh -c "] {
+        if let Some(rest) = cmd.strip_prefix(prefix) {
+            let quote = rest.chars().next()?;
+            if !matches!(quote, '\'' | '"') {
+                return None;
             }
+            cmd = rest.strip_prefix(quote)?.strip_suffix(quote)?;
+            if cmd.contains(quote) {
+                return None;
+            }
+            break;
         }
     }
     let mut args = vec![];
@@ -427,59 +437,66 @@ pub fn approval(
                     .as_str()
                     .is_some_and(|url| evaluate(grants, ctx, Request::Browser { tool, url }))
         }
-        "Bash" | "commandExecution" => {
-            let codex = tool == "commandExecution";
-            if codex {
-                if !keys(&[
-                    "threadId",
-                    "turnId",
-                    "itemId",
-                    "approvalId",
-                    "command",
-                    "cwd",
-                    "reason",
-                    "commandActions",
-                    "availableDecisions",
-                    "networkApprovalContext",
-                    "additionalPermissions",
-                    "proposedNetworkPolicyAmendments",
-                    "proposedExecpolicyAmendment",
-                    "kind",
-                ]) || input["cwd"].as_str() != Some(ctx.scope.workspace.as_str())
-                    || !input["networkApprovalContext"].is_null()
-                    || !input["additionalPermissions"].is_null()
-                    || !input["proposedNetworkPolicyAmendments"].is_null()
-                    || !input["kind"].is_null()
-                    || !input["proposedExecpolicyAmendment"].is_null()
-                    || (!input["availableDecisions"].is_null()
-                        && !input["availableDecisions"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|v| v == "accept")))
-                    || input["reason"].as_str().is_some_and(|s| {
-                        [
-                            "network",
-                            "domain",
-                            "allowlist",
-                            "internet",
-                            "proxy",
-                            "privilege",
-                            "outside",
-                        ]
-                        .iter()
-                        .any(|w| s.to_lowercase().contains(w))
-                    })
-                {
-                    return false;
-                }
-            } else if !keys(&["command", "description", "timeout", "run_in_background"])
-                || input.get("run_in_background").is_some_and(|v| v != false)
+        // Claude Bash tool input is model-provided. Even a claimed cwd is not
+        // evidence of the persistent shell's actual working directory.
+        "Bash" => false,
+        "commandExecution" => {
+            let Some(cwd) = input["cwd"].as_str() else {
+                return false;
+            };
+            if !keys(&[
+                "threadId",
+                "turnId",
+                "itemId",
+                "approvalId",
+                "command",
+                "cwd",
+                "reason",
+                "commandActions",
+                "availableDecisions",
+                "networkApprovalContext",
+                "additionalPermissions",
+                "proposedNetworkPolicyAmendments",
+                "proposedExecpolicyAmendment",
+                "kind",
+            ]) || input["cwd"].as_str() != Some(ctx.scope.workspace.as_str())
+                || !input["networkApprovalContext"].is_null()
+                || !input["additionalPermissions"].is_null()
+                || !input["proposedNetworkPolicyAmendments"].is_null()
+                || !input["kind"].is_null()
+                || !input["proposedExecpolicyAmendment"].is_null()
+                || (!input["availableDecisions"].is_null()
+                    && !input["availableDecisions"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "accept")))
+                || input["reason"].as_str().is_some_and(|s| {
+                    [
+                        "network",
+                        "domain",
+                        "allowlist",
+                        "internet",
+                        "proxy",
+                        "privilege",
+                        "outside",
+                    ]
+                    .iter()
+                    .any(|w| s.to_lowercase().contains(w))
+                })
             {
                 return false;
             }
-            let Some(argv) = input["command"].as_str().and_then(|c| literal(c, codex)) else {
+            let Some(argv) = input["command"].as_str().and_then(literal) else {
                 return false;
             };
-            evaluate(grants, ctx, Request::Command { tool, argv: &argv })
+            evaluate(
+                grants,
+                ctx,
+                Request::Command {
+                    tool,
+                    argv: &argv,
+                    cwd,
+                },
+            )
         }
         _ => false,
     }
