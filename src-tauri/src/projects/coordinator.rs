@@ -138,10 +138,13 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     if let Some(t) = st.store.seat_thread(&project.id, kind)? {
         let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
         if want.is_some() && t.account_id != want {
-            // The project setting changed: move the seat to the new account (a fresh session).
+            // Never relabel a live process or deliver a new account's prompt to it.
+            let workers = st.workers.try_lock().map_err(|_| anyhow::anyhow!("Seat is changing, retry the message"))?;
+            if workers.contains_key(&t.id) {
+                anyhow::bail!("Stop the previous {kind} session before sending with the new account");
+            }
             let a = st.store.account(want.as_deref().unwrap_or(""))?;
             st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
-            st.store.set_thread_session(&t.id, None)?;
         }
         return st.store.thread(&t.id);
     }
@@ -389,8 +392,9 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         .await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
-            let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
-            emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+            if st.store.set_run_status(&t.id, t.generation, "failed", Some(&msg)).unwrap_or(false) {
+                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
+            }
         }
     }
 }

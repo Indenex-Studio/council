@@ -516,7 +516,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         note(&st, &sink, &thread.id, &format!("Queued: {} workers are already running (the limit in Settings).", st.settings().max_workers));
-        emit(&sink, &thread.id, "status", json!({"status": "queued"}));
+        emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
@@ -613,7 +613,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
         let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
         st.store.set_thread_pr(thread_id, &url)?;
         note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-        emit(sink, thread_id, "status", json!({"status": t.status}));
+        emit(sink, thread_id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id}));
         return Ok(url);
     }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
@@ -629,7 +629,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
     st.store.set_thread_pr(thread_id, &url)?;
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-    emit(sink, thread_id, "status", json!({"status": t.status}));
+    emit(sink, thread_id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id}));
     Ok(url)
 }
 
@@ -847,7 +847,6 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
     st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
-    st.store.set_thread_session(thread_id, None)?;
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
@@ -888,10 +887,11 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
-    let old = st.store.thread(thread_id)?.status;
-    st.store.set_thread_status(thread_id, "done", None)?;
-    emit(sink, thread_id, "status", json!({"status": "done"}));
-    status_changed(st, thread_id, &old, "done");
+    let t = st.store.thread(thread_id)?;
+    if st.store.set_run_status(thread_id, t.generation, "done", None)? {
+        emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
+        status_changed(st, thread_id, &t.status, "done");
+    }
     Ok(())
 }
 
