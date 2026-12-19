@@ -137,6 +137,11 @@
   function toolIcon(label: string) {
     return { command: "$", read: "📄", edit: "✎", search: "⌕", mcp: "⚙" }[label] ?? "•";
   }
+  function terminalInput(i: Item): boolean {
+    const input = i.data?.input;
+    return input?.kind === "writeStdin" || input?.kind === "write_stdin" ||
+      (typeof input?.command === "string" && input.command.includes("write_stdin"));
+  }
   function inputText(i: Item): string {
     const inp = i.data?.input;
     if (!inp) return "";
@@ -271,7 +276,9 @@
               {#if i.status === "open"}
                 <div class="row">
                   <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>Approve</button>
-                  <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
+                  {#if !terminalInput(i)}
+                    <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
+                  {/if}
                   {#if webHost(i)}<button onclick={() => projects.run(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
                   <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, false))}>Deny</button>
                 </div>
@@ -281,7 +288,7 @@
             <div class="approval card">
               <div class="small muted">Blocked by the “{profileLabel[t.profile]}” profile</div>
               <pre class="io">{i.text}</pre>
-              {#if i.status === "denied"}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
+              {#if i.status === "denied" && !terminalInput(i)}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else if i.status !== "denied"}<span class="small muted">Approved and re-run.</span>{/if}
             </div>
           {:else if i.kind === "image"}
             <div class="card imgitem">

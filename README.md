@@ -121,13 +121,17 @@ Anything outside the profile stops the worker with an **Approve / Allow for this
 Codex keeps `.git` read-only in its sandbox, so a Codex worker asks before each commit unless you choose
 "Allow for this thread".
 
-**Worker tools.** Settings → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA,
-Claude-in-Firefox…); **Import from Codex** fills it from `codex mcp list --json`. Every worker gets them,
+**Worker tools.** Settings → **Shared tools** holds your MCP servers (Blender, Gaea, Cascadeur, REA…); **Import from Codex** fills it from `codex mcp list --json`. Every worker gets them,
 on any account and either CLI, so a Claude worker on an account that never had Blender set up still
 gets it. Claude workers may use these tools without asking. Each project can switch servers off, and has
 switches for Codex's built-in browser (on), Codex computer use (off) and account connectors (off:
 claude.ai's Slack/Docs and ChatGPT's GitHub/Spotify/wallet apps, which can post, spend or merge). Ask
 and group-chat seats never get tools.
+
+**Firefox.** For an existing tab, give a local worker its tab ID and HTTPS hostname. Council asks
+once to read that tab with the configured Firefox bridge for up to 15 minutes. Stop or interrupt
+the worker to revoke access. Terminal input always needs its own approval.
+See [Firefox bridge setup and policy](docs/firefox.md) for supported servers and limitations.
 
 ## The project chat and coordinator
 
