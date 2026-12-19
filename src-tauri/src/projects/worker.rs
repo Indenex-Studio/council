@@ -103,7 +103,37 @@ struct Ctx {
     spec: LaunchSpec,
 }
 
+// The process loop also exits via ? (protocol errors, broken pipes) and
+// cancellation. Retire cards before releasing this worker's registration.
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.expire_all();
+        self.flush_raw();
+    }
+}
+
 impl Ctx {
+    fn expire(&mut self, key: &str) -> Result<()> {
+        let Some((rpc, _, file)) = self.approvals.get(key) else { return Ok(()) };
+        let redacted = json!({"tool":"fileChange","fileChange":{"verified":false,"changes":[]}});
+        let it = self.st.store.update_item(key, file.then_some("File request expired"),
+            file.then_some(&redacted), Some("expired"))?;
+        if *file { self.files.resolve(rpc); }
+        self.approvals.remove(key);
+        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        Ok(())
+    }
+
+    fn expire_all(&mut self) {
+        for key in self.approvals.keys().cloned().collect::<Vec<_>>() {
+            let _ = self.expire(&key);
+        }
+        if !self.approvals.is_empty() {
+            let _ = self.st.store.close_open_approvals(&self.thread_id);
+        }
+        self.files.turn(None, None);
+    }
+
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
@@ -147,10 +177,7 @@ impl Ctx {
             (rpc == req && same_scope).then(|| key.clone())
         }) else { return Ok(()) };
 
-        self.files.resolve(req);
-        self.approvals.remove(&key);
-        let it = self.st.store.update_item(&key, None, None, Some("expired"))?;
-        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        self.expire(&key)?;
         if self.approvals.is_empty() && self.status == "waiting_for_you" {
             self.activity("Codex resolved the request");
             self.set_status("working", None);
@@ -287,14 +314,7 @@ impl Ctx {
                 }
                 self.interrupting = false;
                 self.codex_turn = None;
-                self.files.turn(None, None);
-                if self.kind == BackendKind::Codex {
-                    for (key, _) in self.approvals.drain() {
-                        if let Ok(it) = self.st.store.update_item(&key, None, None, Some("expired")) {
-                            emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
-                        }
-                    }
-                }
+                if self.kind == BackendKind::Codex { self.expire_all(); }
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -416,7 +436,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
                     Some(Cmd::Answer { item_id, allow, remember, delegated, reply }) => {
                         let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated).await;
-                        if !ctx.approvals.contains_key(&item_id) && result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
+                        if result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
+                            ctx.expire_all();
                             let _ = reply.send(result);
                             bail!("Could not write the approval response to the worker");
                         }
@@ -426,6 +447,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                 },
             }
         }
+        ctx.expire_all();
         drop(stdin);
         if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
             let _ = child.kill().await;
@@ -455,7 +477,6 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             }
         }
 
-        let _ = st.store.close_open_approvals(&thread_id);
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -513,8 +534,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             bail!("Cannot verify this exact file change. Deny it and request a fresh patch.");
         }
     }
-    let (req, input, file) = ctx.approvals.remove(item_id).unwrap();
-    if file { ctx.files.resolve(&req); }
+    // Keep the entry until both the pipe write and the stored transition
+    // succeed. A failed write must still leave a card for exit cleanup.
+    let (req, input, file) = (req.clone(), input.clone(), *file);
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
@@ -537,9 +559,10 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
-    if let Ok(it) = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" })) {
-        emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
-    }
+    if file { ctx.files.resolve(&req); }
+    let it = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" }))?;
+    ctx.approvals.remove(item_id);
+    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
     if ctx.approvals.is_empty() {
         ctx.set_status("working", None);
     }

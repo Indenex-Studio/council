@@ -400,7 +400,7 @@ fn file_note(st: &AppState, project_id: &str, id: &str) -> Option<String> {
     let t = st.store.thread(&i.thread_id).ok()?;
     let data = i.data.as_ref()?;
     let card = &data["fileChange"];
-    if t.kind != "worker" || t.project_id != project_id || i.kind != "approval"
+    if t.kind != "worker" || t.status != "waiting_for_you" || t.project_id != project_id || i.kind != "approval"
         || i.status.as_deref() != Some("open") || data["tool"] != "fileChange"
         || card["verified"] != true || !st.store.project(project_id).ok()?.worker_tools.coordinator_approves {
         return None;

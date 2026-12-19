@@ -1317,14 +1317,67 @@ mod tests {
         wait_status(&st, &th.id, &["stopped"]).await;
     }
 
-    #[tokio::test]
-    async fn codex_file_approval_checks_live_policy_and_worker_scope() {
-        let (_dir, st, sink, _ev, proj) = setup(true);
-        let mut project: ProjectInput = serde_json::from_value(serde_json::to_value(&proj).unwrap()).unwrap();
+    fn enable_test_coordinator(st: &AppState, proj: &Project) -> ProjectInput {
+        let mut project: ProjectInput = serde_json::from_value(serde_json::to_value(proj).unwrap()).unwrap();
         project.worker_tools.coordinator_approves = true;
         st.store.update_project(&proj.id, &project).unwrap();
         let account = st.store.accounts().unwrap().remove(0);
         st.store.create_thread_kind(&proj.id, "Coordinator", "Project chat", account.kind.as_str(), &account.id, None, "read_only", "user", "coordinator").unwrap();
+        project
+    }
+
+    async fn queued_file_request(st: &Arc<AppState>, sink: &Sink, proj: &Project, scenario: &str) -> (Thread, Item) {
+        let mut launch = new(proj, st, BackendKind::Codex, "Approval lifecycle");
+        launch.task = format!("file-approval-fixture {scenario}");
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        wait_status(st, &th.id, &["waiting_for_you"]).await;
+        let card = open_approval(st, &th.id);
+        assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !st.pending_notes.lock().unwrap().get(&proj.id).is_some_and(|notes| {
+                notes.iter().any(|n| matches!(n, coordinator::PendingNote::FileRequest(id) if id == &card.id))
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        (th, card)
+    }
+
+    fn assert_expired(st: &AppState, events: &Events, th: &Thread, card: &Item) {
+        let saved = st.store.item(&card.id).unwrap();
+        assert_eq!(saved.status.as_deref(), Some("expired"));
+        assert_eq!(saved.data.as_ref().unwrap()["fileChange"], json!({"verified":false,"changes":[]}));
+        assert!(coordinator::approval_routine(&saved).is_none());
+        assert!(coordinator::take_notes(st, &th.project_id).is_empty());
+        assert!(events.lock().unwrap().iter().any(|(_, e)| e["kind"] == "item_updated" && e["item"] == json!(saved)));
+    }
+
+    #[tokio::test]
+    async fn codex_file_approval_cleanup_on_worker_errors() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        for scenario in ["duplicate-id", "broken-pipe", "unexpected-eof"] {
+            let (th, card) = queued_file_request(&st, &sink, &proj, scenario).await;
+            if scenario == "broken-pipe" {
+                let err = answer(&st, &th.id, &card.id, true, false).await.unwrap_err();
+                assert!(err.is::<std::io::Error>(), "{err}");
+            } else {
+                command(&st, &th.id, Cmd::Send("Trigger failure".into())).await.unwrap();
+            }
+            wait_status(&st, &th.id, &["failed"]).await;
+            if scenario == "duplicate-id" {
+                assert!(st.store.thread(&th.id).unwrap().error.unwrap().contains("reused"));
+            }
+            assert_expired(&st, &events, &th, &card);
+            let raw = persisted_events(&st, &th.id);
+            assert!(raw.contains("turn/started") && !raw.contains("Expected contents") && !raw.contains("docs/test.md"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_file_approval_checks_live_policy_and_worker_scope() {
+        let (_dir, st, sink, _ev, proj) = setup(true);
+        let mut project = enable_test_coordinator(&st, &proj);
         for profile in ["edit_in_worktree", "read_only"] {
             let mut launch = new(&proj, &st, BackendKind::Codex, "File test");
             launch.task = "file-approval-fixture".into();
