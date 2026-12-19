@@ -1,0 +1,190 @@
+//! Worker files live outside council.db, shared project folders and the backup mirror.
+//! Only committed objects are addressable. One transaction per frame permits restart/replay.
+use super::{Grant, Owner};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+
+pub(super) const BLOCK: usize = 192 * 1024;
+pub(super) const LIMIT: u64 = 512 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileInfo {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub(super) fn valid_name(name: &str) -> bool {
+    (1..=128).contains(&name.len()) && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub(super) fn directory(data: &Path, dir: &str) -> Result<std::path::PathBuf> {
+    let path = data.join(dir);
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
+    }
+    let m = path.symlink_metadata()?;
+    ensure!(m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }, "unsafe artifact directory");
+    Ok(path)
+}
+
+pub(super) fn open(data: &Path) -> Result<Connection> {
+    let path = directory(data, "worker-artifacts")?.join("private.sqlite");
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(std::time::Duration::from_secs(15))?;
+    db.execute_batch("
+        CREATE TABLE IF NOT EXISTS files(
+          id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
+          name TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL,
+          received INTEGER DEFAULT 0, complete INTEGER DEFAULT 0, updated INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS blocks(
+          file TEXT, pos INTEGER, bytes BLOB NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(file,pos)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS readers(
+          file TEXT, reader TEXT, PRIMARY KEY(file,reader)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS by_project ON files(project,complete,updated);")?;
+    Ok(db)
+}
+
+fn identity(project: &str, author: &str, info: &FileInfo) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(project, author, info))?)))
+}
+
+pub(super) fn put(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, encoded: &str) -> Result<Value> {
+    ensure!(g.owner == Owner::Worker && valid_name(&info.name), "invalid publisher or name");
+    ensure!(info.size <= LIMIT && info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "invalid size or SHA-256");
+    ensure!(encoded.len() <= BLOCK * 4 / 3, "frame too large");
+    let bytes = STANDARD.decode(encoded)?;
+    let end = offset.checked_add(bytes.len() as u64).context("offset overflow")?;
+    ensure!(end <= info.size && (end == info.size || bytes.len() >= 1024), "invalid frame length");
+    let id = identity(&g.project_id, &g.thread_id, info)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::store::now_ms();
+    if offset == 0 {
+        let cutoff = now - 7 * 86_400_000;
+        tx.execute("DELETE FROM blocks WHERE file IN (SELECT id FROM files WHERE project=? AND NOT complete AND updated<?)", params![g.project_id,cutoff])?;
+        tx.execute("DELETE FROM files WHERE project=? AND NOT complete AND updated<?", params![g.project_id,cutoff])?;
+    }
+    let inserted = tx.execute("INSERT OR IGNORE INTO files(id,project,author,name,size,sha,updated) VALUES(?,?,?,?,?,?,?)",
+        params![id, g.project_id, g.thread_id, info.name, info.size, info.sha256, now])?;
+    if inserted == 1 {
+        let (count, reserved): (u64,u64) = tx.query_row("SELECT count(*),sum(size) FROM files WHERE project=?", [&g.project_id],
+            |r| Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(count <= 4096 && reserved <= 8 * 1024 * 1024 * 1024, "project artifact quota exceeded");
+    }
+    let (received, complete): (u64,bool) = tx.query_row("SELECT received,complete FROM files WHERE id=?", [&id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    if complete || offset < received {
+        return Ok(json!({"id":id,"offset":received,"complete":complete}));
+    }
+    ensure!(received == offset, "resume from byte {received}");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    tx.execute("INSERT INTO blocks VALUES(?,?,?,?)", params![id, offset, bytes, digest])?;
+    let complete = end == info.size;
+    if complete {
+        let mut hash = Sha256::new();
+        {
+            let mut stmt = tx.prepare("SELECT bytes FROM blocks WHERE file=? ORDER BY pos")?;
+            let mut rows = stmt.query([&id])?;
+            while let Some(row) = rows.next()? {
+                hash.update(row.get_ref(0)?.as_blob()?);
+            }
+        }
+        if format!("{:x}", hash.finalize()) != info.sha256 {
+            tx.execute("DELETE FROM blocks WHERE file=?", [&id])?;
+            tx.execute("DELETE FROM files WHERE id=?", [&id])?;
+            tx.commit()?;
+            anyhow::bail!("SHA-256 mismatch, restart upload");
+        }
+    }
+    tx.execute("UPDATE files SET received=?,complete=?,updated=? WHERE id=?", params![end,complete,now,id])?;
+    tx.commit()?;
+    Ok(json!({"id":id,"offset":end,"complete":complete}))
+}
+
+pub(super) fn list(db: &Connection, g: &Grant, id: Option<&str>, page: u64) -> Result<Value> {
+    let mut stmt = db.prepare("SELECT id,name,size,sha,author FROM files
+        WHERE project=?1 AND complete AND (?2 IS NULL OR id=?2)
+        AND (?3 OR author=?4 OR EXISTS(SELECT 1 FROM readers WHERE file=files.id AND reader=?4))
+        ORDER BY updated DESC,id LIMIT 50 OFFSET ?5")?;
+    let mut rows = stmt.query(params![g.project_id,id,g.owner != Owner::Worker,g.thread_id,page.min(100)*50])?;
+    let mut out = vec![];
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let info = FileInfo { name: row.get(1)?, size: row.get(2)?, sha256: row.get(3)? };
+        let author: String = row.get(4)?;
+        ensure!(identity(&g.project_id,&author,&info)? == id, "artifact metadata corrupted");
+        out.push(json!({"id":id,"file":info,"author":author}));
+    }
+    Ok(Value::Array(out))
+}
+
+pub(super) fn get(db: &Connection, g: &Grant, id: &str, offset: u64) -> Result<Value> {
+    let entries = list(db,g,Some(id),0)?;
+    ensure!(!entries[0].is_null(), "artifact unavailable");
+    let (bytes,digest): (Vec<u8>,String) = db.query_row("SELECT bytes,digest FROM blocks WHERE file=? AND pos=?", params![id,offset], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(bytes.len() <= BLOCK && format!("{:x}", Sha256::digest(&bytes)) == digest, "damaged block");
+    Ok(json!({"file":entries[0]["file"],"data":STANDARD.encode(bytes)}))
+}
+
+pub(super) fn share(db: &Connection, g: &Grant, id: &str, reader: &str, allow: bool) -> Result<()> {
+    ensure!(g.owner == Owner::Coordinator && !list(db,g,Some(id),0)?[0].is_null(), "artifact unavailable");
+    let sql = if allow { "INSERT OR IGNORE INTO readers VALUES(?,?)" } else { "DELETE FROM readers WHERE file=? AND reader=?" };
+    db.execute(sql, params![id,reader])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_isolation_and_tampering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let writer = Grant { owner: Owner::Worker, project_id: "p".into(), thread_id: "w".into() };
+        let reader = Grant { thread_id: "r".into(), ..writer.clone() };
+        let admin = Grant { owner: Owner::Coordinator, thread_id: "c".into(), ..writer.clone() };
+        let outsider = Grant { project_id: "other".into(), ..admin.clone() };
+        let data: Vec<u8> = (0..134232).map(|i| i as u8).collect();
+        let mut info = FileInfo { name: "review.bundle".into(), size: data.len() as u64, sha256: format!("{:x}", Sha256::digest(&data)) };
+        let first = STANDARD.encode(&data[..4096]);
+        let last = STANDARD.encode(&data[4096..]);
+        put(&mut db,&writer,&info,0,&first)?;
+        assert_eq!(list(&db,&admin,None,0)?,json!([]));
+        drop(db);
+        let mut db = open(dir.path())?;
+        assert_eq!(put(&mut db,&writer,&info,0,&first)?["offset"],4096);
+        assert!(put(&mut db,&writer,&info,4097,&last).is_err());
+        assert!(put(&mut db,&writer,&info,4096,&STANDARD.encode(vec![0u8;data.len()-4096])).is_err());
+        put(&mut db,&writer,&info,0,&first)?;
+        let done = put(&mut db,&writer,&info,4096,&last)?;
+        let id = done["id"].as_str().unwrap();
+        drop(db);
+        let mut db = open(dir.path())?;
+        assert!(get(&db,&outsider,id,0).is_err());
+        assert!(get(&db,&reader,id,0).is_err());
+        assert!(share(&db,&reader,id,"r",true).is_err());
+        share(&db,&admin,id,"r",true)?;
+        assert_eq!(get(&db,&reader,id,4096)?["data"],last);
+        share(&db,&admin,id,"r",false)?;
+        assert!(get(&db,&reader,id,0).is_err());
+        assert_eq!(put(&mut db,&writer,&info,0,&STANDARD.encode([0u8;4096]))?,done);
+        assert_eq!(get(&db,&admin,id,0)?["data"],first);
+        db.execute("UPDATE blocks SET bytes=x'00' WHERE pos=0", [])?;
+        assert!(get(&db,&writer,id,0).is_err());
+        info.size = LIMIT + 1;
+        assert!(put(&mut db,&writer,&info,0,&first).is_err());
+        for bad in ["", "/etc/passwd", "..", "../x", ".git", "a/b", "x\n"] {
+            assert!(!valid_name(bad));
+        }
+        Ok(())
+    }
+}
