@@ -186,20 +186,31 @@ async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, c
 fn handle_matches(tail: &str, name: &str) -> bool {
     let Some(rest) = tail.strip_prefix(name) else { return false };
     let suffix = rest.split_once(char::is_whitespace).map_or(rest, |(first, _)| first);
-    suffix.chars().all(|c| ".,:;!?)]}’”'\"".contains(c))
+    suffix.chars().all(mention_boundary)
 }
 
+// Apply the same prose punctuation on either side. Never split the
+// interior of a handle, and keep connector punctuation and '-' attached.
 fn mention_boundary(c: char) -> bool {
     if c.is_whitespace() {
         return true;
     }
-    // Keep ASCII email-local characters such as '+' and '-' attached.
     if c.is_ascii() {
-        return "([{'\"),:;]}".contains(c);
+        return ".,:;!?()[]{}'\"".contains(c);
     }
     static PUNCTUATION: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{P}").unwrap());
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{P}--\p{Pc}]").unwrap());
     PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+fn starts_mention(before: &str) -> bool {
+    let mut chars = before.chars().rev();
+    let Some(last) = chars.next() else { return true };
+    // These punctuation marks can also end an email local part.
+    if "!?'{}".contains(last) && chars.next().is_some_and(|c| !c.is_whitespace()) {
+        return false;
+    }
+    mention_boundary(last)
 }
 
 fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown: bool) -> Result<bool> {
@@ -212,7 +223,7 @@ fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown
     let mut mentioned = false;
     for (i, _) in text.match_indices('@') {
         // Embedded @ in email addresses and identifiers is ordinary text.
-        if text[..i].chars().next_back().is_some_and(|c| !mention_boundary(c)) {
+        if !starts_mention(&text[..i]) {
             continue;
         }
         let tail = &text[i + 1..];
@@ -902,14 +913,26 @@ mod tests {
         let (tx, mut reviewer) = unbounded_channel();
         st.workers.lock().await.insert(r.id, (b.id, r.generation, tx));
 
-        for text in ["Please check—@reviewer", "確認：@Alex-old please", "…@REVIEWER!"] {
+        for text in ["Please check—@reviewer", "確認：@reviewer。", "確認：@Alex-old，", "「@Alex-old」", "…@REVIEWER!"] {
             chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
             assert!(matches!(reviewer.try_recv(), Ok(Cmd::Send(m)) if m.contains(text)));
             assert!(coordinator.try_recv().is_err());
         }
-        for text in ["me+tag@reviewer", "me-@Alex-old", "id_@reviewer", "私@reviewer"] {
+        for text in ["me+tag@reviewer", "me-@Alex-old", "id_@reviewer", "私@reviewer", "me!@reviewer。"] {
             chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
             assert!(matches!(coordinator.try_recv(), Ok(Cmd::Send(m)) if m == text));
+            assert!(reviewer.try_recv().is_err());
+        }
+
+        let replacement = s.add_account(BackendKind::Codex, "Alex", None).unwrap();
+        s.update_project(&p.id, &ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), both_reply: false,
+            coordinator_account_id: p.coordinator_account_id, reviewer_account_id: Some(replacement.id),
+            ..Default::default()
+        }).unwrap();
+        for text in ["確認：@Alex-old。", "—@Alex-old！"] {
+            assert!(chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap_err().to_string().contains("reviewer changed"));
+            assert!(coordinator.try_recv().is_err());
             assert!(reviewer.try_recv().is_err());
         }
     }
