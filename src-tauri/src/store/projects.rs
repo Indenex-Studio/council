@@ -423,28 +423,6 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
-    /// Persist before writing any user payload. A failed write can still
-    /// have reached the remote process.
-    pub fn mark_dispatch_attempted(&self, id: &str) -> Result<()> {
-        let changed = self.conn().execute(
-            "UPDATE threads SET dispatch_attempted = 1
-             WHERE id = ?1 AND kind = 'worker' AND cloud = 0 AND dispatch_attempted = 0
-               AND started_at IS NULL AND status != 'done'",
-            [id],
-        )?;
-        anyhow::ensure!(changed == 1, "First dispatch already reserved or worker no longer pending");
-        Ok(())
-    }
-
-    pub fn confirm_worker_started(&self, id: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE threads SET started_at = ?1 WHERE id = ?2 AND kind = 'worker' AND cloud = 0
-                AND started_at IS NULL AND dispatch_attempted = 1",
-            params![now_ms(), id],
-        )?;
-        Ok(())
-    }
-
     /// Only called during initial setup. Resuming must never advance the boundary.
     pub fn record_thread_start(&self, id: &str, sha: &str) -> Result<()> {
         self.conn().execute("UPDATE threads SET start_sha = ?1 WHERE id = ?2 AND start_sha IS NULL", params![sha, id])?;
@@ -480,18 +458,24 @@ impl Store {
         self.set_thread(id, "extra_allow", &serde_json::to_string(rules)?)
     }
     pub fn set_thread_kind_status_queued(&self, id: &str) -> Result<()> {
-        self.set_thread(id, "status", &"queued")
+        let changed = self.conn().execute(
+            "UPDATE threads SET status = 'queued', updated_at = ?1 WHERE id = ?2
+             AND status != 'done' AND local_launch IS NULL AND dispatch_attempted = 0",
+            params![now_ms(), id],
+        )?;
+        anyhow::ensure!(changed == 1, "Worker changed before queue admission");
+        Ok(())
     }
 
     /// A failed dequeue must remain recoverable, including older queued rows
     /// whose timestamp was written before queue admission.
-    pub fn fail_queued_worker(&self, id: &str, error: &str) -> Result<()> {
-        self.conn().execute(
+    pub fn fail_queued_worker(&self, id: &str, error: &str) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE threads SET status = 'failed', error = ?1, started_at = NULL, updated_at = ?2
              WHERE id = ?3 AND status = 'queued' AND kind = 'worker'",
             params![error, now_ms(), id],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Workers waiting for a free slot, oldest first.
@@ -512,12 +496,16 @@ impl Store {
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
-        let c = self.conn();
+        let mut conn = self.conn();
+        let c = conn.transaction()?;
+        // A previous process cannot retain ownership across Council startup.
+        c.execute("UPDATE threads SET local_launch = NULL WHERE local_launch IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
         )?;
+        c.commit()?;
         Ok(ids)
     }
 
@@ -750,15 +738,15 @@ mod tests {
         let t = store.create_thread(&p.id, "W", "task", "codex", "a2", None, "edit_in_worktree", "user").unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let attempts: Vec<_> = (0..2).map(|_| {
-            let (store, barrier, id) = (store.clone(), barrier.clone(), t.id.clone());
+            let (store, barrier, prepared) = (store.clone(), barrier.clone(), t.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                store.mark_dispatch_attempted(&id).is_ok()
+                store.begin_local_launch(&prepared).and_then(|launch| launch.reserve_first(&store)).is_ok()
             })
         }).collect();
         assert_eq!(attempts.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count(), 1);
         assert!(store.thread(&t.id).unwrap().started_at.is_none());
-        assert!(store.mark_dispatch_attempted(&t.id).is_err());
+        assert!(store.begin_local_launch(&t).is_err());
     }
 
     #[test]

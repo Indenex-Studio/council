@@ -2,6 +2,8 @@
 
 mod chats;
 mod projects;
+mod launch;
+pub(crate) use launch::LocalLaunch;
 mod schema;
 #[cfg(test)]
 pub(crate) use schema::legacy_queue;

@@ -29,6 +29,7 @@ enum Request {
         #[serde(default)]
         args: Vec<String>,
         cwd: Option<String>,
+        expected_branch: Option<String>,
         #[serde(default)]
         env_set: Vec<(String, String)>,
         #[serde(default)]
@@ -114,7 +115,7 @@ fn serve() -> Result<()> {
             out.flush()?;
             Ok(())
         }
-        Request::Run { program, args, cwd, env_set, env_remove } => {
+        Request::Run { program, args, cwd, expected_branch, env_set, env_remove } => {
             let exe = find(&program).with_context(|| format!("`{program}` isn't installed on this computer (or isn't one Council may start)"))?;
             // systemctl only lists, starts and stops services (the CI runners).
             if program == "systemctl" {
@@ -137,7 +138,11 @@ fn serve() -> Result<()> {
             }
             if let Some(d) = cwd {
                 let d = expand(&d);
-                std::fs::create_dir_all(&d).ok();
+                if let Some(branch) = expected_branch {
+                    verify_branch(&d, &branch)?;
+                } else {
+                    std::fs::create_dir_all(&d).ok();
+                }
                 c.current_dir(d);
             }
             for k in &env_remove {
@@ -155,6 +160,18 @@ fn serve() -> Result<()> {
     }
 }
 
+// Last check on the device itself, immediately before exec. A missing
+// worktree must never be created by the generic cwd setup.
+fn verify_branch(dir: &Path, branch: &str) -> Result<()> {
+    let git = find("git").context("Git is required to verify the worker checkout")?;
+    let out = std::process::Command::new(git).arg("-C").arg(dir)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .stdin(std::process::Stdio::null()).output()?;
+    anyhow::ensure!(out.status.success() && out.stdout == format!("refs/heads/{branch}\n").as_bytes(),
+        "Device checkout is no longer on {branch}");
+    Ok(())
+}
+
 /// For tests and `hello` callers: does this look like a path under the home folder?
 pub fn under_home(p: &Path) -> bool {
     p.starts_with(home())
@@ -163,6 +180,23 @@ pub fn under_home(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_exec_refuses_switched_detached_or_missing_checkouts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        let git = |args: &[&str]| crate::projects::git::git(dir, args).unwrap();
+        git(&["init", "-q", "-b", "worker"]);
+        git(&["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base", "--allow-empty"]);
+        verify_branch(dir, "worker").unwrap();
+        git(&["checkout", "-qb", "unrelated"]);
+        assert!(verify_branch(dir, "worker").is_err());
+        git(&["checkout", "-q", "--detach"]);
+        assert!(verify_branch(dir, "worker").is_err());
+        let missing = dir.join("missing");
+        assert!(verify_branch(&missing, "worker").is_err());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn programs_are_limited() {

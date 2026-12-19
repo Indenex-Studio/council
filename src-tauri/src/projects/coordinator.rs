@@ -393,8 +393,9 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         .await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
-            let _ = st.store.fail_queued_worker(&t.id, &msg);
-            emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+            if st.store.fail_queued_worker(&t.id, &msg).unwrap_or(false) {
+                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+            }
         }
     }
 }

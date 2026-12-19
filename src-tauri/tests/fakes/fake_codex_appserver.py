@@ -6,7 +6,8 @@ the answer, reports it, and completes. `thread/resume` keeps the same thread id.
 "steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
 print fixed answers.
 """
-import json, sys
+import json, os, sys, time
+from pathlib import Path
 
 if sys.argv[1:3] == ["features", "list"]:
     print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
@@ -17,7 +18,8 @@ if "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.ar
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def note(m, p): send({"jsonrpc": "2.0", "method": m, "params": p})
-TID = "thread-fake-1"
+TID = os.environ.get("COUNCIL_FIXTURE_SESSION", "thread-fake-1")
+gate = os.environ.get("COUNCIL_FIXTURE_GATE")
 turn = 0
 
 def read():
@@ -30,12 +32,22 @@ while True:
     meth, mid = m.get("method"), m.get("id")
     if meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
     elif meth in ("thread/start", "thread/resume"):
+        if gate:
+            Path(gate, "ready").touch()
+            deadline = time.monotonic() + 15
+            while not Path(gate, "release").exists():
+                if time.monotonic() >= deadline:
+                    sys.exit("test did not release the session response")
+                time.sleep(0.01)
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
     elif meth == "turn/interrupt":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "turn/start":
         turn += 1; tid = f"turn-{turn}"
         text = m["params"]["input"][0]["text"]
+        if gate:
+            with Path(gate, "payloads").open("a") as f:
+                print(json.dumps([TID, text]), file=f)
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
         note("turn/started", {"turn": {"id": tid}})
         note("item/agentMessage/delta", {"delta": "Working on it. "})

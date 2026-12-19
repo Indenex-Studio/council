@@ -271,6 +271,8 @@ const MIGRATIONS: &[&str] = &[
     UPDATE threads SET cloud_attempt = 1, dispatch_attempted = 1 WHERE cloud = 1;
     UPDATE threads SET session_id = NULL WHERE cloud = 1 AND trim(session_id) = '';
     "#,
+    // 20: Process ownership is separate from whether a payload may have been sent.
+    "ALTER TABLE threads ADD COLUMN local_launch TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

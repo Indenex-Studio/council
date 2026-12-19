@@ -11,7 +11,7 @@ use super::status;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{Item, Thread};
+use crate::store::{Item, LocalLaunch, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -46,40 +46,43 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 pub async fn spawn(st: Arc<AppState>, sink: Sink, prepared: &Thread, spec: LaunchSpec, first: Option<String>) -> Result<()> {
     let thread_id = prepared.id.clone();
     let reserve_first = prepared.kind == "worker" && !prepared.dispatch_attempted && prepared.started_at.is_none();
-    if prepared.status == "queued" && prepared.worktree_path.as_deref().and_then(crate::devices::split).is_none() {
-        // Spec preparation can await account setup after the queue check.
-        super::worktree::validate_queued(prepared)?;
+    if prepared.status == "queued" && !reserve_first {
+        bail!("Queued worker has prior launch evidence. Resume without automatic dispatch.");
+    }
+    if reserve_first {
+        super::worktree::validate_execution(prepared, &spec)?;
     }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
+    let launch;
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        // Preparation may have overlapped a process that has already exited.
-        // Reject stale launch inputs before publishing a new command channel.
-        let current = st.store.thread(&thread_id)?;
-        anyhow::ensure!(current.dispatch_attempted == prepared.dispatch_attempted
-            && current.started_at == prepared.started_at && current.session_id == prepared.session_id,
-            "Worker launch changed during preparation. Refresh the thread.");
+        // The database also arbitrates between different worker registries.
+        launch = st.store.begin_local_launch(prepared)?;
         if let Some(m) = first {
             let _ = tx.send(Cmd::Send(m));
         }
         w.insert(thread_id.clone(), tx);
     }
-    let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-    st.store.set_thread_status(&thread_id, "starting", None)?;
+    let old = prepared.status.clone();
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, reserve_first).await;
-        st.workers.lock().await.remove(&thread_id);
-        st.grants.revoke_thread(&thread_id);
-        if let Err(e) = r {
+        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, reserve_first, &launch).await;
+        let mut workers = st.workers.lock().await;
+        let failure = r.err().and_then(|e| {
             let msg = format!("{e:#}");
-            let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-            let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
+            let old = st.store.thread(&thread_id).ok()?.status;
+            launch.status(&st.store, "failed", Some(&msg)).ok()?.then_some((old, msg))
+        });
+        let _ = launch.release(&st.store);
+        workers.remove(&thread_id);
+        st.grants.revoke_thread(&thread_id);
+        drop(workers);
+        if let Some((old, msg)) = failure {
             super::status_changed(&st, &thread_id, &old, "failed");
             if let Ok(it) = st.store.add_item(&thread_id, "error", "Council", &msg, None, None, None) {
                 emit_item(&sink, &it);
@@ -112,6 +115,7 @@ struct Ctx {
     codex_turn: Option<String>,
     queued: Vec<String>,
     reserve_first: bool,
+    local: Option<LocalLaunch>,
     spec: LaunchSpec,
 }
 
@@ -120,9 +124,15 @@ impl Ctx {
         if self.status == s && error.is_none() {
             return;
         }
+        if let Some(launch) = &self.local {
+            if !launch.status(&self.st.store, s, error).unwrap_or(false) {
+                return;
+            }
+        } else {
+            let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        }
         let old = std::mem::replace(&mut self.status, s.to_string());
         super::status_changed(&self.st, &self.thread_id, &old, s);
-        let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }
 
@@ -157,8 +167,11 @@ impl Ctx {
         match e {
             BackendEvent::Started { session_id, .. } => {
                 if self.kind == BackendKind::Claude && !session_id.is_empty() {
-                    let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
-                    let _ = self.st.store.confirm_worker_started(&self.thread_id);
+                    if let Some(launch) = &self.local {
+                        if launch.session(&self.st.store, &session_id).is_ok() {
+                            let _ = launch.confirm(&self.st.store);
+                        }
+                    }
                 }
             }
             BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text})),
@@ -287,7 +300,7 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, reserve_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, reserve_first: bool, launch: &LocalLaunch) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
@@ -312,9 +325,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             codex_turn: None,
             queued: vec![],
             reserve_first,
+            local: Some(launch.clone()),
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
+        launch.check(&st.store)?;
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
@@ -433,16 +448,14 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
         ctx.queued.push(text);
         return Ok(());
     }
+    let launch = ctx.local.as_ref().context("Missing local launch")?;
     if ctx.reserve_first {
-        if ctx.spec.remote.is_none() {
-            if let Some(branch) = &ctx.spec.branch {
-                anyhow::ensure!(super::git::current_branch(&ctx.spec.cwd)? == branch.as_str(), "Worker checkout is no longer on {branch}");
-            }
-        }
-        // The conditional update is the final arbiter across processes. Keep
-        // startup failures retryable until the first actual payload write.
-        ctx.st.store.mark_dispatch_attempted(&ctx.thread_id)?;
+        let current = ctx.st.store.thread(&ctx.thread_id)?;
+        super::worktree::validate_execution(&current, &ctx.spec)?;
+        launch.reserve_first(&ctx.st.store)?;
         ctx.reserve_first = false;
+    } else {
+        launch.check(&ctx.st.store)?;
     }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
@@ -548,7 +561,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
                 let tid = v["result"]["thread"]["id"].as_str().filter(|s| !s.is_empty())
                     .context("Codex did not confirm a session ID")?.to_string();
-                ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
+                ctx.local.as_ref().context("Missing local launch")?.session(&ctx.st.store, &tid)?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
                 if ctx.queued.is_empty() {
@@ -561,7 +574,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
-                ctx.st.store.confirm_worker_started(&ctx.thread_id)?;
+                ctx.local.as_ref().context("Missing local launch")?.confirm(&ctx.st.store)?;
                 ctx.codex_turn = Some(turn.to_string());
             }
         }
@@ -569,7 +582,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().filter(|s| !s.is_empty()).map(String::from);
                 if ctx.codex_turn.is_some() {
-                    ctx.st.store.confirm_worker_started(&ctx.thread_id)?;
+                    ctx.local.as_ref().context("Missing local launch")?.confirm(&ctx.st.store)?;
                 }
             }
             let events = codex::parse_appserver(&v);
@@ -701,6 +714,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_turn: None,
         queued: first.into_iter().collect(),
         reserve_first: false,
+        local: None,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.path().to_path_buf()),
     };
     // When the live stream ended mid-turn: check back later.

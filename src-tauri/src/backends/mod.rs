@@ -242,6 +242,12 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
 /// The same CLI, started on another computer through `council node` over SSH (see devices.rs). The
 /// device's own CLI and sign-ins are used: the account's config-folder variable is left unset there.
 fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPlan {
+    #[cfg(test)]
+    if let Some(home) = &r.fixture_home {
+        assert_eq!(p.program, PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_codex_appserver.py"));
+        assert!(p.cwd.starts_with(home));
+        return p;
+    }
     let var = spec.account.kind.account_env().to_string();
     let env_set: Vec<(String, String)> = p.env_set.into_iter().filter(|(k, _)| *k != var).collect();
     let mut env_remove = p.env_remove;
@@ -255,6 +261,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "cwd": r.cwd,
+        "expected_branch": spec.branch,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -269,6 +276,8 @@ pub struct RemoteTarget {
     pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
+    #[cfg(test)]
+    pub fixture_home: Option<PathBuf>,
 }
 
 pub(crate) fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {

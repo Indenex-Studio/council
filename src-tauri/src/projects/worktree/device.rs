@@ -185,6 +185,30 @@ fn saved(thread: &Thread, name: &str, dir: &str) -> Result<Target> {
     Ok(target)
 }
 
+pub(super) fn verify_execution(thread: &Thread, remote: &crate::backends::RemoteTarget) -> Result<()> {
+    let repo = devices::repo_on(&remote.device, &thread.project_id)?;
+    #[cfg(test)]
+    if let Some(home) = &remote.fixture_home {
+        let wt = home.join(remote.cwd.strip_prefix("~/").context("Invalid fixture path")?);
+        return verify_execution_with(thread, remote, &repo, &|args| {
+            let args: Vec<_> = args.iter().map(|a| if *a == remote.cwd.as_str() { wt.to_str().unwrap() } else { *a }).collect();
+            crate::projects::git::git(Path::new(&repo), &args)
+        });
+    }
+    verify_execution_with(thread, remote, &repo, &|args| devices::git_on(&remote.device, &repo, args))
+}
+
+fn verify_execution_with(
+    thread: &Thread, remote: &crate::backends::RemoteTarget, repo: &str,
+    git: &impl Fn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let target = Target::from_saved(&remote.device, thread, repo.into(), common.trim().into())?;
+    ensure!(target.dir == remote.cwd, "Prepared device folder changed");
+    ensure!(target.inspect(git, false)?, "Device worktree disappeared during preparation");
+    Ok(())
+}
+
 pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
     let target = saved(thread, name, dir)?;
     if thread.dispatch_attempted {
@@ -198,7 +222,7 @@ pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
 // Legacy device workers predate launch pins and had established sessions.
 pub(super) fn established(thread: &Thread) -> bool {
     thread.status != "queued" && (thread.started_at.is_some()
-        || (thread.start_sha.is_none()
+        || (thread.start_sha.is_none() && thread.dispatch_attempted
             && thread.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
             && thread.worktree_path.as_deref().and_then(devices::split).is_some()))
 }
@@ -270,6 +294,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn queued_device_switch_during_preparation_or_handshake_blocks_the_payload() {
+        use crate::backends::{BackendKind, LaunchSpec, RemoteTarget, Role};
+        use crate::projects::{is_running, worker, worktree};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let fixture = temp_repo();
+        let repo = fixture.path().canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let store = crate::store::legacy_queue();
+        let account = store.add_account(BackendKind::Codex, "Fixture", None).unwrap();
+        store.set_thread_runner("w", "codex", &account.id, None).unwrap();
+        let t = store.thread("w").unwrap();
+        let (_, dir) = devices::split(t.worktree_path.as_deref().unwrap()).unwrap();
+        let wt = home.join(dir.strip_prefix("~/").unwrap());
+        git(&repo, &["worktree", "add", "-qb", "topic/worker", wt.to_str().unwrap(), "HEAD"]).unwrap();
+        let mut device = DeviceConfig { name: "fake".into(), ..Default::default() };
+        device.repos.insert(t.project_id.clone(), repo.to_string_lossy().into_owned());
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_codex_appserver.py");
+        let mut spec = LaunchSpec::chat_seat(program, account, wt.clone());
+        spec.role = Role::Worker;
+        spec.branch = t.branch.clone();
+        spec.remote = Some(RemoteTarget { device, cwd: dir.into(), forwards: vec![], fixture_home: Some(home.clone()) });
+        spec.env_extra.push(("COUNCIL_FIXTURE_GATE".into(), home.to_string_lossy().into_owned()));
+        let st = Arc::new(crate::state::AppState::new(crate::paths::Paths::under(&home), store, Default::default()));
+        let sink: crate::chats::Sink = Arc::new(|_, _| {});
+        worktree::validate_execution(&t, &spec).unwrap();
+        git(&wt, &["checkout", "-qb", "other"]).unwrap();
+        assert!(worker::spawn(st.clone(), sink.clone(), &t, spec.clone(), Some(t.task.clone())).await.is_err());
+        assert!(!home.join("ready").exists());
+        git(&wt, &["checkout", "-q", "topic/worker"]).unwrap();
+        worker::spawn(st.clone(), sink, &t, spec, Some(t.task.clone())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !home.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        git(&wt, &["checkout", "-q", "other"]).unwrap();
+        std::fs::write(home.join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let failed = st.store.thread(&t.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.session_id.is_some() && !established(&failed));
+        assert!(!failed.dispatch_attempted && !home.join("payloads").exists());
+        assert_eq!(crate::projects::git::current_branch(&wt).unwrap(), "other");
+    }
+
     #[test]
     fn migrated_queue_uses_the_existing_legacy_checkout_without_inventing_a_pin() {
         let store = crate::store::legacy_queue();
@@ -296,10 +372,35 @@ mod tests {
         git(&wt, &["add", "a.txt"]).unwrap();
         std::fs::write(wt.join("a.txt"), "dirty").unwrap();
         assert!(target.registered(&fake).unwrap());
+        // Simulate a switch during asynchronous spec preparation, then after
+        // CLI startup but before the first message. Both use the saved target.
+        let remote = crate::backends::RemoteTarget { device: device.clone(), cwd: target.dir.clone(), forwards: vec![], fixture_home: None };
+        let validate = || verify_execution_with(&queued, &remote, repo.to_str().unwrap(), &fake);
+        validate().unwrap();
+        git(&wt, &["checkout", "-qb", "switched"]).unwrap();
+        assert!(validate().is_err());
+        assert!(!store.thread(&queued.id).unwrap().dispatch_attempted);
+        git(&wt, &["checkout", "-q", "topic/worker"]).unwrap();
+        validate().unwrap();
         store.fail_queued_worker(&queued.id, "offline").unwrap();
         let failed = store.thread(&queued.id).unwrap();
         let first = super::super::first_message_with(&store, &failed, None, |t, _, _| load(t)?.retry(&fake)).unwrap();
         assert_eq!(first.as_deref(), Some("original task"));
+        let launch = store.begin_local_launch(&failed).unwrap();
+        launch.session(&store, "empty-session").unwrap();
+        store.mark_threads_interrupted().unwrap();
+        let unsent = store.thread(&queued.id).unwrap();
+        assert!(!established(&unsent) && !unsent.dispatch_attempted);
+        assert_eq!(unsent.session_id.as_deref(), Some("empty-session"));
+        let recovered = super::super::first_message_with(&store, &unsent, Some("extra".into()),
+            |t, _, _| load(t)?.retry(&fake)).unwrap().unwrap();
+        assert_eq!(recovered, "original task\n\nFollow-up:\nextra");
+        let winner = store.begin_local_launch(&unsent).unwrap();
+        winner.reserve_first(&store).unwrap();
+        store.mark_threads_interrupted().unwrap();
+        let uncertain = store.thread(&queued.id).unwrap();
+        let replay = super::super::first_message_with(&store, &uncertain, None, |_, _, _| Ok(())).unwrap();
+        assert!(replay.is_none());
         assert!(store.thread(&queued.id).unwrap().start_sha.is_none());
         assert_eq!(git(&wt, &["show", ":a.txt"]).unwrap(), "staged");
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty");

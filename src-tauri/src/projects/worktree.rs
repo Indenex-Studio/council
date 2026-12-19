@@ -66,6 +66,18 @@ fn first_message_with(
     }))
 }
 
+/// Repeat against the exact target in the prepared command, after async
+/// setup and again before the first payload. Never re-resolve a device name.
+pub(super) fn validate_execution(thread: &Thread, spec: &crate::backends::LaunchSpec) -> Result<()> {
+    ensure!(spec.branch == thread.branch, "Worker branch changed during preparation");
+    if let Some(remote) = &spec.remote {
+        return device::verify_execution(thread, remote);
+    }
+    let path = thread.worktree_path.as_deref().ok_or_else(|| anyhow::anyhow!("Missing worker folder"))?;
+    ensure!(crate::devices::split(path).is_none() && spec.cwd == Path::new(path), "Worker target changed during preparation");
+    validate_queued(thread)
+}
+
 /// Dequeue must inspect the saved checkout without recreating it.
 pub(super) fn validate_queued(thread: &Thread) -> Result<()> {
     let path = thread.worktree_path.as_deref().ok_or_else(|| anyhow::anyhow!("Missing queued worker folder"))?;
@@ -156,14 +168,15 @@ mod tests {
         };
         assert!(retry(None, false).is_err());
         assert_eq!(retry(None, true).unwrap().as_deref(), Some("original task"));
-        store.confirm_worker_started(&t.id).unwrap();
+        let launch = store.begin_local_launch(&store.thread(&t.id).unwrap()).unwrap();
+        launch.confirm(&store).unwrap();
         assert!(store.thread(&t.id).unwrap().started_at.is_none());
-        store.mark_dispatch_attempted(&t.id).unwrap();
+        launch.reserve_first(&store).unwrap();
         store.set_thread_session(&t.id, None).unwrap();
         assert!(retry(None, false).is_err());
         assert_eq!(retry(None, true).unwrap(), None);
         assert_eq!(retry(Some("follow-up".into()), true).unwrap().as_deref(), Some("follow-up"));
-        store.confirm_worker_started(&t.id).unwrap();
+        launch.confirm(&store).unwrap();
         assert!(store.thread(&t.id).unwrap().started_at.is_some());
         assert_eq!(retry(None, false).unwrap(), None);
     }

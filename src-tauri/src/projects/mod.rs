@@ -363,7 +363,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
         spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        spec.remote = Some(crate::backends::RemoteTarget {
+            device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))],
+            #[cfg(test)]
+            fixture_home: None,
+        });
     }
     Ok(spec)
 }
@@ -920,7 +924,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
     let old = st.store.thread(thread_id)?.status;
-    st.store.set_thread_status(thread_id, "done", None)?;
+    st.store.finish_thread(thread_id)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
     status_changed(st, thread_id, &old, "done");
     Ok(())
@@ -1288,7 +1292,9 @@ mod tests {
         git::add_worktree(Path::new(project.repo_path.as_deref().unwrap()), &wt, "worker", "main").unwrap();
         st.store.set_thread_worktree(&t.id, wt.to_str().unwrap(), Some("worker"), Some("main")).unwrap();
         st.store.record_thread_start(&t.id, &git::head_sha(&wt).unwrap()).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
         let mut spec = LaunchSpec::chat_seat(tmp.path().join("nonexistent-program"), account, wt.clone());
+        spec.branch = t.branch.clone();
         spec.role = Role::Worker;
         worker::spawn(st.clone(), sink, &t, spec, Some(t.task.clone())).await.unwrap();
         wait_status(&st, &t.id, &["failed"]).await;
@@ -1298,6 +1304,90 @@ mod tests {
         assert!(worktree::first_message(&st.store, &failed, None).is_err());
         git::git(&wt, &["checkout", "-q", "worker"]).unwrap();
         assert_eq!(worktree::first_message(&st.store, &failed, None).unwrap().as_deref(), Some("original"));
+    }
+
+    #[tokio::test]
+    async fn stale_codex_response_cannot_replace_the_winning_session() {
+        let (tmp, initial, sink, _, project) = setup(false);
+        let account = initial.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = initial.store.create_thread(&project.id, "Task", "original", "codex", &account.id,
+            None, "edit_in_worktree", "user").unwrap();
+        let root = tmp.path();
+        initial.store.set_thread_worktree(&t.id, root.to_str().unwrap(), None, None).unwrap();
+        let db = root.join("race.sqlite");
+        initial.store.snapshot_to(&db).unwrap();
+        let open = || Arc::new(AppState::new(Paths::under(root), Store::open(&db).unwrap(), Settings::default()));
+        let (a, b) = (open(), open());
+        let spec = |name: &str| {
+            let gate = root.join(name);
+            std::fs::create_dir(&gate).unwrap();
+            let mut s = LaunchSpec::chat_seat(fake("fake_codex_appserver.py").into(), account.clone(), root.into());
+            s.role = Role::Worker;
+            s.env_extra = vec![("COUNCIL_FIXTURE_SESSION".into(), name.into()),
+                ("COUNCIL_FIXTURE_GATE".into(), gate.to_string_lossy().into_owned())];
+            s
+        };
+        let (slow, winner) = (spec("slow"), spec("winner"));
+        let pending = a.store.thread(&t.id).unwrap();
+        worker::spawn(a.clone(), sink.clone(), &pending, slow, Some(t.task.clone())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join("slow/ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        // Different registries and SQLite connections. Same snapshot, even
+        // the same 'starting' status, but only one process owns this launch.
+        assert!(worker::spawn(b.clone(), sink.clone(), &pending, winner.clone(), Some(t.task.clone())).await.is_err());
+        assert!(!root.join("winner/ready").exists());
+        // Simulate restart before dispatch, then deliver a late old response.
+        b.store.mark_threads_interrupted().unwrap();
+        let recovered = b.store.thread(&t.id).unwrap();
+        let first = worktree::first_message(&b.store, &recovered, None).unwrap();
+        std::fs::write(root.join("winner/release"), "").unwrap();
+        worker::spawn(b.clone(), sink, &recovered, winner, first).await.unwrap();
+        wait_status(&b, &t.id, &["waiting_for_you"]).await;
+        std::fs::write(root.join("slow/release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while is_running(&a, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let row = b.store.thread(&t.id).unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("winner"));
+        assert_eq!(row.status, "waiting_for_you");
+        assert!(row.dispatch_attempted && row.started_at.is_some());
+        assert!(!root.join("slow/payloads").exists());
+        let payload = std::fs::read_to_string(root.join("winner/payloads")).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&payload).unwrap(), ["winner", "original"]);
+        stop_and_wait(&b, &t.id).await;
+    }
+
+    #[tokio::test]
+    async fn mark_done_while_dequeue_prepares_cannot_be_overwritten() {
+        use std::future::Future;
+        let (tmp, st, sink, events, project) = setup(false);
+        let request = new(&project, &st, BackendKind::Codex, "Waiting");
+        let t = st.store.create_thread(&project.id, "Task", "original", "codex", &request.account_id,
+            None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_worktree(&t.id, tmp.path().to_str().unwrap(), None, None).unwrap();
+        st.store.set_thread_kind_status_queued(&t.id).unwrap();
+        // The first poll reaches worker_spec and stalls on the held cache.
+        let cache = st.codex_worker_env.lock().await;
+        let mut dequeue = Box::pin(coordinator::start_queued(&st, &sink));
+        std::future::poll_fn(|cx| {
+            assert!(dequeue.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        assert!(st.queue_lock.try_lock().is_err());
+        mark_done(&st, &sink, &t.id).await.unwrap();
+        drop(cache);
+        dequeue.await;
+        let row = st.store.thread(&t.id).unwrap();
+        assert_eq!(row.status, "done");
+        assert!(st.store.set_thread_kind_status_queued(&t.id).is_err());
+        assert!(!row.dispatch_attempted && row.session_id.is_none() && row.started_at.is_none());
+        assert!(!is_running(&st, &t.id).await);
+        assert!(!events.lock().unwrap().iter().any(|(_, v)| v["status"] == "starting" || v["status"] == "failed"));
     }
 
     #[tokio::test]
@@ -1320,7 +1410,7 @@ mod tests {
         let error = worker::spawn(st.clone(), sink, &stale, spec, first).await.unwrap_err();
         assert!(error.to_string().contains("launch changed"));
         assert!(!is_running(&st, &t.id).await);
-        assert!(st.store.mark_dispatch_attempted(&t.id).is_err());
+        assert!(st.store.begin_local_launch(&stale).is_err());
     }
 
     #[tokio::test]
