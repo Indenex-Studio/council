@@ -11,7 +11,7 @@ vi.mock("./api.svelte", () => ({
   api: {
     selftestMode: async () => null, backupStatus: async () => null,
     updateStatus: async () => null, artifactsList: async () => [],
-    projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
+    projectChatSend: vi.fn(), projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
   },
 }));
 
@@ -96,3 +96,67 @@ it("switches the shell before history arrives and ignores superseded responses",
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 }, 30000);
+
+it("clears only the submitted draft across remounts, even when a new edit has identical text", async () => {
+  HTMLElement.prototype.scrollTo = vi.fn();
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+  vi.spyOn(app, "load").mockResolvedValue();
+  projects.list = ["A", "B"].map(id => ({ id, name: id, coordinator_account_id: "mock" })) as Project[];
+  vi.mocked(api.projectChat).mockImplementation(() => new Promise(() => {}));
+  function visit(id: string) {
+    app.view = { kind: "project", section: "chat", id };
+    flushSync();
+  }
+  const shell = mount(App, { target: document.body });
+  const field = () => document.querySelector<HTMLTextAreaElement>('main textarea[aria-label="Message"]')!;
+  function edit(value: string) {
+    field().value = value;
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+  function submit() {
+    let finish!: () => void;
+    vi.mocked(api.projectChatSend).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    document.querySelector<HTMLButtonElement>(".composer button.primary")!.click();
+    return async () => {
+      finish();
+      await tick();
+      await tick();
+    };
+  }
+  try {
+    visit("A");
+    edit("send once");
+    const sent = submit();
+    visit("B");
+    edit("keep B");
+    await sent();
+    expect(field().value).toBe("keep B");
+    visit("A");
+    expect(field().value).toBe("");
+    edit("same");
+    const old = submit();
+    visit("B");
+    visit("A");
+    edit("changed");
+    edit("same");
+    await old();
+    expect(field().value).toBe("same");
+    const current = submit();
+    visit("B");
+    visit("A");
+    await current();
+    expect(field().value).toBe("");
+    vi.mocked(api.projectChatSend).mockRejectedValueOnce(new Error("offline"));
+    edit("retry");
+    document.querySelector<HTMLButtonElement>(".composer button.primary")!.click();
+    visit("B");
+    await tick();
+    visit("A");
+    expect(field().value).toBe("retry");
+  } finally {
+    await unmount(shell);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
