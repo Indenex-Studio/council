@@ -223,8 +223,6 @@
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
-      {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
-      {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
     </span>
     <span class="seat row">
       <span class="muted">Second seat</span>
@@ -234,9 +232,27 @@
       </select>
       {#if project.reviewer_account_id}
         <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
       {/if}
     </span>
+    {#each ["coordinator", "reviewer"] as role}
+      {@const kind = role === "coordinator" ? "coordinator" : "reviewer"}
+      {@const seat = c?.[kind]}
+      {@const running = kind === "coordinator" ? c?.coordinator_running : c?.reviewer_running}
+      {@const runner = kind === "coordinator" ? c?.coordinator_runner : c?.reviewer_runner}
+      {@const selected = kind === "coordinator" ? project.coordinator_account_id : project.reviewer_account_id}
+      {#if running && runner && seat?.project_id === project.id}
+        {@const previous = runner.account_id !== selected || runner.generation !== seat.generation}
+        {#key JSON.stringify([project.id, kind, runner.id, runner.account_id, runner.generation])}
+          <span class="seat row">
+            {#if previous}Previous {kind} · {app.accounts.find(a => a.id === runner.account_id)?.name ?? runner.account_id}{/if}
+            {#if !previous && kind === "coordinator" && busy(seat.status)}
+              <button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, kind, runner))}>Interrupt</button>
+            {/if}
+            <button class="ghost" aria-label={`Stop ${previous ? "previous " : ""}${kind}`} onclick={() => projects.run(() => api.seatStop(project.id, kind, runner))}>Stop{previous ? "" : " " + kind}</button>
+          </span>
+        {/key}
+      {/if}
+    {/each}
   </div>
   {#if showIndex}<ChatIndex projectId={project.id} items={c?.items ?? []} seatIds={[c?.coordinator?.id, c?.reviewer?.id].filter((x): x is string => !!x)} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
 

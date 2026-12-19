@@ -4,10 +4,10 @@ import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
-const revision = "da724d7f8a844025e5d818b91bda21c06ee2a159";
+const revision = "1bc7f7db0d751a645616b79bcceb4467868ea776";
 const sources = new Map();
 for (const path of ["lib/timeline.svelte.ts", "lib/historyCache.ts", "lib/api.svelte.ts", "lib/devmock.ts", "views/ProjectTimeline.svelte",
-  "views/WorkerTimeline.svelte", "lib/chat.svelte.ts", "views/Ask.svelte", "views/GroupChat.svelte"]) {
+  "views/WorkerTimeline.svelte", "lib/chat.svelte.ts", "lib/voice.svelte.ts", "views/Ask.svelte", "views/GroupChat.svelte"]) {
   let code = execFileSync("git", ["show", revision + ":src/" + path], { encoding: "utf8" });
   // Add fixture rows before T22 applies its own limit, revision and cache logic.
   if (path === "lib/devmock.ts") code = code.replace("        ]),\n        decisions: mockDecisions", `

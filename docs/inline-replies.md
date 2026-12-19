@@ -33,9 +33,21 @@ Ask prompt insertion allocates its exchange in SQLite. Answer receipts use
 the prompt ID and seat ID. Legacy answers require an unambiguous exchange
 before retry. Drafts and retry tokens are window-local. Sent messages survive restart.
 
+## Seat controls
+
+Both desktop and Remote use T22's `seat_stop` and `seat_interrupt` arguments
+`projectId`, `kind`, `id`, `accountId` and `generation`. Use the attached
+`coordinator_runner` or `reviewer_runner` identity from the project chat.
+The stored thread generation can advance when settings change while the
+previous process remains attached. Keep Stop visible for that process
+even with no account selected. Only the current runner can be interrupted.
+When integrating T22, carry these snapshots through the paginated chat
+response, including unchanged history reads. Keep its action and cache
+guards and compare Stop against the locked receiver identity.
+
 ## T22 integration
 
-Checked Studio T22 at `da724d7f8a844025e5d818b91bda21c06ee2a159`. This branch starts from the full-history
+Checked Studio T22 at `1bc7f7db0d751a645616b79bcceb4467868ea776`. This branch starts from the full-history
 backend. All four views supply a reveal callback for a missing target when
 `has_older` is true. Run `npx vitest run --config scripts/t22-replies.config.mjs` with the pinned
 Studio commit available locally. The isolated Vite overlay reads the T22

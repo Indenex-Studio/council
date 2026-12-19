@@ -810,17 +810,16 @@ pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
     st.store.open_decisions().map_err(err)
 }
 
-/// Stop the coordinator or reviewer process (kind = "coordinator" | "reviewer").
 #[tauri::command]
-pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
-    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to stop")?;
-    projects::stop(&st, &t.id).await.map_err(err)
+pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String, id: String, account_id: String, generation: i64) -> R<()> {
+    let runner = projects::seat_control::Runner { id, account_id, generation };
+    projects::seat_control::control(&st, &project_id, &kind, runner, projects::worker::Cmd::Stop).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
-    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to interrupt")?;
-    projects::interrupt(&st, &t.id).await.map_err(err)
+pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String, id: String, account_id: String, generation: i64) -> R<()> {
+    let runner = projects::seat_control::Runner { id, account_id, generation };
+    projects::seat_control::control(&st, &project_id, &kind, runner, projects::worker::Cmd::Interrupt).await.map_err(err)
 }
 
 // ---- GitHub ---------------------------------------------------------------------------------------

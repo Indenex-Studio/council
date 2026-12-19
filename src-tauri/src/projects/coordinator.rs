@@ -543,22 +543,26 @@ pub struct ChatView {
     pub reviewer: Option<Thread>,
     pub coordinator_running: bool,
     pub reviewer_running: bool,
+    pub coordinator_runner: Option<super::seat_control::Runner>,
+    pub reviewer_runner: Option<super::seat_control::Runner>,
     /// Both seats' timelines merged in time order; a user message sent to both appears once.
     pub items: Vec<Item>,
     pub decisions: Vec<crate::store::Decision>,
 }
 
 pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
-    let coordinator = st.store.seat_thread(project_id, "coordinator")?;
-    let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+    let [(coordinator, coordinator_runner), (reviewer, reviewer_runner)] =
+        super::seat_control::snapshot(st, project_id).await?;
     let mut rows = Vec::new();
     for t in [&coordinator, &reviewer].into_iter().flatten() {
         rows.extend(st.store.items(&t.id, None)?.into_iter().map(|i| (t.kind.as_str(), i)));
     }
     let items = crate::outgoing::merge_project(rows);
     Ok(ChatView {
-        coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
-        reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
+        coordinator_running: coordinator_runner.is_some(),
+        reviewer_running: reviewer_runner.is_some(),
+        coordinator_runner,
+        reviewer_runner,
         coordinator,
         reviewer,
         items,

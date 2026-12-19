@@ -19,6 +19,8 @@ const mockBoard = {
 };
 const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
+const stoppedCoordinators = new Set<string>();
+const coordinatorGenerations = new Map<string, number>();
 const projectMessages = new Map<string, Item[]>([["p1", [
   { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
   { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
@@ -325,9 +327,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
       case "project_chat": return {
-        coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
+        coordinator: { ...mockThreads[0], project_id: args.projectId, id: "c1", kind: "coordinator", title: "Coordinator", status: stoppedCoordinators.has(String(args.projectId)) ? "stopped" : "idle", number: 0, generation: coordinatorGenerations.get(String(args.projectId)) ?? 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
-        coordinator_running: true, reviewer_running: false,
+        coordinator_running: !stoppedCoordinators.has(String(args.projectId)), reviewer_running: false,
+        coordinator_runner: stoppedCoordinators.has(String(args.projectId)) ? null : { id: "c1", account_id: "a1", generation: coordinatorGenerations.get(String(args.projectId)) ?? 0 },
+        reviewer_runner: null,
         items: projectItems(String(args.projectId)).map(withPreview),
         decisions: mockDecisions,
       };
@@ -341,14 +345,26 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           thread_id: project ? "c1" : args.id, status: "sent",
           data: { reply, images: args.images, delivery: project ? { coordinator: "sent" } : undefined },
         });
-        if (project) rows.push(m);
-        else {
+        if (project) {
+          const id = String(args.projectId);
+          if (stoppedCoordinators.delete(id)) coordinatorGenerations.set(id, (coordinatorGenerations.get(id) ?? 0) + 1);
+          rows.push(m);
+        } else {
           mockItems.push(m);
           fire("thread-event", { thread_id: m.thread_id, kind: "item", item: withPreview(m) });
         }
         return null;
       }
-      case "seat_stop": case "seat_interrupt": return null;
+      case "seat_stop": case "seat_interrupt": {
+        const id = String(args.projectId);
+        if (args.kind !== "coordinator" || args.id !== "c1" || args.accountId !== "a1" ||
+            args.generation !== (coordinatorGenerations.get(id) ?? 0) || stoppedCoordinators.has(id)) throw new Error("That seat changed");
+        if (cmd === "seat_stop") {
+          stoppedCoordinators.add(id);
+          fire("thread-event", { thread_id: "c1", kind: "status", status: "stopped" });
+        }
+        return null;
+      }
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };

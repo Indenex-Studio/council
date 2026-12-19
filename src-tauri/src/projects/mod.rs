@@ -7,6 +7,7 @@ pub mod git;
 pub mod heartbeat;
 pub mod routine;
 pub mod status;
+pub mod seat_control;
 pub mod worker;
 
 use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};

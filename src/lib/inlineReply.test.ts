@@ -338,3 +338,53 @@ test("a late failed send cannot reopen or refresh a different visit", async () =
     read.mockRestore();
   }
 });
+
+test("ProjectChat can stop the attached reviewer after clearing and the old coordinator after switching back", async () => {
+  const { default: ProjectChatView } = await import("../views/ProjectChat.svelte");
+  const { api } = await import("./api.svelte");
+  const [initial] = await api.projectsList();
+  const project = { ...initial, coordinator_account_id: "a1", reviewer_account_id: null };
+  const full = await api.projectChat(project.id);
+  const previous = { id: "r1", account_id: "a3", generation: 3 };
+  const original = { id: "c1", account_id: "a1", generation: 5 };
+  const read = vi.spyOn(api, "projectChat").mockResolvedValue({
+    ...full, reviewer_running: true, coordinator_running: true,
+    reviewer_runner: previous, coordinator_runner: original,
+    reviewer: { ...full.reviewer!, generation: 4 },
+    coordinator: { ...full.coordinator!, generation: 7, status: "working" },
+  });
+  const stop = vi.spyOn(api, "seatStop").mockResolvedValue(undefined);
+  const target = document.createElement("main");
+  document.body.append(target);
+  const scroll = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollTo = vi.fn();
+  const view = mount(ProjectChatView, { target, props: { project } });
+  try {
+    const button = (kind: string) => target.querySelector<HTMLButtonElement>(`[aria-label="Stop previous ${kind}"]`);
+    await vi.waitFor(() => expect(button("reviewer")).toBeTruthy());
+    expect(target.textContent).not.toContain("Interrupt");
+    button("reviewer")!.click();
+    button("coordinator")!.click();
+    expect(stop.mock.calls).toEqual([[project.id, "reviewer", previous], [project.id, "coordinator", original]]);
+  } finally {
+    await unmount(view);
+    read.mockRestore();
+    stop.mockRestore();
+    HTMLElement.prototype.scrollTo = scroll;
+    target.remove();
+  }
+});
+
+test("seat control API never transfers a stale Stop to a replacement mock runner", async () => {
+  const { api } = await import("./api.svelte");
+  const id = "control-fixture";
+  const old = (await api.projectChat(id)).coordinator_runner!;
+  await api.seatStop(id, "coordinator", old);
+  expect((await api.projectChat(id)).coordinator_running).toBe(false);
+  await api.projectChatSend(id, "restart");
+  const replacement = (await api.projectChat(id)).coordinator_runner!;
+  expect(replacement.generation).toBeGreaterThan(old.generation);
+  await expect(api.seatStop(id, "coordinator", old)).rejects.toThrow("changed");
+  expect((await api.projectChat(id)).coordinator_running).toBe(true);
+  await api.seatStop(id, "coordinator", replacement);
+});
