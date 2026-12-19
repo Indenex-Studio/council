@@ -50,8 +50,9 @@ while True:
             secret = "private-local-marker /outside/private"
             for key, status, code in [("bad-status", "failed", 0), ("bad-exit", "completed", 2), ("snake", "completed", 1)]:
                 scope = {"threadId": TID, "turnId": tid}
-                item = {"id": key, "type": "commandExecution", "command": "check", "aggregatedOutput": secret}
+                item = {"id": key, "type": "commandExecution", "command": "check --key private-argv-marker", "argv": ["check", "private-argv-marker"], "aggregatedOutput": secret}
                 note("item/started", {**scope, "item": item})
+                note("turn/updated", {**scope, "turn": {"items": [item]}})
                 note("item/commandExecution/outputDelta", {**scope, "itemId": key, "delta": secret})
                 if key == "snake":
                     item = {"id": key, "type": "command_execution", "aggregated_output": secret, "exit_code": code}

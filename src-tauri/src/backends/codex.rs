@@ -338,9 +338,8 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
                 };
                 vec![BackendEvent::ToolResult { id, output, is_error }]
             } else {
-                // A start can already include partial output. Keep command metadata only.
-                let cmd = if command_failed(item) { "Command failed" } else { item["command"].as_str().unwrap_or("") };
-                vec![BackendEvent::ToolCall { id, kind: ToolKind::Command, title: cmd.into(), input: json!({"command":cmd}) }]
+                // Starts reach history, activity and subscribers before the exit status is known.
+                vec![BackendEvent::ToolCall { id, kind: ToolKind::Command, title: "Run command".into(), input: Value::Null }]
             }
         }
         "fileChange" | "file_change" => {
@@ -607,7 +606,7 @@ mod tests {
             .collect();
         assert!(matches!(&ev[0], BackendEvent::Started { session_id, .. } if session_id == "01a28554-c9d4-7e70-bf57-e3a891134ac0"));
         assert!(ev.iter().any(|e| matches!(e, BackendEvent::TextDelta { .. })));
-        assert!(ev.iter().any(|e| matches!(e, BackendEvent::ToolCall { kind: ToolKind::Command, title, .. } if title.contains("touch made.txt"))));
+        assert!(ev.iter().any(|e| matches!(e, BackendEvent::ToolCall { kind: ToolKind::Command, title, input, .. } if title == "Run command" && input.is_null())));
         assert!(ev.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { id, .. } if id == "0")));
         assert!(ev.iter().any(|e| matches!(e, BackendEvent::ToolResult { is_error: true, .. })), "declined command");
         assert!(ev.iter().any(|e| matches!(e, BackendEvent::RateLimit { used_pct: Some(u), limited: false, .. } if *u == 46.0)));

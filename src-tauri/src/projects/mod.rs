@@ -1578,13 +1578,17 @@ mod tests {
         for key in ["bad-status", "bad-exit", "snake"] {
             let row = st.store.item_by_ref(&th.id, "tool", key).unwrap().unwrap();
             assert_eq!(row.status.as_deref(), Some("error"));
-            assert_eq!(row.data.unwrap()["output"], "Command failed.");
+            assert_eq!(row.text, "Run command");
+            let data = row.data.unwrap();
+            assert!(data["input"].is_null());
+            assert_eq!(data["output"], "Command failed.");
         }
         let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
         let emitted = json!(*events.lock().unwrap()).to_string();
         assert!(timeline.contains("Expected contents") && emitted.contains("Expected contents"));
         assert!(timeline.contains("approval accept") && emitted.contains("Command failed."));
         for output in [persisted_events(&st, &th.id), timeline, emitted, notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
+            assert!(!output.contains("private-argv-marker"));
             assert!(!output.contains("private-local-marker") && !output.contains("/outside/private"));
         }
     }
@@ -1679,7 +1683,7 @@ mod tests {
         assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
         assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");
         let items = st.store.items(&th.id, None).unwrap();
-        assert!(items.iter().any(|i| i.kind == "tool" && i.text == "echo hi" && i.status.as_deref() == Some("ok")));
+        assert!(items.iter().any(|i| i.kind == "tool" && i.text == "Run command" && i.status.as_deref() == Some("ok")));
         let a = open_approval(&st, &th.id);
         answer(&st, &th.id, &a.id, true, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;

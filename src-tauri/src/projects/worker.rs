@@ -506,10 +506,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                // A streaming command's exit status isn't known yet.
-                                let partial = v["method"] == "item/commandExecution/outputDelta"
-                                    || (v["method"] == "item/started" && matches!(v["params"]["item"]["type"].as_str(), Some("commandExecution" | "command_execution")));
-                                if !partial && !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
+                                if !contains_command(&v) && !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
@@ -845,6 +842,18 @@ fn cloud_retry() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+// Raw turn snapshots may repeat command arguments outside the original item.
+fn contains_command(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(contains_command),
+        Value::Object(fields) => fields.contains_key("command") || fields.contains_key("argv")
+            || matches!(v["type"].as_str(), Some("commandExecution" | "command_execution"))
+            || v["method"].as_str().is_some_and(|m| m.starts_with("item/commandExecution/"))
+            || fields.values().any(contains_command),
+        _ => false,
+    }
+}
+
 fn contains_diagnostic(v: &Value) -> bool {
     match v {
         Value::Array(items) => items.iter().any(contains_diagnostic),
@@ -1124,8 +1133,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
                     // Never archive a raw diagnostic, even transient errors followed by a retry.
                     let diagnostic = contains_diagnostic(&v);
-                    let partial = v["type"] == "item.started" && matches!(v["item"]["type"].as_str(), Some("commandExecution" | "command_execution"));
-                    if !partial && !diagnostic && !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
+                    if !contains_command(&v) && !diagnostic && !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
                     for mut e in codex::parse_exec_event(&v) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
