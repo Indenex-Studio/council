@@ -437,6 +437,268 @@ fn qualify<'a>(model: &'a Value, task: &Task, p: &Policy<'a>) -> Check<Candidate
     })
 }
 
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+
+struct Prediction {
+    elapsed: u64,
+    samples: u64,
+    pressure: u64,
+    switch: u64,
+}
+
+// A quick initial answer is not a quick acceptance. Count verification,
+// rework and failed attempts. Ignore measurements of a different operation.
+fn predict(model: &Value, c: &Candidate, task: &Task, history: &[Value]) -> Prediction {
+    let mut total = 0u128;
+    let mut samples = 0u64;
+    for row in history {
+        if row["model"] != c.id
+            || [
+                ("provider", c.provider),
+                ("task_kind", task.kind),
+                ("stage", task.stage),
+                ("effort", c.effort),
+                ("speed", c.speed),
+            ]
+            .iter()
+            .any(|(key, expected)| !row[*key].is_null() && row[*key] != *expected)
+        {
+            continue;
+        }
+        let Some(first) = row["elapsed_ms"].as_u64().filter(|n| (1..=DAY).contains(n)) else {
+            continue;
+        };
+        let pass = first + row["verification_ms"].as_u64().unwrap_or(0).min(DAY);
+        let cycles =
+            row["corrections"].as_u64().unwrap_or(0).min(100) + u64::from(row["accepted"] == false);
+        let correction = row["correction_ms"].as_u64().unwrap_or(pass).min(DAY);
+        total += u128::from(pass + cycles * correction);
+        samples += 1;
+    }
+    let base = if samples > 0 {
+        (total / u128::from(samples)) as u64
+    } else {
+        let default_ms = match c.effort {
+            "low" => 30_000,
+            "medium" => 60_000,
+            "high" => 90_000,
+            _ => 120_000,
+        };
+        model["estimated_ms"]
+            .as_u64()
+            .filter(|n| (1..=DAY).contains(n))
+            .unwrap_or(default_ms)
+    };
+    let occupancy = (u128::from(task.context) * 100 / u128::from(c.window.max(1))) as u64;
+    let pressure = base * occupancy.saturating_sub(50) / 100;
+    let switch = if !task.session.is_empty() && task.session != c.id && !task.review {
+        10_000 + task.context.min(300_000) / 10
+    } else {
+        0
+    };
+    let risk = base * task.risk * (100 - c.quality) / 200;
+    Prediction {
+        elapsed: base + risk + pressure + switch,
+        samples,
+        pressure,
+        switch,
+    }
+}
+
+struct Allowance {
+    score: i64,
+    short: &'static str,
+    weekly: &'static str,
+}
+
+fn window(
+    remaining: &Value,
+    reset: &Value,
+    now: u64,
+    duration: u64,
+    reserve: u64,
+    exhausted: &'static str,
+) -> Check<(Option<i64>, &'static str)> {
+    let Some(pct) = remaining.as_f64().filter(|p| (0.0..=100.0).contains(p)) else {
+        return Ok((None, "unknown"));
+    };
+    let until = reset.as_u64().map(|t| t.saturating_sub(now));
+    if until == Some(0) {
+        return Ok((None, "reset_passed"));
+    }
+    if pct <= reserve as f64 {
+        return Err(exhausted);
+    }
+    // Basis points beyond what an even pace would leave at this time.
+    // An unknown reset gets no near-reset bonus.
+    let pace = until.unwrap_or(duration).min(duration) * 10_000 / duration;
+    let score = (pct * 100.0).round() as i64 - (reserve * 100 + pace) as i64;
+    Ok((
+        Some(score),
+        if until.is_some() {
+            "fresh"
+        } else {
+            "reset_unknown"
+        },
+    ))
+}
+
+fn allowance(input: &Value, provider: &str, p: &Policy) -> Check<Allowance> {
+    let unknown = |state| {
+        Ok(Allowance {
+            score: -7500,
+            short: state,
+            weekly: state,
+        })
+    };
+    let Some(now) = input["now_ms"].as_u64() else {
+        return unknown("unknown");
+    };
+    let Some((at, row)) = rows(&input["usage"])
+        .iter()
+        .filter(|r| r["provider"] == provider)
+        .filter_map(|r| Some((r["observed_at_ms"].as_u64()?, r)))
+        .filter(|(at, _)| *at <= now)
+        .max_by_key(|(at, _)| *at)
+    else {
+        return unknown("unknown");
+    };
+    if now - at > 15 * 60_000 {
+        return unknown("stale");
+    }
+    let (short_score, short) = window(
+        &row["remaining_pct"],
+        &row["reset_at_ms"],
+        now,
+        5 * HOUR,
+        p.reserve,
+        "short allowance exhausted or reserved",
+    )?;
+    let (week_score, weekly) = window(
+        &row["weekly_remaining_pct"],
+        &row["weekly_reset_at_ms"],
+        now,
+        7 * DAY,
+        p.weekly_reserve,
+        "weekly allowance exhausted or reserved",
+    )?;
+    let score = match (short_score, week_score) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a - 500,
+        (None, None) => -7500,
+    };
+    Ok(Allowance {
+        score,
+        short,
+        weekly,
+    })
+}
+
+fn blocked(reason: &str, trace: Value) -> Value {
+    json!({"status":"blocked", "provider":null, "model":null, "effort":null, "speed":null,
+        "reason":reason, "trace":trace})
+}
+
+/// Return a recommendation only. No wall clock, account reads, launches or writes.
+pub fn route(input: &Value) -> Value {
+    let p = match Policy::resolve(input) {
+        Ok(p) => p,
+        Err(reason) => return blocked(reason, Value::Null),
+    };
+    let task = match Task::parse(input, &p) {
+        Ok(t) => t,
+        Err(reason) => return blocked(reason, Value::Null),
+    };
+    let models = rows(&input["models"]);
+    let mut counts = std::collections::BTreeMap::new();
+    for m in models {
+        *counts.entry(string(&m["id"])).or_insert(0usize) += 1;
+    }
+
+    let mut decisions = Vec::with_capacity(models.len());
+    let mut eligible = Vec::new();
+    let mut failure = if p.model.pinned {
+        "pinned model absent from registry"
+    } else {
+        "no matching registry entry"
+    };
+    for model in models {
+        let id = string(&model["id"]);
+        let provider = string(&model["provider"]);
+        let result = qualify(model, &task, &p).and_then(|c| {
+            if counts[c.id] > 1 {
+                return Err("ambiguous model ID");
+            }
+            Ok((c, allowance(input, provider, &p)?))
+        });
+        match result {
+            Err(reason) => {
+                if reason != "excluded by pin" || (p.model.pinned && p.model.value == id) {
+                    failure = reason;
+                }
+                decisions.push(json!({"model":id,"provider":provider,"rejected":reason}));
+            }
+            Ok((c, quota)) => {
+                let time = predict(model, &c, &task, rows(&input["history"]));
+                let same_author = task.review && task.author == provider && p.cross_review != "off";
+                let preference = std::iter::once(&p.model.value)
+                    .chain(&p.preferred)
+                    .chain(&p.fallbacks)
+                    .position(|s| *s == id);
+                decisions.push(
+                    json!({"model":id,"provider":provider,"effort":c.effort,"speed":c.speed,
+                    "quality":c.quality,"predicted_ms":time.elapsed,"samples":time.samples,
+                    "context_ms":time.pressure,"switch_ms":time.switch,"short":quota.short,
+                    "weekly":quota.weekly,"allowance_bps":quota.score,"same_author":same_author,
+                    "preference":preference}),
+                );
+                eligible.push((
+                    c,
+                    time.elapsed,
+                    same_author,
+                    quota.score,
+                    preference.unwrap_or(usize::MAX),
+                ));
+            }
+        }
+    }
+
+    let mut trace = json!({"profile":p.profile,"quality_floor":task.floor,
+        "min_effort":EFFORTS[task.min_effort],"time_tolerance_pct":p.tolerance,
+        "reserve_pct":p.reserve,"weekly_reserve_pct":p.weekly_reserve,
+        "review":task.review,"candidates":decisions});
+    let Some(best) = eligible.iter().map(|e| e.1).min() else {
+        return blocked(failure, trace);
+    };
+    // Compare everyone to the same fastest time. Pairwise tolerance tests
+    // would be non-transitive and depend on registry order.
+    let ceiling = best + best * p.tolerance / 100;
+    trace["time_ceiling_ms"] = json!(ceiling);
+    let (c, elapsed, _, score, _) = eligible
+        .iter()
+        .filter(|e| e.1 <= ceiling)
+        .min_by_key(|(c, ms, same_author, score, pref)| {
+            (
+                *same_author,
+                -score,
+                *pref,
+                c.provider != p.provider.value,
+                c.effort != p.effort.value,
+                c.speed != p.speed.value,
+                *ms,
+                c.id,
+            )
+        })
+        .expect("the fastest candidate is inside its own time band");
+    let reason = format!(
+        "{}: quality {} meets {}, predicted {} ms to acceptance (limit {} ms), allowance {} bps",
+        p.profile, c.quality, task.floor, elapsed, ceiling, score
+    );
+    json!({"status":"selected","provider":c.provider,"model":c.id,"effort":c.effort,
+        "speed":c.speed,"reason":reason,"trace":trace})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +706,175 @@ mod tests {
     fn model(id: &str, provider: &str) -> Value {
         json!({"id":id, "provider":provider, "available":true, "efforts":["low","medium","high"],
             "speeds":["standard"], "context_window":128000, "capabilities":["coding","review"]})
+    }
+
+    const NOW: u64 = 1_795_000_000_000;
+
+    fn pair() -> Value {
+        json!({"models":[model("a","codex"),model("b","claude")],
+            "task_kind":"coding", "now_ms":NOW, "risk":"low"})
+    }
+
+    #[test]
+    fn contract_defaults_and_explicit_fallback() {
+        let mut input = pair();
+        input["preferred"] = json!(["missing", "a"]);
+        input["fallbacks"] = json!(["b"]);
+        input["models"][0]["available"] = json!(false);
+        input["models"][1]["speeds"] = json!(["fast", "standard"]);
+        input["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(model("aa", "codex"));
+        let out = route(&input);
+        assert_eq!(out["status"], "selected");
+        assert_eq!(out["provider"], "claude");
+        assert_eq!(out["model"], "b");
+        assert_eq!(out["speed"], "standard");
+        assert_eq!(out["effort"], "medium");
+        assert_eq!(out["trace"]["candidates"][1]["short"], "unknown");
+        input["model"] = json!("a");
+        input["pinned"] = json!(true);
+        assert_eq!(route(&input)["status"], "blocked");
+        input["model"] = json!("missing");
+        assert_eq!(route(&input)["reason"], "pinned model absent from registry");
+    }
+
+    #[test]
+    fn hard_gates_even_on_pins() {
+        for patch in [
+            json!({"verified":false}),
+            json!({"available":null}),
+            json!({"account_available":false}),
+            json!({"subscription_included":false}),
+            json!({"provider":"other"}),
+            json!({"requires_credits":true}),
+            json!({"paid":true}),
+            json!({"extra_usage":true}),
+            json!({"billing":"metered"}),
+            json!({"fable":true}),
+            json!({"efforts":[]}),
+            json!({"speeds":["fast"]}),
+            json!({"quality":59}),
+            json!({"capabilities":["review"]}),
+        ] {
+            let mut input = pair();
+            input["model"] = json!("a");
+            input["pinned"] = json!(true);
+            for (key, value) in patch.as_object().unwrap() {
+                input["models"][0][key] = value.clone();
+            }
+            let out = route(&input);
+            assert_eq!(out["status"], "blocked", "{patch} → {out}");
+            assert!(out["model"].is_null());
+        }
+        for input in [
+            Value::Null,
+            json!({}),
+            json!({"models":[model("test-FABLE","claude")]}),
+            json!({"models":[model("dup","codex"),model("dup","codex")]}),
+            json!({"models":[model("a","codex")],"visual":true}),
+            json!({"models":[model("a","codex")],"context_tokens":128001}),
+            json!({"models":[model("a","codex")],"allowed":[]}),
+        ] {
+            assert_eq!(route(&input)["status"], "blocked", "{input}");
+        }
+    }
+
+    #[test]
+    fn legacy_requires_exact_model_pin() {
+        let mut input = pair();
+        input["models"][0]["legacy"] = json!(true);
+        input["preferred"] = json!(["a"]);
+        assert_eq!(route(&input)["model"], "b");
+        input["pinned"] = json!(true);
+        input["model"] = json!("a");
+        assert_eq!(route(&input)["model"], "a");
+    }
+
+    #[test]
+    fn effort_and_speed_are_independent() {
+        for (provider, effort, speed, included, expected) in [
+            ("claude", "high", "standard", false, "selected"),
+            ("claude", "high", "fast", true, "blocked"),
+            ("codex", "high", "fast", false, "blocked"),
+            ("codex", "high", "fast", true, "selected"),
+            ("codex", "xhigh", "standard", true, "blocked"),
+            ("codex", "fast", "standard", true, "blocked"),
+            ("codex", "medium", "high", true, "blocked"),
+            ("codex", "low", "standard", true, "blocked"),
+        ] {
+            let mut input = json!({"provider":provider,"pinned":true,"effort":effort,
+                "speed":speed,"models":[model("a",provider)]});
+            input["models"][0]["speeds"] = json!(["standard", "fast"]);
+            input["models"][0]["fast_included"] = json!(included);
+            let out = route(&input);
+            assert_eq!(out["status"], expected, "{input} → {out}");
+            if expected == "selected" {
+                assert_eq!(out["speed"], speed);
+                assert_eq!(out["effort"], effort);
+            }
+        }
+    }
+
+    #[test]
+    fn high_risk_needs_quality_before_speed_or_headroom() {
+        let mut input = pair();
+        input["risk"] = json!("critical");
+        input["models"][0]["estimated_ms"] = json!(1);
+        input["models"][1]["quality"] = json!(90);
+        input["models"][1]["efforts"] = json!(["medium", "high", "xhigh"]);
+        input["preferred"] = json!(["a"]);
+        let out = route(&input);
+        assert_eq!(out["model"], "b");
+        assert_eq!(out["effort"], "xhigh");
+        assert_eq!(
+            out["trace"]["candidates"][0]["rejected"],
+            "below quality floor"
+        );
+        input["models"][1]["efforts"] = json!(["medium"]);
+        assert_eq!(route(&input)["status"], "blocked");
+    }
+
+    #[test]
+    fn predict_through_verification_with_rework_and_failures() {
+        let mut input = pair();
+        input["history"] = json!([
+            {"model":"a","elapsed_ms":10000,"verification_ms":5000,"corrections":2,"correction_ms":20000},
+            {"model":"a","elapsed_ms":30000,"accepted":false},
+            {"model":"b","elapsed_ms":40000,"task_kind":"coding"},
+            {"model":"b","elapsed_ms":80000,"task_kind":"review"},
+            {"model":"b","elapsed_ms":80000,"effort":"high"},
+            {"model":"b","elapsed_ms":u64::MAX}
+        ]);
+        let out = route(&input);
+        assert_eq!(out["model"], "b");
+        let trace = &out["trace"]["candidates"];
+        assert_eq!(trace[0]["predicted_ms"], 57500);
+        assert_eq!(trace[0]["samples"], 2);
+        assert_eq!(trace[1]["predicted_ms"], 40000);
+        assert_eq!(trace[1]["samples"], 1);
+    }
+
+    #[test]
+    fn context_continuity_and_review_independence() {
+        let mut input = pair();
+        input["session_model"] = json!("b");
+        assert_eq!(route(&input)["model"], "b");
+        input["context_tokens"] = json!(120000);
+        input["models"][0]["context_window"] = json!(256000);
+        assert_eq!(route(&input)["model"], "a");
+        input["context_tokens"] = json!(1000);
+        input["author_provider"] = json!("claude");
+        input["stage"] = json!("review");
+        assert_eq!(route(&input)["model"], "a");
+        input["models"][0]["available"] = json!(false);
+        assert_eq!(route(&input)["model"], "b");
+        input["scopes"] = json!({"project":{"cross_provider_review":"require"},
+            "stage":{"cross_provider_review":"off"}});
+        assert_eq!(route(&input)["status"], "blocked");
+        input["stage"] = json!("implementation");
+        assert_eq!(route(&input)["model"], "b");
     }
 
     #[test]
