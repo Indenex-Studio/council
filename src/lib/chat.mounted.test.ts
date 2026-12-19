@@ -690,3 +690,48 @@ it.each([[0, 75, 2], [10, 75, 6], [50, 75, 26], [10, 250, 5]])("publishes sideba
     vi.useRealTimers();
   }
 });
+
+it.each(["missing", "mismatch", "offline"])("offers explicit recovery for a %s Ask open without rerouting drafts", async failure => {
+  const view = { chat: { id: "original", kind: "ask", project_id: null }, seats: [], messages: [] } as unknown as ChatView;
+  const retry = deferred<ChatView>();
+  const get = vi.spyOn(api, "chatGet");
+  const fail = () => {
+    if (failure === "mismatch") get.mockResolvedValueOnce({ ...view, chat: { ...view.chat, project_id: "other" } });
+    else get.mockRejectedValueOnce(Error(failure === "missing" ? "no chat with id original" : "offline"));
+  };
+  const send = vi.spyOn(api, "askSend").mockRejectedValue(Error("unexpected send"));
+  draftFor("ask:original").text = "original private draft";
+  draftFor("ask:new").text = "independent draft";
+  fail();
+  get.mockReturnValueOnce(retry.promise);
+  await chat.open("original");
+  const component = mount(Ask, { target });
+  try {
+    await tick();
+    expect(target.querySelector("textarea")).toBeNull();
+    expect(target.textContent).toContain("Couldn’t open");
+    action("Retry").click();
+    await tick();
+    expect(target.querySelector("textarea")).toBeNull();
+    expect(get.mock.calls.map(call => call[0])).toEqual(["original", "original"]);
+    retry.resolve(view);
+    await vi.waitFor(() => expect(target.querySelector("textarea")?.value).toBe("original private draft"));
+    fail();
+    await chat.open("original");
+    await tick();
+    // A transient failure may retain an existing preview. Cold opens never
+    // present the unrelated new-chat draft as a follow-up.
+    if (failure === "offline") {
+      historyCache.drop("chat", "original");
+      fail();
+      await chat.open("original");
+      await tick();
+    }
+    action("New chat").click();
+    await tick();
+    expect(target.querySelector("textarea")?.value).toBe("independent draft");
+    expect(draftFor("ask:original").text).toBe("original private draft");
+    expect(send).not.toHaveBeenCalled();
+    expect(chat.verificationFailed).toBe(false);
+  } finally { await unmount(component); }
+});

@@ -47,7 +47,7 @@
   }
 
   function send() {
-    if (!draft.text.trim() || chosen.length === 0 || draft.posting) return;
+    if (chat.verificationFailed || (!v && chat.loading) || !draft.text.trim() || chosen.length === 0 || draft.posting) return;
     void chat.send(draft.text, chosen, () => {
       // Your question near the top, its answers growing below it.
       const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
@@ -94,6 +94,11 @@
       <button class="ghost small" disabled={chat.loading} onclick={() => chat.older(scroller)}>Load older messages</button>
     {/if}
       {#if !v && chat.loading}<div class="muted">Loading…</div>
+      {:else if !v && chat.verificationFailed}
+        <div class="empty">
+          <p class="muted">Couldn’t open this chat. Retry or start a new chat. Your drafts are separate.</p>
+          <button onclick={() => chat.open(null)}>New chat</button>
+        </div>
       {:else if !v}
         <div class="empty">
           <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your prompts and its own answers. Then, if you like, start a group chat and let them discuss.</p>
@@ -116,7 +121,7 @@
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
     {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}
 
-    {#if v || !chat.loading}
+    {#if v || (!chat.loading && !chat.verificationFailed)}
     <div class="composer card">
       <div class="seats row">
         {#each app.accounts as a (a.id)}

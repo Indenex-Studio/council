@@ -347,6 +347,7 @@ class ChatStore {
           historyCache.drop("chat", id);
           this.view = null;
           this.contextReady = false;
+          this.verificationFailed = true;
         } else if (!expansion || !this.contextReady) {
           this.contextReady = false;
           this.verificationFailed = true;
