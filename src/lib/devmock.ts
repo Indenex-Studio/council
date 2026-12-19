@@ -1,6 +1,6 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, ProjectInput, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
@@ -277,7 +277,18 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
       case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
-      case "project_update": return mockProjects[0];
+      case "project_update": {
+        const index = mockProjects.findIndex((project) => project.id === args.id);
+        if (index < 0) throw new Error("Project not found");
+        const previous = mockProjects[index];
+        const input = args.project as ProjectInput;
+        const updated = {
+          ...previous, ...input, id: previous.id, created_at: previous.created_at,
+          coordinator_backend: input.coordinator_backend ?? "claude", updated_at: Date.now(),
+        };
+        mockProjects[index] = updated;
+        return updated;
+      }
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
