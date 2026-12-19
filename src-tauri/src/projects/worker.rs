@@ -96,6 +96,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
         // Let discovery kill its group and reap the leader before unregistering.
         let prepared = super::prepare_worker(&st, &thread, &signals.startup).await;
         let mut ready = Some(ready);
+        let mut limited_from = None;
         let r = match prepared {
             _ if signals.startup.is_cancelled() => {
                 let _ = st.store.set_thread_status(&thread_id, "stopped", None);
@@ -107,6 +108,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
             Ok(spec) => {
                 let _ = ready.take().unwrap().send(Ok(()));
                 run(st.clone(), sink.clone(), thread_id.clone(), spec, &mut rx, signals).await
+                    .map(|exit| limited_from = exit)
             }
         };
         // Retain the receiver through discovery, account validation and
@@ -134,7 +136,20 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
             }
             emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
         }
-        st.workers.lock().await.remove(&thread_id);
+        // A usage-limit notification releases a supervisor slot. Reap first,
+        // then retire this registration and commit status under the same lock
+        // that gates replacement launches. Invoke sinks outside the lock.
+        {
+            let mut workers = st.workers.lock().await;
+            workers.remove(&thread_id);
+            if let Some(old) = &limited_from {
+                let _ = st.store.set_thread_status(&thread_id, "usage_limit", None);
+                super::status_changed(&st, &thread_id, old, "usage_limit");
+            }
+        }
+        if limited_from.is_some() {
+            emit(&sink, &thread_id, "status", json!({"status": "usage_limit", "error": null}));
+        }
         if let Some(ready) = ready {
             let _ = ready.send(r);
         }
@@ -216,6 +231,7 @@ struct Ctx {
     // Claude can coalesce overlapping prompts into one uncorrelated result.
     // Keep one active turn. Control frames never enter the prompt queue.
     claude_busy: bool,
+    limit_deadline: Option<tokio::time::Instant>,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -265,7 +281,7 @@ impl Ctx {
     fn ready_to_send(&self) -> bool {
         if self.unsent() == 0 { return false; }
         if self.kind == BackendKind::Claude {
-            return !self.claude_busy && !self.interrupting && self.status != "usage_limit";
+            return !self.claude_busy && !self.interrupting && self.limit_deadline.is_none();
         }
         self.codex_thread.is_some()
             && self.codex_start.is_none() && self.steer.is_none()
@@ -323,10 +339,14 @@ impl Ctx {
 
     fn apply(&mut self, e: BackendEvent) {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
-            if self.kind == BackendKind::Claude && (s == "usage_limit" || self.status == "usage_limit") {
+            if self.kind == BackendKind::Claude && (s == "usage_limit" || self.limit_deadline.is_some()) {
                 // A limit can arrive behind a success whose idle is still deferred.
                 self.completion = None;
-                self.set_status("usage_limit", None);
+                // Allow a final result to confirm delivery, but never let
+                // additional frames extend the rejection deadline.
+                self.limit_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(250)
+                });
             } else if matches!(e, BackendEvent::TurnDone { .. })
                 && matches!(s, "idle" | "failed") {
                 self.completion = Some(s);
@@ -439,7 +459,7 @@ impl Ctx {
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
-                    if self.status == "usage_limit" {
+                    if self.limit_deadline.is_some() || self.status == "usage_limit" {
                         crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, None);
                     }
                 } else if self.interrupting {
@@ -472,7 +492,8 @@ async fn write_line(stdin: &mut GroupInput<'_>, line: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, signals: Signals) -> Result<()> {
+// Return the pre-limit status when publication must wait for unregistration.
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, signals: Signals) -> Result<Option<String>> {
     let Signals { startup, stop } = signals;
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -505,6 +526,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             completion: None,
             writing_prompt: false,
             claude_busy: false,
+            limit_deadline: None,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -513,7 +535,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             biased;
             _ = startup.cancelled() => {
                 ctx.set_status("stopped", None);
-                return Ok(());
+                return Ok(None);
             }
             child = plan.spawn_configured(|cmd| super::scratch::configure(cmd, &spec)) => OwnedGroup::new(child.with_context(|| format!("could not start {}", plan.program.display()))?),
         };
@@ -578,13 +600,18 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.completion = Some("idle");
             }
             loop {
+                let limit = ctx.limit_deadline;
+                if limit.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                    break;
+                }
                 ctx.expire_steer();
                 ctx.publish_completion(rx);
                 tokio::select! {
                     // A ready verification reply must never outrun a pending cancellation.
                     // Return here between prompts, including those queued before startup.
                     biased;
-                    cmd = rx.recv(), if !child.draining() => match cmd {
+                    _ = async { tokio::time::sleep_until(limit.unwrap()).await }, if limit.is_some() => break,
+                    cmd = rx.recv(), if !child.draining() && limit.is_none() => match cmd {
                         Some(Cmd::Stop) | None => {
                             ctx.stopping = true;
                             break;
@@ -621,8 +648,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             match account.kind {
                                 BackendKind::Claude => {
                                     for e in claude::parse_line(&l) { ctx.apply(e); }
-                                    if ctx.status == "usage_limit" && !ctx.claude_busy {
-                                        break;
+                                    if ctx.limit_deadline.is_some() {
+                                        rx.close();
+                                        if !ctx.claude_busy { break; }
                                     }
                                 }
                                 BackendKind::Codex => {
@@ -678,7 +706,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             let _ = child.signal(libc::SIGTERM);
         }
         if session.is_ok() && !ctx.writing_prompt {
-            let grace = if ctx.stopping { 250 } else { 3000 };
+            let grace = if ctx.stopping || ctx.limit_deadline.is_some() { 250 } else { 3000 };
             let _ = tokio::time::timeout(std::time::Duration::from_millis(grace), child.exited()).await;
         }
         let cleanup = child.finish().await;
@@ -713,11 +741,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 bail!("Codex exited before session verification.{warning}");
             }
         }
-        if !codex_worker && !ctx.stopping && ctx.status == "usage_limit" {
+        if !ctx.stopping && ctx.limit_deadline.is_some() {
             if report {
                 ctx.add("error", "Council", &format!("Claude reached its usage limit.{warning}"), None, None, None);
             }
-            return Ok(());
+            return Ok(Some(ctx.status));
         }
         if !ctx.stopping && report {
             let backend = if codex_worker { "Codex" } else { "Claude" };
@@ -735,7 +763,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             ctx.add("error", "Council", w, None, None, None);
         }
         ctx.set_status(final_status, why.as_deref());
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1096,6 +1124,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         completion: None,
         writing_prompt: false,
         claude_busy: false,
+        limit_deadline: None,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

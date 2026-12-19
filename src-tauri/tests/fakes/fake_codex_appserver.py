@@ -190,6 +190,19 @@ def claude_result():
     send({"type": "result", "subtype": "success", "is_error": False,
           "result": "fixture complete", "permission_denials": []})
 
+if mode == "claude-rejected-live":
+    import signal, time
+    signal.alarm(10)
+    assert read()["type"] == "user"
+    with Path("launches").open("a") as log:
+        print(os.getpid(), file=log)
+    while not Path("release").exists():
+        time.sleep(.002)
+    send({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}})
+    # Keep stdout open even after Council closes stdin. Record any replay.
+    Path("tail").write_text(sys.stdin.read())
+    signal.pause()
+
 if mode == "claude-private-scratch":
     import signal, time
     signal.alarm(10)

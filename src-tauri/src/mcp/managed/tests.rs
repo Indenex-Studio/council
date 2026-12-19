@@ -1916,3 +1916,77 @@ async fn t74_private_scratch_never_walks_existing_or_substituted_roots() {
         "original"
     );
 }
+
+#[tokio::test]
+async fn t74_claude_rejection_without_result_reaps_before_notifying_supervisor() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = claude_fixture("claude-rejected-live");
+    let dir = folder.path();
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    let (tx, mut published) = tokio::sync::mpsc::unbounded_channel();
+    let sink: crate::chats::Sink = {
+        let st = st.clone();
+        let id = t.id.clone();
+        Arc::new(move |_, v| {
+            if v["kind"] == "status" && v["status"] == "usage_limit" {
+                tx.send(st.workers.try_lock().is_ok_and(|w| !w.contains_key(&id)))
+                    .unwrap();
+            }
+        })
+    };
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("first".into()))
+        .await
+        .unwrap();
+    wait_for_file(&dir.join("launches"), "\n").await;
+    let pid: i32 = std::fs::read_to_string(dir.join("launches"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    projects::command(&st, &t.id, Cmd::Send("tail".into()))
+        .await
+        .unwrap();
+    std::fs::write(dir.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let change = changes.recv().await.unwrap();
+            if change.new == "usage_limit" {
+                break;
+            }
+            assert!(matches!(change.new.as_str(), "starting" | "working"));
+        }
+        // At the first supervisor notification the launcher must already be reaped.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(!projects::is_running(&st, &t.id).await);
+        assert!(published.recv().await.unwrap());
+    })
+    .await
+    .expect("rejection left a worker running");
+    assert!(changes.try_recv().is_err());
+    assert!(published.try_recv().is_err());
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "usage_limit");
+    assert_eq!(std::fs::read_to_string(dir.join("tail")).unwrap(), "");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let items = st.store.items(&t.id, None).unwrap();
+    let warnings: Vec<_> = items
+        .iter()
+        .filter(|i| i.text.contains("Delivery is uncertain"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].text.contains("One queued message was not sent"));
+    assert!(warnings[0].text.contains("did not replay"));
+    assert!(crate::chats::limits(&st).iter().any(|l| l.limited));
+}
