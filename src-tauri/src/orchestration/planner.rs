@@ -82,8 +82,94 @@ fn overlaps(a: &str, b: &str) -> bool {
     under(a, b) || under(b, a)
 }
 
+fn text(value: &Value) -> Result<Vec<&str>, String> {
+    if value.is_string() {
+        return Ok(vec![name(value)?]);
+    }
+    list(value)?.iter().map(name).collect()
+}
+
+// A group supplies context and prerequisites, never a second worker. The
+// coordinator specifies the actual interfaces and independently owned units.
+fn decompose<'a>(rows: &'a [Value], retries: u64) -> Result<(Tasks<'a>, Option<&'a str>), String> {
+    let mut tasks = Tasks::new();
+    let mut groups = BTreeMap::new();
+    let mut integration = None;
+    for row in rows {
+        let group = name(&row["id"])?;
+        let (parent, units) = if row.get("units").is_some() {
+            let units = list(&row["units"])?;
+            if units.is_empty() || groups.insert(group, Vec::new()).is_some() {
+                return Err(format!("empty or duplicate group {group}"));
+            }
+            if !matches!(row["status"].as_str(), None | Some("pending"))
+                || row["task_kind"] == "integration"
+                || ["files", "provider", "resources", "attempts", "max_retries"]
+                    .iter()
+                    .any(|k| !row[k].is_null())
+            {
+                return Err(format!(
+                    "{group}: assign ownership, limits and status on each unit"
+                ));
+            }
+            (row, units)
+        } else {
+            (&Value::Null, std::slice::from_ref(row))
+        };
+        for raw in units {
+            let id = name(&raw["id"])?;
+            if !parent.is_null() {
+                if raw.get("units").is_some() {
+                    return Err("nested units".into());
+                }
+                groups.get_mut(group).unwrap().push(id);
+            }
+            let mut task = Task::parse(raw, retries).map_err(|e| format!("{id}: {e}"))?;
+            task.parent = parent;
+            task.deps.extend(
+                list(&parent["dependencies"])?
+                    .iter()
+                    .map(name)
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            if raw["task_kind"] == "integration" && integration.replace(id).is_some() {
+                return Err("multiple integration owners".into());
+            }
+            if tasks.insert(id, task).is_some() {
+                return Err(format!("duplicate task {id}"));
+            }
+        }
+    }
+    for group in groups.keys() {
+        if tasks.contains_key(group) {
+            return Err(format!("ambiguous group {group}"));
+        }
+    }
+    if !groups.is_empty() {
+        for task in tasks.values_mut() {
+            for dep in std::mem::take(&mut task.deps) {
+                if let Some(units) = groups.get(dep) {
+                    task.deps.extend(units);
+                } else {
+                    task.deps.insert(dep);
+                }
+            }
+        }
+    }
+    if let Some(owner) = integration {
+        let deps = tasks
+            .keys()
+            .copied()
+            .filter(|&id| id != owner)
+            .collect::<Vec<_>>();
+        tasks.get_mut(owner).unwrap().deps.extend(deps);
+    }
+    Ok((tasks, integration))
+}
+
 struct Task<'a> {
     raw: &'a Value,
+    parent: &'a Value,
     deps: BTreeSet<&'a str>,
     files: BTreeSet<String>,
     resources: Counts<'a>,
@@ -121,6 +207,7 @@ impl<'a> Task<'a> {
         };
         Ok(Self {
             raw,
+            parent: &Value::Null,
             deps,
             files,
             provider,
@@ -134,7 +221,65 @@ impl<'a> Task<'a> {
     }
 
     fn done(&self) -> bool {
-        matches!(self.status, "done" | "completed" | "succeeded")
+        matches!(self.status, "done" | "completed" | "succeeded") && !self.has_gaps()
+    }
+
+    fn has_gaps(&self) -> bool {
+        [self.raw, self.parent].iter().any(|v| {
+            let gaps = &v["unavailable_checks"];
+            !gaps.is_null() && !gaps.as_array().is_some_and(Vec::is_empty)
+        }) || self.raw["interaction_supported"] == false
+    }
+
+    fn context(&self, key: &str) -> Result<Vec<&'a str>, String> {
+        let mut fields = text(&self.parent[key])?;
+        fields.extend(text(&self.raw[key])?);
+        Ok(fields)
+    }
+
+    fn brief(&self, id: &str, owner: Option<&str>) -> Result<Value, String> {
+        let objective = if self.raw["objective"].is_null() {
+            id
+        } else {
+            name(&self.raw["objective"])?
+        };
+        let mut inputs = self.context("inputs")?;
+        if !self.parent["objective"].is_null() {
+            inputs.push(name(&self.parent["objective"])?);
+        }
+        let mut boundaries = self.context("boundaries")?;
+        boundaries.push(if self.files.is_empty() {
+            "Read only. No writes."
+        } else {
+            "Write only within the listed paths in your own worktree."
+        });
+        if owner != Some(id) {
+            boundaries.push("Hand off integration to the single owner.");
+        }
+        let mut outputs = self.context("expected_outputs")?;
+        if outputs.is_empty() {
+            outputs.push(if self.files.is_empty() {
+                "Findings with supporting evidence"
+            } else {
+                "Worker branch, commit SHA and change summary"
+            });
+        }
+        let mut acceptance = self.context("acceptance")?;
+        if acceptance.is_empty() {
+            acceptance.push(objective);
+        }
+        let mut checks = self.context("checks")?;
+        if checks.is_empty() {
+            checks.push("Check each acceptance criterion against the actual result and run applicable project checks.");
+        }
+        Ok(json!({
+            "id":id, "group":self.parent["id"], "objective":objective,
+            "inputs":inputs, "boundaries":boundaries, "files":self.files,
+            "expected_outputs":outputs, "acceptance":acceptance, "checks":checks,
+            "dependencies":self.deps, "resources":self.resources,
+            "integration_owner":owner.unwrap_or("integrator"),
+            "fresh_context":true, "max_retries":self.retries
+        }))
     }
 
     fn live(&self) -> bool {
@@ -146,6 +291,7 @@ impl<'a> Task<'a> {
 
     fn hold(&self) -> Option<&'static str> {
         match self.status {
+            "done" | "completed" | "succeeded" if self.has_gaps() => Some("unavailable_checks"),
             "stalled" | "uncertain" => Some("verify_worker"),
             _ if self.live() => Some("active"),
             "pending" | "queued" | "ready" | "failed" | "changes_requested" => {
@@ -356,27 +502,8 @@ fn schedule(input: &Value) -> Result<Value, String> {
     {
         return Err("unknown provider cap".into());
     }
-    let mut tasks = Tasks::new();
-    let mut integration = None;
     let rows = input["tasks"].as_array().ok_or("expected tasks array")?;
-    for raw in rows {
-        let id = name(&raw["id"])?;
-        let task = Task::parse(raw, retries).map_err(|e| format!("{id}: {e}"))?;
-        if task.raw["task_kind"] == "integration" && integration.replace(id).is_some() {
-            return Err("multiple integration owners".into());
-        }
-        if tasks.insert(id, task).is_some() {
-            return Err(format!("duplicate task {id}"));
-        }
-    }
-    if let Some(owner) = integration {
-        let deps = tasks
-            .keys()
-            .copied()
-            .filter(|&id| id != owner)
-            .collect::<Vec<_>>();
-        tasks.get_mut(owner).unwrap().deps.extend(deps);
-    }
+    let (tasks, integration) = decompose(rows, retries)?;
     let mut active = Tasks::new();
     for reservation in list(&input["active"])? {
         let id = name(&reservation["id"])?;
@@ -398,9 +525,15 @@ fn schedule(input: &Value) -> Result<Value, String> {
     }
 
     let graph = graph(&tasks);
+    let mut briefs = BTreeMap::new();
     let mut blocked = Vec::new();
     let mut candidates = Vec::new();
     for (&id, task) in &tasks {
+        briefs.insert(
+            id,
+            task.brief(id, integration)
+                .map_err(|e| format!("{id}: {e}"))?,
+        );
         if task.done() {
             continue;
         }
@@ -459,7 +592,7 @@ fn schedule(input: &Value) -> Result<Value, String> {
         limit
     );
     Ok(json!({
-        "ready":ready, "blocked":blocked, "reviews":[], "reason":reason,
+        "ready":ready, "blocked":blocked, "reviews":[], "reason":reason, "briefs":briefs,
         "profile":profile, "max_parallel":limit, "max_retries":retries,
         "assignments":assignments, "cross_provider":opportunities,
         "cycles":graph.cycles, "critical_path":graph.critical_path,
@@ -478,6 +611,60 @@ mod tests {
             .iter()
             .find(|b| b["id"] == id)
             .unwrap()["reason"]
+    }
+
+    #[test]
+    fn group_fans_out_and_dependents_wait_for_all_outputs() {
+        let mut input = json!({"tasks":[
+            {"id":"base","status":"done"},
+            {"id":"goal","objective":"Add export","inputs":"schema","dependencies":["base"],
+             "boundaries":["Keep compatibility"],"checks":"Run export tests",
+             "units":[
+                {"id":"lib","objective":"Implement export","files":["./lib/"],"acceptance":"Valid output"},
+                {"id":"tests","objective":"Cover public API","files":["tests"],"expected_outputs":"Cases"}
+             ]},
+            {"id":"check","dependencies":["goal","lib"]}
+        ]});
+        let p = plan(&input);
+        assert_eq!(p["ready"], json!(["lib", "tests"]));
+        let b = &p["briefs"]["lib"];
+        assert_eq!(b["group"], "goal");
+        assert_eq!(b["inputs"], json!(["schema", "Add export"]));
+        assert_eq!(b["boundaries"][0], "Keep compatibility");
+        assert_eq!(b["acceptance"], json!(["Valid output"]));
+        assert_eq!(b["checks"], json!(["Run export tests"]));
+        assert_eq!(b["files"], json!(["lib"]));
+        assert_eq!(b["dependencies"], json!(["base"]));
+        assert_eq!(p["briefs"]["tests"]["expected_outputs"], json!(["Cases"]));
+        assert_eq!(
+            p["briefs"]["check"]["dependencies"],
+            json!(["lib", "tests"])
+        );
+        input["tasks"][1]["units"][0]["status"] = json!("completed");
+        input["tasks"][1]["units"][1]["status"] = json!("done");
+        assert_eq!(plan(&input)["ready"], json!(["check"]));
+        input["tasks"][1]["unavailable_checks"] = json!(["No export tool"]);
+        let p = plan(&input);
+        assert_eq!(p["ready"], json!([]));
+        assert_eq!(reason(&p, "lib"), "unavailable_checks");
+        assert_eq!(reason(&p, "check"), "dependencies");
+    }
+
+    #[test]
+    fn invalid_inputs_cannot_reserve_or_duplicate_work() {
+        for input in [
+            json!({"tasks":[{"id":"x","units":[{"id":"x"}]}]}),
+            json!({"tasks":[{"id":"x","units":[]}]}),
+            json!({"tasks":[{"id":"x","dependencies":"wrong"}]}),
+            json!({"tasks":[{"id":"x"}],"active":[{"id":"x"}]}),
+            json!({"tasks":[{"id":"x","resources":{"gpu":-1}}]}),
+            json!({"tasks":[{"id":"x"},{"id":"x"}]}),
+            json!({"tasks":[{"id":"x"}],"provider_caps":{"other":1}}),
+        ] {
+            let p = plan(&input);
+            assert_eq!(p["ready"], json!([]));
+            assert_eq!(p["blocked"][0]["reason"], "invalid_input");
+        }
     }
 
     #[test]
