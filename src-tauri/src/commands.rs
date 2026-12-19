@@ -155,7 +155,9 @@ pub async fn chat_delete(st: State<'_, Shared>, id: String) -> R<()> {
     if running {
         return Err("Stop the running replies first".into());
     }
-    st.store.delete_chat(&id).map_err(err)
+    st.store.delete_chat(&id).map_err(err)?;
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": id}));
+    Ok(())
 }
 
 #[tauri::command]
@@ -432,7 +434,9 @@ pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) 
 
 #[tauri::command]
 pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::delete_project(&st, &id).await.map_err(err)
+    projects::delete_project(&st, &id).await.map_err(err)?;
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id}));
+    Ok(())
 }
 
 #[tauri::command]
@@ -575,7 +579,9 @@ pub async fn thread_rerun_denied(st: State<'_, Shared>, app: AppHandle, id: Stri
 
 #[tauri::command]
 pub async fn thread_remove(st: State<'_, Shared>, id: String, delete_worktree: bool, force: bool) -> R<()> {
-    projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)
+    projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)?;
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "thread", "id": id}));
+    Ok(())
 }
 
 #[tauri::command]

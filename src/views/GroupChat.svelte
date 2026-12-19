@@ -68,8 +68,7 @@
   async function remove() {
     if (!confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
-    if ((await chat.run(() => api.chatDelete(id))) !== undefined && chat.view?.chat.id === id) {
-      await chat.open(null);
+    if ((await chat.run(() => api.chatDelete(id))) !== undefined) {
       await chat.loadRecent();
     }
   }
@@ -127,7 +126,7 @@
         <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
-    <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={v.chat.id} mine=".user" />
+    <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={"chat:" + v.chat.id} mine=".user" />
     </div>
 
   {#if chat.group?.trimmed}

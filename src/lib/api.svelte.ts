@@ -1,4 +1,5 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
+import { forgetHistory } from "./historyCache";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
@@ -23,6 +24,7 @@ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Pro
   remoteState.offline = false;
   if (r.status === 401) {
     remoteState.unpaired = true;
+    forgetHistory(null);
     throw "This device isn't paired with Council.";
   }
   const j = await r.json().catch(() => ({ error: `Council answered ${r.status}` }));
@@ -509,6 +511,7 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  decisions: Decision[];
   revision: string;
   unchanged: boolean;
   has_older: boolean;
@@ -671,7 +674,7 @@ export const api = {
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
   chatGet: (id: string, limit?: number, known?: string) => invoke<ChatView>("chat_get", { id, limit, known }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
-  chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
+  chatDelete: (id: string) => invoke<void>("chat_delete", { id }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>
     invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds }),
   replyStop: (messageId: string) => invoke<void>("reply_stop", { messageId }),
@@ -722,7 +725,7 @@ export const api = {
   projectGet: (id: string) => invoke<Project>("project_get", { id }),
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
-  projectDelete: (id: string) => invoke<void>("project_delete", { id }),
+  projectDelete: (id: string) => invoke<void>("project_delete", { id }).then(result => { forgetHistory({ kind: "project", id }); return result; }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
   projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
@@ -778,7 +781,7 @@ export const api = {
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
-  threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }),
+  threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   workersList: () => invoke<WorkerRow[]>("workers_list"),
   updateStatus: () => invoke<UpdateStatus>("update_status"),

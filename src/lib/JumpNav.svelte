@@ -1,6 +1,11 @@
 <script module lang="ts">
+  import { onForget } from "./historyCache";
   // Only remember reading positions, never pin a returning reader to yesterday's bottom.
   const positions = new Map<string, { id: string; offset: number }>();
+  onForget(removal => {
+    if (removal) positions.delete(removal.kind + ":" + removal.id);
+    else positions.clear();
+  });
 </script>
 <script lang="ts">
   import { untrack } from "svelte";
@@ -46,7 +51,11 @@
     }
     const top = scroller.getBoundingClientRect().top;
     const el = [...scroller.querySelectorAll<HTMLElement>("[data-item]")].find(e => e.getBoundingClientRect().bottom > top);
-    if (el?.dataset.item) positions.set(key, { id: el.dataset.item, offset: el.getBoundingClientRect().top - top });
+    if (el?.dataset.item) {
+      positions.delete(key);
+      positions.set(key, { id: el.dataset.item, offset: el.getBoundingClientRect().top - top });
+      if (positions.size > 64) positions.delete(positions.keys().next().value!);
+    }
   }
   $effect(() => {
     const saved = positions.get(key);

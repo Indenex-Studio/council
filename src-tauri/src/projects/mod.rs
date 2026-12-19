@@ -953,6 +953,7 @@ pub struct ThreadView {
     pub has_older: bool,
     pub revision: String,
     pub unchanged: bool,
+    pub decisions: Vec<crate::store::Decision>,
     pub running: bool,
     pub dirty: Option<bool>,
     /// Where its commits stand (local workers with a branch).
@@ -973,7 +974,12 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     let metadata = limit.unwrap_or(0) == 0;
     let dirty = thread.worktree_path.as_deref().filter(|_| metadata && thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = if metadata { delivery_of(&thread) } else { None };
-    Ok(ThreadView { revision, unchanged, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    let decisions = if limit == Some(0) {
+        Vec::new()
+    } else {
+        st.store.project_decisions(&thread.project_id, true)?.into_iter().filter(|d| d.thread_id == thread_id).collect()
+    };
+    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).

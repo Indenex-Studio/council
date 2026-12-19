@@ -21,7 +21,8 @@
 
   let { project }: { project: Project } = $props();
   // The parent keys this component by conversation, including all asynchronous actions.
-  const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller);
+  const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller,
+    untrack(() => JSON.stringify([project.coordinator_account_id, project.reviewer_account_id])));
   const draft = draftFor("ProjectChat:" + timeline.id);
   onMount(() => timeline.start());
   let showIndex = $state(false);
@@ -120,7 +121,7 @@
   });
   const coordAcct = $derived(app.accounts.find((a) => a.id === project.coordinator_account_id));
   const revAcct = $derived(app.accounts.find((a) => a.id === project.reviewer_account_id));
-  const openDecisions = $derived((c?.decisions ?? []).filter((d) => !d.answer));
+  const openDecisions = $derived(timeline.verified ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
   $effect(() => {
@@ -322,7 +323,7 @@
           <span class="mono ell grow">{i.label === "mcp" ? "⚙ " : "$ "}{i.text}</span><span class="muted">{i.status === "running" ? "…" : i.status === "error" ? "failed" : ""}</span>
         </button>
         {#if expanded[i.id]}<pre class="io">{JSON.stringify(i.data?.input ?? {}, null, 2)}{i.data?.output ? `\n\n${i.data.output}` : ""}</pre>{/if}
-      {:else if i.kind === "approval"}
+      {:else if i.kind === "approval" && timeline.verified}
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
@@ -347,7 +348,7 @@
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
-    {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={project.id} mine=".user" />{/if}
+    {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={"project:" + project.id} mine=".user" />{/if}
     </div>
 
   {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
