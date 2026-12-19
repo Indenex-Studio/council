@@ -225,6 +225,16 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args[k].as_str().filter(|x| !x.trim().is_empty()).with_context(|| format!("`{k}` is required"))
 }
 
+fn continuation_branch(args: &Value) -> Result<Option<String>> {
+    let Some(value) = args.get("start_from_branch") else { return Ok(None) };
+    let name = value.as_str().context("start_from_branch must be a branch name")?;
+    if name.trim().is_empty() {
+        bail!("start_from_branch cannot be blank");
+    }
+    projects::workspace::check_branch(name).context("invalid start_from_branch")?;
+    Ok(Some(name.to_owned()))
+}
+
 /// A worker of the caller's project, by id or number.
 fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
     let t = match id.trim().trim_start_matches('#').parse::<i64>() {
@@ -257,6 +267,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let sink = st.sink();
     match name {
         "spawn_worker" => {
+            let start_from = continuation_branch(args)?;
             let backend = args["backend"].as_str().unwrap_or("claude");
             if !["claude", "codex"].contains(&backend) {
                 bail!("backend must be claude or codex");
@@ -268,7 +279,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -746,6 +757,27 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_omitted_continuations_default_to_the_project_base() {
+        assert_eq!(continuation_branch(&json!({})).unwrap(), None);
+        assert_eq!(continuation_branch(&json!({"start_from_branch":"fix/one"})).unwrap().as_deref(), Some("fix/one"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let st = Arc::new(AppState::new(paths, crate::store::Store::in_memory().unwrap(), Default::default()));
+        let project = st.store.create_project(&crate::store::ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), ..Default::default()
+        }).unwrap();
+        let grant = Grant { owner: Owner::Coordinator, project_id: project.id.clone(), thread_id: "fixture".into() };
+        for value in [json!(""), json!("  "), json!("--all"), json!("-topic"), json!("main:other"), json!(null), json!(42)] {
+            let args = json!({"title":"Continue", "task":"Test", "start_from_branch":value});
+            let error = call(&st, &grant, "spawn_worker", &args).await.unwrap_err();
+            assert!(error.to_string().contains("start_from_branch"), "{error:#}");
+            assert!(st.store.threads(Some(&project.id)).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn tool_sets_per_owner() {
