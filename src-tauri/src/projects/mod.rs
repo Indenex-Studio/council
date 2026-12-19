@@ -572,7 +572,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         let result = claude_cloud::create(&st, &sink, project, &thread, account, &brief).await;
         let status = if result.is_ok() { "cloud_pending" } else { "failed" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
-        st.store.set_thread_status(&thread.id, status, error.as_deref())?;
+        st.store.finish_cloud_launch(&thread.id, result.as_ref().ok().map(String::as_str), error.as_deref())?;
         emit(&sink, &thread.id, "status", json!({"status": status, "error": error}));
         status_changed(&st, &thread.id, "starting", status);
         result?;
@@ -934,7 +934,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
     let old = st.store.thread(thread_id)?.status;
-    st.store.set_thread_status(thread_id, "done", None)?;
+    st.store.mark_worker_done(thread_id)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
     status_changed(st, thread_id, &old, "done");
     Ok(())
@@ -1285,8 +1285,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn claude_cloud_restart_and_delivery() {
+    fn web_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
         use std::os::unix::fs::PermissionsExt;
         let (d, st, sink, _, proj) = setup(true);
         let mut input = project_input(&proj);
@@ -1302,6 +1301,53 @@ mod tests {
             s.claude_path = s.gh_path.clone();
         }
         std::fs::write(d.path().join("repo/private-file"), "local").unwrap();
+        (d, st, sink, proj)
+    }
+
+    #[tokio::test]
+    async fn cloud_launch_blocks_removal_and_recovers_receipts() {
+        let (d, st, sink, proj) = web_fixture();
+        for name in ["pause", "fail-after-receipt"] {
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        let mut req = new(&proj, &st, BackendKind::Claude, "pause");
+        req.cloud = true;
+        let launch = start_thread(st.clone(), sink.clone(), req);
+        let while_starting = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !d.path().join("entered").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let t = st.store.threads(Some(&proj.id)).unwrap().remove(0);
+            assert!(mark_done(&st, &sink, &t.id).await.is_err());
+            assert!(remove_thread(&st, &t.id, false, false).await.is_err());
+            assert!(delete_project(&st, &proj.id).await.is_err());
+            assert!(st.store.finish_cloud_launch(&t.id, Some("session_not_saved"), None).is_err());
+            std::fs::write(d.path().join("release"), "").unwrap();
+            t.id
+        };
+        let (result, id) = tokio::join!(launch, while_starting);
+        assert!(result.is_err());
+        let t = st.store.thread(&id).unwrap();
+        assert_eq!(t.status, "failed");
+        let receipt = claude_cloud::session(&t).unwrap();
+        assert!(st.store.save_cloud_receipt(&id, "session_overwrite").is_err());
+        // Simulate a crash after persisting the receipt but before the final status write.
+        st.store.set_thread_status(&id, "starting", None).unwrap();
+        assert!(st.store.mark_threads_interrupted().unwrap().is_empty());
+        let recovered = st.store.thread(&id).unwrap();
+        assert_eq!(recovered.status, "cloud_pending");
+        assert_eq!(claude_cloud::session(&recovered).unwrap(), receipt);
+        mark_done(&st, &sink, &id).await.unwrap();
+        assert!(st.store.finish_cloud_launch(&id, Some(receipt), None).is_err());
+        assert_eq!(st.store.thread(&id).unwrap().status, "done");
+        assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn claude_cloud_restart_and_delivery() {
+        let (d, st, sink, proj) = web_fixture();
         let launch = |title| {
             let mut req = new(&proj, &st, BackendKind::Claude, title);
             req.cloud = true;

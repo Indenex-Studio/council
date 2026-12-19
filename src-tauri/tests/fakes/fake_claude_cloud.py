@@ -22,5 +22,13 @@ elif '--cloud' in a:
     assert 'private-file' not in os.listdir()
     sid='session_0000'+str(os.getpid())
     with open(root/'launches','a') as f: print(sid,file=f)
+    if (root/'pause').exists():
+        import time
+        (root/'entered').touch()
+        for _ in range(500):
+            if (root/'release').exists(): break
+            time.sleep(0.01)
+        else: sys.exit('test did not release launch')
     print('View: https://claude.ai/code/'+sid)
+    if (root/'fail-after-receipt').exists(): sys.exit(1)
 else: sys.exit('unexpected command')

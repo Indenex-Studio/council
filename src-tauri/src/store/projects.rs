@@ -330,8 +330,11 @@ impl Store {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        if self.conn().execute("DELETE FROM projects WHERE id = ?1", params![id])? == 0 {
-            bail!("no project with id {id}");
+        if self.conn().execute(
+            "DELETE FROM projects WHERE id=?1 AND NOT EXISTS (
+                SELECT 1 FROM threads WHERE project_id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+            )", params![id])? == 0 {
+            bail!("Project missing or Claude cloud launch still in progress");
         }
         Ok(())
     }
@@ -409,6 +412,40 @@ impl Store {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)
     }
+    /// A receipt can arrive before the CLI exits. Commit it before any further await.
+    pub(crate) fn save_cloud_receipt(&self, id: &str, session: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET session_id=?2, updated_at=?3
+             WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+             AND session_id IS NULL AND cloud_env IS NOT NULL",
+            params![id, session, now_ms()],
+        )?;
+        if n != 1 { bail!("Claude launch changed before its receipt could be saved"); }
+        Ok(())
+    }
+
+    pub(crate) fn finish_cloud_launch(&self, id: &str, session: Option<&str>, error: Option<&str>) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET status=CASE WHEN ?3 IS NULL THEN 'cloud_pending' ELSE 'failed' END,
+                error=?3, updated_at=?4
+             WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+             AND (?3 IS NOT NULL OR (session_id=?2 AND ?2 IS NOT NULL))",
+            params![id, session, error, now_ms()],
+        )?;
+        if n != 1 { bail!("Cannot confirm Claude launch persistence. Check claude.ai/code before retrying"); }
+        Ok(())
+    }
+
+    pub(crate) fn mark_worker_done(&self, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET status='done', error=NULL, updated_at=?2
+             WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
+            params![id, now_ms()],
+        )?;
+        if n != 1 { bail!("Thread missing or Claude cloud launch still in progress"); }
+        Ok(())
+    }
+
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
         self.set_thread(id, "session_id", &session)
     }
@@ -471,9 +508,15 @@ impl Store {
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<()> {
-        let c = self.conn();
-        c.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
-        c.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM threads WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting' AND branch IS NOT NULL)",
+            params![id],
+        )?;
+        if n != 1 { bail!("Thread missing or Claude cloud launch still in progress"); }
+        tx.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -481,6 +524,8 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
+        c.execute("UPDATE threads SET status='cloud_pending', error=NULL
+                   WHERE cloud=1 AND backend='claude' AND status='starting' AND session_id IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
@@ -576,7 +621,9 @@ impl Store {
 
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
     pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
-        self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;
+        let n = self.conn().execute("UPDATE threads SET cloud=1, cloud_env=?1, branch=?2, base=?3, worktree_path=NULL
+            WHERE id=?4 AND status='starting' AND (branch=?2 OR branch IS NULL) AND session_id IS NULL", params![env, branch, base, id])?;
+        if n != 1 { bail!("Cloud launch no longer owns this thread"); }
         Ok(())
     }
 

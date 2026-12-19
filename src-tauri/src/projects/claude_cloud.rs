@@ -56,6 +56,7 @@ fn pinned<'a>(p: &Project, t: &'a Thread) -> Result<&'a str> {
         repo == saved && sha(base),
         "Project differs from Claude's launch repository"
     );
+    ensure!(t.status != "starting", "Claude cloud launch still in progress");
     session(t)?;
     Ok(base)
 }
@@ -97,7 +98,7 @@ pub async fn create(
     t: &Thread,
     account: &Account,
     brief: &str,
-) -> Result<()> {
+) -> Result<String> {
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
@@ -150,11 +151,10 @@ pub async fn create(
         account,
         cwd: &cwd,
     }
-    .launch(&task)
+    .launch(&task, |id| st.store.save_cloud_receipt(&t.id, id))
     .await?;
-    st.store.set_thread_session(&t.id, Some(&id))?;
     note(st, sink, &t.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
-    Ok(())
+    Ok(id)
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {

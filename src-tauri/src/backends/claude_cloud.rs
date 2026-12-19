@@ -113,7 +113,7 @@ impl Client<'_> {
         Ok(())
     }
     // Creation requires a terminal. Read only, never answer onboarding, permission or trust prompts.
-    pub async fn launch(&self, brief: &str) -> Result<String> {
+    pub async fn launch(&self, brief: &str, persist: impl Fn(&str) -> Result<()>) -> Result<String> {
         self.check().await?;
         let (mut master, mut slave) = (-1, -1);
         let size = libc::winsize {
@@ -175,6 +175,7 @@ impl Client<'_> {
                 let text = String::from_utf8_lossy(&bytes);
                 if let Some((lines, _)) = text.rsplit_once('\n') {
                     if let Some(id) = receipt(lines) {
+                        persist(&id).with_context(|| format!("Save failed for {URL}{id}. Check it manually before retrying"))?;
                         // The CLI may stay attached after creation. Give an immediate refusal
                         // a chance to exit before detaching the local terminal.
                         sleep(Duration::from_millis(100)).await;
@@ -236,11 +237,11 @@ else:
         };
         for mode in ["old", "login", "denied"] {
             std::fs::write(d.path().join("mode"), mode).unwrap();
-            assert!(client.launch("Council task").await.is_err());
+            assert!(client.launch("Council task", |_| Ok(())).await.is_err());
             assert_eq!(d.path().join("called").exists(), mode == "denied");
         }
         std::fs::write(d.path().join("mode"), "ok").unwrap();
-        let id = client.launch("Council task").await.unwrap();
+        let id = client.launch("Council task", |_| Ok(())).await.unwrap();
         assert_eq!(id, "session_12345678");
         client.send(&id, "--local").await.unwrap();
         assert!(client.send("--cloud", "oops").await.is_err());
