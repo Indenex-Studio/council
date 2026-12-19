@@ -4,15 +4,26 @@
 Each turn: says a few words, runs `echo hi` (completed), asks for approval to `touch /x`, waits for
 the answer, reports it, and completes. `thread/resume` keeps the same thread id. A message containing
 "steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
-print fixed answers.
+return account-specific fixture inventories.
 """
-import json, sys
+import json, os, sys
+
+account = os.path.basename(os.environ.get("CODEX_HOME", ""))
+if account == "fixture-denied" and sys.argv[1] in ("features", "mcp"):
+    sys.exit(1)
 
 if sys.argv[1:3] == ["features", "list"]:
+    if account == "fixture-second":
+        print("plugins  stable  true"); sys.exit(0)
     print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
 if sys.argv[1:3] == ["mcp", "list"]:
+    if account == "fixture-second":
+        print(json.dumps([{"name": "second", "enabled": True}])); sys.exit(0)
     print(json.dumps([{"name": "rea", "enabled": True}, {"name": "refuse_me", "enabled": True}, {"name": "off", "enabled": False}])); sys.exit(0)
-if "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
+if account == "fixture-refused":
+    with open("startup-attempts", "a") as attempts:
+        attempts.write("restricted\n" if "mcp_servers.refuse_me.enabled=false" in sys.argv else "weakened\n")
+if account == "fixture-refused" and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
     sys.stderr.write("Error: invalid transport\nin `mcp_servers.refuse_me`\n"); sys.exit(1)
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()

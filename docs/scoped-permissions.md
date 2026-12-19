@@ -32,7 +32,7 @@ Council withdraws MCP access, closes the test server, requests interruption and 
 
 Local publication requires one effective fetch URL and one effective push URL for the configured GitHub repository. Council verifies the checked-out branch, its tip and the review and visual approval records. It pushes only the approved SHA through isolated Git configuration over HTTPS using gh authentication. SSH worktrees cannot publish. For cloud branches already on GitHub, Council checks the remote SHA. A coordinator spawning a worker with an issue needs a separate owner decision to claim it, even when routine GitHub confirmations are off.
 
-Board reads use the same project, board and project revision from authorization through cache insertion. Changing project settings invalidates outstanding reads. Scoped Codex launches probe the selected account and workspace each time. A failed or unrecognized feature or MCP inventory stops launch.
+Board reads use the same project, board and project revision from authorization through cache insertion. Changing project settings invalidates outstanding reads. Codex probes the selected account and workspace on every launch. Chat seats probe features and workers also probe MCP servers. Discovery results are never shared across accounts. A failed or unrecognized inventory stops launch. Council never removes a rejected restriction to retry startup. Check the selected account’s tools and restart the thread after resolving the error.
 
 ## Loopback test server
 

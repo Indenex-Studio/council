@@ -264,11 +264,14 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for _attempt in 0..8 {
+    if account != spec.account {
+        bail!("The worker account changed during discovery. Restart the session.");
+    }
+    // Drop process handles before reporting the final state. Each launch gets one policy.
+    let (mut ctx, paused, err_text) = {
         let mut ctx = Ctx {
             st: st.clone(),
             sink: sink.clone(),
@@ -408,48 +411,30 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
 
-        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping && !spec.scoped {
-            if let Some(name) = codex::refused_mcp_override(&err_text) {
-                spec.disable_mcp.retain(|n| *n != name);
-                // Put back the messages that were waiting, then retry.
-                while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
-                    }
-                }
-                let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
-                }
-                if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
-                    *e = tx2;
-                }
-                rx = rx2;
-                continue;
-            }
+        if !initialized && !ctx.stopping && codex::refused_mcp_override(&err_text).is_some() {
+            bail!("Codex rejected a required MCP restriction. Check the account's tools before restarting.");
         }
-
-        let _ = st.store.close_open_approvals(&thread_id);
-        let final_status = status::after_exit(&ctx.status, ctx.stopping);
-        let why = if final_status == "failed" {
-            let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
-            Some(format!("The {} process ended: {last}", account.kind.as_str()))
-        } else {
-            None
-        };
-        if let Some(w) = &why {
-            ctx.add("error", "Council", w, None, None, None);
-        }
-        if paused {
-            st.store.set_thread_status(&thread_id, "stopped", None)?;
-            super::notify_status(&st, &thread_id, &ctx.status, "stopped", false);
-            emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
-        } else {
-            ctx.set_status(final_status, why.as_deref());
-        }
-        return Ok(());
+        (ctx, paused, err_text)
+    };
+    let _ = st.store.close_open_approvals(&thread_id);
+    let final_status = status::after_exit(&ctx.status, ctx.stopping);
+    let why = if final_status == "failed" {
+        let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
+        Some(format!("The {} process ended: {last}", account.kind.as_str()))
+    } else {
+        None
+    };
+    if let Some(w) = &why {
+        ctx.add("error", "Council", w, None, None, None);
     }
-    bail!("Codex refused to start with Council's settings (see the thread's raw events)")
+    if paused {
+        st.store.set_thread_status(&thread_id, "stopped", None)?;
+        super::notify_status(&st, &thread_id, &ctx.status, "stopped", false);
+        emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
+    } else {
+        ctx.set_status(final_status, why.as_deref());
+    }
+    Ok(())
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
@@ -534,6 +519,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
             if id == ctx.init_id {
+                if v.get("error").is_some() || !v["result"].is_object() {
+                    bail!("Codex initialization failed. Session stopped without changing restrictions.");
+                }
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
                 ctx.thread_req_id = ctx.rpc_next;

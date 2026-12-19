@@ -100,23 +100,6 @@ pub fn validate_prompt(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Turn off only the Codex features this Codex knows (unknown names are an error). Cached per program.
-async fn codex_disable_list(st: &AppState, program: &std::path::Path) -> Vec<String> {
-    if let Some((p, list)) = st.codex_features.lock().await.as_ref() {
-        if p == program {
-            return list.clone();
-        }
-    }
-    let out = tokio::process::Command::new(program).args(["features", "list"]).stdin(std::process::Stdio::null()).output().await;
-    let known: Vec<String> = match out {
-        Ok(o) if o.status.success() => crate::backends::codex::parse_feature_names(&String::from_utf8_lossy(&o.stdout)),
-        _ => vec![],
-    };
-    let list: Vec<String> = crate::backends::codex::CHAT_SEAT_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
-    *st.codex_features.lock().await = Some((program.to_path_buf(), list.clone()));
-    list
-}
-
 /// Launch spec for a chat seat: no tools, its own empty folder, the user's model choice.
 pub async fn seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf) -> Result<LaunchSpec> {
     let s = st.settings();
@@ -129,7 +112,11 @@ pub async fn seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf
     }
     .filter(|m| !m.is_empty());
     if account.kind == BackendKind::Codex {
-        spec.disable_features = codex_disable_list(st, &program).await;
+        use crate::backends::codex;
+        let known = council_permissions::discovery::feature_names(codex::probe(&spec, &["features", "list"]).await)?;
+        spec.disable_features = codex::CHAT_SEAT_DISABLED_FEATURES.iter()
+            .filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
+        if spec.disable_features.is_empty() { bail!("Unrecognized Codex chat feature inventory"); }
     }
     Ok(spec)
 }
@@ -153,15 +140,14 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
-        let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        let repo = project_repo(&st, &chat_id);
+        let cwd = match &repo { Some(path) => path.clone(), None => seat_dir(&st, &seat.id)? };
+        let mut spec = seat_spec(&st, &account, cwd).await?;
         if st.settings().chunked_replies {
             spec.system_append = Some(CHUNKED_REPLIES.to_string());
         }
         // In a project group chat, seats read the project's repo (read-only).
-        if let Some(repo) = project_repo(&st, &chat_id) {
-            spec.cwd = repo;
-            spec.read_repo = true;
-        }
+        spec.read_repo = repo.is_some();
         let mut new_claude_session = None;
         match mode {
             Mode::Ask => match (&seat.session_id, account.kind) {

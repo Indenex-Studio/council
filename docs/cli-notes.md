@@ -81,7 +81,8 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
     * The user's own MCP servers: `-c mcp_servers.<name>.enabled=false` works for servers from config
       (verified with `mcpServerStatus/list`: 0 tools), but `codex app-server` refuses to start for a
       plugin-provided one (`cua_repl`: "invalid transport in `mcp_servers.cua_repl`"). Council switches off
-      every enabled server from `codex mcp list --json` and drops any the app-server refuses, retrying.
+      disallowed servers from `codex mcp list --json`. If Codex refuses a restriction, startup fails.
+      Discovery runs in the launch account and directory every time, including on resume.
       Workers also get `--disable` for `apps`, `plugins`, `remote_plugin`, `browser_use`,
       `browser_use_external`, `computer_use`, `image_generation`, `pets`, `in_app_browser`, `tool_suggest`,
       `hooks`, `skill_mcp_dependency_install`, `multi_agent`, `goals` (shell and editing stay on).

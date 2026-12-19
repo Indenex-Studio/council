@@ -275,6 +275,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             spec.env_extra = ["TMPDIR", "TMP", "TEMP"].iter().map(|k| (k.to_string(), t.clone())).collect();
         }
     }
+    if let Some((dev, dir)) = remote {
+        spec.remote = Some(crate::backends::RemoteTarget {
+            device: crate::devices::get(&dev)?, cwd: dir, forwards: vec![],
+        });
+    }
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
@@ -306,7 +311,10 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let files_dir = files::dir(&st.paths.data, &project.id);
     // The user's own tools, as the project allows (workers only; the coordinator works through Council).
     if !seat {
-        spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+        // A local shared server cannot authorize a same-named server on another device.
+        if spec.remote.is_none() {
+            spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+        }
         spec.account_connectors = project.worker_tools.account_connectors;
         spec.allowed_sites = s.allowed_sites.clone();
     }
@@ -325,11 +333,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = if spec.scoped {
-                scoped_codex_tools(&spec).await?
-            } else {
-                codex_worker_env(st, &program).await
-            };
+            let (known, codex_servers) = codex_worker_tools(&spec).await?;
             let tools = &project.worker_tools;
             let keep = |f: &str| !spec.scoped && match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -374,8 +378,8 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         }
     }
     spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
-    if let Some((dev, dir)) = remote {
-        let d = crate::devices::get(&dev)?;
+    if let Some(target) = &mut spec.remote {
+        let d = &target.device;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         if let Some(m) = spec.mcp.as_mut() {
@@ -389,55 +393,23 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
         spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        target.forwards.push((fwd, crate::mcp::socket_path(st)));
     }
     Ok(spec)
 }
 
-/// Scoped sessions must inspect the same account and working directory they
-/// launch with. A process-wide cache keyed by executable alone cannot attest this.
-async fn scoped_codex_tools(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
-    let run = |args: &'static [&'static str]| async move {
-        let (set, remove) = crate::backends::account_env(&spec.account);
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        for name in remove { cmd.env_remove(name); }
-        cmd.args(args).current_dir(&spec.cwd).envs(set).envs(spec.env_extra.iter().cloned())
-            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-    };
-    let (features, servers) = tokio::join!(run(&["features", "list"]), run(&["mcp", "list", "--json"]));
+/// Re-probe on each launch, including resumes. Accounts sharing a binary
+/// can have different servers and even the same workspace can change.
+async fn codex_worker_tools(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
+    let (features, servers) = tokio::join!(
+        codex::probe(spec, &["features", "list"]),
+        codex::probe(spec, &["mcp", "list", "--json"]),
+    );
     let tools = council_permissions::discovery::parse(features, servers)?;
     if !tools.0.iter().any(|f| codex::WORKER_DISABLED_FEATURES.contains(&f.as_str())) {
-        bail!("Unrecognized Codex feature inventory. Scoped launch refused.");
+        bail!("Unrecognized Codex feature inventory. Launch refused.");
     }
     Ok(tools)
-}
-
-/// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
-async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
-    if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
-        if p == program {
-            return (f.clone(), m.clone());
-        }
-    }
-    let run = |args: &'static [&'static str]| {
-        let program = program.to_path_buf();
-        async move {
-            tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-        }
-    };
-    let features = codex::parse_feature_names(&run(&["features", "list"]).await);
-    let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
-        .filter_map(|x| x["name"].as_str().map(String::from))
-        .collect();
-    *st.codex_worker_env.lock().await = Some((program.to_path_buf(), features.clone(), mcp.clone()));
-    (features, mcp)
 }
 
 pub struct NewThread {
@@ -563,7 +535,17 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
         return st.store.thread(&thread.id);
     }
-    let spec = worker_spec(&st, &thread).await?;
+    let spec = match worker_spec(&st, &thread).await {
+        Ok(spec) => spec,
+        Err(error) => {
+            // A failed probe leaves the recorded task and worktree available for restart.
+            let message = error.to_string();
+            st.store.set_thread_status(&thread.id, "failed", Some(&message))?;
+            status_changed(&st, &thread.id, &thread.status, "failed");
+            emit(&sink, &thread.id, "status", json!({"status":"failed", "error":message}));
+            return Err(error);
+        }
+    };
     worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
@@ -1362,14 +1344,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_program_probes_each_account_on_every_launch() {
+        let (dir, st, _, _, project) = setup(false);
+        let default = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let second = st.store.add_account(BackendKind::Codex, "Second", Some(&dir.path().join("fixture-second"))).unwrap();
+        let denied = st.store.add_account(BackendKind::Codex, "Denied", Some(&dir.path().join("fixture-denied"))).unwrap();
+        for account in [&default, &second, &denied, &default] {
+            let t = st.store.create_thread_kind(&project.id, "Test", "Check", "codex", &account.id, None, "read_only", "user", "worker").unwrap();
+            st.store.set_thread_worktree(&t.id, dir.path().to_str().unwrap(), None, None).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            let worker = worker_spec(&st, &t).await;
+            let chat = crate::chats::seat_spec(&st, account, dir.path().to_owned()).await;
+            if account == &denied {
+                assert!(worker.is_err() && chat.is_err());
+                continue;
+            }
+            let worker = worker.unwrap();
+            let chat = chat.unwrap();
+            if account == &second {
+                assert_eq!(worker.disable_features, ["plugins"]);
+                assert_eq!(worker.disable_mcp, ["second"]);
+                assert_eq!(chat.disable_features, ["plugins"]);
+            } else {
+                assert_eq!(worker.disable_features, ["apps"]);
+                assert_eq!(worker.disable_mcp, ["rea", "refuse_me"]);
+                assert_eq!(chat.disable_features, ["apps", "shell_tool"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_probe_preserves_the_failed_task_for_restart() {
+        let (dir, st, sink, _, project) = setup(false);
+        let mut n = new(&project, &st, BackendKind::Codex, "Probe denied");
+        n.account_id = st.store.add_account(BackendKind::Codex, "Denied", Some(&dir.path().join("fixture-denied"))).unwrap().id;
+        assert!(start_thread(st.clone(), sink, n).await.is_err());
+        let t = st.store.threads(Some(&project.id)).unwrap().into_iter().find(|t| t.title == "Probe denied").unwrap();
+        assert_eq!(t.status, "failed");
+        assert!(!is_running(&st, &t.id).await);
+        assert!(Path::new(t.worktree_path.as_deref().unwrap()).is_dir());
+        assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "user" && i.text == t.task));
+    }
+
+    #[tokio::test]
+    async fn rejected_restriction_never_restarts_with_more_tools() {
+        for scoped in [false, true] {
+            let (dir, st, sink, _, project) = setup(false);
+            let a = st.store.add_account(BackendKind::Codex, "Restricted", Some(&dir.path().join("fixture-refused"))).unwrap();
+            let t = st.store.create_thread_kind(&project.id, "Test", "Check", "codex", &a.id, None, "edit_in_worktree", "user", "worker").unwrap();
+            st.store.set_thread_worktree(&t.id, dir.path().to_str().unwrap(), None, None).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            if scoped {
+                routine::save(&st, vec![], vec![routine::Grant {
+                    scope: routine::scope(&t).unwrap(), tool: "Bash".into(), operation: council_permissions::Operation::Test,
+                    target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+                }]).unwrap();
+            }
+            let spec = worker_spec(&st, &t).await.unwrap();
+            assert_eq!(spec.scoped, scoped);
+            worker::spawn(st.clone(), sink, t.id.clone(), spec, Some(t.task.clone())).await.unwrap();
+            assert_eq!(wait_status(&st, &t.id, &["failed", "waiting_for_you"]).await, "failed");
+            assert_eq!(std::fs::read_to_string(dir.path().join("startup-attempts")).unwrap(), "restricted\n");
+            assert!(st.store.thread(&t.id).unwrap().session_id.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn codex_worker_steer_interrupt_resume_and_isolation() {
         let (_t, st, sink, _ev, proj) = setup(true);
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
-        // The plugin server the fake refuses was dropped and the session still started; the others stay off.
-        let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
-        assert_eq!(mcp, ["rea", "refuse_me"]);
         let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
         assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
         assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");

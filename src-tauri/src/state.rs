@@ -19,14 +19,10 @@ pub struct AppState {
     pub engines: tokio::sync::Mutex<HashMap<String, CancellationToken>>,
     /// Last known usage-limit state per account, from real turns.
     pub limits: Mutex<HashMap<String, AccountLimit>>,
-    /// Codex features to disable for chat seats, cached per Codex program path.
-    pub codex_features: tokio::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
     /// Preview URLs handed to the sandboxed iframe.
     pub tokens: crate::artifacts::protocol::Tokens,
     /// Running workers by thread id.
     pub workers: crate::projects::worker::Workers,
-    /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
-    pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// MCP session tokens → what each session may do.
     pub grants: crate::mcp::Grants,
     pub test_servers: Mutex<HashMap<String, council_permissions::server::Server>>,
@@ -59,10 +55,8 @@ impl AppState {
             replies: Default::default(),
             engines: Default::default(),
             limits: Default::default(),
-            codex_features: Default::default(),
             tokens: Default::default(),
             workers: Default::default(),
-            codex_worker_env: Default::default(),
             grants: Default::default(),
             test_servers: Default::default(),
             mcp_helper: None,

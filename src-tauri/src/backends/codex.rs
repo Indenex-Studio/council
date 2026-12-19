@@ -27,9 +27,24 @@ pub const CHAT_SEAT_DISABLED_FEATURES: &[&str] = &[
     "hooks", "sleep_tool", "skill_mcp_dependency_install", "code_mode_host",
 ];
 
-/// Parse `codex features list` output: first column of each line is a feature name.
-pub fn parse_feature_names(out: &str) -> Vec<String> {
-    out.lines().filter_map(|l| l.split_whitespace().next()).filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).map(String::from).collect()
+/// Use precisely the launch environment and cwd. Remote probes use the device's
+/// own default account, with no Council token or socket forwarding.
+fn probe_plan(spec: &LaunchSpec, args: &[&str]) -> CommandPlan {
+    let mut cmd = plan(spec);
+    cmd.args = args.iter().map(OsString::from).collect();
+    match &spec.remote {
+        Some(target) => remote_plan(spec, cmd, target),
+        None => cmd,
+    }
+}
+
+pub(crate) async fn probe(spec: &LaunchSpec, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let command = probe_plan(spec, args);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut child = command.spawn_piped().await?;
+        drop(child.stdin.take());
+        child.wait_with_output().await
+    }).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 fn sandbox(spec: &LaunchSpec) -> &'static str {
@@ -623,13 +638,49 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_and_feature_list() {
+    fn probes_match_launch_account_and_workspace() {
+        for folder in [None, Some("/fixture/other")] {
+            let mut s = spec(BackendKind::Codex, folder, Role::Worker, PermissionProfile::ReadOnly);
+            s.input = InputMode::Streaming;
+            s.env_extra = vec![("TMPDIR".into(), "/w/tmp".into())];
+            let launch = plan(&s);
+            for args in [&["features", "list"][..], &["mcp", "list", "--json"]] {
+                let probe = probe_plan(&s, args);
+                assert_eq!(probe.args_str(), args);
+                assert_eq!(probe.program, launch.program);
+                assert_eq!(probe.cwd, launch.cwd);
+                assert_eq!(probe.env_set, launch.env_set);
+                assert_eq!(probe.env_remove, launch.env_remove);
+                assert_eq!(probe.env_remove.iter().any(|k| k == "CODEX_HOME"), folder.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn remote_probe_uses_device_account_without_forwarding() {
+        let mut s = spec(BackendKind::Codex, Some("/fixture/local"), Role::Worker, PermissionProfile::ReadOnly);
+        s.remote = Some(RemoteTarget {
+            device: crate::devices::DeviceConfig {
+                name: "fixture".into(), host: "fixture.invalid".into(), council: String::new(), repos: Default::default(),
+            },
+            cwd: "~/work".into(), forwards: vec![],
+        });
+        let probe = probe_plan(&s, &["mcp", "list", "--json"]);
+        assert!(!probe.args_str().contains(&"-R".to_string()));
+        let request: Value = serde_json::from_str(probe.preamble.as_deref().unwrap()).unwrap();
+        assert_eq!(request["cwd"], "~/work");
+        assert_eq!(request["program"], "codex");
+        assert_eq!(request["args"], json!(["mcp", "list", "--json"]));
+        assert_eq!(request["env_set"], json!([]));
+        assert_eq!(request["env_remove"], json!(["CODEX_HOME"]));
+    }
+
+    #[test]
+    fn ephemeral_chat_seat() {
         let mut s = spec(BackendKind::Codex, None, Role::ChatSeat, PermissionProfile::ReadOnly);
         s.input = InputMode::OneShot;
         s.ephemeral = true;
         assert!(plan(&s).args_str().contains(&"--ephemeral".to_string()));
-        let names = parse_feature_names("apps                stable   true\nshell_tool  stable true\n\nweird-line! x\n");
-        assert_eq!(names, ["apps", "shell_tool"]);
     }
 
     #[test]
