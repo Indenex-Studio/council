@@ -40,12 +40,24 @@ verification, discarding queued prompts. Once verified, Council checks commands
 before each queued prompt. Interrupt clears pending prompts and leaves the
 verified session available.
 
+On cancellation or timeout Council kills the local discovery process group
+and waits for its launcher before unregistering the worker. This covers
+descendants that stay in the group. It cannot guarantee termination of
+detached processes or processes on a remote device.
+
 Only one `turn/start` may be outstanding. An Interrupt during that request
 waits for its reply or the session's `turn/started` event. Council sends one
 `turn/interrupt` for that ID and holds new work until completion. A refused
 start clears the interrupt. This relies on a dedicated app-server session
 with unique turn IDs. If the server never returns an ID or completion, use
 Stop to end the worker.
+
+Council reads ready completion frames before sending queued work. It tracks
+one steer request at a time. An explicit JSON-RPC rejection (invalid request,
+unknown method or invalid parameters) puts that message first in line for
+a new turn once the previous turn completes. Stop and Interrupt clear pending
+retries. An internal error, conflicting reply or missing confirmation after
+10 seconds produces a delivery warning without replaying the message.
 
 ## Worker interface
 
@@ -138,6 +150,19 @@ T64 regressions use the same filter.
 - `feature_rows_have_exactly_one_unambiguous_state` requires a known stage
   and exactly one boolean. The effective-feature fixture also rejects
   `apps stable true false` during verification.
+
+T83 regressions also run with the T74 filter.
+
+- `discovery_group_stop_interrupt_timeout_reap_child_and_grandchild` checks
+  launcher reaping, grandchild termination and disappearance of the process
+  group. The isolated Linux test process adopts the orphan for inspection.
+- `consecutive_start_and_completion_preserve_queued_prompts_in_order` sends
+  both frames in one write and checks three starts with no steer.
+- `rejected_steer_retries_once_before_or_after_completion` checks both reply
+  orders and duplicate replies. `interrupt_cancels_pending_steer_and_queued_retry`
+  checks cancellation on both sides of rejection.
+- `accepted_or_ambiguous_steer_never_replays` covers success, mixed replies,
+  internal errors and timeout.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
