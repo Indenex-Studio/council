@@ -7,7 +7,7 @@ use std::fs::{File, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{MetadataExt, PermissionsExt},
+    fs::{FileExt, MetadataExt, PermissionsExt},
     io::{AsRawFd, FromRawFd},
 };
 use std::path::Path;
@@ -35,6 +35,9 @@ fn apply(base: &str, patch: &str) -> Option<String> {
     }
     let original: Vec<_> = base.lines().collect();
     let mut output = Vec::new();
+    let patch = patch
+        .strip_prefix("--- original\n+++ modified\n")
+        .unwrap_or(patch);
     let mut lines = patch.lines();
     let mut cursor = 0;
     while let Some(header) = lines.next() {
@@ -149,8 +152,9 @@ fn check(file: &File, expected: &Identity) -> Result<u32> {
 pub(crate) struct Prepared {
     dir: File,
     name: CString,
-    temp: File,
-    original: Option<(File, Identity)>,
+    bytes: String,
+    mode: u32,
+    original: Option<(File, Identity, String)>,
 }
 
 impl VerifiedOperation {
@@ -197,37 +201,26 @@ impl VerifiedOperation {
                 (
                     apply(&base, &change.diff).context("patch mismatch")?,
                     mode,
-                    Some((file, expected.clone())),
+                    Some((file, expected.clone(), base)),
                 )
             }
         };
-        // SAFETY: O_TMPFILE creates an unnamed regular file in this filesystem.
-        let mut temp = fd(unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c".".as_ptr(),
-                libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
-                0o600u32,
-            )
-        })?;
-        temp.write_all(bytes.as_bytes())?;
-        temp.set_permissions(Permissions::from_mode(mode))?;
-        temp.sync_all()?;
         Ok(Prepared {
             dir,
             name,
-            temp,
+            bytes,
+            mode,
             original,
         })
     }
 }
 
 impl Prepared {
-    fn link(&self, name: &CStr) -> Result<()> {
+    fn link(&self, temp: &File, name: &CStr) -> Result<()> {
         // SAFETY: a direct child, no replace, no traversal. Never use /proc paths.
         let rc = unsafe {
             libc::linkat(
-                self.temp.as_raw_fd(),
+                temp.as_raw_fd(),
                 c"".as_ptr(),
                 self.dir.as_raw_fd(),
                 name.as_ptr(),
@@ -239,13 +232,31 @@ impl Prepared {
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        let Some((original, expected)) = &self.original else {
-            return self.link(&self.name);
+        self.publish_at_exchange(|| {})
+    }
+
+    fn publish_at_exchange(self, before_exchange: impl FnOnce()) -> Result<()> {
+        let dir = &self.dir;
+        let bytes = &self.bytes;
+        let mode = self.mode;
+        // SAFETY: O_TMPFILE creates an unnamed regular file in this filesystem.
+        let mut temp = fd(unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
+                0o600u32,
+            )
+        })?;
+        temp.write_all(bytes.as_bytes())?;
+        temp.set_permissions(Permissions::from_mode(mode))?;
+        let Some((original, expected, base)) = &self.original else {
+            return self.link(&temp, &self.name);
         };
         check(original, expected)?;
         check(&leaf(&self.dir, &self.name)?, expected)?;
         let stage = CString::new(format!(".council-patch-{}", uuid::Uuid::new_v4()))?;
-        self.link(&stage)?;
+        self.link(&temp, &stage)?;
         let dir = self.dir.as_raw_fd();
         // SAFETY: both names are single components of the same pinned directory.
         // Exchange never follows a substituted link or discards a racing target.
@@ -272,13 +283,26 @@ impl Prepared {
                 }
             }
         };
+        before_exchange();
         if exchange() != 0 {
-            remove(&self.temp);
+            remove(&temp);
             anyhow::bail!("exchange failed");
         }
-        if !same(&stage, original) || !same(&self.name, &self.temp) {
-            if same(&self.name, &self.temp) && exchange() == 0 {
-                remove(&self.temp);
+        // An exchange changes ctime. Compare both still-open inodes and their
+        // exact bytes before discarding the displaced entry. Never follow a link.
+        let unchanged = |file: &File, text: &str| {
+            let Ok(m) = file.metadata() else { return false };
+            if m.len() != text.len() as u64 || m.nlink() != 1 || m.mode() & 0o7777 != mode {
+                return false;
+            }
+            let mut bytes = vec![0; text.len()];
+            file.read_exact_at(&mut bytes, 0).is_ok() && bytes == text.as_bytes()
+        };
+        let old_here = same(&stage, original);
+        let new_here = same(&self.name, &temp);
+        if !old_here || !new_here || !unchanged(original, base) || !unchanged(&temp, bytes) {
+            if (old_here || new_here) && exchange() == 0 {
+                remove(&temp);
             }
             anyhow::bail!("concurrent replacement");
         }
@@ -374,6 +398,69 @@ mod tests {
                 });
                 assert_eq!(fs::read_to_string(outside).unwrap(), "unchanged\n");
             }
+        }
+    }
+
+    #[test]
+    fn managed_substitution_at_exchange_preserves_racing_entries() {
+        for attack in ["symlink", "hardlink", "modify", "stage"] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("work");
+            fs::create_dir(&root).unwrap();
+            let outside = d.path().join("outside");
+            fs::write(&outside, "unchanged\n").unwrap();
+            let target = root.join("notes.md");
+            fs::write(&target, "old\n").unwrap();
+            let ready = op(
+                &root,
+                "notes.md",
+                "--- original\n+++ modified\n@@ -1 +1 @@\n-old\n+new\n",
+                "update",
+            )
+            .prepare()
+            .unwrap();
+            let result = ready.publish_at_exchange(|| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            if attack == "modify" {
+                                fs::write(&target, "racing change\n").unwrap();
+                            } else if attack == "stage" {
+                                let temp = fs::read_dir(&root)
+                                    .unwrap()
+                                    .flatten()
+                                    .find(|e| {
+                                        e.file_name()
+                                            .to_string_lossy()
+                                            .starts_with(".council-patch-")
+                                    })
+                                    .unwrap()
+                                    .path();
+                                fs::remove_file(&temp).unwrap();
+                                symlink(&outside, &temp).unwrap();
+                            } else {
+                                fs::rename(&target, root.join("prior")).unwrap();
+                                if attack == "symlink" {
+                                    symlink(&outside, &target).unwrap();
+                                } else {
+                                    fs::hard_link(&outside, &target).unwrap();
+                                }
+                            }
+                        })
+                        .join()
+                        .unwrap();
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged\n");
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                match attack {
+                    "modify" => "racing change\n",
+                    "stage" => "old\n",
+                    _ => "unchanged\n",
+                }
+            );
         }
     }
 

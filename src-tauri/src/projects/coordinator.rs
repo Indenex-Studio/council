@@ -411,6 +411,7 @@ fn review_note(st: &AppState, project_id: &str, id: &str) -> Option<String> {
     approval_routine(&i)?;
     let data = i.data.as_ref()?;
     let (operation, card) = if i.label == "fileChange" {
+        if !super::worker::legacy_delegation(st) { return None; }
         ("file changes", &data["fileChange"])
     } else {
         ("a command", &data["input"])

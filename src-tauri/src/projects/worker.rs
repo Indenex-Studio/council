@@ -578,6 +578,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         retry_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                // Consume already-readable withdrawals and patch updates before
+                // dispatching a queued decision for the same provider request.
+                biased;
                 _ = retry_expiry.tick(), if !ctx.pending_expiry.is_empty() => ctx.reconcile_cards(),
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
@@ -700,6 +703,11 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, msg: Cmd) -
     Ok(())
 }
 
+pub(super) fn legacy_delegation(st: &AppState) -> bool {
+    matches!(st.paths.config.join("permissions.json").symlink_metadata(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// No await or provider callback between the live policy checks and publication.
 /// The worker loop owns the item/turn. Serialize project/profile changes and
 /// session revocation with the final filesystem operation.
@@ -725,10 +733,7 @@ fn publish_review(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::
     let mut publish = || -> Result<()> {
         // Standalone T13 has no T12 evaluator. Never treat a scoped installation
         // as legacy delegation. See docs/managed-patches.md for the integration hook.
-        if delegated {
-            ensure!(matches!(st.paths.config.join("permissions.json").symlink_metadata(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound), "scoped policy required");
-        }
+        if delegated { ensure!(legacy_delegation(st), "scoped policy required"); }
         let op = ctx.files.verified(&request.rpc, &request.input).context("stale evidence")?;
         ensure!(op.root == ctx.spec.cwd && op.supported(), "unsupported patch");
         request.prepared.take().context("not staged")?.publish()
@@ -756,8 +761,10 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
         bail!("The exact command is unavailable");
     }
     if delegated {
-        if *file && allow && lease.is_none() {
-            bail!("An active coordinator grant is required for write-time containment.");
+        if *file && allow {
+            let grant = lease.context("An active coordinator grant is required for write-time containment.")?;
+            ctx.st.grants.while_current(grant, |_| Ok(()))?;
+            if !legacy_delegation(&ctx.st) { bail!("Scoped policy requires its file grant evaluator"); }
         }
         if super::coordinator::approval_routine(&review).is_none() {
             bail!("This request requires owner review");
@@ -791,8 +798,6 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
-    // Delivery is irreversible. No fallible storage operation may leave
-    // a second answer available, including a queued denial.
     // Always decline Codex first. A failed pipe cannot cause an unseen write.
     // Revalidate after the await. Once declined, even a rejected publication is terminal.
     if file && allow && publish_review(ctx, item_id, delegated, lease).is_err() {

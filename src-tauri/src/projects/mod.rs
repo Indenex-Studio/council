@@ -223,6 +223,9 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
         PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
     }
+    if thread.backend == "codex" && profile != PermissionProfile::ReadOnly {
+        s.push_str("- Council can apply an approved document patch itself. Codex will then report a declined write. Check the resulting file before continuing. Never retry or use another tool to bypass a denial.\n");
+    }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
@@ -1908,7 +1911,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_file_approval_revocation_and_scope_are_checked_at_publication() {
-        for scenario in ["revoke", "profile", "withdraw", "symlink", "scope", "escape-fixture"] {
+        for scenario in ["revoke", "profile", "withdraw", "symlink", "scope", "scoped-policy", "escape-fixture"] {
             let (dir, st, sink, _, proj) = setup(true);
             let mut project = enable_test_coordinator(&st, &proj);
             let token = fixture_coordinator(&st, &proj);
@@ -1939,6 +1942,10 @@ mod tests {
                 }
                 "symlink" => {
                     std::os::unix::fs::symlink(&outside, &file).unwrap();
+                }
+                "scoped-policy" => {
+                    // Isolated config only. Even an empty T12 policy cannot fall back.
+                    std::fs::write(st.paths.config.join("permissions.json"), "[]").unwrap();
                 }
                 "scope" => {
                     project.worker_tools.coordinator_approves = false;

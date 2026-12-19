@@ -1,0 +1,22 @@
+# Council-managed Codex document patches
+
+This adapter handles an explicit Codex file-change request. Normal activity within the provider's own sandbox is unchanged. Council never sends a positive file-change approval to Codex. It sends a single decline before publishing a change itself. A broken pipe prevents publication. The CLI may describe the operation as denied even when Council successfully published the file. Inspect the resulting file before retrying.
+
+## What can be applied
+
+A writable local Codex worker can propose one direct child of its own Council-created Git checkout with a lowercase `.md`, `.txt` or `.rst` extension. The owner or the project's authorized coordinator can approve it once. The live card carries the actual evidence and a `fileChange.managed` flag. A verified diff can still be ineligible. The existing MCP tool takes the exact request ID, never a replacement path or patch from its caller.
+
+A create uses the complete proposed contents and mode 0600. An edit requires an owned, singly linked regular file with mode 0600, 0644 or 0664. Edits use exact UTF-8, LF-terminated source lines, hunk positions, lengths and context, with a 1 MiB input and output bound. Ambiguous hunks, binary data, arbitrary diff headers, moves, removal, metadata, hidden names, nested paths and multi-file operations are unsupported. This replaces an inode and preserves the ordinary mode bits only. Extended attributes and ACLs are not copied. Decline unsupported requests.
+
+## Write boundary
+
+The worker keeps the verified operation, its immutable proposed contents and the pinned checkout and input descriptors private. It checks the turn, item, typed RPC ID, current request, checkout ancestry, branch assignment, profile, project and session at dispatch. No path from an MCP argument selects a file. The session handle refers to a specific issuance. Final publication is serialized with revocation and project changes. A withdrawn, superseded or already consumed request cannot be applied again.
+
+Only the authorized publication step writes bytes. It uses an unnamed Linux `O_TMPFILE` in the pinned directory. A create links the inode without replacement. An edit opens the original read-only with `openat2` beneath the checkout, forbidding symlinks and mount crossings. A same-directory `RENAME_EXCHANGE` exchanges two single names without following either one. Both identities and contents are checked after exchange. On mismatch Council attempts to restore the entries and reports failure. A concurrent writer or crash can leave a hidden staging entry or a transient replacement. This is not a filesystem transaction against arbitrary other writers. Inspect the checkout after a reported failure. No bytes are written through an existing destination or symlink. Unsupported kernel or filesystem operations fail closed.
+
+Nested directories can be moved outside a checkout between a descriptor check and publication. Extending this adapter to nested targets needs independent kernel enforcement on the final directory operation. A possible follow-up is an isolated helper with a pinned checkout and enforced Landlock rules for creation, removal and rename, with protected metadata excluded. Prove this under ancestor moves and mount substitution before enabling it.
+
+## Integration with other Council branches
+
+* T12 reviewed at `d799edd0d66cf0883a56154fa08d8ab0a5894db0`. This checkout has no scoped evaluator. If `permissions.json` exists or its absence cannot be established, coordinator file delegation is disabled. During integration use T12's session and policy stamp checks and `Grants::with_active` on the same issuance. Check the current worker's `routine::permits` with `Request::File` and tool `Write` for a creation or `Edit` for an update. Use the verified relative leaf and the worker scope. Revalidate under the policy guard at publication. Do not call the store recursively while holding its connection mutex. The coordinator's own grants cannot substitute for worker scope.
+* T15 reviewed at `a8d59e454de99b98d6f483e84aa072b7bb4a5094`. Keep its launch-time checkout identity and namespace checks. Its private scratch is a per-process tmpfs at `/var/tmp`. The host adapter cannot access that namespace and never maps the name to host storage. Neither legacy scratch, standalone folders, SSH workers, cloud workers nor read-only seats are eligible. No additional CLI writable roots are required.
