@@ -64,6 +64,29 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it("shows lost Codex progress on open and only drafts a recovery prompt", async () => {
+  const { snapshot, deliver } = open(true);
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  const send = vi.spyOn(api, "threadSend");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "example-task", monitor: {
+    state: "stale", since: 1, last_event: 2, last_activity: 2, activity: "Assistant message",
+    last_check: 3, last_busy: null, transport_error: 4, disconnected: true, warned: true,
+  } });
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Stale · status unknown");
+  expect(target.textContent).toContain("example-task");
+  expect(target.textContent).not.toContain("Busy confirmed");
+  [...target.querySelectorAll("button")].find(b => b.textContent.includes("Draft summary"))!.click();
+  await settle();
+  expect(target.querySelector("textarea")?.value).toContain("summarize the previous turn");
+  expect(send).not.toHaveBeenCalled();
+  const textarea = target.querySelector("textarea")!;
+  textarea.value = "";
+  textarea.dispatchEvent(new Event("input"));
+});
+
 it("keeps live worker progress and the draft when a delayed older page commits", async () => {
   const { get, snapshot, deliver } = open(true);
   snapshot.has_older = true;

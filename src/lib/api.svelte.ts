@@ -376,7 +376,21 @@ export interface ProjectInput {
 export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
 export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 
+export interface CloudMonitor {
+  state: "connecting" | "live" | "busy" | "unknown" | "stale" | "completed" | "failed" | "unsupported";
+  since: number;
+  last_event: number | null;
+  last_activity: number | null;
+  activity: string | null;
+  last_busy: number | null;
+  last_check: number | null;
+  transport_error: number | null;
+  warned: boolean;
+  disconnected: boolean;
+}
+
 export interface Thread {
+  cloud_monitor?: CloudMonitor | null;
   id: string;
   project_id: string;
   number: number;
@@ -564,6 +578,7 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
+  | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; session_id: string | null }
   | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }

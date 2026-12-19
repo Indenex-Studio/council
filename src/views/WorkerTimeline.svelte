@@ -11,7 +11,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { projects, workerStatus, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -82,6 +82,8 @@
     if (ok !== undefined) parked[i.id] = true;
   }
   const t = $derived(v?.thread);
+  const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
+  const observed = (time: number | null) => time ? new Date(time).toLocaleString() : "none";
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
@@ -184,7 +186,7 @@
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
         {#if t.cloud}<span class="chip cloud" title="A Codex cloud task: runs on OpenAI's machines, not this computer">☁ Cloud</span>{/if}
-        <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
+        <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>
       <div class="row small muted meta">
@@ -194,12 +196,31 @@
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
+      {#if cloud}
+        <div class="small muted">
+          Last Codex event {observed(cloud.last_event)} · Last progress {observed(cloud.last_activity)}
+          {#if cloud.activity} ({cloud.activity}){/if}
+          {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
+          {#if cloud.transport_error} · Last stream loss {observed(cloud.transport_error)}{/if}
+          · Local CLI help checked {observed(cloud.last_check)}
+          {#if cloud.disconnected || cloud.state === "stale" || (t.status === "stopped" && cloud.state !== "completed")}
+            <div class="warn-text">
+              Status unknown. No passive reconnect or replay. Check chatgpt.com/codex
+              {#if t.session_id} for task <span class="mono">{t.session_id}</span>{/if}.
+              {#if t.session_id && t.status !== "done"}
+                <button class="ghost link" disabled={!!draft.text || draft.posting} onclick={() => draft.text = "Please summarize the previous turn, including checks, pushed branch and last commit. Do not make further changes."}>Draft summary request</button>
+                Sending starts a new turn.
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
       <div class="row actions">
         {#if busy}
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if timeline.runningKnown && !v.running && t.status !== "done"}
-          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Resume</button>
+          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>{t.cloud && t.backend === "codex" ? "Restore monitor" : "Resume"}</button>
         {/if}
         <button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
@@ -328,7 +349,7 @@
         {/each}
         {#if (timeline.live[id] ?? "")}
           <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
-        {:else if t.status === "working"}
+        {:else if t.status === "working" && !cloud}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
         <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />
@@ -355,7 +376,7 @@
 
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card">
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>

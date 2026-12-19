@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
-  import { projects, statusInfo } from "../lib/projects.svelte";
+  import { projects, workerStatus } from "../lib/projects.svelte";
   import type { Project } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -32,10 +32,10 @@
   <h2>Threads</h2>
   {#each threads as t (t.id)}
     <button class="ghost trow row" onclick={() => (app.view = { kind: "thread", id: t.id, projectId: project.id })}>
-      <span class="dot {statusInfo[t.status]?.dot}"></span>
+      <span class="dot {workerStatus(t)?.dot}"></span>
       <BackendMark kind={t.backend} size={14} />
       <span class="grow name">{t.number}. {t.title}</span>
-      <span class="small muted">{statusInfo[t.status]?.label}</span>
+      <span class="small muted">{workerStatus(t)?.label}</span>
     </button>
   {:else}
     <p class="small muted">No threads yet.</p>
