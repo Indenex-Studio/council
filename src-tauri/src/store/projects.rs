@@ -450,14 +450,17 @@ impl Store {
     }
 
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
-    /// Mark threads that were running when Council closed as stopped. Returns their ids.
+    /// Mark interrupted threads stopped. Return candidates for automatic resume.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
-        let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        c.execute(
+        let tx = c.unchecked_transaction()?;
+        let mut ids = tx.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        super::unattended::recover(&tx, &mut ids, now_ms())?;
+        tx.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
         )?;
+        tx.commit()?;
         Ok(ids)
     }
 

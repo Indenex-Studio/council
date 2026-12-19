@@ -3,7 +3,7 @@ use super::{coordinator, Thread};
 use crate::{
     chats::Sink,
     state::AppState,
-    store::{now_ms, Item},
+    store::{now_ms, Item, Store},
 };
 use std::sync::Arc;
 
@@ -12,13 +12,12 @@ pub fn active(st: &AppState) -> bool {
 }
 
 /// Profile integration point. The MCP handler rechecks the same predicate when answering.
-pub fn delegated_command(st: &AppState, t: &Thread, i: &Item) -> Option<String> {
+pub fn delegated_command(store: &Store, t: &Thread, i: &Item) -> Option<String> {
     if t.kind != "worker"
         || i.thread_id != t.id
         || i.kind != "approval"
         || i.status.as_deref() != Some("open")
-        || !st
-            .store
+        || !store
             .project(&t.project_id)
             .ok()?
             .worker_tools
@@ -26,37 +25,17 @@ pub fn delegated_command(st: &AppState, t: &Thread, i: &Item) -> Option<String> 
     {
         return None;
     }
-    if active(st) && t.profile == "read_only" {
-        let data = i.data.as_ref()?;
-        return super::routine::read_only(data["tool"].as_str()?, &data["input"])
-            .and_then(|_| coordinator::approval_routine(i));
+    if store.unattended_at(now_ms()).ok()?.is_some() {
+        match t.profile.as_str() {
+            "edit_in_worktree" | "edit_and_push" => (),
+            "read_only" => {
+                let data = i.data.as_ref()?;
+                super::routine::read_only(data["tool"].as_str()?, &data["input"])?;
+            }
+            _ => return None,
+        }
     }
     coordinator::approval_routine(i)
-}
-
-pub fn blocked_after_restart(st: &AppState, t: &Thread) -> bool {
-    if !active(st) {
-        return false;
-    }
-    // CLI request ids are tied to the dead process. Never replay them.
-    if st.store.items(&t.id, None).map_or(true, |items| {
-        items
-            .iter()
-            .any(|i| i.kind == "approval" && i.status.as_deref() == Some("open"))
-    }) {
-        let _ = st.store.record_finding(
-            now_ms(),
-            &t.id,
-            "interrupted",
-            "Approval expired on restart. Review before resuming.",
-        );
-        let _ = st.store.close_open_approvals(&t.id);
-        return true;
-    }
-    st.store.open_decisions().map_or(true, |ds| {
-        ds.iter()
-            .any(|d| d.thread_id == t.id || d.signoff_for.as_ref() == Some(&t.id))
-    })
 }
 
 /// Only previously queued, fresh local tasks. Never transplant a CLI session or an
@@ -76,19 +55,18 @@ pub fn eligible(t: &Thread, blocked: &[Thread]) -> bool {
         && blocked.iter().all(|b| {
             b.id != t.id
                 && b.worktree_path != t.worktree_path
-                && (b.project_id != t.project_id
-                    || (t.issue.is_some() && b.issue.is_some() && b.issue != t.issue))
+                // Different issue numbers do not rule out a dependency.
+                && b.project_id != t.project_id
         })
 }
 
-pub fn next(st: &AppState) -> anyhow::Result<Option<Thread>> {
-    let queue = st.store.queued_threads()?;
-    if queue.is_empty() || st.store.unattended_at(now_ms())?.is_none() {
+pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
+    let queue = store.queued_threads()?;
+    if queue.is_empty() || store.unattended_at(now_ms())?.is_none() {
         return Ok(queue.into_iter().next());
     }
-    let decisions = st.store.open_decisions()?;
-    let blocked: Vec<_> = st
-        .store
+    let decisions = store.open_decisions()?;
+    let blocked: Vec<_> = store
         .threads(None)?
         .into_iter()
         .filter(|t| {
@@ -127,7 +105,7 @@ pub async fn monitor(st: &Arc<AppState>, sink: &Sink) -> anyhow::Result<()> {
         .filter(|t| t.status == "waiting_for_you")
     {
         for i in st.store.items(&t.id, None)? {
-            if let Some(cmd) = delegated_command(st, &t, &i) {
+            if let Some(cmd) = delegated_command(&st.store, &t, &i) {
                 if st.store.record_finding(
                     now_ms(),
                     &t.id,
@@ -148,6 +126,104 @@ pub async fn monitor(st: &Arc<AppState>, sink: &Sink) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delegation_requires_current_project_policy_and_a_matching_open_request() {
+        let s = Store::in_memory().unwrap();
+        let mut input = crate::store::ProjectInput {
+            name: "Demo".into(),
+            short: "demo".into(),
+            ..Default::default()
+        };
+        let p = s.create_project(&input).unwrap();
+        let t = s
+            .create_thread(
+                &p.id,
+                "Docs",
+                "Write docs",
+                "claude",
+                "a",
+                None,
+                "read_only",
+                "user",
+            )
+            .unwrap();
+        let now = now_ms();
+        s.schedule_window(now, now + 60000, now).unwrap();
+        let card = |cmd: &str| {
+            s.add_item(
+                &t.id,
+                "approval",
+                "Bash",
+                cmd,
+                Some(&serde_json::json!({"tool":"Bash","input":{"command":cmd}})),
+                Some("open"),
+                None,
+            )
+            .unwrap()
+        };
+        let mut read = card("git status");
+        assert!(delegated_command(&s, &t, &read).is_none());
+        input.worker_tools.coordinator_approves = true;
+        s.update_project(&p.id, &input).unwrap();
+        assert!(delegated_command(&s, &t, &read).is_some());
+        assert!(delegated_command(&s, &t, &card("git push")).is_none());
+        assert!(delegated_command(&s, &t, &card("cargo test")).is_none());
+        read.status = Some("expired".into());
+        assert!(delegated_command(&s, &t, &read).is_none());
+        read.status = Some("open".into());
+        read.thread_id = "another".into();
+        assert!(delegated_command(&s, &t, &read).is_none());
+    }
+
+    #[test]
+    fn skip_a_blocked_project_without_mutating_or_reusing_its_queue() {
+        let s = Store::in_memory().unwrap();
+        let project = |name: &str| {
+            s.create_project(&crate::store::ProjectInput {
+                name: name.into(),
+                short: name.into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let a = project("alpha");
+        let b = project("beta");
+        let task = |project: &str, title: &str| {
+            let t = s
+                .create_thread(
+                    project,
+                    title,
+                    title,
+                    "claude",
+                    "a",
+                    None,
+                    "read_only",
+                    "user",
+                )
+                .unwrap();
+            s.set_thread_worktree(&t.id, &format!("/test/{title}"), None, None)
+                .unwrap();
+            s.set_thread_kind_status_queued(&t.id).unwrap();
+            t.id
+        };
+        let blocked = task(&a.id, "blocked");
+        s.set_thread_status(&blocked, "idle", None).unwrap();
+        s.add_decision(&a.id, &blocked, "Worker", "Publish?", &[], None)
+            .unwrap();
+        let related = task(&a.id, "related");
+        let independent = task(&b.id, "independent");
+        let now = now_ms();
+        s.schedule_window(now, now + 60000, now).unwrap();
+        assert_eq!(next(&s).unwrap().unwrap().id, independent);
+        assert_eq!(s.thread(&related).unwrap().status, "queued");
+        s.set_thread_extra_allow(&independent, &["grant".into()])
+            .unwrap();
+        assert!(next(&s).unwrap().is_none());
+        s.cancel_window(&s.latest_window().unwrap().unwrap().id, now)
+            .unwrap();
+        assert_eq!(next(&s).unwrap().unwrap().id, related);
+    }
+
     #[test]
     fn replacement_is_fresh_and_independent() {
         let s = crate::store::Store::in_memory().unwrap();

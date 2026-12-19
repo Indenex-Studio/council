@@ -543,7 +543,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
-            let cmd = projects::unattended::delegated_command(st, &t, &it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
+            let cmd = projects::unattended::delegated_command(&st.store, &t, &it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
             projects::answer(st, &t.id, &it.id, allow, false).await?;
             let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
             projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
@@ -693,11 +693,20 @@ async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::gith
     crate::github::board::fetch(st, &g.project_id, &bref).await
 }
 
+const PARKED: &str = "Parked for the owner. No permission was granted. Stop this task and do not repeat the request. The answer will arrive as a message.";
+
+fn confirmed(answer: &str) -> Result<bool> {
+    if answer == PARKED {
+        bail!("{PARKED}");
+    }
+    Ok(answer == "The user answered: Allow")
+}
+
 /// Ask the user to allow a GitHub change the coordinator wants to make.
 /// Always ask (setup changes), whatever the GitHub confirmation setting says.
 async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
     let a = ask_user(st, g, &json!({"question": question, "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    confirmed(&a)
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
@@ -706,7 +715,7 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     }
     let (_, who) = author(st, g);
     let a = ask_user(st, g, &json!({"question": format!("{who} wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    confirmed(&a)
 }
 
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
@@ -727,7 +736,7 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
         if st.store.record_finding(crate::store::now_ms(), &d.thread_id, &format!("decision:{}", d.id), "Owner decision")? {
             st.sink()("decision", json!({"decision": d}));
         }
-        return Ok("Parked for the owner. No permission was granted. Stop this task and do not repeat the request. The answer will arrive as a message.".into());
+        return Ok(PARKED.into());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
@@ -752,6 +761,23 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unattended_questions_return_without_waiting_or_granting() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(AppState::new(crate::paths::Paths::under(dir.path()), crate::store::Store::in_memory().unwrap(), crate::settings::Settings::default()));
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "Demo".into(), short: "demo".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "Docs", "Write docs", "claude", "a", None, "read_only", "user").unwrap();
+        let g = Grant { owner: Owner::Worker, project_id: p.id, thread_id: t.id };
+        let now = crate::store::now_ms();
+        st.store.schedule_window(now, now + 60000, now).unwrap();
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(1), ask_allow(&st, &g, "Publish?")).await.unwrap();
+            assert_eq!(answer.unwrap_err().to_string(), PARKED);
+        }
+        assert!(st.decision_waiters.lock().await.is_empty());
+        assert_eq!(st.store.open_decisions().unwrap().len(), 1);
+    }
 
     #[test]
     fn tool_sets_per_owner() {

@@ -17,6 +17,44 @@ pub(super) fn active(c: &Connection, now: i64) -> Result<Option<String>> {
     Ok(c.query_row("SELECT id FROM unattended WHERE cancelled IS NULL AND report IS NULL AND starts<=?1 AND ends>?1", [now], |r| r.get(0)).optional()?)
 }
 
+/// Called while marking interrupted sessions stopped, before any resume or report.
+/// Only CLI cards expire. Owner questions survive and remain answerable.
+pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result<()> {
+    let pending: Option<(String,i64)> = c.query_row(
+        "SELECT id,ends FROM unattended WHERE starts<=?1 AND cancelled IS NULL AND report IS NULL",
+        [now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((window, end)) = pending else {
+        return Ok(());
+    };
+    let mut blocked = std::collections::HashSet::new();
+    for id in ids.iter() {
+        let expired = c.execute(
+            "UPDATE thread_items SET status='expired'
+            WHERE thread_id=?1 AND kind='approval' AND status='open' AND created_at<?2",
+            params![id, end],
+        )?;
+        if expired > 0 {
+            c.execute(
+                "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
+                'Approval expired on restart. Review before resuming.')",
+                params![window, id],
+            )?;
+        }
+        if expired > 0
+            || c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions
+            WHERE (thread_id=?1 OR signoff_for=?1) AND answer IS NULL AND ts<?2)",
+                params![id, end],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            blocked.insert(id.clone());
+        }
+    }
+    ids.retain(|id| !blocked.contains(id));
+    Ok(())
+}
+
 impl Store {
     pub fn unattended_at(&self, now: i64) -> Result<Option<String>> {
         active(&self.conn(), now)
@@ -66,19 +104,39 @@ impl Store {
     pub fn finish_window(&self, now: i64) -> Result<bool> {
         let c = self.conn();
         let tx = c.unchecked_transaction()?;
-        let due:Option<(String,i64,i64)>=tx.query_row("SELECT id,starts,ends FROM unattended WHERE cancelled IS NULL AND report IS NULL AND ends<=?1",[now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let Some((id, start, end)) = due else {
-            return Ok(false);
-        };
+        let due: Option<String> = tx
+            .query_row(
+                "SELECT id FROM unattended WHERE cancelled IS NULL AND report IS NULL AND ends<=?1",
+                [now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = due else { return Ok(false) };
         let mut lines = vec![];
-        for sql in [
-            "SELECT p.name || ' #' || t.number || '  ' || t.title || ' — ' || t.status FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.kind='worker' AND (t.updated_at>=?2 AND t.updated_at<?3 OR EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=t.id AND i.created_at>=?2 AND i.created_at<?3) OR t.id IN (SELECT thread_id FROM unattended_findings WHERE window_id=?1)) ORDER BY p.name,t.number",
-            "SELECT p.name || ' · ' || d.asked_by || ' — ' || d.question FROM decisions d JOIN projects p ON p.id=d.project_id WHERE d.answer IS NULL AND d.ts<?3 ORDER BY d.ts",
-            "SELECT DISTINCT p.name || ' · ' || t.title || ' — approval pending · ' || i.text FROM thread_items i JOIN threads t ON t.id=i.thread_id JOIN projects p ON p.id=t.project_id WHERE i.kind='approval' AND i.status='open' AND i.created_at<?3",
-            "SELECT p.name || ' · ' || t.title || ' — ' || f.detail FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN projects p ON p.id=t.project_id WHERE f.window_id=?1 AND (f.reason LIKE 'stall:%' OR f.reason LIKE 'delivery:%' OR f.reason='interrupted') AND ?3 IS NOT NULL"
+        for (heading,sql) in [
+            ("Needs your decision", "SELECT p.name || ' · ' || d.asked_by || ' — ' || d.question
+                FROM decisions d JOIN projects p ON p.id=d.project_id JOIN unattended w ON w.id=?1
+                WHERE d.answer IS NULL AND d.ts<w.ends ORDER BY d.ts"),
+            ("Pending approvals", "SELECT DISTINCT p.name || ' #' || t.number || ' · ' || t.title || ' — ' || i.text
+                FROM thread_items i JOIN threads t ON t.id=i.thread_id JOIN projects p ON p.id=t.project_id
+                JOIN unattended w ON w.id=?1 WHERE i.kind='approval' AND i.status='open' AND i.created_at<w.ends"),
+            ("Worker activity", "SELECT p.name || ' #' || t.number || ' · ' || t.title || ' — ' ||
+                replace(t.status,'_',' ') || coalesce(' · ' || t.branch,'')
+                FROM threads t JOIN projects p ON p.id=t.project_id JOIN unattended w ON w.id=?1
+                WHERE t.kind='worker' AND (t.updated_at>=w.starts AND t.updated_at<w.ends
+                    OR EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=t.id
+                        AND i.created_at>=w.starts AND i.created_at<w.ends)
+                    OR t.id IN (SELECT thread_id FROM unattended_findings WHERE window_id=w.id))
+                ORDER BY p.name,t.number"),
+            ("Monitoring", "SELECT p.name || ' · ' || t.title || ' — ' || f.detail
+                FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN projects p ON p.id=t.project_id
+                WHERE f.window_id=?1 AND (f.reason LIKE 'stall:%' OR f.reason LIKE 'delivery:%' OR f.reason='interrupted')")
         ] {
             let mut q=tx.prepare(sql)?;
-            for line in q.query_map(params![id,start,end],|r|r.get::<_,String>(0))? {lines.push(line?)}
+            for (n,line) in q.query_map([&id],|r|r.get::<_,String>(0))?.enumerate() {
+                if n==0 {lines.push(heading.to_owned())}
+                lines.push(format!("• {}",line?));
+            }
         }
         if lines.is_empty() {
             lines.push("No worker activity or pending decisions.".into())
@@ -135,8 +193,23 @@ mod tests {
         assert!(s
             .record_finding(start, &t.id, "stall:1", "No progress")
             .unwrap());
+        let card = s
+            .add_item(
+                &t.id,
+                "approval",
+                "Bash",
+                "Publish",
+                None,
+                Some("open"),
+                None,
+            )
+            .unwrap();
+        s.set_thread_status(&t.id, "waiting_for_you", None).unwrap();
         drop(s);
         let s = Store::open(&path).unwrap();
+        assert!(s.mark_threads_interrupted().unwrap().is_empty());
+        assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+        assert_eq!(s.thread(&t.id).unwrap().status, "stopped");
         assert_eq!(ask(&s).id, d.id);
         assert!(!s
             .record_finding(start, &t.id, "stall:1", "No progress")
@@ -154,6 +227,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert!(!s.finish_window(end + 1).unwrap());
         let report = s.latest_window().unwrap().unwrap().report.unwrap();
+        assert!(report.contains("Approval expired"));
         assert!(report.contains("Publish?") && report.contains("No progress"));
         assert_eq!(s.open_decisions().unwrap().len(), 2);
     }

@@ -387,7 +387,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         if running_workers(st, None) >= st.settings().max_workers as usize {
             return;
         }
-        let Ok(Some(t)) = super::unattended::next(st) else { return };
+        let Ok(Some(t)) = super::unattended::next(&st.store) else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
