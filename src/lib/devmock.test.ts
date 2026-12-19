@@ -1,5 +1,5 @@
-import { expect, it, vi } from "vitest";
-import type { Board, ChatView, KnowledgeEntry, Parked, Visual, Project, ProjectChat, Thread } from "./api.svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Board, ChatView, Decision, Item, KnowledgeEntry, Parked, Visual, Project, ProjectChat, Thread, ThreadView } from "./api.svelte";
 
 it.each(["Hearthwood", "Council"])("updates only %s by project ID", async (name) => {
   vi.resetModules();
@@ -152,4 +152,112 @@ it("does not share mutable project settings across records or calls", async () =
   co.worker_tools.knowledge_paths.push("unsaved");
   expect(await invoke("project_get", { id: co.id })).toMatchObject({ worker_tools: { knowledge_paths: ["council-only"] } });
   expect(await invoke("project_get", { id: hw.id })).toEqual(hw);
+});
+
+describe("preview reference validation and event isolation", () => {
+  let mock: typeof import("./devmock");
+
+  beforeEach(async () => {
+    vi.resetModules();
+    mock = await import("./devmock");
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function invoke<T>(cmd: string, args: Record<string, unknown> = {}) {
+    const pending = mock.mockInvoke<T>(cmd, args);
+    vi.advanceTimersByTime(150);
+    return pending;
+  }
+
+  async function group(projectId: string) {
+    const id = await invoke<string>("project_group_start", { projectId });
+    return invoke<ChatView>("chat_get", { id });
+  }
+
+  it("requires the requested project to match an explicit scope", async () => {
+    await expect(invoke("project_get", { id: "p1", projectId: "p2" })).rejects.toThrow("Project not found");
+    expect(await invoke("project_get", { id: "p2", projectId: "p2" })).toMatchObject({ name: "Council" });
+    expect(await invoke("project_get", { id: "p1" })).toMatchObject({ name: "Hearthwood" });
+  });
+
+  it("parks only messages from the specified chat, even within the same project", async () => {
+    const target = await group("p2");
+    const other = await group("p2");
+    const foreign = await group("p1");
+    const args = { projectId: "p2", title: "Idea", detail: "", sourceKind: "chat", sourceId: target.chat.id };
+    for (const sourceItem of [other.messages[0].id, foreign.messages[0].id, "missing"]) {
+      await expect(invoke("parked_add", { ...args, sourceItem })).rejects.toThrow("Message not found");
+    }
+    expect(await invoke("parked_list", { projectId: "p2" })).toEqual([]);
+    const sourceItem = target.messages[0].id;
+    expect(await invoke("parked_add", { ...args, sourceItem })).toMatchObject({ source_item: sourceItem });
+  });
+
+  it("requires a parked thread item to belong to its exact thread", async () => {
+    const args = { projectId: "p1", title: "Idea", detail: "", sourceKind: "thread", sourceItem: "i1" };
+    const before = await invoke("parked_list", { projectId: "p1" });
+    await expect(invoke("parked_add", { ...args, sourceId: "t2" })).rejects.toThrow("Item not found");
+    await expect(invoke("parked_add", args)).rejects.toThrow("Source not found");
+    expect(await invoke("parked_list", { projectId: "p1" })).toEqual(before);
+    expect(await invoke("parked_add", { ...args, sourceId: "t1" })).toMatchObject({ source_item: "i1" });
+    expect(await invoke("parked_add", { ...args, sourceId: "r1", sourceItem: "c5" })).toMatchObject({ source_item: "c5" });
+  });
+
+  it("validates every Ask account before creating a chat or extending an existing one", async () => {
+    const invalid = { prompt: "Must not persist", accountIds: ["a1", "missing"] };
+    await expect(invoke("ask_send", invalid)).rejects.toThrow();
+    expect(await invoke("chats_recent")).toEqual([]);
+    const { chat_id: id } = await invoke<{ chat_id: string }>("ask_send", { prompt: "Hello", accountIds: ["a3"] });
+    await vi.runAllTimersAsync();
+    const before = await invoke<ChatView>("chat_get", { id });
+    expect(before.messages).toHaveLength(2);
+    await expect(invoke("ask_send", { ...invalid, chatId: id })).rejects.toThrow();
+    expect(await invoke("chat_get", { id })).toEqual(before);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects foreign group seats before starting and runs only the selected seat", async () => {
+    const target = await group("p2");
+    const foreign = await group("p1");
+    const id = target.chat.id;
+    const events = vi.fn();
+    mock.mockListen("group-state", events);
+    const run = (only: string) => invoke("group_run", { chatId: id, rounds: 2, only });
+    await expect(run(foreign.seats[0].id)).rejects.toThrow("Seat not found");
+    expect(events).not.toHaveBeenCalled();
+    expect(await invoke("chat_get", { id })).toEqual(target);
+    const selected = target.seats[1].id;
+    await run(selected);
+    await vi.runAllTimersAsync();
+    const after = await invoke<ChatView>("chat_get", { id });
+    expect(after.messages.slice(target.messages.length).map((m) => m.seat_id)).toEqual([selected, selected]);
+    expect(after.running_group).toBe(false);
+  });
+
+  it("gives each listener its own snapshot of decisions and thread items", async () => {
+    const observed = vi.fn();
+    mock.mockListen("decision", (payload) => {
+      const { decision } = payload as { decision: Decision };
+      decision.project_id = "p2";
+      decision.options.length = 0;
+    });
+    mock.mockListen("decision", observed);
+    await invoke("decision_answer", { id: "d1", answer: "Wiki" });
+    const expected = { project_id: "p1", options: ["Wiki", "docs/ folder"], answer: "Wiki" };
+    expect(observed).toHaveBeenCalledWith({ decision: expect.objectContaining(expected) });
+    expect(await invoke("project_chat", { projectId: "p1" })).toMatchObject({ decisions: [expected] });
+    expect(await invoke("project_chat", { projectId: "p2" })).toMatchObject({ decisions: [] });
+    mock.mockListen("thread-event", (payload) => {
+      (payload as { item: Item }).item.thread_id = "t2";
+    });
+    await invoke("thread_answer", { id: "t1", itemId: "i6", allow: true });
+    const thread = await invoke<ThreadView>("thread_get", { id: "t1" });
+    expect(thread.items.find((i) => i.id === "i6")).toMatchObject({ status: "approved", thread_id: "t1" });
+  });
 });

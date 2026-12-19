@@ -44,7 +44,7 @@ export function mockListen(name: string, cb: (p: unknown) => void): () => void {
   return () => listeners.get(name)?.delete(cb);
 }
 function fire(name: string, payload: unknown) {
-  for (const cb of listeners.get(name) ?? []) cb(payload);
+  for (const cb of listeners.get(name) ?? []) cb(structuredClone(payload));
 }
 let chats: Chat[] = [];
 let seats: Seat[] = [];
@@ -93,10 +93,16 @@ function stream(msg: Message, done?: () => void) {
   timers.set(msg.id, window.setTimeout(step, 400));
 }
 const engines = new Map<string, boolean>();
-function runGroup(chatId: string, rounds: number) {
-  const gs = seats.filter((s) => s.chat_id === chatId && s.role === "group");
+function runGroup(chat: Chat, rounds: number, only: unknown) {
+  if (chat.kind !== "group") throw new Error("Not a group chat");
+  const chatId = chat.id;
+  const participants = seats.filter((s) =>
+    s.chat_id === chatId && s.role === "group" && (only == null || s.id === only));
+  if (!participants.length) throw new Error("Seat not found in this chat");
+  if (engines.has(chatId)) throw new Error("A round is already running");
+  rounds = Math.min(5, Math.max(1, rounds));
+  const order = Array.from({ length: rounds }, (_, r) => participants.map((s) => ({ r: r + 1, s }))).flat();
   engines.set(chatId, true);
-  const order = Array.from({ length: rounds }, (_, r) => gs.map((s) => ({ r: r + 1, s }))).flat();
   const next = () => {
     const item = order.shift();
     if (!item || !engines.get(chatId)) {
@@ -223,15 +229,25 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     rows.splice(rows.indexOf(byId(rows)), 1);
     return null;
   }
-  function checkSource(kind: unknown, id: unknown, owner: string) {
-    if (id != null && (kind === "thread" || kind === "chat")) {
+  function checkSource(kind: unknown, id: unknown, owner: string, itemId: unknown = null) {
+    if (kind === "chat") {
+      const chat = chats.find((c) => c.id === id);
+      if (!chat || (chat.project_id != null && chat.project_id !== owner)) throw new Error("Source not found");
+      if (itemId != null && !messages.some((m) => m.chat_id === chat.id && m.id === itemId)) {
+        throw new Error("Message not found in source chat");
+      }
+    } else if (kind === "thread") {
       const view = projectChat(owner);
-      const sources = kind === "thread" ? mockThreads : chats;
-      const source = [...sources, view.coordinator, view.reviewer].find((s) => s && s.id === id);
-      if (!source || (source.project_id != null && source.project_id !== owner)) throw new Error("Source not found");
+      const thread = [...mockThreads, view.coordinator, view.reviewer].find((t) => t && t.id === id);
+      if (thread?.project_id !== owner) throw new Error("Source not found");
+      if (itemId != null && ![...mockItems, ...view.items].some((i) => i.thread_id === id && i.id === itemId)) {
+        throw new Error("Item not found in source thread");
+      }
+    } else if (itemId != null) {
+      throw new Error("Missing source for item");
     }
   }
-  if (cmd.startsWith("group_") || cmd === "project_group_to_coordinator" || (cmd === "ask_send" && args.chatId != null)) {
+  if (cmd === "group_post" || cmd === "group_stop" || cmd === "group_summarize" || cmd === "project_group_to_coordinator") {
     byId(chats, args.chatId);
   }
   const r = ((): unknown => {
@@ -275,7 +291,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "parked_list": return scoped(parkedMock);
       case "parked_add": {
         const owner = project();
-        checkSource(args.sourceKind, args.sourceId, owner.id);
+        if (args.sourceKind !== "chat" && args.sourceKind !== "thread" && (args.sourceKind != null || args.sourceId != null)) {
+          throw new Error("Invalid parking source");
+        }
+        checkSource(args.sourceKind, args.sourceId, owner.id, args.sourceItem);
         const card = {
           id: crypto.randomUUID(), project_id: owner.id, title: String(args.title), detail: String(args.detail), status: "parked",
           source_kind: args.sourceKind ?? null, source_id: args.sourceId ?? null, source_item: args.sourceItem ?? null,
@@ -328,7 +347,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const n = args.entry as KnowledgeEntry;
         const owner = projectById(n.project_id);
         if (scope && owner !== scope) throw new Error("Project mismatch");
-        checkSource(n.source_kind, n.source_id, owner.id);
+        if (n.source_id != null) checkSource(n.source_kind, n.source_id, owner.id);
         const entry = knE(n.kind, n.title || n.body.split("\n")[0].slice(0, 80), n.body, {
           project_id: owner.id, tags: n.tags ?? [], source_kind: n.source_kind ?? null, source_id: n.source_id ?? null,
           created_at: Date.now(), updated_at: Date.now(), by_label: "You",
@@ -411,7 +430,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
-      case "project_get": return projectById(args.id);
+      case "project_get": {
+        if (scope && scope.id !== args.id) throw new Error("Project not found");
+        return projectById(args.id);
+      }
       case "project_create": {
         const input = args.project as ProjectInput;
         const created = {
@@ -478,21 +500,29 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": byId(mockThreads); return null;
       case "ask_send": {
-        let chat = chats.find((c) => c.id === args.chatId);
+        if (typeof args.prompt !== "string" || !args.prompt.trim()) throw new Error("Enter a prompt");
+        if (!Array.isArray(args.accountIds) || !args.accountIds.length) throw new Error("Pick at least one seat");
+        // Resolve every account before creating the chat, adding a prompt or starting a reply.
+        const participants = args.accountIds.map((id) => byId(accounts, id));
+        let chat = args.chatId == null ? null : byId(chats, args.chatId);
+        if (chat && chat.kind !== "ask") throw new Error("This is a group chat");
         if (!chat) {
-          chat = { id: crypto.randomUUID(), project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
+          chat = { id: crypto.randomUUID(), project_id: null, kind: "ask", title: args.prompt.slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
           chats.push(chat);
         }
-        const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
-        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), exchange: ex });
-        for (const id of args.accountIds as string[]) {
-          const a = accounts.find((x) => x.id === id)!;
-          let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
-          if (!seat) { seat = { id: crypto.randomUUID(), chat_id: chat.id, account_id: id, backend: a.kind, label: a.name, session_id: null, role: "ask" }; seats.push(seat); }
-          stream(addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
+        const chatId = chat.id;
+        const ex = messages.filter((m) => m.chat_id === chatId && m.speaker === "user").length;
+        addMsg({ chat_id: chatId, speaker: "user", label: settings.user_name, text: args.prompt, exchange: ex });
+        for (const a of participants) {
+          let seat = seats.find((s) => s.chat_id === chatId && s.account_id === a.id && s.role === "ask");
+          if (!seat) {
+            seat = { id: crypto.randomUUID(), chat_id: chatId, account_id: a.id, backend: a.kind, label: a.name, session_id: null, role: "ask" };
+            seats.push(seat);
+          }
+          stream(addMsg({ chat_id: chatId, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
         }
         chat.updated_at = Date.now();
-        return { chat_id: chat.id };
+        return { chat_id: chatId };
       }
       case "reply_stop": {
         const m = byId(messages, args.messageId);
@@ -519,7 +549,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return null;
       }
       case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
-      case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
+      case "group_run": runGroup(byId(chats, args.chatId), Number(args.rounds), args.only); return null;
       case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {
         const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group");
