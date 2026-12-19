@@ -3,6 +3,7 @@ import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat
 import { tick } from "svelte";
 import { anchor, draftFor, PAGE } from "./timeline.svelte";
 import { historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
+import { projects } from "./projects.svelte";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
@@ -63,7 +64,14 @@ class ChatStore {
         this.streamOwners.clear();
         this.retries.clear();
       } else {
-        if (removal.kind === "chat") this.removedChats.add(removal.id);
+        if (removal.kind === "chat") {
+          this.removedChats.add(removal.id);
+          this.recent = this.recent.filter(c => c.id !== removal.id);
+          for (const [pid, groups] of Object.entries(projects.groupChats)) {
+            if (groups.some(g => g.id === removal.id)) projects.groupChats[pid] = groups.filter(g => g.id !== removal.id);
+          }
+        }
+        if (removal.kind === "project") delete projects.groupChats[removal.id];
         if (removal.kind === "project" && this.target && this.expectedProject === removal.id) this.removedChats.add(this.target);
         for (const [id, owner] of this.streamOwners) {
           if ((removal.kind === "chat" && owner.chat === removal.id) ||
@@ -112,7 +120,7 @@ class ChatStore {
 
   async loadRecent() {
     try {
-      this.recent = await api.chatsRecent();
+      this.recent = (await api.chatsRecent()).filter(c => !this.removedChats.has(c.id));
     } catch (e) {
       this.error = String(e);
     }

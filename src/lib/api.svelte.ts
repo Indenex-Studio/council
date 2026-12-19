@@ -1,5 +1,5 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
-import { forgetHistory } from "./historyCache";
+import { forgetHistory, onForget } from "./historyCache";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
@@ -690,7 +690,19 @@ export const api = {
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
   threadInstructions: (id: string) => invoke<{ instructions: string; task: string; cloud: boolean }>("thread_instructions", { id }),
   chatSetProject: (chatId: string, projectId: string | null, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_set_project", { chatId, projectId, expectedProject, expectedGeneration }),
-  projectGroupChats: (projectId: string) => invoke<Chat[]>("project_group_chats", { projectId }),
+  projectGroupChats: async (projectId: string) => {
+    // A sidebar request started before deletion must not put the group back.
+    const removed = new Set<string>();
+    let invalid = false;
+    const stop = onForget(r => {
+      if (!r || (r.kind === "project" && r.id === projectId)) invalid = true;
+      if (r?.kind === "chat") removed.add(r.id);
+    });
+    try {
+      const groups = await invoke<Chat[]>("project_group_chats", { projectId });
+      return invalid ? [] : groups.filter(g => !removed.has(g.id));
+    } finally { stop(); }
+  },
   projectGroupToCoordinator: (chatId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("project_group_to_coordinator", { chatId, expectedProject, expectedGeneration }),
   visualsList: (projectId: string, threadId: string | null = null) => invoke<Visual[]>("visuals_list", { projectId, threadId }),
   visualDelete: (id: string) => invoke<void>("visual_delete", { id }),
