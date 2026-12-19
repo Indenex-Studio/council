@@ -235,6 +235,71 @@ time target/release/policy-tests --ignored --exact tests::routing_overhead --noc
 ```
 
 One optimized Linux x86-64 cloud run took 250.022 ms for 10,000 calls
-(25.002 µs mean). All 15 correctness tests passed in both builds. Timing varies
+(25.002 µs mean). All 17 correctness tests passed in both builds. Timing varies
 with hardware and load. This measures local routing overhead only. No live
 model ID, quota, response time or acceptance rate was verified.
+
+## Council workload replay
+
+After compiling the test binary above, run from `src-tauri` with
+
+```bash
+time target/release/policy-tests tests::council_workload --nocapture --test-threads=1
+```
+
+Both tests call the real `route`. The nine rows are separate decisions. A replay
+does not start workers, schedule concurrency or measure project completion time.
+
+**Installed constraints.** The five concurrent workers used Codex cloud defaults
+without model, effort or speed overrides. The executed model and remaining
+allowances were unknown. The launcher can pass a model request on creation,
+but there was no confirmed selectable model for this workload. With account
+availability unknown and no selectable overrides, the replay blocks explicit
+routing on all nine rows. All four selection fields are null. The five
+historical default launches remain separate from these decisions.
+
+**Hypothetical capability-enabled preview.** Codex CLI 0.178.0
+`codex debug models --bundled` lists the IDs and efforts used here. The fixture
+assumes subscription access, task skills and selectable standard speed. The
+effort subsets are Astra medium/high/xhigh, Sol and Terra medium, Luna low.
+It supplies neither usage observations nor acceptance history. The policy
+and planner are modeled as bounded coding assignments, wiring and adapter
+validation as high risk, integration and final review as critical and blocking.
+Both profiles use the same task preferences and cold-start estimates.
+
+| Assignment | Balanced | Conservation |
+| --- | --- | --- |
+| 191 launch wiring | Astra high | Astra high |
+| 192 policy, 193 planner, 194 benchmark replay, 195 Svelte | Sol medium | Sol medium |
+| 191 sole final integration | Astra xhigh | Astra xhigh |
+| Adapter validation owner | Astra high | Astra high |
+| Final review candidate | Astra xhigh | Astra xhigh |
+| UI interaction check | Terra medium | Terra medium |
+
+Luna's low-effort transformation role does not match this workload. No Claude
+account was assumed. The review candidate is on the same provider as the author.
+A strict cross-provider requirement blocks. A model choice alone cannot establish
+reviewer independence. No execution or confirmed model is inferred from a preview.
+
+Both profiles honor a Sol medium coding pin. Missing account evidence, paid
+access, critical risk or a denial blocks that pin. Removing the pin while keeping
+the denial permits Astra as fallback. A separate **synthetic** observation of
+10% short and 60% weekly remaining selects Astra for critical engineering under
+Balanced and blocks under Conservation (5% versus 15% reserves).
+
+### Integration and review handoff
+
+1. Keep 191 as sole integrator after the individual handoffs. Replace routing
+   and planning placeholders, include the benchmark module and connect the UI.
+   Filter registry and usage by the chosen account. Preserve unknown availability
+   explicitly, including when a catalog omits a flag. Do not promote visibility
+   to entitlement or a requested model to a confirmed model. Normalize input
+   modalities separately from task skills and recheck launch support on resume.
+2. Build the combined head and run offline tests first. The isolated test for
+   194's `bench.rs` at `2fd6fc268cda68232c7b6944cfc6fe669d87b714` passed.
+   For later approved local adapter validation, cap the entire exercise at eight
+   short signed-in turns including retries. Compare the requested values to
+   matching runner events and retain nulls for absent confirmations.
+3. Check UI interactions, including blocked pins, unknown quotas and preview
+   versus confirmation. Have a separate reviewer inspect the exact final head
+   with fresh context. Recheck after changes and preserve all existing gates.
