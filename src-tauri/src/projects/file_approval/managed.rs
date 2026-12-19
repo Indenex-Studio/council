@@ -428,6 +428,16 @@ impl Prepared {
         if let Some((original, expected, _)) = &self.original {
             check(original, expected)?;
             check(&leaf(self.target(), &self.name)?, expected)?;
+            // Refuse unavailable lease support and existing writers before
+            // changing any visible name. A fresh lease is mandatory at cleanup.
+            ensure!(
+                exclude_writers(original) && lease_intact(original),
+                "cannot exclude writers"
+            );
+            ensure!(
+                unsafe { libc::fcntl(original.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) } == 0,
+                "cannot release preflight lease"
+            );
         }
         let stage = CString::new(format!(".council-patch-{}", uuid::Uuid::new_v4()))?;
         self.link(&temp, &stage)?;
@@ -489,8 +499,10 @@ impl Prepared {
             || !unchanged(&temp, bytes)
             || !lease_intact(original)
         {
-            if (old_here || new_here) && self.transfer(&stage, libc::RENAME_EXCHANGE).is_ok() {
-                remove(&temp);
+            if old_here || new_here {
+                // Both inodes have been visible. A writer may also have opened
+                // the replacement. Preserve both names on rollback or failure.
+                let _ = self.transfer(&stage, libc::RENAME_EXCHANGE);
             }
             anyhow::bail!("concurrent replacement");
         }
@@ -532,17 +544,26 @@ mod tests {
             fs::write(&target, "old\n").unwrap();
             let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
             let ready = edit.prepare().unwrap();
-            let writer = fs::OpenOptions::new().write(true).open(&target).unwrap();
+            let writer = std::cell::OnceCell::new();
             let result = ready.publish_with_hooks(
-                || {},
+                || {
+                    writer
+                        .set(fs::OpenOptions::new().write(true).open(&target).unwrap())
+                        .unwrap();
+                },
                 || {
                     assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
                     if write_during_cleanup {
-                        writer.write_all_at(b"concurrent\n", 0).unwrap();
+                        writer
+                            .get()
+                            .unwrap()
+                            .write_all_at(b"concurrent\n", 0)
+                            .unwrap();
                     }
                 },
             );
             assert!(result.is_err());
+            let writer = writer.into_inner().unwrap();
             if !write_during_cleanup {
                 writer.write_all_at(b"concurrent\n", 0).unwrap();
             }
@@ -552,6 +573,43 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&target).unwrap(), "concurrent\n");
         }
+    }
+
+    #[test]
+    fn managed_refuses_busy_preimage_and_preserves_replacement_on_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let target = root.join("notes.md");
+        fs::write(&target, "old\n").unwrap();
+        let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
+        let busy = fs::OpenOptions::new().write(true).open(&target).unwrap();
+        assert!(edit
+            .prepare()
+            .unwrap()
+            .publish_at_exchange(|| panic!("busy original exchanged"))
+            .is_err());
+        drop(busy);
+        let result = edit.prepare().unwrap().publish_with_hooks(
+            || {},
+            || {
+                fs::write(&target, "concurrent replacement\n").unwrap();
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
+        let retained = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".council-patch-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(retained.path()).unwrap(),
+            "concurrent replacement\n"
+        );
     }
 
     #[test]
