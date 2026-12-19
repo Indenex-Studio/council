@@ -188,6 +188,8 @@ impl Ctx {
     fn consume(&mut self, key: &str) {
         if let Some(request) = self.approvals.remove(key) {
             self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+            // Invalidate the exact card before any SQLite repair or reread.
+            emit(&self.sink, &self.thread_id, "approval_retired", json!({"item_id": key}));
             if request.file { self.files.resolve(&request.rpc); }
             if self.kind == BackendKind::Codex { self.terminal_rpcs.insert(request.rpc); }
         }

@@ -142,7 +142,7 @@ class ProjectStore {
       if (!this.chatProject || !this.connected) return;
       const id = this.chatProject;
       const version = ++this.chatVersion;
-      const c = await api.projectChat(id);
+      const c = await api.projectChat(id).catch(() => null);
       if (version === this.chatVersion) this.chat = c;
     }, 150);
   }
@@ -166,16 +166,25 @@ class ProjectStore {
     // Broadcast cards are invalidations only. Drop the old decision immediately,
     // including when a thread or chat was still loading. An older response must
     // never restore a card that a more recent event retired.
-    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval") {
+    if (e.kind === "approval_retired" || e.kind === "status" ||
+        ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval")) {
       const id = e.thread_id;
-      const card = e.item.id;
+      const card = e.kind === "approval_retired" ? e.item_id : e.kind === "status" ? null : e.item.id;
+      // On status transitions hide open decisions until a live read confirms them.
+      const keep = (i: Item) => i.thread_id !== id || i.kind !== "approval" ||
+        (card === null ? i.status !== "open" : i.id !== card);
       if (this.connected && this.threadId === id) {
         const version = ++this.threadVersion;
-        if (this.view) this.view.items = this.view.items.filter((i) => i.id !== card);
+        if (this.view) this.view.items = this.view.items.filter(keep);
         void api.threadGet(id).then((fresh) => {
           if (version !== this.threadVersion || fresh.thread.id !== id) return;
           if (!this.view) this.view = fresh;
           else {
+            if (e.kind === "status") {
+              this.view.running = fresh.running;
+              this.view.dirty = fresh.dirty;
+              this.view.thread = fresh.thread;
+            }
             const other = this.view.items.filter((i) => i.kind !== "approval");
             this.view.items = [...other, ...fresh.items.filter((i) => i.kind === "approval" && i.thread_id === id)]
               .sort((a, b) => a.created_at - b.created_at);
@@ -184,10 +193,10 @@ class ProjectStore {
       }
       if (this.chatProject && (!this.chat || this.chat.coordinator?.id === id || this.chat.reviewer?.id === id)) {
         ++this.chatVersion;
-        if (this.chat) this.chat.items = this.chat.items.filter((i) => i.id !== card);
+        if (this.chat) this.chat.items = this.chat.items.filter(keep);
         this.scheduleChat();
       }
-      return;
+      if (e.kind !== "status") return;
     }
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
@@ -217,14 +226,6 @@ class ProjectStore {
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
-        // Running state may have changed (process ended): reload the header data.
-        void api.threadGet(v.thread.id).then((nv) => {
-          if (this.view?.thread.id === nv.thread.id) {
-            this.view.running = nv.running;
-            this.view.dirty = nv.dirty;
-            this.view.thread = nv.thread;
-          }
-        });
         break;
       case "delta":
         this.live += e.text;

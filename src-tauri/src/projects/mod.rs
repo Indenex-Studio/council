@@ -1566,6 +1566,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_retires_by_id_even_when_history_cannot_be_read() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "abort-expiry").await;
+        // Hide only this fixture's table. Both UPDATE and the fallback SELECT fail.
+        st.store.conn().execute_batch("ALTER TABLE thread_items RENAME TO unavailable").unwrap();
+        command(&st, &th.id, Cmd::Send("Withdraw".into())).await.unwrap();
+        wait_status(&st, &th.id, &["working"]).await;
+        assert!(st.store.item(&card.id).is_err());
+        assert!(events.lock().unwrap().iter().any(|(_, event)| *event == json!({
+            "kind":"approval_retired", "thread_id":th.id, "item_id":card.id
+        })));
+        assert!(!st.approval_reviews.lock().unwrap().contains_key(&card.id));
+        st.store.conn().execute_batch("ALTER TABLE unavailable RENAME TO thread_items").unwrap();
+        let reopened = thread_view(&st, &th.id).await.unwrap();
+        assert!(reopened.items.iter().any(|i| i.id == card.id && i.status.as_deref() == Some("expired") && i.data.is_none()));
+        assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+        stop_and_wait(&st, &th.id).await;
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_aborted_expiry_reconciles_without_reopening_or_stopping() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);

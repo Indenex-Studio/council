@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Item, ThreadEvent } from "./api.svelte";
 import { canApprove, projects } from "./projects.svelte";
 
@@ -20,6 +20,11 @@ vi.mock("./api.svelte", () => ({
   },
 }));
 
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 const summary: Item = {
   id: "card", thread_id: "worker", kind: "approval", label: "commandExecution",
   text: "Review requested command", status: "open", data: null, ref: null, created_at: 1,
@@ -27,6 +32,25 @@ const summary: Item = {
 const live = { ...summary, data: { live: true, tool: summary.label, input: { command: "private" } } };
 const closed = { ...summary, status: "expired" };
 const view = (item: Item) => ({ thread: { id: item.thread_id }, items: [item] });
+
+it("retires only the matching card on a failed read and clears stale status controls", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", globalThis);
+  await projects.init();
+  const second = { ...live, id: "still-live" };
+  mocks.threadGet.mockResolvedValueOnce({ ...view(live), items: [live, second] });
+  await projects.openThread("worker");
+  mocks.threadGet.mockRejectedValueOnce(new Error("storage unavailable"));
+  mocks.event({ kind: "approval_retired", thread_id: "worker", item_id: live.id });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(projects.view?.items).toEqual([second]);
+  mocks.threadGet.mockRejectedValueOnce(new Error("storage unavailable"));
+  mocks.event({ kind: "status", thread_id: "worker", status: "working" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(projects.view?.items).toEqual([]);
+  await projects.openThread(null);
+  await vi.runAllTimersAsync();
+});
 
 it("requires live evidence even for an open approval summary", () => {
   expect(canApprove(summary)).toBe(false);
