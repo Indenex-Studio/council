@@ -7,7 +7,7 @@ pub mod board;
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -328,6 +328,135 @@ pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result
     Ok(())
 }
 
+// ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----
+
+/// A value passed to gh as an argument, not a flag.
+fn plain(v: &str, what: &str) -> Result<String> {
+    let v = v.trim();
+    if v.is_empty() || v.starts_with('-') || v.len() > 200 || v.contains('\n') {
+        bail!("Not a valid {what}");
+    }
+    Ok(v.to_string())
+}
+
+/// A PR by number or github.com URL.
+fn pr_ref(v: &Value) -> Result<String> {
+    if let Some(n) = v.as_i64() {
+        return Ok(n.to_string());
+    }
+    let s = v.as_str().unwrap_or("").trim().trim_start_matches('#');
+    if s.parse::<i64>().is_ok() || s.starts_with("https://github.com/") {
+        return plain(s, "pull request");
+    }
+    bail!("Give the pull request's number or URL")
+}
+
+fn tail(s: &str, lines: usize) -> String {
+    let v: Vec<&str> = s.lines().collect();
+    let start = v.len().saturating_sub(lines);
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str(&format!("… ({start} earlier lines left out)\n"));
+    }
+    out.push_str(&v[start..].join("\n"));
+    out
+}
+
+pub async fn pr_view(st: &AppState, repo: &str, pr: &Value) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let r = pr_ref(pr)?;
+    let out = gh(st, &a(&["pr", "view", &r, "--repo", repo, "--json", "number,title,state,isDraft,url,author,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,labels,createdAt,updatedAt,mergedAt,closedAt,additions,deletions,changedFiles,body,statusCheckRollup,reviews,comments"])).await?;
+    let mut v: Value = serde_json::from_str(&out)?;
+    // Keep it readable: short body, last comments and reviews, checks as name/status/conclusion.
+    if let Some(b) = v["body"].as_str() {
+        v["body"] = json!(b.chars().take(4000).collect::<String>());
+    }
+    for k in ["comments", "reviews"] {
+        if let Some(arr) = v[k].as_array() {
+            let keep: Vec<Value> = arr.iter().rev().take(10).rev().map(|c| json!({"author": c["author"]["login"], "state": c["state"], "body": c["body"].as_str().unwrap_or("").chars().take(1500).collect::<String>(), "at": c["createdAt"].as_str().or(c["submittedAt"].as_str())})).collect();
+            v[k] = json!(keep);
+        }
+    }
+    if let Some(arr) = v["statusCheckRollup"].as_array() {
+        let checks: Vec<Value> = arr.iter().map(|c| json!({"name": c["name"].as_str().or(c["context"].as_str()), "workflow": c["workflowName"], "status": c["status"], "conclusion": c["conclusion"].as_str().or(c["state"].as_str()), "url": c["detailsUrl"].as_str().or(c["targetUrl"].as_str())})).collect();
+        v["statusCheckRollup"] = json!(checks);
+    }
+    Ok(serde_json::to_string_pretty(&v)?)
+}
+
+pub async fn pr_checks(st: &AppState, repo: &str, pr: &Value) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let r = pr_ref(pr)?;
+    // From the PR's check rollup (works with every gh version; `gh pr checks --json` is newer).
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", &r, "--repo", repo, "--json", "number,headRefOid,statusCheckRollup"])).await?)?;
+    let mut counts = std::collections::BTreeMap::new();
+    let checks: Vec<Value> = v["statusCheckRollup"].as_array().into_iter().flatten().map(|c| {
+        let status = c["status"].as_str().unwrap_or("COMPLETED");
+        let concl = c["conclusion"].as_str().or(c["state"].as_str()).unwrap_or("");
+        let bucket = match (status, concl) {
+            (s, _) if s != "COMPLETED" => "pending",
+            (_, "SUCCESS") => "pass",
+            (_, "SKIPPED" | "NEUTRAL") => "skipping",
+            (_, "CANCELLED") => "cancel",
+            (_, "PENDING" | "EXPECTED") => "pending",
+            _ => "fail",
+        };
+        *counts.entry(bucket).or_insert(0) += 1;
+        json!({"name": c["name"].as_str().or(c["context"].as_str()), "workflow": c["workflowName"], "bucket": bucket, "status": status, "conclusion": concl, "started": c["startedAt"], "completed": c["completedAt"], "url": c["detailsUrl"].as_str().or(c["targetUrl"].as_str())})
+    }).collect();
+    Ok(serde_json::to_string_pretty(&json!({"pr": v["number"], "commit": v["headRefOid"], "summary": counts, "checks": checks}))?)
+}
+
+pub async fn actions_runs(st: &AppState, repo: &str, args: &Value) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let limit = args["limit"].as_i64().unwrap_or(20).clamp(1, 100).to_string();
+    let mut v = a(&["run", "list", "--repo", repo, "--limit", &limit, "--json", "databaseId,displayTitle,workflowName,headBranch,headSha,event,status,conclusion,createdAt,updatedAt,startedAt,url"]);
+    for (k, flag) in [("branch", "--branch"), ("workflow", "--workflow"), ("status", "--status"), ("event", "--event"), ("commit", "--commit")] {
+        if let Some(x) = args[k].as_str().filter(|x| !x.trim().is_empty()) {
+            v.push(flag.into());
+            v.push(plain(x, k)?);
+        }
+    }
+    let out: Value = serde_json::from_str(&gh(st, &v).await?)?;
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
+pub async fn actions_logs(st: &AppState, repo: &str, args: &Value) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let run = args["run_id"].as_i64().map(|n| n.to_string()).or_else(|| args["run_id"].as_str().map(|s| s.trim().to_string())).filter(|s| s.parse::<u64>().is_ok()).context("`run_id` (a number from github_actions_runs) is required")?;
+    let lines = args["lines"].as_u64().unwrap_or(300).clamp(20, 3000) as usize;
+    // The run's jobs and steps first, so the log has context.
+    let info: Value = serde_json::from_str(&gh(st, &a(&["run", "view", &run, "--repo", repo, "--json", "databaseId,displayTitle,workflowName,headBranch,headSha,status,conclusion,url,jobs"])).await?)?;
+    let jobs: Vec<Value> = info["jobs"].as_array().into_iter().flatten().map(|j| {
+        let failed: Vec<&str> = j["steps"].as_array().into_iter().flatten().filter(|s| s["conclusion"] == "failure").filter_map(|s| s["name"].as_str()).collect();
+        json!({"id": j["databaseId"], "name": j["name"], "status": j["status"], "conclusion": j["conclusion"], "failed_steps": failed, "url": j["url"]})
+    }).collect();
+    let mut log_args = a(&["run", "view", &run, "--repo", repo]);
+    if let Some(job) = args["job_id"].as_i64().map(|n| n.to_string()).or_else(|| args["job_id"].as_str().map(String::from)).filter(|s| s.parse::<u64>().is_ok()) {
+        log_args.extend(["--job".to_string(), job]);
+    }
+    let failed_only = args["failed_only"].as_bool().unwrap_or(true);
+    log_args.push(if failed_only { "--log-failed" } else { "--log" }.into());
+    let log = match gh(st, &log_args).await {
+        Ok(l) if l.trim().is_empty() => if failed_only { "(no failed steps; pass failed_only false for the whole log)".into() } else { "(empty log)".into() },
+        Ok(l) => tail(&l, lines),
+        Err(e) => format!("(log not available: {e:#}; a run still in progress has no log yet)"),
+    };
+    let head = json!({"run": run, "title": info["displayTitle"], "workflow": info["workflowName"], "branch": info["headBranch"], "commit": info["headSha"], "status": info["status"], "conclusion": info["conclusion"], "url": info["url"], "jobs": jobs});
+    Ok(format!("{}\n\n--- log ({}last {lines} lines) ---\n{log}", serde_json::to_string_pretty(&head)?, if failed_only { "failed steps, " } else { "" }))
+}
+
+pub async fn releases(st: &AppState, repo: &str, limit: i64) -> Result<String> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let out: Value = serde_json::from_str(&gh(st, &a(&["release", "list", "--repo", repo, "--limit", &limit.clamp(1, 100).to_string(), "--json", "name,tagName,isDraft,isPrerelease,isLatest,publishedAt,createdAt"])).await?)?;
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PrState {
     pub state: String,
@@ -395,6 +524,30 @@ pub(crate) mod fake_gh_tests {
         let log = dir.join("gh.log");
         std::env::set_var("FAKE_GH_LOG", &log);
         (AppState::new(p, Store::in_memory().unwrap(), s), log)
+    }
+
+    /// Real (needs the user's gh sign-in): the read-only views against Hearthwood.
+    #[tokio::test]
+    #[ignore]
+    async fn real_read_views() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        let mut s = Settings::default();
+        s.github_enabled = true;
+        let st = AppState::new(p, Store::in_memory().unwrap(), s);
+        let r = "Indenex-Studio/Hearthwood";
+        let v = pr_view(&st, r, &json!(5820)).await.unwrap();
+        assert!(v.contains("\"number\": 5820"), "{v}");
+        let c = pr_checks(&st, r, &json!("#5820")).await.unwrap();
+        println!("CHECKS {}", &c[..c.len().min(400)]);
+        let runs = actions_runs(&st, r, &json!({"status": "failure", "limit": 3})).await.unwrap();
+        let id = serde_json::from_str::<Value>(&runs).unwrap()[0]["databaseId"].as_i64().unwrap();
+        let l = actions_logs(&st, r, &json!({"run_id": id, "lines": 5})).await.unwrap();
+        println!("LOGS {}", &l[l.len().saturating_sub(900)..]);
+        println!("RELEASES {}", &releases(&st, r, 2).await.unwrap()[..]);
+        assert!(pr_view(&st, r, &json!("--repo x")).await.is_err());
+        assert!(actions_runs(&st, r, &json!({"branch": "--evil"})).await.is_err());
     }
 
     #[tokio::test]
