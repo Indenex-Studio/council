@@ -125,6 +125,7 @@
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
+    {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}
 
     {#if v || !chat.loading}
     <div class="composer card">
@@ -143,7 +144,7 @@
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
         <MicButton onText={onDictation} />
-        <button class="primary" onclick={send} disabled={(!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || sending}>Send</button>
+        <button class="primary" onclick={send} disabled={chat.verificationFailed || (!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || sending}>Send</button>
       </div>
     </div>
     {/if}

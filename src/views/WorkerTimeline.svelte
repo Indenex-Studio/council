@@ -63,13 +63,14 @@
   });
   const project = $derived(projects.list.find((p) => p.id === v?.thread.project_id));
   async function openPr() {
-    const url = await projects.run(() => api.threadOpenPr(id, prTitle, prCloses));
+    const url = await timeline.mutate(() => api.threadOpenPr(id, prTitle, prCloses));
     if (url) prOpen = false;
   }
   async function release() {
+    if (!timeline.canAct) return;
     const note = prompt("Where does the work stand? (posted with RELEASE)", "") ?? null;
     if (note === null) return;
-    await projects.run(() => api.threadRelease(id, note));
+    await timeline.mutate(() => api.threadRelease(id, note));
   }
 
   const v = $derived(timeline.view);
@@ -77,7 +78,7 @@
   async function park(i: { id: string; text: string; thread_id: string }) {
     const pid = v?.thread.project_id;
     if (!pid) return;
-    const ok = await projects.run(() => parkMessage(pid, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
+    const ok = await timeline.mutate(() => parkMessage(pid, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
     if (ok !== undefined) parked[i.id] = true;
   }
   const t = $derived(v?.thread);
@@ -114,7 +115,7 @@
   async function send() {
     if (!draft.text.trim()) return;
     const m = draft.text;
-    const ok = await projects.run(() => api.threadSend(id, m));
+    const ok = await timeline.mutate(() => api.threadSend(id, m));
     if (ok !== undefined && draft.text === m) draft.text = "";
   }
   function onKey(e: KeyboardEvent) {
@@ -124,7 +125,7 @@
     }
   }
   async function remove() {
-    if (!t) return;
+    if (!timeline.canAct || !timeline.gitReady || !t) return;
     const hasWt = !!t.branch;
     const delWt = hasWt && confirm(`Also delete this worker's worktree folder? The branch ${t.branch} is kept either way.\n\nOK = delete the folder, Cancel = keep it.`);
     let force = false;
@@ -134,7 +135,7 @@
     }
     if (!confirm(`Remove the thread “${t.title}” from Council?`)) return;
     const projectId = t.project_id;
-    const ok = await projects.run(() => api.threadRemove(id, delWt, force));
+    const ok = await timeline.mutate(() => api.threadRemove(id, delWt, force));
     if (ok !== undefined) {
       await projects.loadWorkers();
       if (app.view.kind !== "thread" || app.view.id !== id) return;
@@ -143,7 +144,7 @@
   }
   async function doSwitch() {
     if (!switchTo) return;
-    const ok = await projects.run(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
+    const ok = await timeline.mutate(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
     if (ok !== undefined) switching = false;
   }
   function toolIcon(label: string) {
@@ -170,13 +171,15 @@
     const host = webHost(i);
     if (!host) return;
     const s = await api.settingsGet();
+    if (!timeline.canAct) return;
     if (!s.allowed_sites.includes(host)) await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
-    await api.threadAnswer(threadId, requestId, true);
+    if (timeline.canAct) await api.threadAnswer(threadId, requestId, true);
   }
 </script>
 
 {#if !v || !t}
-  <div class="page"><p class="muted">{timeline.error || "Loading…"}</p></div>
+  <div class="page"><p class="muted">{timeline.error || "Loading…"}</p>
+    {#if timeline.error && timeline.active}<button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button>{/if}</div>
 {:else}
   <div class="thread">
     <header>
@@ -196,24 +199,24 @@
       </div>
       <div class="row actions">
         {#if busy}
-          <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
-          <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
+          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
+          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if !v.running && t.status !== "done"}
-          <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
+          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Resume</button>
         {/if}
-        <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        <button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
-        {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
-        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
-        {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
+        {#if t.status !== "done"}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadMarkDone(id))}>Mark done</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" disabled={!timeline.canAct} onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
+        {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" disabled={!timeline.canAct} onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
-        <button class="ghost danger" onclick={remove} disabled={!timeline.gitReady}>Remove</button>
+        <button class="ghost danger" onclick={remove} disabled={!timeline.canAct || !timeline.gitReady}>Remove</button>
       </div>
-      {#if prOpen}
+      {#if prOpen && timeline.canAct}
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" onclick={openPr}>Push and open PR</button>
+          <button class="primary" disabled={!timeline.canAct} onclick={openPr}>Push and open PR</button>
           <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
         </div>
       {/if}
@@ -225,7 +228,7 @@
           <pre class="small">{shown.task}</pre>
         </div>
       {/if}
-      {#if switching}
+      {#if switching && timeline.canAct}
         <div class="card switch row">
           <span class="small">Stop and continue on</span>
           <select bind:value={switchTo} aria-label="Account">
@@ -233,7 +236,7 @@
             {#each app.accounts.filter((a) => a.id !== t.account_id && app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
           </select>
           <input type="text" placeholder="model (optional)" bind:value={switchModel} class="model" aria-label="Model" />
-          <button class="primary" disabled={!switchTo} onclick={doSwitch}>Switch</button>
+          <button class="primary" disabled={!timeline.canAct || !switchTo} onclick={doSwitch}>Switch</button>
           <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
         </div>
       {/if}
@@ -251,9 +254,9 @@
     {#if t.error && !busy}<div class="error-box small">{t.error}</div>{/if}
     {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
+    {#if timeline.error}<div class="error-box small">{timeline.error} <button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button></div>{/if}
     {#if tab === "timeline"}
       <div class="scroll" bind:this={scroller}>
-        {#if timeline.error}<div class="error-box small">{timeline.error}</div>{/if}
         {#if v.has_older}
           <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
         {/if}
@@ -265,7 +268,7 @@
           {#if i.kind === "user"}
             <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
-            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
+            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -281,25 +284,25 @@
 {i.data.output}{/if}</pre>
               {/if}
             </div>
-          {:else if i.kind === "approval" && timeline.verified}
+          {:else if i.kind === "approval" && timeline.canAct}
             <div class="approval card" class:open={i.status === "open"}>
               <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
               <div><b>{i.text}</b></div>
               {#if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
               {#if i.status === "open"}
                 <div class="row">
-                  <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>Approve</button>
-                  <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
-                  {#if webHost(i)}<button onclick={() => projects.run(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
-                  <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, false))}>Deny</button>
+                  <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true))}>Approve</button>
+                  <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
+                  {#if webHost(i)}<button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
+                  <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, false))}>Deny</button>
                 </div>
               {/if}
             </div>
-          {:else if i.kind === "denied" && timeline.verified}
+          {:else if i.kind === "denied" && timeline.canAct}
             <div class="approval card">
               <div class="small muted">Blocked by the “{profileLabel[t.profile]}” profile</div>
               <pre class="io">{i.text}</pre>
-              {#if i.status === "denied"}<button class="small" onclick={() => projects.run(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
+              {#if i.status === "denied"}<button class="small" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
             </div>
           {:else if i.kind === "image"}
             <div class="card imgitem">
@@ -353,10 +356,10 @@
       </div>
     {/if}
 
-    {#each timeline.verified ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} />{/each}
+    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card">
       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!draft.text.trim() || t.status === "done"}>Send</button></div>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}
