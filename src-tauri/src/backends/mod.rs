@@ -268,7 +268,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
-    pub servers: Vec<String>,
+    pub servers: Vec<crate::capabilities::Binding>,
     /// The working folder there.
     pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
@@ -379,21 +379,25 @@ mod tests {
             s.mcp = Some(McpLaunch { command: "/device/council".into(), args: vec!["mcp".into()], env: vec![("COUNCIL_SOCKET".into(), "/device/fwd".into()), ("COUNCIL_TOKEN".into(), "fixture".into())] });
             s.remote = Some(RemoteTarget {
                 device: crate::devices::DeviceConfig { host: "fixture".into(), ..Default::default() },
-                servers: vec!["blender".into(), "firefox".into()],
+                servers: vec![],
                 cwd: "~/work".into(),
                 forwards: vec![("/device/fwd".into(), "/host/mcp".into())],
             });
             s.required_probes = vec![("firefox".into(), "list_tabs".into()), ("council".into(), "share_media".into())];
-            crate::capabilities::wrap_required(&mut s, &[]).unwrap();
+            let bindings = ["blender","firefox"].map(|name| crate::capabilities::Binding::new(
+                &serde_json::from_value(serde_json::json!({"name":name,"command":"private-endpoint"})).unwrap()));
+            crate::capabilities::bind(&mut s, &[], &bindings).unwrap();
             let p = plan(&s);
             let request = p.preamble.unwrap();
             assert!(request.contains("checked-mcp") && request.contains("list_tabs"));
             assert_eq!(s.mcp_servers[0].command.as_deref(), Some("/device/council"));
-            assert_eq!(s.mcp_servers[0].args, ["checked-mcp", "firefox", "list_tabs"]);
+            assert_eq!(s.mcp_servers[0].args[..3], ["checked-mcp", "firefox", "list_tabs"]);
+            assert_eq!(s.mcp_servers[0].args[3], bindings[1].digest);
+            assert!(!request.contains("private-endpoint"));
             assert!(!request.contains("/host/"));
             assert!(request.contains("/device/council") && request.contains("/device/fwd"));
             let v: Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(v["worker_mcp"], serde_json::json!(["blender"]));
+            assert_eq!(v["worker_mcp"], serde_json::json!([bindings[0]]));
             assert!(p.args.iter().any(|a| a == "-R"));
             assert!(!p.args.iter().any(|a| a.to_string_lossy().contains("COUNCIL_TOKEN")));
             if kind == BackendKind::Codex {

@@ -318,17 +318,14 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 _ => false,
             };
             spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f) && !keep(f)).map(|f| f.to_string()).collect();
-            // Codex's own servers: keep the shared ones this project allows (and its browser backends if
-            // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
+            // A name match grants no authority to a native endpoint. Only the
+            // project's own browser backends may stay on without a Shared binding.
             let browser_backends = ["cua_repl", "node_repl"];
             spec.disable_mcp = codex_servers
                 .iter()
-                .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| remote.is_none() || !inventory.servers.iter().any(|m| &m.name == *n))
                 .filter(|n| tools.mcp_off.contains(*n) || !(tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
-            spec.mcp_servers.retain(|m| required.contains(&m.name) || !inventory.configured.contains(&m.name));
             if seat {
                 spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
                 spec.disable_mcp = codex_servers.clone();
@@ -370,12 +367,12 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         spec.extra_dirs.clear();
-        let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).filter(|n| required.contains(n) || !inventory.configured.contains(n)).collect() };
+        let servers = vec![];
         let github = crate::mcp::tools::worker_github(st, project.github_repo.as_deref());
         spec.required_probes.extend(crate::mcp::tools::remote_required(github, &thread.profile, thread.branch.is_some()));
         spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
-    crate::capabilities::wrap_required(&mut spec, &inventory.configured)?;
+    if !seat { crate::capabilities::bind(&mut spec, &inventory.configured, &inventory.bindings)?; }
     Ok(spec)
 }
 
@@ -1356,11 +1353,12 @@ mod tests {
         let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
         assert_eq!(spec.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rea"]);
         assert!(spec.account_connectors);
-        // Codex: rea exists in Codex's own config, so it is kept (not switched off, not added again).
+        // A same-name native endpoint stays disabled. Only the Shared definition is injected.
         let cx = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Tools cx")).await.unwrap();
         let spec = worker_spec(&st, &st.store.thread(&cx.id).unwrap()).await.unwrap();
-        assert_eq!(spec.disable_mcp, ["refuse_me"]);
-        assert!(spec.mcp_servers.is_empty());
+        assert_eq!(spec.disable_mcp, ["rea", "refuse_me"]);
+        assert_eq!(spec.mcp_servers[0].name, "council_checked_0");
+        assert_eq!(spec.mcp_servers[0].command.as_deref(), Some("/bin/rea"));
         assert!(spec.disable_features.is_empty(), "connectors on: apps not disabled");
         stop(&st, &th.id).await.ok();
         stop(&st, &cx.id).await.ok();

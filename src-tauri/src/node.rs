@@ -30,7 +30,7 @@ enum Request {
         #[serde(default)]
         args: Vec<String>,
         cwd: Option<String>,
-        worker_mcp: Option<Vec<String>>,
+        worker_mcp: Option<Vec<crate::capabilities::Binding>>,
         #[serde(default)]
         env_set: Vec<(String, String)>,
         #[serde(default)]

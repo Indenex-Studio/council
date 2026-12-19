@@ -155,13 +155,15 @@ mod tests {
                 spec.required_probes = vec![("blender".into(), "get_scene_info".into())];
                 spec.disable_mcp = vec!["other".into()];
                 assert!(
-                    super::super::wrap_required(&mut spec, &inventory.configured).is_err(),
+                    super::super::bind(&mut spec, &inventory.configured, &[]).is_err(),
                     "must respect policy exclusions"
                 );
                 spec.mcp_servers.push(
                     serde_json::from_value(json!({"name":"blender","command":"shared"})).unwrap(),
                 );
-                super::super::wrap_required(&mut spec, &inventory.configured).unwrap();
+                let binding = super::super::Binding::new(&spec.mcp_servers[0]);
+                super::super::bind(&mut spec, &inventory.configured, &[binding.clone()]).unwrap();
+                assert_eq!(spec.mcp_servers[0].args[3], binding.digest);
                 let args = crate::backends::codex::plan(&spec).args;
                 let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
                 assert_eq!(
@@ -176,7 +178,7 @@ mod tests {
                     args.contains(&"mcp_servers.council_checked_1.command=\"/fixture/council\"")
                 );
                 assert_eq!(
-                    spec.mcp_servers[0].args,
+                    spec.mcp_servers[0].args[..3],
                     ["checked-mcp", "blender", "get_scene_info"]
                 );
                 assert_eq!(spec.required_probes[0].0, "council_checked_1");

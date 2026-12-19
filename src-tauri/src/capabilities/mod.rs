@@ -21,10 +21,13 @@ pub fn checked_connector() -> i32 {
         let mut args = std::env::args().skip(2);
         let name = args.next().context("missing server")?;
         let expected = args.next().context("missing probe")?;
-        let m = selected(settings()?, &[])?
-            .into_iter()
-            .find(|s| s.name == name)
-            .context("server unavailable")?;
+        let digest = args.next().context("missing configuration fingerprint")?;
+        let m = Binding {
+            name: name.clone(),
+            alias: name,
+            digest,
+        }
+        .resolve(&selected(settings()?, &[])?)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -37,75 +40,123 @@ pub fn checked_connector() -> i32 {
     0
 }
 
-/// Route required connectors through a fresh checked connection for this launch.
-/// The CLI must still report the exact tool after applying its own filters.
-pub fn wrap_required(spec: &mut crate::backends::LaunchSpec, configured: &[String]) -> Result<()> {
-    let required: Vec<_> = spec
-        .required_probes
-        .iter_mut()
-        .filter(|(n, _)| n != "council")
-        .collect();
-    if required.is_empty() {
-        return Ok(());
-    }
-    let helper = spec
-        .mcp
-        .as_ref()
-        .context("Missing Council connector helper")?
-        .command
-        .to_str()
-        .context("Invalid helper path")?;
-    for (name, probe) in required {
-        let selected = if let Some(r) = &mut spec.remote {
-            let found = r.servers.contains(name);
-            r.servers.retain(|s| s != name);
-            found
-        } else {
-            spec.mcp_servers
-                .iter()
-                .any(|m| &m.name == name && m.enabled)
-        };
-        if !selected {
-            bail!("Required MCP '{name}' excluded by worker policy");
+/// Pin the exact device-local definition without transmitting command arguments,
+/// environment, or endpoint. Only the SSH node and checked helper need this data.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Binding {
+    pub name: String,
+    pub alias: String,
+    pub digest: String,
+}
+
+impl Binding {
+    pub fn new(m: &McpServer) -> Self {
+        use sha2::{Digest, Sha256};
+        let encoded =
+            serde_json::to_vec(m).expect("MCP definitions contain only strings and booleans");
+        Self {
+            name: m.name.clone(),
+            alias: m.name.clone(),
+            digest: format!("{:x}", Sha256::digest(encoded)),
         }
-        spec.mcp_servers.retain(|m| m.name != *name);
-        let source = name.clone();
+    }
+
+    fn resolve(&self, available: &[McpServer]) -> Result<McpServer> {
+        let mut m = available
+            .iter()
+            .find(|s| s.enabled && s.name == self.name && Self::new(s).digest == self.digest)
+            .cloned()
+            .with_context(|| format!("Device MCP '{}' changed after preflight", self.name))?;
+        m.name = self.alias.clone();
+        m.validate()?;
+        Ok(m)
+    }
+}
+
+/// Native transports are never substitutes for Shared tools. Disable collisions
+/// even for optional servers and inject the selected definition under a free name.
+pub fn bind(
+    spec: &mut crate::backends::LaunchSpec,
+    configured: &[String],
+    bindings: &[Binding],
+) -> Result<()> {
+    if spec.remote.is_none()
+        && (spec.account.kind == BackendKind::Codex || !bindings.is_empty())
+        && (spec.mcp_servers.len() != bindings.len()
+            || spec
+                .mcp_servers
+                .iter()
+                .any(|m| !bindings.iter().any(|b| b.name == m.name)))
+    {
+        bail!("Worker MCP selection changed during preflight");
+    }
+    let mut occupied = configured.to_vec();
+    occupied.extend(bindings.iter().map(|b| b.name.clone()));
+    let mut next = 0;
+    for binding in bindings {
+        let mut b = binding.clone();
+        let name = &b.name;
         if spec.account.kind == BackendKind::Codex && configured.contains(name) {
-            // Codex merges individual overrides with native transport fields. Never
-            // write a command over a URL, or inherit native stdio args/env. Keep
-            // the original disabled and verify the replacement by its own name.
             if !spec.disable_mcp.contains(name) {
-                spec.disable_mcp.push(source.clone());
+                spec.disable_mcp.push(name.clone());
             }
-            let mut n = 0;
             loop {
-                let alias = format!("council_checked_{n}");
-                if !configured.contains(&alias)
-                    && !spec.mcp_servers.iter().any(|m| m.name == alias)
-                    && !spec
-                        .remote
-                        .as_ref()
-                        .is_some_and(|r| r.servers.contains(&alias))
-                {
-                    *name = alias;
+                let alias = format!("council_checked_{next}");
+                next += 1;
+                if !occupied.contains(&alias) {
+                    b.alias = alias;
                     break;
                 }
-                n += 1;
             }
             if let Some(prompt) = spec.system_append.as_mut() {
                 prompt.push_str(&format!(
-                    "\nUse MCP server {name} for {source} in this session.\n"
+                    "\nUse MCP server {} for {name} in this session.\n",
+                    b.alias
                 ));
             }
         }
-        spec.mcp_servers.push(McpServer {
-            name: name.clone(),
-            command: Some(helper.into()),
-            url: None,
-            enabled: true,
-            args: vec!["checked-mcp".into(), source, probe.clone()],
-            env: Default::default(),
-        });
+        let required = spec.required_probes.iter_mut().find(|(n, _)| n == name);
+        if let Some(r) = &mut spec.remote {
+            if required.is_none() {
+                r.servers.push(b);
+                continue;
+            }
+        } else {
+            let m = b.resolve(&spec.mcp_servers)?;
+            spec.mcp_servers.retain(|m| &m.name != name);
+            if required.is_none() {
+                spec.mcp_servers.push(m);
+                continue;
+            }
+        }
+        if let Some((visible, probe)) = required {
+            let helper = spec
+                .mcp
+                .as_ref()
+                .context("Missing Council connector helper")?
+                .command
+                .to_str()
+                .context("Invalid helper path")?;
+            *visible = b.alias.clone();
+            spec.mcp_servers.push(McpServer {
+                name: b.alias,
+                command: Some(helper.into()),
+                url: None,
+                enabled: true,
+                args: vec!["checked-mcp".into(), b.name, probe.clone(), b.digest],
+                env: Default::default(),
+            });
+        }
+    }
+    for (name, _) in &spec.required_probes {
+        if name != "council"
+            && !spec
+                .mcp_servers
+                .iter()
+                .any(|m| &m.name == name && m.args.first().is_some_and(|a| a == "checked-mcp"))
+        {
+            bail!("Required MCP '{name}' excluded by worker policy");
+        }
     }
     Ok(())
 }
@@ -120,6 +171,7 @@ pub struct Inventory {
     pub features: Vec<String>,
     pub native: Vec<String>,
     pub configured: Vec<String>,
+    pub bindings: Vec<Binding>,
     pub servers: Vec<probe::Status>,
 }
 
@@ -239,7 +291,9 @@ pub async fn device_inventory(
     i.home = crate::node::expand("~");
     i.helper = std::env::current_exe()?;
     i.checked_mcp = true;
-    i.servers = scan(selected(settings()?, &off)?, required).await?;
+    let servers = selected(settings()?, &off)?;
+    i.bindings = servers.iter().map(Binding::new).collect();
+    i.servers = scan(servers, required).await?;
     Ok(i)
 }
 
@@ -266,7 +320,9 @@ pub async fn inspect(
         } else {
             Inventory::default()
         };
-        i.servers = scan(selected(settings, off)?, required).await?;
+        let servers = selected(settings, off)?;
+        i.bindings = servers.iter().map(Binding::new).collect();
+        i.servers = scan(servers, required).await?;
         return Ok(i);
     }
     let d = crate::devices::get(device)?;
@@ -287,17 +343,11 @@ pub async fn inspect(
     Ok(inventory)
 }
 
-pub fn inject(program: &str, args: &mut Vec<String>, names: &[String]) -> Result<()> {
+pub fn inject(program: &str, args: &mut Vec<String>, bindings: &[Binding]) -> Result<()> {
     let available = selected(settings()?, &[])?;
-    let servers = names
+    let servers = bindings
         .iter()
-        .map(|n| {
-            available
-                .iter()
-                .find(|s| s.name == *n)
-                .cloned()
-                .with_context(|| format!("Device MCP '{n}' changed after preflight"))
-        })
+        .map(|b| b.resolve(&available))
         .collect::<Result<Vec<_>>>()?;
     merge(program, args, &servers)
 }
@@ -425,6 +475,68 @@ mod tests {
             assert!(verify_session(&json!([row]), &need).is_err());
         }
         assert!(verify_session(&json!([{"name":"firefox","status":"connected","tools":[{"name":"mcp__firefox__list_tabs"}]}]),&need).is_ok());
+    }
+
+    #[test]
+    fn changed_command_endpoint_or_environment_invalidates_binding() {
+        let original = server();
+        let binding = Binding::new(&original);
+        assert_eq!(binding.resolve(&[original.clone()]).unwrap(), original);
+        let mut changed = original.clone();
+        changed.env.insert("LOCAL".into(), "replaced".into());
+        assert!(binding.resolve(&[changed]).is_err());
+        let mut changed = original.clone();
+        changed.command = Some("other".into());
+        assert!(binding.resolve(&[changed]).is_err());
+        let mut http: McpServer =
+            serde_json::from_value(json!({"name":"blender","url":"http://localhost:81"})).unwrap();
+        let pin = Binding::new(&http);
+        http.url = Some("http://localhost:82".into());
+        assert!(pin.resolve(&[http]).is_err());
+        assert!(!serde_json::to_string(&binding)
+            .unwrap()
+            .contains("device only"));
+    }
+
+    #[test]
+    fn optional_native_collisions_use_only_the_pinned_shared_transport() {
+        use crate::backends::{Account, LaunchSpec, RemoteTarget};
+        for remote in [true, false] {
+            for m in [
+                server(),
+                serde_json::from_value(json!({"name":"blender","url":"http://127.0.0.1:9999/mcp"}))
+                    .unwrap(),
+            ] {
+                let a = Account {
+                    id: "a".into(),
+                    kind: BackendKind::Codex,
+                    name: "fixture".into(),
+                    folder: None,
+                };
+                let mut spec = LaunchSpec::chat_seat("unused".into(), a, "/fixture".into());
+                if remote {
+                    spec.remote = Some(RemoteTarget {
+                        device: Default::default(),
+                        servers: vec![],
+                        cwd: "/fixture".into(),
+                        forwards: vec![],
+                    });
+                } else {
+                    spec.mcp_servers.push(m.clone());
+                }
+                bind(&mut spec, &["blender".into()], &[Binding::new(&m)]).unwrap();
+                assert_eq!(spec.disable_mcp, ["blender"]);
+                let actual = if let Some(r) = spec.remote {
+                    r.servers[0].resolve(&[m.clone()]).unwrap()
+                } else {
+                    spec.mcp_servers.remove(0)
+                };
+                assert_eq!(actual.name, "council_checked_0");
+                assert_eq!(actual.command, m.command);
+                assert_eq!(actual.url, m.url);
+                assert_eq!(actual.env, m.env);
+            }
+        }
     }
 
     #[test]
