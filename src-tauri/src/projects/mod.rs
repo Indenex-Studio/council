@@ -773,12 +773,16 @@ pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, 
 }
 
 pub(crate) async fn answer_request(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
+    answer_with_lease(st, thread_id, item_id, allow, remember, delegated, None).await
+}
+
+pub(crate) async fn answer_with_lease(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool, delegated: bool, lease: Option<std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
     let it = worker::inspect(st, st.store.item(item_id)?);
     if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
         bail!("That request isn't open any more");
     }
     let (reply, received) = tokio::sync::oneshot::channel();
-    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember, delegated, reply }).await?;
+    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember, delegated, lease, reply }).await?;
     received.await.context("Worker stopped before answering the request")?
 }
 
@@ -1371,7 +1375,7 @@ mod tests {
         assert!(emitted.contains(&errors[0].text) && !emitted.contains("waiting_for_you"));
         let notes = coordinator::take_notes(&st, &proj.id).join("\n");
         for output in [persisted_events(&st, &th.id), json!(items).to_string(), emitted, notes] {
-            for secret in ["private-insert-error", "Expected contents", "docs/test.md"] {
+            for secret in ["private-insert-error", "Expected contents", "test.md"] {
                 assert!(!output.contains(secret));
             }
         }
@@ -1401,7 +1405,7 @@ mod tests {
             assert_eq!(cards.len(), count);
             assert_eq!(cards.iter().filter(|i| i.status.as_deref() == Some("open")).count(), 1);
             if round != 1 { assert_eq!(cards[count - 2].status.as_deref(), Some("expired")); }
-            answer(&st, &th.id, &cards.last().unwrap().id, true, false).await.unwrap();
+            answer(&st, &th.id, &cards.last().unwrap().id, false, false).await.unwrap();
             wait_status(&st, &th.id, &["idle"]).await;
         }
         stop_and_wait(&st, &th.id).await;
@@ -1527,7 +1531,7 @@ mod tests {
         assert!(coordinator::take_notes(&st, &proj.id).iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
         answer(&st, &th.id, &card.id, true, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
-        command(&st, &th.id, Cmd::Send("file-approval-fixture".into())).await.unwrap();
+        command(&st, &th.id, Cmd::Send("file-approval-fixture managed-edit".into())).await.unwrap();
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
         let next = open_approval(&st, &th.id);
         assert_ne!(next.id, card.id);
@@ -1560,7 +1564,7 @@ mod tests {
             assert!(err.to_string().contains("decision was sent"));
             assert!(!err.to_string().contains("private-database-error"));
             tokio::time::timeout(Duration::from_secs(3), async {
-                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Received accept") {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Received decline") {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
@@ -1574,7 +1578,7 @@ mod tests {
             // Simulate an answer already queued before the first write completed.
             for allow in [false, true] {
                 let (reply, result) = tokio::sync::oneshot::channel();
-                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, reply }).await.unwrap();
+                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, lease: None, reply }).await.unwrap();
                 assert!(result.await.unwrap().unwrap_err().to_string().contains("isn't open"));
             }
             st.store.conn().execute_batch("DROP TRIGGER fail_history;").unwrap();
@@ -1629,7 +1633,7 @@ mod tests {
             assert!(coordinator::take_notes(&st, &proj.id).is_empty());
             for allow in [true, false] {
                 let (reply, result) = tokio::sync::oneshot::channel();
-                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, reply }).await.unwrap();
+                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, lease: None, reply }).await.unwrap();
                 assert!(result.await.unwrap().unwrap_err().to_string().contains("isn't open"));
             }
             if marker == "Resolution replayed" {
@@ -1702,7 +1706,7 @@ mod tests {
             assert!(!format!("{queued:?}").contains("Expected contents"));
             let Cmd::Notes(notes) = queued else { panic!("no review") };
             let prompt = Cmd::Notes(notes.clone()).dispatch_text(&st, &c.id).unwrap();
-            assert!(prompt.contains(&card.id) && prompt.contains("docs/test.md") && prompt.contains("Expected contents"));
+            assert!(prompt.contains(&card.id) && prompt.contains("test.md") && prompt.contains("Expected contents"));
             let owner = thread_view(&st, &th.id).await.unwrap();
             assert!(owner.items.contains(&card));
             assert!(st.store.items(&c.id, None).unwrap().is_empty());
@@ -1730,7 +1734,7 @@ mod tests {
             stop_and_wait(&st, &th.id).await;
             let chat = coordinator::chat_view(&st, &proj.id).await.unwrap();
             for output in [json!(chat), json!(st.store.items(&th.id, None).unwrap()), json!(*events.lock().unwrap()), json!(persisted_events(&st, &th.id))] {
-                for secret in ["docs/test.md", "Expected contents", "expiry-secret"] {
+                for secret in ["test.md", "Expected contents", "expiry-secret"] {
                     assert!(!output.to_string().contains(secret));
                 }
             }
@@ -1808,7 +1812,7 @@ mod tests {
         enable_test_coordinator(&st, &proj);
         let (th, card) = queued_file_request(&st, &sink, &proj, "sensitive-local").await;
         let notes = coordinator::take_notes(&st, &proj.id).join("\n");
-        assert!(notes.contains("docs/test.md") && notes.contains("Expected contents"));
+        assert!(notes.contains("test.md") && notes.contains("Expected contents"));
         assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
         answer(&st, &th.id, &card.id, true, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
@@ -1825,7 +1829,7 @@ mod tests {
         let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
         let emitted = json!(*events.lock().unwrap()).to_string();
         assert!(!timeline.contains("Expected contents") && !emitted.contains("Expected contents"));
-        assert!(timeline.contains("approval accept") && emitted.contains("Command failed."));
+        assert!(timeline.contains("approval decline") && emitted.contains("Command failed."));
         for output in [persisted_events(&st, &th.id), timeline, emitted, notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
             assert!(!output.contains("private-argv-marker"));
             assert!(!output.contains("private-local-marker") && !output.contains("/outside/private"));
@@ -1850,7 +1854,103 @@ mod tests {
             }
             assert_expired(&st, &events, &th, &card);
             let raw = persisted_events(&st, &th.id);
-            assert!(raw.contains("turn/started") && !raw.contains("Expected contents") && !raw.contains("docs/test.md"));
+            assert!(raw.contains("turn/started") && !raw.contains("Expected contents") && !raw.contains("test.md"));
+        }
+    }
+
+    fn fixture_coordinator(st: &AppState, proj: &Project) -> String {
+        let c = st.store.seat_thread(&proj.id, "coordinator").unwrap().unwrap();
+        st.grants.issue(crate::mcp::Grant {
+            owner: crate::mcp::Owner::Coordinator, thread_id: c.id, project_id: proj.id.clone()
+        })
+    }
+
+    async fn approve_fixture(st: &Arc<AppState>, token: &str, th: &Thread, card: &Item) -> bool {
+        let msg = json!({"token":token, "msg":{"id":42, "method":"tools/call", "params":{
+            "name":"approve_worker_request", "arguments":{"id":th.id,"request":card.id,"allow":true}
+        }}});
+        let result = crate::mcp::handle_line(st, &msg.to_string()).await;
+        result["result"]["isError"] == false
+    }
+
+    #[tokio::test]
+    async fn managed_mcp_file_approval_creates_edits_once_and_declines_native_writes() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let token = fixture_coordinator(&st, &proj);
+        let (th, first) = queued_file_request(&st, &sink, &proj, "managed-create").await;
+        let root = PathBuf::from(st.store.thread(&th.id).unwrap().worktree_path.unwrap());
+        let file = root.join("test.md");
+        assert!(!file.exists());
+        assert_eq!(first.data.as_ref().unwrap()["fileChange"]["managed"], true);
+        for (i, expected) in ["Expected contents\n", "# Revised\nBody\n"].into_iter().enumerate() {
+            if i == 1 {
+                command(&st, &th.id, Cmd::Send("file-approval-fixture managed-edit".into())).await.unwrap();
+                wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            }
+            let card = open_approval(&st, &th.id);
+            assert_eq!(card.data.as_ref().unwrap()["fileChange"]["managed"], true);
+            assert!(approve_fixture(&st, &token, &th, &card).await);
+            wait_status(&st, &th.id, &["idle"]).await;
+            assert!(!approve_fixture(&st, &token, &th, &card).await);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("approved"));
+        }
+        stop_and_wait(&st, &th.id).await;
+        let history = st.store.items(&th.id, None).unwrap();
+        assert_eq!(history.iter().filter(|i| i.kind == "approval").count(), 2);
+        assert_eq!(history.iter().filter(|i| i.kind == "assistant" && i.text.contains("approval decline")).count(), 2);
+        assert!(!std::fs::read_dir(root).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".council-patch-")));
+        for log in [json!(history).to_string(), json!(*events.lock().unwrap()).to_string(), persisted_events(&st, &th.id)] {
+            assert!(!log.contains("# Revised") && !log.contains("Expected contents"));
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_file_approval_revocation_and_scope_are_checked_at_publication() {
+        for scenario in ["revoke", "profile", "withdraw", "symlink", "scope", "escape-fixture"] {
+            let (dir, st, sink, _, proj) = setup(true);
+            let mut project = enable_test_coordinator(&st, &proj);
+            let token = fixture_coordinator(&st, &proj);
+            let mut launch = new(&proj, &st, BackendKind::Codex, "Managed document");
+            let mode = if scenario == "withdraw" { "abort-expiry" } else { scenario };
+            launch.task = format!("file-approval-fixture managed-{mode}");
+            let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+            wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            let card = open_approval(&st, &th.id);
+            let file = PathBuf::from(st.store.thread(&th.id).unwrap().worktree_path.unwrap()).join("test.md");
+            let outside = dir.path().join("outside.md");
+            std::fs::write(&outside, "intact").unwrap();
+            let grant = st.grants.get(&token).unwrap();
+            let lease = st.grants.lease(&grant).unwrap();
+            match scenario {
+                "revoke" => {
+                    st.grants.revoke_thread(&grant.thread_id);
+                    let _replacement = fixture_coordinator(&st, &proj);
+                    // An already queued handle cannot use an equivalent replacement.
+                    assert!(answer_with_lease(&st,&th.id,&card.id,true,false,true,Some(lease)).await.is_err());
+                }
+                "profile" => {
+                    st.store.conn().execute("UPDATE threads SET profile='read_only' WHERE id=?1", [&th.id]).unwrap();
+                }
+                "withdraw" => {
+                    command(&st, &th.id, Cmd::Send("Withdraw".into())).await.unwrap();
+                    wait_status(&st, &th.id, &["working"]).await;
+                }
+                "symlink" => {
+                    std::os::unix::fs::symlink(&outside, &file).unwrap();
+                }
+                "scope" => {
+                    project.worker_tools.coordinator_approves = false;
+                    st.store.update_project(&proj.id, &project).unwrap();
+                }
+                _ => assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], false),
+            }
+            assert!(!approve_fixture(&st, &token, &th, &card).await, "{scenario}");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "intact");
+            assert!(!file.exists() || file.is_symlink());
+            assert!(!file.parent().unwrap().parent().unwrap().join("outside.md").exists());
+            stop_and_wait(&st, &th.id).await;
         }
     }
 
@@ -1893,21 +1993,21 @@ mod tests {
                 assert_eq!(card, &json!({"verified":false,"changes":[]}));
                 assert!(coordinator::take_notes(&st, &proj.id).is_empty());
                 let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
-                assert!(!timeline.contains("Expected contents") && !timeline.contains("docs/test.md"));
+                assert!(!timeline.contains("Expected contents") && !timeline.contains("test.md"));
                 assert!(answer(&st, &th.id, &a.id, true, false).await.is_err());
                 answer(&st, &th.id, &a.id, false, false).await.unwrap();
             } else {
                 assert_eq!(card["changes"][0]["diff"], "Expected contents\n");
-                assert_eq!(card["changes"][0]["path"], "docs/test.md");
+                assert_eq!(card["changes"][0]["path"], "test.md");
                 let note = tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
                         if let Some(note) = coordinator::take_notes(&st, &proj.id).pop() { break note; }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }).await.unwrap();
-                assert!(note.contains("docs/test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
+                assert!(note.contains("test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
                 assert!(note.contains(&a.id));
-                assert!(coordinator::approval_routine(&a).unwrap().contains("docs/test.md"));
+                assert!(coordinator::approval_routine(&a).unwrap().contains("test.md"));
                 let live = Arc::new(());
                 coordinator::queue_review(&st, &sink, &a, Arc::downgrade(&live)).await;
                 project.worker_tools.coordinator_approves = false;
@@ -1918,11 +2018,12 @@ mod tests {
                 assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
                 project.worker_tools.coordinator_approves = true;
                 st.store.update_project(&proj.id, &project).unwrap();
-                assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.unwrap_err().to_string().contains("owner"));
+                assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.unwrap_err().to_string().contains("grant"));
                 answer(&st, &th.id, &a.id, true, false).await.unwrap();
             }
             wait_status(&st, &th.id, &["idle"]).await;
-            let expected = if profile == "read_only" { "approval decline" } else { "approval accept" };
+            let expected = "approval decline";
+            assert_eq!(PathBuf::from(st.store.thread(&th.id).unwrap().worktree_path.unwrap()).join("test.md").exists(), profile != "read_only");
             assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains(expected)));
             assert!(answer(&st, &th.id, &a.id, true, false).await.is_err());
             stop(&st, &th.id).await.unwrap();

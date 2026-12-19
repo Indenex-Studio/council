@@ -5,7 +5,7 @@
   let changes = $derived(Array.isArray(card?.changes) ? card.changes : []);
 </script>
 
-{#if card}<div class="small muted">Only you can approve this write. Council checks paths again on approval, but another process could replace them before Codex writes.</div>{/if}
+{#if card}<div class="small muted">{card.managed === true ? "Council will apply this patch once and decline the separate Codex write." : "Council cannot safely publish this patch. Only denial is available."}</div>{/if}
 {#if card?.root}<div class="small muted">Worktree <code>{card.root}</code></div>{/if}
 {#each changes as change}
   <div class="file">

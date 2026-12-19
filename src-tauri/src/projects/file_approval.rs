@@ -12,6 +12,7 @@ use std::os::unix::{
 use std::path::{Path, PathBuf};
 
 mod managed;
+pub(super) use managed::Prepared;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Identity(u64, u64, i64, i64);

@@ -33,17 +33,34 @@ pub struct Grant {
 }
 
 #[derive(Default)]
-pub struct Grants(Mutex<HashMap<String, Grant>>);
+pub struct Grants(Mutex<HashMap<String, Arc<Grant>>>);
 
 impl Grants {
     pub fn issue(&self, g: Grant) -> String {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), g);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), Arc::new(g));
         token
     }
-    pub fn get(&self, token: &str) -> Option<Grant> {
+    pub fn get(&self, token: &str) -> Option<Arc<Grant>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
     }
+    /// A non-secret handle to this issuance, never a reusable bearer token.
+    pub(crate) fn lease(&self, caller: &Grant) -> Result<std::sync::Weak<Grant>> {
+        let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        grants.values().find(|g| std::ptr::eq(g.as_ref(), caller)).map(Arc::downgrade)
+            .ok_or_else(|| anyhow::anyhow!("No active coordinator session"))
+    }
+
+    /// Serialize the final filesystem publication with revocation. A replacement
+    /// session with identical attributes cannot reuse an earlier handle.
+    pub(crate) fn while_current<T>(&self, lease: &std::sync::Weak<Grant>, f: impl FnOnce(&Grant) -> Result<T>) -> Result<T> {
+        let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let active = grants.values().find(|g| std::sync::Weak::ptr_eq(lease, &Arc::downgrade(g)))
+            .ok_or_else(|| anyhow::anyhow!("Coordinator session expired"))?;
+        anyhow::ensure!(active.owner == Owner::Coordinator, "Coordinator session required");
+        f(active)
+    }
+
     /// Revoke every token of a session that ended.
     pub fn revoke_thread(&self, thread_id: &str) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id);

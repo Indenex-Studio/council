@@ -25,7 +25,7 @@ const mockItems: Item[] = [
   item("i3", "tool", "read", "Read src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "fn login() {\n    todo!()\n}" } }),
   item("i4", "tool", "edit", "Edit src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "ok" } }),
   item("i5", "tool", "command", "cargo test login", { status: "error", data: { input: { command: "cargo test login" }, output: "error[E0425]: cannot find function" } }),
-  item("file-review", "approval", "fileChange", "Review proposed file changes", { status: "open", data: { live: true, tool: "fileChange", input: {}, fileChange: { verified: true, root: "/work/hearthwood", changes: [{ path: "docs/testing.md", kind: { type: "add" }, diff: "Run the test suite before committing.\n" }] } } }),
+  item("file-review", "approval", "fileChange", "Review proposed file changes", { status: "open", data: { live: true, tool: "fileChange", input: {}, fileChange: { verified: true, managed: true, root: "/work/hearthwood", changes: [{ path: "testing.md", kind: { type: "add" }, diff: "Run the test suite before committing.\n" }] } } }),
   item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { live: true, tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
 ];
 function artView(a: Artifact & { contents: string[] }): Artifact {

@@ -57,9 +57,11 @@ it("requires live evidence even for an open approval summary", () => {
   expect(canApprove(live)).toBe(true);
   expect(canApprove({ ...live, status: "expired" })).toBe(false);
   expect(canApprove({ ...live, data: { ...live.data, input: {} } })).toBe(false);
-  const file = { ...summary, label: "fileChange", data: { live: true, tool: "fileChange", fileChange: { verified: false } } };
+  const file = { ...summary, label: "fileChange", data: { live: true, tool: "fileChange", fileChange: { verified: false, managed: false } } };
   expect(canApprove(file)).toBe(false);
   file.data.fileChange.verified = true;
+  expect(canApprove(file)).toBe(false);
+  file.data.fileChange.managed = true;
   expect(canApprove(file)).toBe(true);
 });
 

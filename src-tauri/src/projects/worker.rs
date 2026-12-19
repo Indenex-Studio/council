@@ -24,7 +24,7 @@ pub enum Cmd {
     Send(String),
     Notes(Vec<super::coordinator::PendingNote>),
     /// `remember`: also allow the same thing for the rest of this thread.
-    Answer { item_id: String, allow: bool, remember: bool, delegated: bool, reply: tokio::sync::oneshot::Sender<Result<()>> },
+    Answer { item_id: String, allow: bool, remember: bool, delegated: bool, lease: Option<std::sync::Weak<crate::mcp::Grant>>, reply: tokio::sync::oneshot::Sender<Result<()>> },
     Interrupt,
     Stop,
 }
@@ -125,6 +125,7 @@ struct Approval {
     rpc: Value,
     input: Value,
     file: bool,
+    prepared: Option<super::file_approval::Prepared>,
     // Sole strong reference. Dropping this entry revokes delayed coordinator
     // notes even when SQLite cannot yet retire the displayed card.
     live: Arc<()>,
@@ -379,13 +380,18 @@ impl Ctx {
                     data["fileChange"] = self.files.claim(&req_id, &input);
                     if data["fileChange"]["verified"] == true { "Review proposed file changes" } else { "File changes could not be verified. Only denial is available." }.to_owned()
                 } else { summary };
+                let prepared = if file && data["fileChange"]["managed"] == true {
+                    let staged = self.files.verified(&req_id, &input).and_then(|op| op.prepare().ok());
+                    data["fileChange"]["managed"] = json!(staged.is_some() && self.spec.branch.is_some());
+                    staged
+                } else { None };
                 // Publish only after the live review is registered. Neither the
                 // wire request ID nor the evidence belongs in the timeline.
                 let title = if self.kind == BackendKind::Codex { summary.as_str() } else { "Review permission request" };
                 if let Ok(it) = self.st.store.add_item(&self.thread_id, "approval", &tool, title, None, Some("open"), None) {
                     data["live"] = json!(true);
                     let review = Item { data: Some(data), text: summary.clone(), ..it.clone() };
-                    let request = Approval { rpc: req_id, input: input.clone(), file, live: Arc::new(()) };
+                    let request = Approval { rpc: req_id, input: input.clone(), file, prepared, live: Arc::new(()) };
                     let live = Arc::downgrade(&request.live);
                     self.approvals.insert(it.id.clone(), request);
                     self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).insert(it.id.clone(), review.clone());
@@ -606,8 +612,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         break;
                     }
                     Some(msg @ (Cmd::Send(_) | Cmd::Notes(_))) => send(&mut ctx, &mut stdin, msg).await?,
-                    Some(Cmd::Answer { item_id, allow, remember, delegated, reply }) => {
-                        let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated).await;
+                    Some(Cmd::Answer { item_id, allow, remember, delegated, lease, reply }) => {
+                        let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated, lease.as_ref()).await;
                         if result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
                             ctx.expire_all();
                             let _ = reply.send(result);
@@ -694,7 +700,53 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, msg: Cmd) -
     Ok(())
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
+/// No await or provider callback between the live policy checks and publication.
+/// The worker loop owns the item/turn. Serialize project/profile changes and
+/// session revocation with the final filesystem operation.
+fn publish_review(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
+    use anyhow::ensure;
+    let request = ctx.approvals.get_mut(id).context("request retired")?;
+    let branch = ctx.spec.branch.as_deref().context("no local branch")?;
+    ensure!(!branch.is_empty() && branch.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.starts_with('.')), "invalid branch");
+    let root = ctx.spec.cwd.to_str().context("invalid cwd")?;
+    let st = &ctx.st;
+    let db = st.store.conn();
+    let (project, profile, tools): (String, String, String) = db.query_row(
+        "SELECT t.project_id,t.profile,p.worker_tools FROM threads t
+         JOIN projects p ON p.id=t.project_id JOIN thread_items i ON i.thread_id=t.id
+         WHERE t.id=?1 AND t.kind='worker' AND t.backend='codex' AND t.cloud=0
+           AND t.worktree_path=?2 AND t.branch=?3 AND t.account_id=?4 AND t.status='waiting_for_you'
+           AND i.id=?5 AND i.kind='approval' AND i.label='fileChange' AND i.status='open'",
+        rusqlite::params![ctx.thread_id,root,branch,ctx.account_id,id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    ensure!(matches!(profile.as_str(), "edit_in_worktree" | "edit_and_push")
+        && super::profile_of(&profile) == ctx.spec.profile && ctx.spec.remote.is_none()
+        && super::worktree_dir(st, &project, branch) == ctx.spec.cwd, "assignment changed");
+    let mut publish = || -> Result<()> {
+        // Standalone T13 has no T12 evaluator. Never treat a scoped installation
+        // as legacy delegation. See docs/managed-patches.md for the integration hook.
+        if delegated {
+            ensure!(matches!(st.paths.config.join("permissions.json").symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound), "scoped policy required");
+        }
+        let op = ctx.files.verified(&request.rpc, &request.input).context("stale evidence")?;
+        ensure!(op.root == ctx.spec.cwd && op.supported(), "unsupported patch");
+        request.prepared.take().context("not staged")?.publish()
+    };
+    if delegated {
+        ensure!(serde_json::from_str::<crate::store::WorkerTools>(&tools)?.coordinator_approves, "delegation disabled");
+        st.grants.while_current(lease.context("missing grant")?, |grant| {
+            ensure!(grant.project_id == project, "foreign grant");
+            db.query_row("SELECT 1 FROM threads WHERE id=?1 AND project_id=?2 AND kind='coordinator' AND cloud=0",
+                rusqlite::params![grant.thread_id,project], |_| Ok(()))?;
+            publish()
+        })
+    } else {
+        publish()
+    }
+}
+
+async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
     let Approval { rpc: req, input, file, .. } = ctx.approvals.get(item_id).context("That request isn't open any more")?;
     let review = inspect(&ctx.st, ctx.st.store.item(item_id)?);
     if review.thread_id != ctx.thread_id || review.status.as_deref() != Some("open") {
@@ -704,10 +756,8 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
         bail!("The exact command is unavailable");
     }
     if delegated {
-        // The app-server accepts only a decision. It does not take our pinned
-        // descriptors or enforce the inspected identities when opening paths.
-        if *file && allow {
-            bail!("Only the owner can approve a file write. Codex does not guarantee write-time containment.");
+        if *file && allow && lease.is_none() {
+            bail!("An active coordinator grant is required for write-time containment.");
         }
         if super::coordinator::approval_routine(&review).is_none() {
             bail!("This request requires owner review");
@@ -728,18 +778,28 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     }
     // A failed pipe write still needs the normal exit cleanup.
     let (req, input, file) = (req.clone(), input.clone(), *file);
+    if file && allow && ctx.approvals[item_id].prepared.is_none() {
+        bail!("This patch cannot be published safely. Decline it and request a supported change.");
+    }
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
             write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
         }
         BackendKind::Codex => {
-            let decision = if file { codex::approval_result(allow) } else { codex::approval_decision(&input, allow, remember) };
+            let decision = if file { codex::approval_result(false) } else { codex::approval_decision(&input, allow, remember) };
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
     // Delivery is irreversible. No fallible storage operation may leave
     // a second answer available, including a queued denial.
+    // Always decline Codex first. A failed pipe cannot cause an unseen write.
+    // Revalidate after the await. Once declined, even a rejected publication is terminal.
+    if file && allow && publish_review(ctx, item_id, delegated, lease).is_err() {
+        ctx.expire(item_id);
+        ctx.resume_after_expiry("Council declined the Codex write and could not safely publish the patch");
+        bail!("Codex was declined. Council could not confirm safe publication. Inspect the checkout before requesting another change.");
+    }
     ctx.consume(item_id);
     if ctx.kind == BackendKind::Claude && !allow {
         ctx.claude_denials.push((review.label, input.clone()));

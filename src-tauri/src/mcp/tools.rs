@@ -70,7 +70,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("cancel_followup", "Cancel a pending follow-up by its id.", json!({"id": {"type": "string"}}), &["id"]));
         t.push(tool(
             "approve_worker_request",
-            "Answer a routine command request or decline a verified file request. Only the owner can approve file writes. Review requests (only when the project lets you; Council tells you which requests qualify). Push, delete, network and sudo requests always go to the user.",
+            "Answer a routine command or authorize Council to apply one supported, reviewed text patch in the assigned checkout. Only use the exact live request ID from Council. Push, delete, network and sudo requests always go to the user.",
             json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "Optional brief rationale. Omit command arguments, paths and file contents."}}),
             &["id", "request", "allow"],
         ));
@@ -553,9 +553,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 bail!("That request was already answered");
             }
             let it = projects::worker::inspect(st, it);
-            if allow && it.label == "fileChange" { bail!("Only the owner can approve file writes"); }
+            let managed = allow && it.label == "fileChange";
             projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
-            projects::answer_request(st, &t.id, &it.id, allow, false, true).await?;
+            let lease = managed.then(|| st.grants.lease(g)).transpose()?;
+            projects::answer_with_lease(st, &t.id, &it.id, allow, false, true, lease).await?;
+            if managed {
+                projects::note(st, &sink, &t.id, "Council applied the reviewed change and declined the duplicate Codex write.");
+                return Ok("Council applied the exact patch. Codex was declined to prevent duplicate application. Have the worker inspect the result before continuing.".into());
+            }
             projects::note(st, &sink, &t.id, &format!("The coordinator {} the request.", if allow { "allowed" } else { "denied" }));
             Ok(format!("{} thread {}'s request.", if allow { "Allowed" } else { "Denied" }, t.number))
         }

@@ -5,7 +5,7 @@ import { Flash } from "./flash.svelte";
 /** Only inspected cards can offer a positive decision. */
 export function canApprove(item: Item): boolean {
   if (item.status !== "open" || item.data?.live !== true || item.data.tool !== item.label) return false;
-  if (item.label === "fileChange") return item.data.fileChange?.verified === true;
+  if (item.label === "fileChange") return item.data.fileChange?.verified === true && item.data.fileChange?.managed === true;
   const input = item.data.input;
   if (item.label === "commandExecution") return typeof input?.command === "string" && !!input.command.trim();
   return input != null;

@@ -91,7 +91,7 @@ while True:
             request_file("legitimate", "42" if turn == 1 else "fresh")
             response = read()
             assert response["id"] == ("42" if turn == 1 else "fresh")
-            assert response["result"]["decision"] == "accept"
+            assert response["result"]["decision"] == "decline"
             note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
             continue
         if "resolve-file-fixture" in text:
@@ -133,7 +133,12 @@ while True:
             continue
         if "file-approval-fixture" in text:
             scope = {"threadId": TID, "turnId": tid}
-            changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "pathUri": (Path.cwd() / "docs/test.md").as_uri(), "diff": "Expected contents\n"}]
+            path = "docs/test.md" if "late-swap" in text else "test.md"
+            if "escape-fixture" in text: path = "../outside.md"
+            editing = "managed-edit" in text
+            changes = [{"kind": {"type": "update" if editing else "add"}, "path": path,
+                        "pathUri": (Path.cwd() / path).as_uri(),
+                        "diff": "@@ -1 +1,2 @@\n-Expected contents\n+# Revised\n+Body\n" if editing else "Expected contents\n"}]
             note("item/started", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "inProgress", "changes": changes}})
             request = {"jsonrpc": "2.0", "id": 900 + turn, "method": "item/fileChange/requestApproval",
                        "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None, "startedAtMs": 1770073200123}}
@@ -203,6 +208,10 @@ while True:
             a = read()
             if a.get("id") == 900 + turn and "result" in a: break
         decision = a["result"]["decision"]
+        if "file-approval-fixture" in text:
+            assert decision == "decline", "Council must never authorize a second provider write"
+            if "managed-" in text:
+                send(request)
         if "db-failure" in text:
             # Hold the turn open. A replayed approval response must never
             # arrive before the test releases this barrier with a steer.
