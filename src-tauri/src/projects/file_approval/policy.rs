@@ -45,17 +45,56 @@ pub(crate) trait Evaluator: Send + Sync {
     ) -> Result<()>;
 }
 
+pub(crate) fn production() -> Option<Arc<dyn Evaluator>> {
+    #[cfg(council_t12)]
+    {
+        Some(Arc::new(T12))
+    }
+    #[cfg(not(council_t12))]
+    {
+        None
+    }
+}
+
+#[cfg(council_t12)]
+struct T12;
+
+#[cfg(council_t12)]
+impl Evaluator for T12 {
+    fn stamp(&self, st: &AppState, worker: &Thread) -> Result<String> {
+        let stamp = crate::projects::routine::stamp(st, worker)?;
+        ensure!(stamp != "legacy", "worker requires a scoped policy");
+        Ok(stamp)
+    }
+
+    fn permits(&self, st: &AppState, worker: &Thread, request: &FileRequest) -> bool {
+        use crate::projects::routine::{permits, Request};
+        request.tool == "Write"
+            && permits(
+                st,
+                worker,
+                Request::File {
+                    tool: request.tool,
+                    path: &request.path,
+                },
+            )
+    }
+
+    fn with_current(
+        &self,
+        st: &AppState,
+        worker: &Thread,
+        stamp: &str,
+        commit: Box<dyn FnOnce() -> Result<()> + '_>,
+    ) -> Result<()> {
+        crate::projects::routine::with_current(st, &worker.id, stamp, commit)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Session {
     Blocked,
-    Legacy,
     Scoped(Arc<str>),
-}
-
-fn legacy(st: &AppState) -> bool {
-    st.file_policy.is_none()
-        && matches!(st.paths.config.join("permissions.json").symlink_metadata(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl Session {
@@ -66,11 +105,7 @@ impl Session {
                 _ => Self::Blocked,
             };
         }
-        if legacy(st) {
-            Self::Legacy
-        } else {
-            Self::Blocked
-        }
+        Self::Blocked
     }
 
     pub(crate) fn guard(
@@ -90,7 +125,6 @@ impl Session {
             "unsupported seat"
         );
         match self {
-            Self::Legacy if legacy(st) => commit(),
             Self::Scoped(stamp) => {
                 let request = request.context("no managed operation")?;
                 ensure!(

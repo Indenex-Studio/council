@@ -64,7 +64,7 @@ impl AppState {
             codex_features: Default::default(),
             tokens: Default::default(),
             approval_reviews: Default::default(),
-            file_policy: None,
+            file_policy: crate::projects::file_approval::policy::production(),
             workers: Default::default(),
             codex_worker_env: Default::default(),
             grants: Default::default(),

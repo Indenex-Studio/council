@@ -1090,14 +1090,36 @@ mod tests {
         format!("{}/tests/fakes/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
+    // Explicit test grant for ordinary fake-provider lifecycle tests only.
+    // Production never infers authority from a missing permissions file.
+    struct FixturePolicy;
+    impl file_approval::policy::Evaluator for FixturePolicy {
+        fn stamp(&self, _: &AppState, t: &Thread) -> Result<String> { Ok(t.id.clone()) }
+        fn permits(&self, st: &AppState, _: &Thread, r: &file_approval::policy::FileRequest) -> bool {
+            r.tool == "Write" && r.path == "test.md" && !st.paths.config.join("permissions.json").exists()
+        }
+        fn with_current(&self, _: &AppState, t: &Thread, stamp: &str,
+            commit: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
+            anyhow::ensure!(stamp == t.id, "wrong worker");
+            commit()
+        }
+    }
+
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
+        setup_with_policy(with_repo, Some(Arc::new(FixturePolicy)))
+    }
+
+    fn setup_with_policy(with_repo: bool, fixture: Option<Arc<dyn file_approval::policy::Evaluator>>)
+        -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());
         p.ensure().unwrap();
         let mut s = Settings::default();
         s.claude_path = fake("fake_claude_worker.sh");
         s.codex_path = fake("fake_codex_appserver.py");
-        let st = Arc::new(AppState::new(p, Store::in_memory().unwrap(), s));
+        let mut state = AppState::new(p, Store::in_memory().unwrap(), s);
+        if fixture.is_some() { state.file_policy = fixture; }
+        let st = Arc::new(state);
         st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
         st.store.add_account(BackendKind::Codex, "ChatGPT", None).unwrap();
         let repo = if with_repo {
@@ -2100,6 +2122,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_production_no_grant_never_falls_back() {
+        let (_dir, st, sink, _, proj) = setup_with_policy(true, None);
+        enable_test_coordinator(&st, &proj);
+        let token = fixture_coordinator(&st, &proj);
+        let mut launch = new(&proj, &st, BackendKind::Codex, "No file grants");
+        launch.task = "file-approval-fixture managed-create".into();
+        let th = start_thread(st.clone(), sink, launch).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let card = open_approval(&st, &th.id);
+        assert!(!worker::can_delegate_file(&st, &card));
+        assert!(!approve_fixture(&st, &token, &th, &card).await);
+        assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+        assert_eq!(open_approval(&st, &th.id), card);
+        assert!(!PathBuf::from(th.worktree_path.unwrap()).join("test.md").exists());
+        stop_and_wait(&st, &th.id).await.unwrap();
+    }
+
+    #[cfg(council_t12)]
+    #[tokio::test]
+    async fn managed_production_t12_scoped_create_and_revoke() {
+        use council_permissions::Operation;
+        let (_dir, st, sink, _, proj) = setup_with_policy(true, None);
+        assert!(st.file_policy.is_some());
+        enable_test_coordinator(&st, &proj);
+        let token = fixture_coordinator(&st, &proj);
+        let mut launch = new(&proj, &st, BackendKind::Codex, "T12 integration");
+        let task = "file-approval-fixture managed-create";
+        launch.task = task.into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        let file = PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md");
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let grant = routine::Grant {
+            scope: routine::scope(&th).unwrap(), tool: "Write".into(), operation: Operation::Edit,
+            argv: vec![], target: String::new(), expires_ms: None, persistent: true, revoked: false,
+        };
+        let mut active = vec![grant.clone()];
+        routine::save(&st, vec![], active.clone()).unwrap();
+        // A new grant cannot elevate a session launched without one.
+        assert!(!worker::can_delegate_file(&st, &open_approval(&st, &th.id)));
+        stop_and_wait(&st, &th.id).await.unwrap();
+        for scenario in ["revoke", "remove-policy", "grant"] {
+            resume(st.clone(), sink.clone(), &th.id, Some(task.into())).await.unwrap();
+            wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            let card = open_approval(&st, &th.id);
+            assert!(worker::can_delegate_file(&st, &card));
+            if scenario == "revoke" {
+                let mut revoked = active.clone();
+                revoked[0].revoked = true;
+                routine::save(&st, active, revoked.clone()).unwrap();
+                assert!(!worker::can_delegate_file(&st, &card));
+                active = revoked.clone();
+                active.push(grant.clone());
+                routine::save(&st, revoked, active.clone()).unwrap();
+                assert!(!worker::can_delegate_file(&st, &card));
+            } else if scenario == "remove-policy" {
+                let file = st.paths.config.join("permissions.json");
+                let saved = st.paths.config.join("saved-policy");
+                std::fs::rename(&file, &saved).unwrap();
+                assert!(!worker::can_delegate_file(&st, &card));
+                assert!(!approve_fixture(&st, &token, &th, &card).await);
+                std::fs::rename(saved, file).unwrap();
+                stop_and_wait(&st, &th.id).await.unwrap();
+                continue;
+            }
+            assert_eq!(approve_fixture(&st, &token, &th, &card).await, scenario == "grant");
+            assert!(!approve_fixture(&st, &token, &th, &card).await);
+            assert_eq!(file.exists(), scenario == "grant");
+            stop_and_wait(&st, &th.id).await.unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "Expected contents\n");
+    }
+
+    #[tokio::test]
     async fn managed_scoped_file_approval_checks_worker_stamp_request_and_final_revocation() {
         use super::file_approval::policy::{Evaluator, FileRequest};
         // A fixture for T12's stamp / with_current / permits contract. Only
@@ -2293,7 +2388,12 @@ mod tests {
     async fn codex_file_approval_no_delegated_write_even_before_late_symlink_swap() {
         let (dir, st, sink, _, proj) = setup(true);
         enable_test_coordinator(&st, &proj);
-        let (th, card) = queued_file_request(&st, &sink, &proj, "late-swap").await;
+        let mut launch = new(&proj, &st, BackendKind::Codex, "Late swap");
+        launch.task = "file-approval-fixture late-swap".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let card = open_approval(&st, &th.id);
+        assert!(!worker::can_delegate_file(&st, &card));
         let root = PathBuf::from(st.store.thread(&th.id).unwrap().worktree_path.unwrap());
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
