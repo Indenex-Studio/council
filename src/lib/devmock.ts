@@ -313,7 +313,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         })),
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
-      case "chats_recent": return (scope ? scoped(chats) : [...chats]).sort((a, b) => b.updated_at - a.updated_at);
+      case "chats_recent": return chats.filter((c) => c.project_id === null)
+        .sort((a, b) => b.updated_at - a.updated_at).slice(0, 30);
       case "chat_get": {
         const chat = byId(chats);
         return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
@@ -408,7 +409,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         visuals.unshift(visual);
         return visual;
       }
-      case "project_group_chats": return scoped(chats).filter((c) => c.kind === "group");
+      case "project_group_chats": return scoped(chats).filter((c) => c.kind === "group")
+        .sort((a, b) => b.updated_at - a.updated_at);
       case "project_group_start": {
         const owner = project();
         const history = projectChat(owner.id).items.filter((m) => m.kind === "user" || m.kind === "assistant");
@@ -430,6 +432,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_set_project": {
         const chat = chats.find((c) => c.id === args.chatId);
         if (!chat) throw new Error("Chat not found");
+        if (chat.kind !== "group") throw new Error("Only group chats can belong to a project");
         chat.project_id = scope?.id ?? null;
         return null;
       }

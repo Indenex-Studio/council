@@ -268,6 +268,33 @@ describe("preview reference validation and event isolation", () => {
     return chat_id;
   }
 
+  it("lists only unlinked chats globally and allows only groups to change projects", async () => {
+    const id = await ask("a1", "a3");
+    await vi.runAllTimersAsync();
+    const before = await readChat(id);
+    const { chat } = await group("p2");
+    const link = (chatId: string, projectId: string | null) => invoke("chat_set_project", { chatId, projectId });
+    await expect(link(id, "p1")).rejects.toThrow("Only group chats");
+    await expect(link(id, null)).rejects.toThrow("Only group chats");
+    expect(await readChat(id)).toEqual(before);
+    expect(await invoke("chats_recent")).toEqual([before.chat]);
+    await link(chat.id, null);
+    expect(await invoke("chats_recent")).toEqual([{ ...chat, project_id: null }, before.chat]);
+    expect(await invoke("project_group_chats", { projectId: "p2" })).toEqual([]);
+    await link(chat.id, "p1");
+    await expect(link(chat.id, "unknown")).rejects.toThrow();
+    expect(await invoke("project_group_chats", { projectId: "p1" })).toEqual([{ ...chat, project_id: "p1" }]);
+    expect(await invoke("chats_recent")).toEqual([before.chat]);
+  });
+
+  it("limits recent chats to the newest 30 unlinked conversations", async () => {
+    const ids = [];
+    for (let i = 0; i < 31; i++) ids.push(await ask("a1"));
+    await group("p1");
+    const recent = await invoke<{ id: string }[]>("chats_recent");
+    expect(recent.map((chat) => chat.id)).toEqual(ids.reverse().slice(0, 30));
+  });
+
   it("requires two distinct project group participants before storing anything", async () => {
     const projectId = "p2";
     const start = (accountIds: string[]) => invoke<string>("project_group_start", { projectId, accountIds });
