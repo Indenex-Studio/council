@@ -341,7 +341,23 @@ shown as an error by itself; only JSON error events count.
   can end with "app-server stream disconnected: Cloud stream ended. Reopen the conversation to
   reconnect" while the task keeps running. `codex exec resume --cloud --json <thread> <prompt>` sends a
   follow-up; while a turn is running it fails with "remote thread already has an active turn". There's
-  no way to re-attach without a prompt. Tasks can commit and push branches.
+  no documented passive exec attachment. Tasks can commit and push branches.
+
+  **Monitoring after stream loss** (0.178.0 help and fake CLI tests). The top-level help has no
+  `codex cloud` command. Both `exec --help` and `exec resume --help` advertise `--cloud` and
+  `--json`. Resume reads a missing prompt from stdin. Neither help nor the interactive resume
+  help documents a passive JSON watch, status query, intermediate message or log export, or replay
+  cursor. Council verifies flags via local help before dispatch. It never uses an empty prompt to
+  probe the service. Duplicate item phases are suppressed within a stream. A new turn may reuse IDs.
+
+  To compare an authorized test task, match the task ID and branch in Council to the task at
+  chatgpt.com/codex. Compare the last event time and last progress category with the last matching
+  item in the task view. Council records local receipt times. Later steps, logs and even completion
+  can be visible only in Codex after a disconnect. A busy timestamp records one explicit rejection.
+  A CLI help check gives no evidence about remote work. Restore monitor should add no Codex turn.
+  For a completed task, **Draft summary request** prepares a follow-up. **Send** starts a new turn
+  on that task. Check its answer and reported branch commit separately from the original result.
+
 - **Claude Code:** `--cloud "<task>"` creates a cloud session only interactively (`--print` is refused);
   in a pseudo-terminal it prints `Created cloud session…`, `View: https://claude.ai/code/session_…` and
   `Resume with: claude --teleport session_…`, then needs the folder-trust and first-run prompts answered
