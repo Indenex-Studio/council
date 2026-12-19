@@ -9,7 +9,7 @@
   import MicButton from "../lib/MicButton.svelte";
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
-  import { projects, statusInfo } from "../lib/projects.svelte";
+  import { canApprove, projects, statusInfo } from "../lib/projects.svelte";
   import { api, visualUrl, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -305,10 +305,11 @@
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
-          {#if i.label === "fileChange"}<FileApproval item={i} />{/if}
-          {#if i.status === "open" && c?.coordinator}
+          {#if i.status === "open" && i.data?.live === true && c?.coordinator}
+            {#if i.label === "fileChange"}<FileApproval item={i} />
+            {:else if i.data?.input}<pre class="io">{JSON.stringify(i.data.input, null, 2)}</pre>{/if}
             <div class="row">
-              {#if i.label !== "fileChange" || i.data?.fileChange?.verified === true}
+              {#if canApprove(i)}
                 <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
               {/if}
               <button onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>

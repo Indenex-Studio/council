@@ -25,8 +25,8 @@ const mockItems: Item[] = [
   item("i3", "tool", "read", "Read src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "fn login() {\n    todo!()\n}" } }),
   item("i4", "tool", "edit", "Edit src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "ok" } }),
   item("i5", "tool", "command", "cargo test login", { status: "error", data: { input: { command: "cargo test login" }, output: "error[E0425]: cannot find function" } }),
-  item("file-review", "approval", "fileChange", "Review proposed file changes", { status: "open", data: { tool: "fileChange", input: {}, fileChange: { verified: true, root: "/work/hearthwood", changes: [{ path: "docs/testing.md", kind: { type: "add" }, diff: "Run the test suite before committing.\n" }] } } }),
-  item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
+  item("file-review", "approval", "fileChange", "Review proposed file changes", { status: "open", data: { live: true, tool: "fileChange", input: {}, fileChange: { verified: true, root: "/work/hearthwood", changes: [{ path: "docs/testing.md", kind: { type: "add" }, diff: "Run the test suite before committing.\n" }] } } }),
+  item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { live: true, tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
 ];
 function artView(a: Artifact & { contents: string[] }): Artifact {
   const { contents, ...rest } = a;
@@ -304,7 +304,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
-      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
+      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; it.data = null; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
       case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;

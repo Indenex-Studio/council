@@ -1,0 +1,74 @@
+import { expect, it, vi } from "vitest";
+import type { Item, ThreadEvent } from "./api.svelte";
+import { canApprove, projects } from "./projects.svelte";
+
+const mocks = vi.hoisted(() => ({
+  threadGet: vi.fn(),
+  connection: (_connected: boolean) => {},
+  event: (_e: ThreadEvent) => {},
+}));
+vi.mock("./api.svelte", () => ({
+  api: {
+    threadGet: mocks.threadGet,
+    projectsList: async () => [],
+    workersList: async () => [],
+    decisionsOpen: async () => [],
+  },
+  onEvent: (name: string, cb: typeof mocks.event) => {
+    if (name === "thread-event") mocks.event = cb;
+    if (name === "remote-stream") mocks.connection = cb as unknown as typeof mocks.connection;
+  },
+}));
+
+const summary: Item = {
+  id: "card", thread_id: "worker", kind: "approval", label: "commandExecution",
+  text: "Review requested command", status: "open", data: null, ref: null, created_at: 1,
+};
+const live = { ...summary, data: { live: true, tool: summary.label, input: { command: "private" } } };
+const closed = { ...summary, status: "expired" };
+const view = (item: Item) => ({ thread: { id: item.thread_id }, items: [item] });
+
+it("requires live evidence even for an open approval summary", () => {
+  expect(canApprove(summary)).toBe(false);
+  expect(canApprove(live)).toBe(true);
+  expect(canApprove({ ...live, status: "expired" })).toBe(false);
+  expect(canApprove({ ...live, data: { ...live.data, input: {} } })).toBe(false);
+  const file = { ...summary, label: "fileChange", data: { live: true, tool: "fileChange", fileChange: { verified: false } } };
+  expect(canApprove(file)).toBe(false);
+  file.data.fileChange.verified = true;
+  expect(canApprove(file)).toBe(true);
+});
+
+it("treats streamed cards as invalidations and discards stale loads during reopen", async () => {
+  await projects.init();
+  mocks.threadGet.mockResolvedValueOnce(view(live));
+  await projects.openThread("worker");
+  expect(projects.view?.items[0].data.input.command).toBe("private");
+  let resolve!: (value: unknown) => void;
+  mocks.threadGet.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  mocks.event({ thread_id: "worker", kind: "item_updated", item: closed });
+  expect(projects.view?.items).toHaveLength(0);
+  mocks.threadGet.mockResolvedValueOnce(view(closed));
+  mocks.event({ thread_id: "worker", kind: "item", item: live });
+  await Promise.resolve();
+  resolve(view(live));
+  await Promise.resolve();
+  expect(projects.view?.items).toEqual([closed]);
+
+  mocks.threadGet.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  const reopening = projects.openThread("worker");
+  mocks.threadGet.mockResolvedValueOnce(view(closed));
+  mocks.event({ thread_id: "worker", kind: "item_updated", item: closed });
+  resolve(view(live));
+  await reopening;
+  expect(projects.view?.items).toEqual([closed]);
+  mocks.threadGet.mockResolvedValueOnce(view(live));
+  await projects.openThread("worker");
+  mocks.connection(false);
+  expect(projects.view?.items).toHaveLength(0);
+  mocks.threadGet.mockResolvedValueOnce(view(closed));
+  mocks.connection(true);
+  await Promise.resolve();
+  expect(projects.view?.items).toEqual([closed]);
+  await projects.openThread(null);
+});

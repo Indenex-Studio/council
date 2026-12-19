@@ -11,7 +11,7 @@
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { canApprove, projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -62,6 +62,7 @@
     tab = "timeline";
     changes = null;
     void projects.openThread(id);
+    return () => void projects.openThread(null);
   });
   const v = $derived(projects.view?.thread.id === id ? projects.view : null);
   let parked = $state<Record<string, boolean>>({});
@@ -265,17 +266,18 @@
               {/if}
             </div>
           {:else if i.kind === "approval"}
-            <div class="approval card" class:open={i.status === "open"}>
+            {@const live = i.status === "open" && i.data?.live === true}
+            <div class="approval card" class:open={live}>
               <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
               <div><b>{i.text}</b></div>
-              {#if i.label === "fileChange"}<FileApproval item={i} />
-              {:else if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
-              {#if i.status === "open"}
+              {#if live}
+                {#if i.label === "fileChange"}<FileApproval item={i} />
+                {:else if i.data?.input}<pre class="io">{JSON.stringify(i.data.input, null, 2)}</pre>{/if}
                 <div class="row">
-                  {#if i.label !== "fileChange" || i.data?.fileChange?.verified === true}
+                  {#if canApprove(i)}
                     <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>{i.label === "fileChange" ? "Approve once" : "Approve"}</button>
                   {/if}
-                  {#if i.label !== "fileChange"}
+                  {#if i.label !== "fileChange" && canApprove(i)}
                   <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
                   {/if}
                   {#if webHost(i)}<button onclick={() => projects.run(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}

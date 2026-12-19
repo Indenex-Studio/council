@@ -1,6 +1,15 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { api, type Chat, type Item, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
 import { Flash } from "./flash.svelte";
+
+/** Only inspected cards can offer a positive decision. */
+export function canApprove(item: Item): boolean {
+  if (item.status !== "open" || item.data?.live !== true || item.data.tool !== item.label) return false;
+  if (item.label === "fileChange") return item.data.fileChange?.verified === true;
+  const input = item.data.input;
+  if (item.label === "commandExecution") return typeof input?.command === "string" && !!input.command.trim();
+  return input != null;
+}
 
 class ProjectStore {
   list = $state<Project[]>([]);
@@ -47,6 +56,10 @@ class ProjectStore {
   chatLive = $state<Record<string, string>>({});
   openDecisions = $state<Decision[]>([]);
   private started = false;
+  private connected = true;
+  private threadId: string | null = null;
+  private threadVersion = 0;
+  private chatVersion = 0;
   private chatTimer: number | null = null;
   private refreshTimer: number | null = null;
 
@@ -54,6 +67,20 @@ class ProjectStore {
     if (this.started) return;
     this.started = true;
     await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
+    await onEvent<boolean>("remote-stream", (connected) => {
+      this.connected = connected;
+      ++this.threadVersion;
+      ++this.chatVersion;
+      if (connected) {
+        if (this.threadId) void this.openThread(this.threadId);
+        if (this.chatProject) void this.openChat(this.chatProject);
+      } else {
+        // No retirement events can arrive until the stream reconnects.
+        for (const view of [this.view, this.chat]) {
+          if (view) view.items = view.items.filter((i) => i.kind !== "approval");
+        }
+      }
+    });
     await onEvent<unknown>("projects-changed", () => void this.load());
     await onEvent<unknown>("settings-changed", async () => {
       const { app } = await import("./state.svelte");
@@ -100,17 +127,23 @@ class ProjectStore {
   async openChat(projectId: string | null) {
     this.chatProject = projectId;
     this.chatLive = {};
-    this.chat = projectId ? await api.projectChat(projectId) : null;
+    this.chat = null;
+    const version = ++this.chatVersion;
+    if (projectId && this.connected) {
+      const chat = await api.projectChat(projectId);
+      if (version === this.chatVersion) this.chat = chat;
+    }
   }
 
   private scheduleChat() {
     if (!this.chatProject || this.chatTimer !== null) return;
     this.chatTimer = window.setTimeout(async () => {
       this.chatTimer = null;
-      if (!this.chatProject) return;
+      if (!this.chatProject || !this.connected) return;
       const id = this.chatProject;
+      const version = ++this.chatVersion;
       const c = await api.projectChat(id);
-      if (this.chatProject === id) this.chat = c;
+      if (version === this.chatVersion) this.chat = c;
     }, 150);
   }
 
@@ -120,10 +153,42 @@ class ProjectStore {
 
   async openThread(id: string | null) {
     this.live = "";
-    this.view = id ? await api.threadGet(id) : null;
+    this.threadId = id;
+    this.view = null;
+    const version = ++this.threadVersion;
+    if (id && this.connected) {
+      const view = await api.threadGet(id);
+      if (version === this.threadVersion) this.view = view;
+    }
   }
 
   private onEvent(e: ThreadEvent) {
+    // Broadcast cards are invalidations only. Drop the old decision immediately,
+    // including when a thread or chat was still loading. An older response must
+    // never restore a card that a more recent event retired.
+    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval") {
+      const id = e.thread_id;
+      const card = e.item.id;
+      if (this.connected && this.threadId === id) {
+        const version = ++this.threadVersion;
+        if (this.view) this.view.items = this.view.items.filter((i) => i.id !== card);
+        void api.threadGet(id).then((fresh) => {
+          if (version !== this.threadVersion || fresh.thread.id !== id) return;
+          if (!this.view) this.view = fresh;
+          else {
+            const other = this.view.items.filter((i) => i.kind !== "approval");
+            this.view.items = [...other, ...fresh.items.filter((i) => i.kind === "approval" && i.thread_id === id)]
+              .sort((a, b) => a.created_at - b.created_at);
+          }
+        }).catch(() => { this.error = "Could not refresh permission requests."; });
+      }
+      if (this.chatProject && (!this.chat || this.chat.coordinator?.id === id || this.chat.reviewer?.id === id)) {
+        ++this.chatVersion;
+        if (this.chat) this.chat.items = this.chat.items.filter((i) => i.id !== card);
+        this.scheduleChat();
+      }
+      return;
+    }
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
     // Project chat seats.

@@ -57,12 +57,14 @@ function ensureSource() {
   };
   source.onopen = () => {
     remoteState.offline = false;
+    listeners.get("remote-stream")?.forEach((cb) => cb(true));
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
     lostAt = 0;
   };
   source.addEventListener("resync", () => location.reload());
   source.onerror = () => {
+    listeners.get("remote-stream")?.forEach((cb) => cb(false));
     if (!lostAt) lostAt = Date.now();
     remoteState.offline = true;
     // A 401 closes the stream for good: check whether we're still paired, then retry.
