@@ -313,12 +313,16 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                     spec.writable_roots = vec![PathBuf::from(common.trim())];
                 }
                 // Codex's permission profiles (used with allowed websites) keep the worktree's own git
-                // folder read-only unless it's named.
+                // folder read-only unless it's named. Only there: with the older sandbox settings, naming
+                // it makes the sandbox fail to start at all (bwrap: "Can't create file <git dir>/.git:
+                // Read-only file system"), so every command, even `git status`, asked the user.
+                if !spec.allowed_sites.is_empty() {
                 if let Ok(own) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
                     let own = PathBuf::from(own.trim());
                     if !spec.writable_roots.contains(&own) {
                         spec.writable_roots.push(own);
                     }
+                }
                 }
             }
         }
