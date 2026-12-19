@@ -98,22 +98,50 @@ class ProjectStore {
     } catch {}
   }
 
+  private chatVisit = 0;
+  private chatRequest = 0;
+
   async openChat(projectId: string | null) {
-    if (untrack(() => this.chatProject) !== projectId) this.chat = null;
+    if (untrack(() => this.chatProject) !== projectId) {
+      this.chatVisit++;
+      this.chat = null;
+      this.chatLive = {};
+    }
     this.chatProject = projectId;
-    this.chatLive = {};
-    const next = projectId ? await api.projectChat(projectId) : null;
-    if (this.chatProject === projectId) this.chat = next;
+    if (projectId) await this.refreshChat(projectId);
+  }
+
+  private async refreshChat(id: string) {
+    const request = ++this.chatRequest;
+    try {
+      const next = await api.projectChat(id);
+      if (request === this.chatRequest && this.chatProject === id) this.chat = next;
+    } catch (e) {
+      if (request === this.chatRequest && this.chatProject === id && !this.error) this.error = String(e);
+    }
+  }
+
+  // First use can create seats that the current view doesn't know to watch.
+  // Refresh their receipts even when only part of the send was accepted.
+  async sendChat(id: string, send: () => Promise<void>) {
+    const visit = this.chatVisit;
+    this.error = null;
+    try {
+      await send();
+      return true;
+    } catch (e) {
+      if (visit === this.chatVisit && this.chatProject === id) this.error = String(e);
+      return false;
+    } finally {
+      if (visit === this.chatVisit && this.chatProject === id) void this.refreshChat(id);
+    }
   }
 
   private scheduleChat() {
     if (!this.chatProject || this.chatTimer !== null) return;
-    this.chatTimer = window.setTimeout(async () => {
+    this.chatTimer = window.setTimeout(() => {
       this.chatTimer = null;
-      if (!this.chatProject) return;
-      const id = this.chatProject;
-      const c = await api.projectChat(id);
-      if (this.chatProject === id) this.chat = c;
+      if (this.chatProject) void this.refreshChat(this.chatProject);
     }, 150);
   }
 

@@ -273,3 +273,68 @@ test("changing the group recipient cannot turn a retry into a new send", async (
   const after = await mockInvoke<ChatView>("chat_get", { id });
   expect(after.messages.length).toBe(group.messages.length + 1);
 });
+
+test("failed first send reveals new seat receipts without overwriting the next draft", async () => {
+  const { default: ProjectChatView } = await import("../views/ProjectChat.svelte");
+  const { api } = await import("./api.svelte");
+  const [project] = await api.projectsList();
+  const full = await api.projectChat(project.id);
+  const failed = { ...full.items[0], text: "first", data: { delivery: { coordinator: "sent", reviewer: "failed" } } };
+  const read = vi.spyOn(api, "projectChat")
+    .mockResolvedValueOnce({ ...full, coordinator: null, reviewer: null, decisions: [], items: [] })
+    .mockResolvedValue({ ...full, items: [failed] });
+  let reject!: (reason: Error) => void;
+  const send = vi.spyOn(api, "projectChatSend").mockImplementation(() => new Promise<void>((_, fail) => { reject = fail; }));
+  const target = document.createElement("main");
+  document.body.append(target);
+  const scroll = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollTo = vi.fn();
+  const view = mount(ProjectChatView, { target, props: { project } });
+  try {
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const field = target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    const type = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    type("first");
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(send).toHaveBeenCalledOnce();
+    type("next draft");
+    reject(new Error("reviewer offline"));
+    await vi.waitFor(() => expect(target.textContent).toContain("Reviewer · Failed"));
+    expect(target.textContent).toContain("Coordinator · Queued");
+    expect(target.textContent).toContain("reviewer offline");
+    expect(field.value).toBe("next draft");
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    await unmount(view);
+    read.mockRestore();
+    send.mockRestore();
+    HTMLElement.prototype.scrollTo = scroll;
+    target.remove();
+  }
+});
+
+test("a late failed send cannot reopen or refresh a different visit", async () => {
+  const { projects } = await import("./projects.svelte");
+  const { api } = await import("./api.svelte");
+  const full = await api.projectChat("p1");
+  const read = vi.spyOn(api, "projectChat").mockResolvedValue(full);
+  try {
+    await projects.openChat("p1");
+    let fail!: (e: Error) => void;
+    const pending = projects.sendChat("p1", () => new Promise<void>((_, reject) => { fail = reject; }));
+    await projects.openChat("p2");
+    projects.error = "current visit";
+    fail(new Error("old visit"));
+    expect(await pending).toBe(false);
+    expect(projects.chatProject).toBe("p2");
+    expect(projects.error).toBe("current visit");
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    await projects.openChat(null);
+    projects.error = null;
+    read.mockRestore();
+  }
+});

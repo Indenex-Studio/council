@@ -137,12 +137,8 @@
   }
   async function send() {
     const pid = project.id;
-    const ok = await draft.submit(async (text, reply, images, sendId) =>
-      !!await projects.run(async () => {
-        await api.projectChatSend(pid, text, images, reply, sendId);
-        return true;
-      }));
-    if (ok && projects.chatProject === pid) await projects.openChat(pid);
+    await draft.submit((text, reply, images, sendId) =>
+      projects.sendChat(pid, () => api.projectChatSend(pid, text, images, reply, sendId)));
   }
   let savedItems = $state<Record<string, boolean>>({});
   let parkedItems = $state<Record<string, boolean>>({});
