@@ -436,7 +436,10 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   once after 45 minutes without progress. Restart restores local monitoring without submitting work.
   Only explicit messages use `exec resume --cloud <id> <prompt>`. Council retries an explicit busy
   rejection up to three times at two-minute intervals, keeping the same message first in line.
-  After exhaustion, Council reports unsent messages. Ambiguous delivery is never retried.
+  After exhaustion, the rejected message and all later messages remain visible in the timeline.
+  Restore the monitor and retry the oldest rejected message or send the oldest pending message.
+  Resolve uncertain delivery by checking Codex and acknowledging without resending. Each held
+  message needs its own action. Restart never sends a prompt or reconstructs a queue from history.
   When a turn ends, Council notes the branch's commit on GitHub. Reviews,
   sign-offs and `open_pr` use that remote commit (`current_head`); the PR is created for the pushed
   branch. Cloud workers don't count toward the local worker limit, can't use Council's tools or local

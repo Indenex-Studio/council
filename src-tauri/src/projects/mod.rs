@@ -817,6 +817,12 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let entry = w.get(thread_id).context("This worker isn't running")?;
+    if let Cmd::Send(text) = &cmd {
+        let t = st.store.thread(thread_id)?;
+        if t.cloud && t.backend == "codex" {
+            return enqueue_registered(st, &st.sink(), &t, entry, text, "Council");
+        }
+    }
     entry.tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
@@ -825,14 +831,20 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 async fn queue_codex(st: Arc<AppState>, sink: Sink, mut thread: Thread, text: &str, label: &str) -> Result<()> {
     if !is_running(&st, &thread.id).await {
         start_cloud(st.clone(), sink.clone(), &thread, None).await?;
-        thread = st.store.thread(&thread.id)?;
+        // Registration advances the generation once. Keep the original
+        // target binding instead of adopting a later replacement.
+        thread.generation += 1;
     }
     let workers = st.workers.lock().await;
     let entry = workers.get(&thread.id).context("Restore the cloud monitor before sending")?;
-    let item = st.store.queue_cloud(&thread, label, text)?;
-    emit_item(&sink, &item);
+    enqueue_registered(&st, &sink, &thread, entry, text, label)
+}
+
+fn enqueue_registered(st: &AppState, sink: &Sink, thread: &Thread, entry: &worker::Registration, text: &str, label: &str) -> Result<()> {
+    let item = st.store.queue_cloud(thread, label, text)?;
+    emit_item(sink, &item);
     if entry.send_for_generation(thread.generation, Cmd::CloudWake).is_err() {
-        worker::pause_cloud(&st, &sink, &thread.id, thread.generation)?;
+        worker::pause_cloud(st, sink, &thread.id, thread.generation)?;
     }
     Ok(())
 }
@@ -1506,9 +1518,10 @@ mod tests {
         let log = calls();
         let resumed = log.lines().skip(1).map(|l| l.strip_prefix("exec resume --cloud --json --env env_1 cloud-thread-1 ").unwrap()).collect::<Vec<_>>();
         assert_eq!(resumed, ["transport", "busy-once summary", "busy-once summary", "Please add tests"]);
-        for msg in ["always-busy", "second", "third"] {
+        for msg in ["always-busy", "second"] {
             send(st.clone(), sink.clone(), &th.id, msg, "Council").await.unwrap();
         }
+        command(&st, &th.id, Cmd::Send("third".into())).await.unwrap();
         until(|| texts().iter().any(|s| s.contains("three retries"))).await;
         assert_eq!(calls().matches("always-busy").count(), 4);
         let open = || st.store.timeline(&th.id, 1, false, None).unwrap().0.into_iter()
@@ -1539,33 +1552,47 @@ mod tests {
         let log = calls();
         assert_eq!(log[before.len()..].lines().map(|s| s.split_whitespace().last().unwrap()).collect::<Vec<_>>(), ["always-busy", "second", "third"]);
 
-        // Simulate process death after claim, before observing delivery.
-        stop_and_wait(&st, &th.id).await;
-        let interrupted = st.store.queue_cloud(&snapshot(), "Council", "in-flight").unwrap();
-        st.store.cloud_transition(&th.id, gen, &interrupted.id, "cloud_queued", "cloud_sending").unwrap();
-        st.store.queue_cloud(&snapshot(), "Council", "unsent").unwrap();
-        st.store.mark_threads_interrupted().unwrap();
-        assert_eq!(open(), [("in-flight".into(), "cloud_uncertain".into()), ("unsent".into(), "cloud_pending".into())]);
+        // Reopen an on-disk snapshot with a claimed and a waiting row.
+        // A crash may have occurred on either side of the actual spawn.
+        let db = t.path().join("crash.sqlite");
+        st.store.snapshot_to(&db).unwrap();
+        let disk = Store::open(&db).unwrap();
+        let interrupted = disk.queue_cloud(&snapshot(), "Council", "in-flight").unwrap();
+        disk.cloud_transition(&th.id, gen, &interrupted.id, "cloud_queued", "cloud_sending").unwrap();
+        disk.queue_cloud(&snapshot(), "Council", "unsent").unwrap();
+        drop(disk);
+        let reopened = Store::open(&db).unwrap();
+        reopened.mark_threads_interrupted().unwrap();
+        let rows = reopened.timeline(&th.id, 1, false, None).unwrap().0;
+        assert_eq!(rows.iter().map(|i| (i.text.as_str(), i.status.as_deref())).collect::<Vec<_>>(),
+            [("in-flight", Some("cloud_uncertain")), ("unsent", Some("cloud_pending"))]);
         assert_eq!(calls(), log);
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
         stop_and_wait(&st, &th.id).await;
         assert_eq!(snapshot().status, "stopped");
 
-        // The CLI cannot silently switch a worker to a different remote task.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, launch.clone(), Some("mismatch".into())).await.unwrap();
+        // A CLI without the required flags cannot receive a prompt.
+        let mut unsupported = launch.clone();
+        unsupported.program = "/bin/true".into();
+        let before = calls();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, unsupported, Some("mismatch".into())).await.unwrap();
+        until(|| snapshot().cloud_monitor.unwrap().state == "unsupported").await;
+        assert_eq!(calls(), before);
+        stop_and_wait(&st, &th.id).await;
+        let held = head();
+        assert_eq!(held.status.as_deref(), Some("cloud_pending"));
+
+        // Explicitly release the held row on a capable CLI. The CLI
+        // cannot silently switch to a different remote task.
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, launch.clone(), None).await.unwrap();
+        until(|| snapshot().status == "working").await;
+        recover_cloud(&st, &sink, &th.id, snapshot().generation, &held.id, "cloud_pending").await.unwrap();
         until(|| snapshot().status == "failed").await;
         stop_and_wait(&st, &th.id).await;
         assert_eq!(snapshot().session_id.as_deref(), Some("cloud-thread-1"));
         assert!(!texts().join(" ").contains("Cloud says: mismatch"));
 
-        // A CLI without the required flags cannot receive a prompt.
-        let mut unsupported = launch;
-        unsupported.program = "/bin/true".into();
-        let before = calls();
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, unsupported, Some("never send".into())).await.unwrap();
-        until(|| snapshot().cloud_monitor.unwrap().state == "unsupported").await;
-        assert_eq!(calls(), before);
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 

@@ -853,11 +853,18 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         queued: vec![],
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
-    let mut monitor = thread.cloud_monitor.unwrap_or_default();
-    let mut retries = 0;
     let mut initial = first;
     let mut drain = false;
-    if initial.is_none() {
+    if thread.session_id.is_some() {
+        if let Some(msg) = initial.take() {
+            let it = st.store.queue_cloud(&thread, "Council", &msg)?;
+            emit_item(&sink, &it);
+            drain = true;
+        }
+    }
+    let mut monitor = thread.cloud_monitor.unwrap_or_default();
+    let mut retries = 0;
+    if initial.is_none() && !drain {
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
         if monitor.state == "completed" {
             publish(&ctx, &monitor)?;
