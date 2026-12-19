@@ -1035,6 +1035,182 @@ mod tests {
     }
 
     #[test]
+    fn replay_council_191_195() {
+        fn status(input: &mut Value, ids: &[&str], state: &str) {
+            let rows = input["tasks"].as_array_mut().unwrap();
+            for &id in ids {
+                let row = rows.iter_mut().find(|t| t["id"] == id).unwrap();
+                row["status"] = json!(state);
+            }
+        }
+        fn snapshot(label: &str, input: &Value) -> Value {
+            let start = std::time::Instant::now();
+            let p = plan(input);
+            let elapsed = start.elapsed();
+            let blocked: BTreeMap<_, _> = p["blocked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["id"].as_str().unwrap(), &b["reason"]))
+                .collect();
+            eprintln!(
+                "{label} plan={elapsed:?} ready={} blocked={} path={}",
+                p["ready"],
+                json!(blocked),
+                p["critical_path"]
+            );
+            assert_eq!(p["cycles"], json!([]));
+            assert_eq!(p["integration_owner"], "191");
+            assert_eq!(p["integration_task"], "191");
+            p
+        }
+
+        // The five IDs below denote versioned inputs, not authority to relaunch
+        // their producers. T191 owns wiring, adapter assembly and the final join.
+        let inputs = ["191-wiring", "192", "193", "194", "195"];
+        let mut workload = json!({
+            "max_parallel":5, "max_retries":0, "provider_caps":{"codex":5},
+            "resource_caps":{"local_benchmark":1},
+            "tasks":[
+                {"id":"191-wiring","provider":"codex","risk":"critical",
+                 "objective":"Wire Rust launches and the native bridge",
+                 "files":["src-tauri/src/backends/","src-tauri/src/orchestration/mod.rs","src/lib/api.svelte.ts","src/lib/devmock.ts"]},
+                {"id":"192","provider":"codex","objective":"Route pure policy","files":["src-tauri/src/orchestration/policy.rs"]},
+                {"id":"193","provider":"codex","objective":"Plan dependency waves","files":["src-tauri/src/orchestration/planner.rs"]},
+                {"id":"194","provider":"codex","objective":"Produce offline benchmark harness",
+                 "files":["src-tauri/src/orchestration/bench.rs","scripts/orchestration-bench/"]},
+                {"id":"195","provider":"codex","objective":"Build the Svelte controls",
+                 "files":["src/lib/orchestration.ts","src/lib/WorkerModel.svelte","src/views/Settings.svelte"]},
+                {"id":"policy-test","dependencies":["192"],"objective":"Test the exact policy module offline"},
+                {"id":"planner-test","dependencies":["193"],"objective":"Test the exact planner module offline"},
+                {"id":"bench-rs","dependencies":["194"],"objective":"Compile and test bench.rs offline","resources":{"local_benchmark":1}},
+                {"id":"ui-contract","dependencies":["191-wiring","195"],"objective":"Test Svelte IPC shapes against the native bridge including optional fields"},
+                {"id":"adapter-build","dependencies":["191-wiring","192","194"],"risk":"critical",
+                 "objective":"T191 builds CLI adapters offline and checks budget guards",
+                 "files":["src-tauri/src/backends/codex.rs","src-tauri/src/backends/claude.rs"]},
+                {"id":"handoffs","dependencies":inputs,"status":"waiting","objective":"Confirm individual handoffs on exact revisions"},
+                {"id":"191","task_kind":"integration","risk":"critical","files":["src-tauri/src/","src/"],
+                 "objective":"T191 alone integrates approved inputs, builds and freezes the final SHA"},
+                {"id":"approved-path","dependencies":["191"],"status":"waiting",
+                 "objective":"Require approved signed-in local path and shared eight-turn budget before dispatch"},
+                {"id":"local-claude","dependencies":["approved-path"],"provider":"claude","resources":{"local_benchmark":1},
+                 "objective":"Validate Claude adapter on frozen SHA","acceptance":"At most four short included turns, no extras or Fable"},
+                {"id":"local-codex","dependencies":["approved-path"],"provider":"codex","resources":{"local_benchmark":1},
+                 "objective":"Validate Codex adapter on frozen SHA","acceptance":"At most four short included turns, no extras or Fable"},
+                {"id":"ui-interaction","dependencies":["191"],"objective":"Exercise real controls on the integrated build"},
+                {"id":"review","task_kind":"review","risk":"critical",
+                 "dependencies":["ui-interaction","local-claude","local-codex"],
+                 "objective":"Independently review the exact final SHA and actual validation evidence"}
+            ]
+        });
+        let initial = snapshot("initial", &workload);
+        assert_eq!(initial["ready"], json!(inputs));
+        assert_eq!(
+            initial["critical_path"],
+            json!([
+                "191-wiring",
+                "adapter-build",
+                "191",
+                "approved-path",
+                "local-claude",
+                "review"
+            ])
+        );
+        assert_eq!(initial["blocked"].as_array().unwrap().len(), 12);
+        status(&mut workload, &inputs, "running");
+        assert_eq!(snapshot("five live", &workload)["ready"], json!([]));
+
+        status(&mut workload, &["194"], "done");
+        assert_eq!(
+            snapshot("194 available", &workload)["ready"],
+            json!(["bench-rs"])
+        );
+        status(&mut workload, &inputs, "done");
+        let available = snapshot("inputs available", &workload);
+        assert_eq!(
+            available["ready"],
+            json!([
+                "adapter-build",
+                "bench-rs",
+                "planner-test",
+                "policy-test",
+                "ui-contract"
+            ])
+        );
+        status(
+            &mut workload,
+            &["bench-rs", "policy-test", "planner-test"],
+            "done",
+        );
+        workload["max_parallel"] = json!(2);
+        let current = snapshot("current", &workload);
+        assert_eq!(current["ready"], json!(["adapter-build", "ui-contract"]));
+        assert_eq!(
+            current["critical_path"],
+            json!([
+                "adapter-build",
+                "191",
+                "approved-path",
+                "local-claude",
+                "review"
+            ])
+        );
+        assert_eq!(current["blocked"].as_array().unwrap().len(), 7);
+        for id in ["local-claude", "local-codex", "ui-interaction", "review"] {
+            assert_eq!(reason(&current, id), "dependencies");
+        }
+        assert_eq!(reason(&current, "handoffs"), "status_hold");
+        assert_eq!(reason(&current, "191"), "dependencies");
+        assert_eq!(reason(&current, "approved-path"), "status_hold");
+        let mut busy = workload.clone();
+        busy["active"] =
+            json!([{"id":"191-live","provider":"codex","files":["./src-tauri/src/backends/**"]}]);
+        let p = snapshot("wiring reserved", &busy);
+        assert_eq!(p["ready"], json!(["ui-contract"]));
+        assert_eq!(reason(&p, "adapter-build"), "file_conflict");
+
+        // Counterfactual snapshots only. No approval, launch or verdict occurs.
+        status(
+            &mut workload,
+            &["adapter-build", "ui-contract", "handoffs"],
+            "done",
+        );
+        assert_eq!(
+            snapshot("after handoffs", &workload)["ready"],
+            json!(["191"])
+        );
+        status(&mut workload, &["191"], "done");
+        assert_eq!(
+            snapshot("frozen head", &workload)["ready"],
+            json!(["ui-interaction"])
+        );
+        status(&mut workload, &["approved-path"], "done");
+        workload["provider_caps"] = json!({"claude":1,"codex":1});
+        let p = snapshot("if authorized", &workload);
+        assert_eq!(p["ready"], json!(["local-claude", "ui-interaction"]));
+        assert_eq!(reason(&p, "local-codex"), "resource_limit");
+        status(&mut workload, &["local-claude"], "running");
+        assert_eq!(reason(&plan(&workload), "local-codex"), "resource_limit");
+        status(&mut workload, &["local-claude", "ui-interaction"], "done");
+        assert_eq!(plan(&workload)["ready"], json!(["local-codex"]));
+        status(&mut workload, &["local-codex"], "done");
+        let p = snapshot("evidence collected", &workload);
+        assert_eq!(p["ready"], json!(["review"]));
+        let review = p["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "review")
+            .unwrap();
+        assert_eq!(review["risk"], "critical");
+        assert_eq!(review["independent_reviews"], 2);
+        assert_eq!(review["cloud"], false);
+        assert_eq!(review["fresh_context"], true);
+        assert_eq!(review["permission_profile"], "read_only");
+        assert_eq!(review["pr_gate"]["current_branch_and_commit_review"], true);
+    }
+
+    #[test]
     fn final_checks_consume_the_join_without_hiding_real_cycles() {
         let mut input = json!({"tasks":[
             {"id":"work","files":["src"]},
