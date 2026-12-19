@@ -237,11 +237,47 @@ pub(super) fn pinned(tmp: &Path) -> Result<(File, PathBuf)> {
     Ok((dir, path))
 }
 
-const OWNER: &str = ".council-owner";
+const LEGACY_OWNER: &str = ".council-owner";
+const OWNER_ATTR: &std::ffi::CStr = c"user.council.scratch";
 
 fn receipt(dir: &File, owner: &str) -> Result<String> {
     let m = dir.metadata()?;
     Ok(format!("{}:{}:{}", owner, m.dev(), m.ino()))
+}
+
+// Store the receipt on the directory inode, outside Git's file list. Repository ignore
+// rules can override info/exclude. They cannot expose this as a new untracked file.
+fn set_owner(path: &Path, expected: &str) -> Result<()> {
+    let dir = File::open(path)?;
+    // SAFETY: the fd and both buffers stay valid for the duration of the syscall.
+    let rc = unsafe {
+        libc::fsetxattr(dir.as_raw_fd(), OWNER_ATTR.as_ptr(), expected.as_ptr().cast(), expected.len(), 0)
+    };
+    if rc != 0 { return Err(std::io::Error::last_os_error().into()); }
+    Ok(())
+}
+
+fn verify_owner(path: &Path, expected: &str) -> Result<()> {
+    let dir = File::open(path)?;
+    let mut actual = vec![0u8; expected.len()];
+    // SAFETY: actual is writable for the supplied length. Oversized attributes return ERANGE.
+    let len = unsafe {
+        libc::fgetxattr(dir.as_raw_fd(), OWNER_ATTR.as_ptr(), actual.as_mut_ptr().cast(), actual.len())
+    };
+    ensure!(len == expected.len() as isize && actual == expected.as_bytes(), "unmanaged scratch");
+    Ok(())
+}
+
+fn legacy_receipt(path: &Path, expected: &str) -> Result<bool> {
+    let mut marker = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(LEGACY_OWNER))?;
+    let meta = marker.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut actual = String::new();
+    marker.read_to_string(&mut actual)?;
+    Ok(actual == expected)
 }
 
 pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<(u64, u64)> {
@@ -268,9 +304,17 @@ pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<(u64, u64)> {
     let current = tmp.symlink_metadata()?;
     ensure!(current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino()
         && current.mode() & 0o7777 == 0o700, "worker scratch changed during setup");
-    // Never claim a pre-existing folder (including legacy scratch) for recursive cleanup.
-    if let (true, Some(owner)) = (created, owner) {
-        File::create_new(path.join(OWNER))?.write_all(receipt(&dir, owner)?.as_bytes())?;
+    if let Some(owner) = owner {
+        let expected = receipt(&dir, owner)?;
+        // Only migrate an exact receipt from the old format. Unknown and tracked files
+        // must remain visible. If xattrs are unavailable, leave cleanup disabled.
+        let legacy = !created && legacy_receipt(&path, &expected).unwrap_or(false);
+        if created || legacy {
+            let stored = set_owner(&path, &expected).is_ok();
+            if legacy && stored {
+                fs::remove_file(path.join(LEGACY_OWNER))?;
+            }
+        }
     }
     Ok((original.dev(), original.ino()))
 }
@@ -281,14 +325,7 @@ pub(super) fn clean(cwd: &Path, checkout: Option<(&Path, &str)>, owner: &str) ->
     ensure!(cwd.is_absolute() && cwd.symlink_metadata()?.is_dir(), "unsafe worker folder");
     let tmp = cwd.join(WORKER_TMP);
     let (dir, path) = pinned(&tmp)?;
-    let mut marker = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.join(OWNER))?;
-    let expected = receipt(&dir, owner)?;
-    let meta = marker.metadata()?;
-    ensure!(meta.is_file() && meta.nlink() == 1 && meta.len() == expected.len() as u64, "invalid scratch owner");
-    let mut actual = String::new();
-    marker.read_to_string(&mut actual)?;
-    ensure!(actual == expected, "unmanaged scratch");
+    verify_owner(&path, &receipt(&dir, owner)?)?;
     if let Some((repo, branch)) = checkout {
         inspect(cwd, repo, branch)?;
     } else {
@@ -312,7 +349,7 @@ pub(super) fn empty_dir(path: &Path, depth: usize) -> Result<()> {
     let device = path.metadata()?.dev();
     for entry in entries {
         let name = entry.file_name();
-        if name == OWNER || name.to_string_lossy().starts_with("codex-") {
+        if name == LEGACY_OWNER || name.to_string_lossy().starts_with("codex-") {
             continue;
         }
         let child = entry.path();
@@ -494,6 +531,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn conflicting_ignore_rules_cannot_expose_a_managed_receipt_or_hide_real_changes() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        fs::write(cwd.join(".gitignore"), "!/.council-tmp/\n!/.council-tmp/**\n")?;
+        git(&cwd, &["add", ".gitignore"])?;
+        git(&cwd, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "reinclude"])?;
+        let status = || git(&cwd, &["status", "--porcelain", "--untracked-files=all"]);
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        let tmp = cwd.join(WORKER_TMP);
+        assert_eq!(status()?, "");
+        fs::write(tmp.join("out"), "temporary")?;
+        clean(&cwd, Some((&repo, "test/topic")), "worker")?;
+        assert_eq!(status()?, "");
+
+        let marker = tmp.join(LEGACY_OWNER);
+        let (dir, _) = pinned(&tmp)?;
+        fs::write(&marker, receipt(&dir, "worker")?)?;
+        assert!(status()?.contains(LEGACY_OWNER));
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        assert_eq!(status()?, "");
+        fs::write(&marker, "unrelated")?;
+        fs::write(cwd.join("real-change"), "keep")?;
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        assert!(status()?.contains(LEGACY_OWNER));
+        assert!(status()?.contains("real-change"));
+        git(&cwd, &["add", "-f", ".council-tmp/.council-owner"])?;
+        assert!(prepare_for(&cwd, &repo, "test/topic", Some("worker")).is_err());
+        assert_eq!(fs::read_to_string(marker)?, "unrelated");
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_requires_managed_directory_and_original_checkout() -> Result<()> {
         let (_home, repo, cwd) = fixture()?;
         let tmp = cwd.join(WORKER_TMP);
@@ -511,7 +579,8 @@ pub(super) mod tests {
         fs::write(tmp.join("unmanaged"), "keep")?;
         prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
         assert!(clean("test/topic", "worker").is_err());
-        fs::copy(old.join(OWNER), tmp.join(OWNER))?;
+        let (old_dir, _) = pinned(&old)?;
+        set_owner(&tmp, &receipt(&old_dir, "worker")?)?;
         assert!(clean("test/topic", "worker").is_err());
         assert_eq!(fs::read_to_string(tmp.join("unmanaged"))?, "keep");
         Ok(())
