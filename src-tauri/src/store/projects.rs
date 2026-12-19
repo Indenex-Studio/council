@@ -426,8 +426,13 @@ impl Store {
     /// Persist before writing any user payload. A failed write can still
     /// have reached the remote process.
     pub fn mark_dispatch_attempted(&self, id: &str) -> Result<()> {
-        let changed = self.conn().execute("UPDATE threads SET dispatch_attempted = 1 WHERE id = ?1", [id])?;
-        anyhow::ensure!(changed == 1, "Worker disappeared before dispatch");
+        let changed = self.conn().execute(
+            "UPDATE threads SET dispatch_attempted = 1
+             WHERE id = ?1 AND kind = 'worker' AND cloud = 0 AND dispatch_attempted = 0
+               AND started_at IS NULL AND status != 'done'",
+            [id],
+        )?;
+        anyhow::ensure!(changed == 1, "First dispatch already reserved or worker no longer pending");
         Ok(())
     }
 
@@ -736,6 +741,24 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn concurrent_first_dispatch_has_one_winner_even_without_acknowledgement() {
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
+        let p = store.create_project(&input("P")).unwrap();
+        let t = store.create_thread(&p.id, "W", "task", "codex", "a2", None, "edit_in_worktree", "user").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let attempts: Vec<_> = (0..2).map(|_| {
+            let (store, barrier, id) = (store.clone(), barrier.clone(), t.id.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.mark_dispatch_attempted(&id).is_ok()
+            })
+        }).collect();
+        assert_eq!(attempts.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count(), 1);
+        assert!(store.thread(&t.id).unwrap().started_at.is_none());
+        assert!(store.mark_dispatch_attempted(&t.id).is_err());
     }
 
     #[test]

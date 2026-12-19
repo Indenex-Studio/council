@@ -66,6 +66,20 @@ fn first_message_with(
     }))
 }
 
+/// Dequeue must inspect the saved checkout without recreating it.
+pub(super) fn validate_queued(thread: &Thread) -> Result<()> {
+    let path = thread.worktree_path.as_deref().ok_or_else(|| anyhow::anyhow!("Missing queued worker folder"))?;
+    if crate::devices::split(path).is_some() {
+        return device::validate_queued(thread);
+    }
+    if let Some(branch) = &thread.branch {
+        let wt = Path::new(path);
+        ensure!(git::repo_root(wt)?.canonicalize()? == wt.canonicalize()?, "Queued worker folder is no longer a worktree");
+        ensure!(git::current_branch(wt)? == branch.as_str(), "Queued worker checkout is no longer on {branch}");
+    }
+    Ok(())
+}
+
 fn recover_local(store: &Store, thread: &Thread, wt: &Path, branch: &str) -> Result<()> {
     ensure!(git::current_branch(wt)? == branch, "Worker checkout is no longer on {branch}");
     if thread.start_sha.is_none() {

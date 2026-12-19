@@ -515,7 +515,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, &thread, spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -865,7 +865,7 @@ async fn restart_worker(st: Arc<AppState>, sink: Sink, thread: &Thread, message:
     if !worktree::device::established(thread) && thread.dispatch_attempted && thread.kind == "worker" {
         note(&st, &sink, &thread.id, "Council could not confirm delivery of the first message. The original task remains in the timeline and will not be resent automatically.");
     }
-    worker::spawn(st, sink, thread.id.clone(), spec, first).await
+    worker::spawn(st, sink, thread, spec, first).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -1290,7 +1290,7 @@ mod tests {
         st.store.record_thread_start(&t.id, &git::head_sha(&wt).unwrap()).unwrap();
         let mut spec = LaunchSpec::chat_seat(tmp.path().join("nonexistent-program"), account, wt.clone());
         spec.role = Role::Worker;
-        worker::spawn(st.clone(), sink, t.id.clone(), spec, Some(t.task.clone())).await.unwrap();
+        worker::spawn(st.clone(), sink, &t, spec, Some(t.task.clone())).await.unwrap();
         wait_status(&st, &t.id, &["failed"]).await;
         let failed = st.store.thread(&t.id).unwrap();
         assert!(failed.started_at.is_none() && !failed.dispatch_attempted);
@@ -1298,6 +1298,54 @@ mod tests {
         assert!(worktree::first_message(&st.store, &failed, None).is_err());
         git::git(&wt, &["checkout", "-q", "worker"]).unwrap();
         assert_eq!(worktree::first_message(&st.store, &failed, None).unwrap().as_deref(), Some("original"));
+    }
+
+    #[tokio::test]
+    async fn stale_launch_after_first_process_exited_cannot_replay_task() {
+        let (tmp, st, sink, _, project) = setup(false);
+        let request = new(&project, &st, BackendKind::Claude, "Concurrent");
+        let account = st.store.account(&request.account_id).unwrap();
+        let t = st.store.create_thread(&project.id, "Task", "original", "claude", &account.id,
+            None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_worktree(&t.id, tmp.path().to_str().unwrap(), None, None).unwrap();
+        let stale = st.store.thread(&t.id).unwrap();
+        let first = worktree::first_message(&st.store, &stale, Some("extra".into())).unwrap();
+        let spec = worker_spec(&st, &stale).await.unwrap();
+        // The other launcher finishes while this caller holds a prepared payload.
+        worker::spawn(st.clone(), sink.clone(), &stale, spec.clone(), Some(t.task.clone())).await.unwrap();
+        wait_status(&st, &t.id, &["waiting_for_you"]).await;
+        stop_and_wait(&st, &t.id).await;
+        assert!(!is_running(&st, &t.id).await);
+        assert!(st.store.thread(&t.id).unwrap().dispatch_attempted);
+        let error = worker::spawn(st.clone(), sink, &stale, spec, first).await.unwrap_err();
+        assert!(error.to_string().contains("launch changed"));
+        assert!(!is_running(&st, &t.id).await);
+        assert!(st.store.mark_dispatch_attempted(&t.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_local_worker_rejects_a_switched_branch_without_disturbing_edits() {
+        let (tmp, st, sink, _, project) = setup(true);
+        let request = new(&project, &st, BackendKind::Claude, "Waiting");
+        let t = st.store.create_thread(&project.id, "Task", "original", "claude", &request.account_id,
+            None, "edit_in_worktree", "user").unwrap();
+        let wt = tmp.path().join("waiting");
+        git::add_worktree(Path::new(project.repo_path.as_deref().unwrap()), &wt, "worker", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, wt.to_str().unwrap(), Some("worker"), Some("main")).unwrap();
+        let pin = git::head_sha(&wt).unwrap();
+        st.store.record_thread_start(&t.id, &pin).unwrap();
+        st.store.set_thread_kind_status_queued(&t.id).unwrap();
+        git::git(&wt, &["checkout", "-qb", "unrelated"]).unwrap();
+        std::fs::write(wt.join("a.txt"), "keep").unwrap();
+        coordinator::start_queued(&st, &sink).await;
+        let failed = st.store.thread(&t.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.as_deref().unwrap().contains("no longer on worker"));
+        assert!(!failed.dispatch_attempted && failed.started_at.is_none());
+        assert!(!is_running(&st, &t.id).await);
+        assert_eq!(failed.start_sha.as_deref(), Some(pin.as_str()));
+        assert_eq!(git::current_branch(&wt).unwrap(), "unrelated");
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "keep");
     }
 
     #[tokio::test]
