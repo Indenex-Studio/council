@@ -1076,7 +1076,8 @@ async fn queue_boundary(case: &str) {
         .await
         .unwrap();
     wait_for_file(&dir.join("dispatch"), "start first").await;
-    let scratch = dir.join(projects::WORKER_TMP).join("still-needed");
+    let scratch = dir.join(".council-tmp").join("still-needed");
+    std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
     std::fs::write(&scratch, "fixture").unwrap();
     projects::command(&st, &t.id, Cmd::Send("second".into()))
         .await
@@ -1109,12 +1110,12 @@ async fn queue_boundary(case: &str) {
         }
         std::fs::write(dir.join("finish"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
+            while st.store.thread(&t.id).unwrap().status != "idle" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("missing final completion or scratch cleanup");
+        .expect("missing final completion");
         projects::stop(&st, &t.id).await.unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1130,6 +1131,7 @@ async fn queue_boundary(case: &str) {
             idle += 1;
         }
     }
+    assert!(scratch.exists());
     assert_eq!(idle, if eof { 0 } else { 1 });
     if eof {
         assert_eq!(st.store.thread(&t.id).unwrap().status, "failed");
@@ -1608,7 +1610,8 @@ async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
         .parse()
         .unwrap();
     assert!(pid > 1);
-    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
+    let scratch = dir.join(".council-tmp").join("in-use");
+    std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
     std::fs::write(&scratch, "fixture").unwrap();
     projects::command(&st, &t.id, Cmd::Send("tail".into()))
         .await
@@ -1654,7 +1657,7 @@ async fn claude_results(variant: &str) {
     use std::time::Duration;
     let (folder, st, t) = claude_fixture(&format!("claude-results-{variant}"));
     let dir = folder.path();
-    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
+    let scratch = dir.join(".council-tmp").join("in-use");
     std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
     std::fs::write(&scratch, "fixture").unwrap();
     let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
@@ -1740,12 +1743,11 @@ async fn claude_results(variant: &str) {
     let limited = matches!(variant, "burst" | "limit");
     tokio::time::timeout(Duration::from_secs(5), async {
         if idle {
-            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
+            while st.store.thread(&t.id).unwrap().status != "idle" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         } else {
-            while projects::is_running(&st, &t.id).await || (variant == "stop" && scratch.exists())
-            {
+            while projects::is_running(&st, &t.id).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
@@ -1764,7 +1766,7 @@ async fn claude_results(variant: &str) {
     assert_eq!(st.store.thread(&t.id).unwrap().status, status);
     assert_eq!(changes.try_recv().unwrap().new, status);
     assert!(changes.try_recv().is_err());
-    assert_eq!(scratch.exists(), limited || variant == "first");
+    assert_eq!(std::fs::read_to_string(&scratch).unwrap(), "fixture");
     if idle {
         projects::stop(&st, &t.id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -1818,7 +1820,7 @@ async fn t74_claude_first_result_does_not_finish_outstanding_followups_on_eof() 
 }
 
 #[tokio::test]
-async fn t74_claude_final_result_publishes_one_idle_and_cleans_scratch() {
+async fn t74_claude_final_result_publishes_one_idle_and_preserves_legacy_scratch() {
     claude_results("all").await;
 }
 
@@ -1862,4 +1864,55 @@ async fn t74_claude_empty_startup_publishes_one_idle_without_dispatch() {
     assert_eq!(changes.try_recv().unwrap().new, "stopped");
     assert!(changes.try_recv().is_err());
     assert!(!folder.path().join("dispatch").exists());
+}
+
+#[tokio::test]
+async fn t74_private_scratch_never_walks_existing_or_substituted_roots() {
+    use crate::projects;
+    use std::{os::unix::fs::symlink, time::Duration};
+    let (folder, st, t) = claude_fixture("claude-private-scratch");
+    let dir = folder.path();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("keep");
+    std::fs::write(&sentinel, "outside").unwrap();
+    let legacy = dir.join(".council-tmp");
+    let saved = dir.join("saved");
+    let exclude = dir.join(".git/info/exclude");
+    let before = std::fs::read(&exclude).ok();
+    symlink(outside.path(), &legacy).unwrap();
+    for label in ["existing", "substituted"] {
+        if label == "substituted" {
+            std::fs::rename(&legacy, dir.join("previous-link")).unwrap();
+            std::fs::create_dir(&legacy).unwrap();
+            std::fs::write(legacy.join("keep"), "original").unwrap();
+        }
+        projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some(label.into()))
+            .await
+            .unwrap();
+        wait_for_file(&dir.join(label), "ready").await;
+        if label == "substituted" {
+            std::fs::rename(&legacy, &saved).unwrap();
+            symlink(outside.path(), &legacy).unwrap();
+        }
+        std::fs::write(dir.join(format!("release-{label}")), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while st.store.thread(&t.id).unwrap().status != "idle" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            projects::stop(&st, &t.id).await.unwrap();
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        projects::status_changed(&st, &t.id, "stopped", "done");
+        assert_eq!(std::fs::read_link(&legacy).unwrap(), outside.path());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "outside");
+        assert_eq!(std::fs::read(&exclude).ok(), before);
+    }
+    assert_eq!(
+        std::fs::read_to_string(saved.join("keep")).unwrap(),
+        "original"
+    );
 }

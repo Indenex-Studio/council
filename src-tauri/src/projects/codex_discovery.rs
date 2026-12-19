@@ -35,12 +35,17 @@ fn probe_plan(spec: &LaunchSpec, args: &[&str], verify: bool) -> CommandPlan {
     plan
 }
 
-async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>> {
+async fn probe(
+    spec: &LaunchSpec,
+    plan: CommandPlan,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
     const LIMIT: u64 = 2 << 20;
     ensure!(!cancel.is_cancelled(), "Discovery cancelled");
+    let mut cmd = plan.to_command();
+    super::scratch::configure(&mut cmd, spec)?;
     let mut group = OwnedGroup::new(
-        plan.to_command()
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -98,7 +103,12 @@ async fn native(
     verify: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
-    let bytes = probe(probe_plan(spec, &["mcp", "list", "--json"], verify), cancel).await?;
+    let bytes = probe(
+        spec,
+        probe_plan(spec, &["mcp", "list", "--json"], verify),
+        cancel,
+    )
+    .await?;
     let rows: Vec<Native> = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Codex MCP inventory"))?;
     let mut seen = HashSet::new();
@@ -133,7 +143,12 @@ async fn features(
     verify: bool,
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, bool>> {
-    let bytes = probe(probe_plan(spec, &["features", "list"], verify), cancel).await?;
+    let bytes = probe(
+        spec,
+        probe_plan(spec, &["features", "list"], verify),
+        cancel,
+    )
+    .await?;
     let text = std::str::from_utf8(&bytes).context("Invalid Codex feature list")?;
     let mut features = HashMap::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {

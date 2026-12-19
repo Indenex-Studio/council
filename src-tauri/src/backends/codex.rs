@@ -226,7 +226,7 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
 fn with_sites(spec: &LaunchSpec) -> Value {
     let base = if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" };
     let mut fs = serde_json::Map::new();
-    // The system temp folder stays off limits, unless TMPDIR is the worker's own folder in its worktree
+    // The system temp folder stays off limits, unless TMPDIR is the worker's private mount
     // (":tmpdir" follows TMPDIR, so denying it would block that folder too).
     if !spec.env_extra.iter().any(|(k, _)| k == "TMPDIR") {
         fs.insert(":tmpdir".into(), json!("deny"));

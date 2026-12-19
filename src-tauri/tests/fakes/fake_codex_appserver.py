@@ -190,6 +190,26 @@ def claude_result():
     send({"type": "result", "subtype": "success", "is_error": False,
           "result": "fixture complete", "permission_denials": []})
 
+if mode == "claude-private-scratch":
+    import signal, time
+    signal.alarm(10)
+    label = read()["message"]["content"]
+    tmp = Path("/var/tmp")
+    assert all(os.environ[key] == str(tmp) for key in ("TMPDIR", "TMP", "TEMP"))
+    assert tmp.stat().st_mode & 0o7777 == 0o700
+    assert tmp.stat().st_uid == os.getuid()
+    assert any(line.split()[4] == str(tmp) and " - tmpfs " in line
+               for line in Path("/proc/self/mountinfo").read_text().splitlines())
+    assert not any(tmp.iterdir())
+    (tmp / "sentinel").write_text(label)
+    Path(label).write_text("ready")
+    while not Path("release-" + label).exists():
+        time.sleep(.002)
+    assert (tmp / "sentinel").read_text() == label
+    claude_result()
+    sys.stdin.read()
+    sys.exit(0)
+
 if mode.startswith("claude-results-"):
     import signal, time
     signal.alarm(12)

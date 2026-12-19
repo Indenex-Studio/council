@@ -202,10 +202,16 @@ impl CommandPlan {
 
     // Workers take ownership of the group before any fallible preamble I/O.
     pub(crate) async fn spawn_pipes(&self) -> std::io::Result<tokio::process::Child> {
+        self.spawn_configured(|_| Ok(())).await
+    }
+
+    pub(crate) async fn spawn_configured(&self, configure: impl Fn(&mut tokio::process::Command) -> std::io::Result<()>) -> std::io::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
-            match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            let mut cmd = self.to_command();
+            configure(&mut cmd)?;
+            match cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;

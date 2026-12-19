@@ -280,7 +280,7 @@ impl Ctx {
         }
     }
 
-    // An idle transition cleans scratch and tells the supervisor to release
+    // An idle transition tells the supervisor to release
     // this slot. A single turn completing is insufficient evidence for that.
     fn publish_completion(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) {
         if rx.is_empty() && self.unsent() == 0 && self.in_flight(false) == 0 {
@@ -515,8 +515,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.set_status("stopped", None);
                 return Ok(());
             }
-            child = plan.spawn_pipes() => OwnedGroup::new(child.with_context(|| format!("could not start {}", plan.program.display()))?),
+            child = plan.spawn_configured(|cmd| super::scratch::configure(cmd, &spec)) => OwnedGroup::new(child.with_context(|| format!("could not start {}", plan.program.display()))?),
         };
+        // Only the successfully isolated local session may expose this
+        // writable root to a Codex workspace-write profile.
+        if account.kind == BackendKind::Codex && super::scratch::local(&spec) {
+            ctx.spec.env_extra.push(("TMPDIR".into(), super::scratch::TMP.into()));
+            ctx.spec.writable_roots.push(super::scratch::TMP.into());
+        }
         let input = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
