@@ -175,7 +175,8 @@ pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
 /// Background inspection must never run status in an unfinished checkout.
 /// Unlike a user retry, reading a thread must not create a missing worktree.
 pub(crate) fn check_pending(thread: &Thread) -> Result<()> {
-    if thread.started_at.is_none() {
+    // Older queued rows may already have a premature start timestamp.
+    if thread.started_at.is_none() || thread.status == "queued" {
         if let Some((name, dir)) = thread.worktree_path.as_deref().and_then(devices::split) {
             let target = saved(thread, name, dir)?;
             ensure!(target.registered(&|args| target.git(args))?, "Device worktree is not ready");

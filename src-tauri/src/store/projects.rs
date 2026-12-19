@@ -456,6 +456,17 @@ impl Store {
         self.set_thread(id, "status", &"queued")
     }
 
+    /// A failed dequeue must remain recoverable, including older queued rows
+    /// whose timestamp was written before queue admission.
+    pub fn fail_queued_worker(&self, id: &str, error: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE threads SET status = 'failed', error = ?1, started_at = NULL, updated_at = ?2
+             WHERE id = ?3 AND status = 'queued' AND kind = 'worker'",
+            params![error, now_ms(), id],
+        )?;
+        Ok(())
+    }
+
     /// Workers waiting for a free slot, oldest first.
     pub fn queued_threads(&self) -> Result<Vec<Thread>> {
         let c = self.conn();

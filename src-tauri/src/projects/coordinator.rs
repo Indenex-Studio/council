@@ -383,13 +383,17 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         }
         let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
         let started = async {
+            // The device may have changed while queued. Inspect only, before
+            // preparing permissions or marking the worker as started.
+            super::worktree::device::check_pending(&t)?;
             let spec = super::worker_spec(st, &t).await?;
+            st.store.set_thread_started(&t.id)?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
         }
         .await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
-            let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
+            let _ = st.store.fail_queued_worker(&t.id, &msg);
             emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
         }
     }

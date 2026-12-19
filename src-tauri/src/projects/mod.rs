@@ -484,13 +484,12 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     })();
     worktree::attach(&st.store, &thread, setup, git::head_sha)?;
     let thread = st.store.thread(&thread.id)?;
-    st.store.set_thread_started(&thread.id)?;
     let on_device = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| format!(" on {d}")).unwrap_or_default();
     let where_ = match &thread.branch {
         Some(b) => format!("on branch `{b}`{on_device}"),
         None => "in a scratch folder (this project has no git repo)".into(),
     };
-    note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
+    note(&st, &sink, &thread.id, &format!("Prepared {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
     // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
     if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
         if st.settings().github_enabled {
@@ -516,6 +515,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
+    st.store.set_thread_started(&thread.id)?;
     worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
@@ -1254,6 +1254,43 @@ mod tests {
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+    }
+
+    #[tokio::test]
+    async fn queued_worker_stays_pending_and_checks_device_before_launch() {
+        let (_tmp, st, sink, _, project) = setup(true);
+        let request = new(&project, &st, BackendKind::Codex, "Waiting");
+        let mut blockers = Vec::new();
+        for _ in 0..st.settings().max_workers {
+            let t = st.store.create_thread(&project.id, "Busy", "task", "codex", &request.account_id,
+                None, "edit_in_worktree", "user").unwrap();
+            st.store.set_thread_status(&t.id, "working", None).unwrap();
+            blockers.push(t.id);
+        }
+        let queued = start_thread(st.clone(), sink.clone(), request).await.unwrap();
+        assert_eq!(queued.status, "queued");
+        assert!(queued.started_at.is_none());
+        // Simulate a device mapping disappearing during the wait. This name
+        // cannot be configured, so the test never opens an SSH connection.
+        st.store.set_thread_worktree(&queued.id, "@<missing>:~/fixture", queued.branch.as_deref(), queued.base.as_deref()).unwrap();
+        for id in blockers {
+            st.store.set_thread_status(&id, "idle", None).unwrap();
+        }
+        coordinator::start_queued(&st, &sink).await;
+        let failed = st.store.thread(&queued.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.as_deref().unwrap().contains("No device called"));
+        assert!(failed.started_at.is_none());
+        assert_eq!(failed.start_sha, queued.start_sha);
+        assert!(!is_running(&st, &queued.id).await);
+
+        // A pre-upgrade queue entry also needs protection after a failed dequeue.
+        st.store.set_thread_started(&queued.id).unwrap();
+        st.store.set_thread_kind_status_queued(&queued.id).unwrap();
+        coordinator::start_queued(&st, &sink).await;
+        let legacy = st.store.thread(&queued.id).unwrap();
+        assert!(legacy.error.as_deref().unwrap().contains("No device called"));
+        assert!(legacy.started_at.is_none());
     }
 
     #[tokio::test]
