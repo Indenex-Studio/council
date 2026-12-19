@@ -281,7 +281,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
                 })
                 .collect();
@@ -301,13 +301,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "branch": t.branch, "error": t.error, "plan": t.plan, "files_changed": changed, "items": recent}))?)
+            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "files_changed": changed, "items": recent}))?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
-            if t.cloud && t.status == "working" {
-                return Ok(format!("Queued for thread {} ({}): its cloud task is mid-turn, and Council can't reach a running cloud turn, so it gets this when that turn ends.", t.number, t.title));
+            if t.cloud && t.backend == "codex" {
+                return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
             }
             Ok(format!("Sent to thread {} ({}).", t.number, t.title))
         }

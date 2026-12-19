@@ -55,6 +55,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
+            Ok(()) if t.cloud => "restored local monitoring only. No cloud message sent.".to_string(),
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -636,7 +637,11 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let cwd = cloud::prepare_launcher(&st, &project).await?;
+    let cwd = if first.is_none() {
+        cloud::launcher_dir(&st, &project.id)
+    } else {
+        cloud::prepare_launcher(&st, &project).await?
+    };
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
@@ -822,6 +827,9 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
+    if thread.cloud && thread.session_id.as_deref().unwrap_or("").is_empty() {
+        bail!("No cloud task ID recorded. Check Codex before creating another worker.");
+    }
     let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
     emit_item(&sink, &it);
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
@@ -888,22 +896,19 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud && thread.session_id.as_deref().unwrap_or("").is_empty() {
+        bail!("No cloud task ID recorded. Check Codex before creating another worker.");
+    }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
         let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
         emit_item(&sink, &it);
     }
-    note(&st, &sink, thread_id, "Resumed.");
     if thread.cloud {
-        // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
-        let first = match (msg, &thread.session_id) {
-            (Some(m), _) => Some(m),
-            (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
-        };
-        return start_cloud(st.clone(), sink, &thread, first).await;
+        return start_cloud(st.clone(), sink, &thread, msg).await;
     }
+    note(&st, &sink, thread_id, "Resumed.");
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg).await
 }
@@ -1384,42 +1389,68 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
-        std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, _ev, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
-        let state = t.path().join("cloud-state");
-        std::fs::write(&state, "busy-once").unwrap();
-        std::env::set_var("FAKE_CLOUD_STATE", &state);
+        st.settings.write().unwrap().codex_path = fake("fake_codex_cloud.sh");
+        assert!(resume(st.clone(), sink.clone(), &th.id, None).await.is_err());
+        assert!(send(st.clone(), sink.clone(), &th.id, "retry", "user").await.is_err());
+        let calls = || std::fs::read_to_string(t.path().join("calls")).unwrap();
         let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: t.path().to_path_buf(), env: Some("env_1".into()), model: None };
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
-        // 1. The stream drops while the task is starting: Council keeps the task and checks back.
+        // A dropped stream must not cause an automatic follow-up.
         worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
-        let mut texts = vec![];
-        for _ in 0..100 {
-            texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
-            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let snapshot = || st.store.thread(&th.id).unwrap();
+        let texts = || st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
+        async fn until(condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !condition() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
         }
-        assert!(texts.iter().any(|x| x.contains("live stream from the cloud ended")), "{texts:?}");
-        // 2. The first check-in finds it busy, the next one gets the summary.
-        assert!(state.with_extension("done").exists() || std::path::Path::new(&format!("{}.done", state.display())).exists(), "was busy once");
-        assert!(texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")), "{texts:?}");
-        let t1 = st.store.thread(&th.id).unwrap();
-        assert_eq!((t1.session_id.as_deref(), t1.status.as_str()), (Some("cloud-thread-1"), "idle"));
-        // 3. A follow-up goes to the same cloud thread.
-        command(&st, &th.id, Cmd::Send("Please add tests".into())).await.unwrap();
-        for _ in 0..50 {
-            if st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        until(|| texts().iter().any(|x| x.starts_with("No live cloud stream"))).await;
+        let mut monitor = snapshot().cloud_monitor.unwrap();
+        assert_eq!(monitor.state, "unknown");
+        assert!(monitor.last_activity.is_some() && monitor.transport_error.is_some() && monitor.last_busy.is_none());
+        assert_eq!(texts().iter().filter(|x| *x == "First progress").count(), 1);
+        assert!(!texts().join(" ").contains("secret-detail"));
+
+        // Restore an aged snapshot in a fresh worker generation without an exec turn.
+        stop_and_wait(&st, &th.id).await;
+        monitor.since -= 46 * 60_000;
+        st.store.save_cloud_monitor(&th.id, snapshot().generation, &monitor).unwrap();
+        st.store.set_thread_status(&th.id, "working", None).unwrap();
+        assert!(st.store.mark_threads_interrupted().unwrap().contains(&th.id));
+        resume(st.clone(), sink.clone(), &th.id, None).await.unwrap();
+        until(|| texts().iter().any(|s| s.contains("46 minutes"))).await;
+        stop_and_wait(&st, &th.id).await;
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, launch.clone(), None).await.unwrap();
+        until(|| snapshot().cloud_monitor.unwrap().state == "stale").await;
+        assert_eq!(calls().lines().count(), 1);
+        assert_eq!(texts().iter().filter(|x| x.contains("No new cloud progress")).count(), 1);
+        assert_eq!(snapshot().cloud_monitor.unwrap().last_event, monitor.last_event);
+
+        command(&st, &th.id, Cmd::Send("transport".into())).await.unwrap();
+        until(|| snapshot().cloud_monitor.unwrap().transport_error != monitor.transport_error).await;
+        assert_eq!(snapshot().cloud_monitor.unwrap().last_event, monitor.last_event);
+        assert!(snapshot().cloud_monitor.unwrap().last_busy.is_none());
+        assert!(!texts().join(" ").contains("secret-detail"));
+
+        // Only retry an explicitly rejected prompt, in FIFO order.
+        for msg in ["busy-once summary", "Please add tests"] {
+            command(&st, &th.id, Cmd::Send(msg.into())).await.unwrap();
         }
-        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Cloud says: Please add tests"));
+        until(|| snapshot().status == "idle" && texts().iter().any(|s| s == "Cloud says: Please add tests")).await;
+        let recovered = snapshot().cloud_monitor.unwrap();
+        assert_eq!(recovered.state, "completed");
+        assert!(recovered.last_busy.is_some() && !recovered.warned);
+        let log = calls();
+        let resumed = log.lines().skip(1).map(|l| l.strip_prefix("exec resume --cloud --json --env env_1 cloud-thread-1 ").unwrap()).collect::<Vec<_>>();
+        assert_eq!(resumed, ["transport", "busy-once summary", "busy-once summary", "Please add tests"]);
+        command(&st, &th.id, Cmd::Send("always-busy".into())).await.unwrap();
+        until(|| texts().iter().any(|s| s.contains("three retries"))).await;
+        assert_eq!(calls().matches("always-busy").count(), 4);
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
         stop(&st, &th.id).await.unwrap();

@@ -5,13 +5,13 @@
 //! * Codex: `codex app-server --listen stdio://` (JSON-RPC); `thread/start` or `thread/resume`, then
 //!   `turn/start` (idle) or `turn/steer` (mid-turn); approvals are server requests we answer.
 //!
-//! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
+//! Local CLI output is stored raw. Cloud transport diagnostics are excluded from history.
 
 use super::status;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{Item, Thread};
+use crate::store::{now_ms, CloudMonitor, Item, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -758,11 +758,9 @@ pub struct CloudLaunch {
     pub model: Option<String>,
 }
 
-/// Sent when Council checks back on a task whose live stream ended while it was still working.
-pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, reply with a short summary: what changed, how you checked it, the branch you pushed and its last commit.";
 /// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
 fn cloud_retry() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
+    let ms = if cfg!(test) { 40 } else { 120_000 };
     std::time::Duration::from_millis(ms)
 }
 
@@ -770,7 +768,7 @@ enum CloudTurn {
     Done,
     /// The task is still busy with an earlier turn: try again later.
     Busy,
-    /// The live stream ended before the turn finished (the task keeps running in the cloud).
+    /// No terminal event. Remote progress and delivery are unknown.
     Dropped,
     Stopped,
     Failed(String),
@@ -839,107 +837,128 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
-    // When the live stream ended mid-turn: check back later.
-    let mut detached = false;
-    // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
-    let mut quiet_since: Option<std::time::Instant> = None;
-    let mut warned = false;
+    let mut monitor = thread.cloud_monitor.unwrap_or_default();
+    let mut retries = 0;
     if ctx.queued.is_empty() {
-        ctx.set_status("idle", None);
+        // Restoring a monitor is local. Even a promptless exec resume reads stdin.
+        if monitor.state == "completed" {
+            ctx.set_status("idle", None);
+        } else {
+            ctx.set_status("working", None);
+            detached(&ctx, &mut monitor, false)?;
+        }
     }
     loop {
-        let msg = if !ctx.queued.is_empty() {
-            ctx.queued.remove(0)
-        } else if detached {
-            CLOUD_CHECK_IN.to_string()
-        } else {
-            match rx.recv().await {
-                Some(Cmd::Send(m)) => {
-                    ctx.queued.push(m);
-                    continue;
+        if ctx.queued.is_empty() {
+            tokio::select! {
+                _ = quiet_timer(&monitor), if ctx.status == "working" && !monitor.warned => {
+                    warn_quiet(&ctx, &mut monitor).await?;
                 }
-                Some(Cmd::Stop) | None => break,
-                Some(Cmd::Interrupt) => {
-                    ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
-                    continue;
+                c = rx.recv() => match c {
+                    Some(Cmd::Send(m)) => ctx.queued.push(m),
+                    Some(Cmd::Stop) | None => break,
+                    Some(Cmd::Interrupt) => {
+                        ctx.add("system", "Council", "Open the task in Codex to interrupt it.", None, None, None);
+                    }
+                    _ => {}
                 }
-                Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => continue,
             }
-        };
-        let is_check_in = msg == CLOUD_CHECK_IN;
+            continue;
+        }
+        let msg = ctx.queued.remove(0);
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        if retries == 0 && !monitor.disconnected {
+            monitor.since = now_ms();
+            monitor.warned = false;
+        }
+        monitor.state = "connecting".into();
+        publish(&ctx, &monitor)?;
+        let result = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor).await?;
+        if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
+            detached(&ctx, &mut monitor, true)?;
+            bail!("No cloud task ID received. Verify the task in Codex before creating another worker.");
+        }
+        match result {
             CloudTurn::Done => {
-                detached = false;
-                quiet_since = None;
-                warned = false;
-                if ctx.status == "working" {
-                    ctx.set_status("idle", None);
-                }
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                if !is_check_in {
+                // Only this explicit rejection establishes that the prompt was not accepted.
+                monitor.last_busy = Some(now_ms());
+                monitor.state = "busy".into();
+                publish(&ctx, &monitor)?;
+                if retries < 3 {
+                    retries += 1;
                     ctx.queued.insert(0, msg);
+                    if !wait_or_cmd(&mut ctx, &mut rx).await {
+                        break;
+                    }
+                    continue;
                 }
-                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
-                    break;
-                }
+                ctx.add("system", "Council", "Codex rejected the message as busy after three retries. This message and any later queued messages were not sent. Check Codex before sending again.", None, None, None);
+                ctx.queued.clear();
+                detached(&ctx, &mut monitor, false)?;
             }
-            CloudTurn::Dropped => {
-                if ctx.codex_thread.is_none() {
-                    bail!("The cloud task's stream ended before it started; try again");
-                }
-                if !detached {
-                    ctx.add("system", "Council", "The live stream from the cloud ended, but the task keeps running there. Council checks back every couple of minutes and shows the result here.", None, None, None);
-                }
-                detached = true;
-                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Working in the cloud (no live view)").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
-                    break;
-                }
-            }
+            CloudTurn::Dropped => detached(&ctx, &mut monitor, true)?,
             CloudTurn::Stopped => break,
             CloudTurn::Failed(m) => {
                 ctx.add("error", &ctx.label.clone(), &m, None, None, None);
                 ctx.set_status("failed", Some(&m));
-                detached = false;
-                quiet_since = None;
-                warned = false;
             }
         }
+        retries = 0;
     }
-    ctx.flush_raw();
     if ctx.status != "failed" {
+        if ctx.status == "working" {
+            monitor.state = "unknown".into();
+            publish(&ctx, &monitor)?;
+        }
         ctx.set_status("stopped", None);
-        ctx.add("system", "Council", "Council stopped following this cloud task. If a turn was still running, it may finish in the cloud (see chatgpt.com/codex); Resume reconnects.", None, None, None);
+        ctx.add("system", "Council", "Council stopped monitoring. Any cloud turn may continue in Codex. Resume restores only the local monitor.", None, None, None);
     }
     Ok(())
 }
 
-/// How long a cloud task may stay busy without news before Council says so (tests shorten it).
-fn cloud_quiet_warn() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(45 * 60_000);
-    std::time::Duration::from_millis(ms)
+fn publish(ctx: &Ctx, monitor: &CloudMonitor) -> Result<()> {
+    ctx.st.store.save_cloud_monitor(&ctx.thread_id, ctx.generation, monitor)?;
+    emit(&ctx.sink, &ctx.thread_id, "cloud_monitor", json!({"monitor": monitor, "session_id": ctx.codex_thread}));
+    Ok(())
 }
 
-/// A busy or detached cloud task: show how long it's been quiet and when Council last checked; after a
-/// long silence, tell the timeline and the coordinator once (Codex offers no way to ask a running cloud
-/// turn how it's doing, only "busy" until it ends).
-async fn cloud_quiet(ctx: &Ctx, since: &mut Option<std::time::Instant>, warned: &mut bool, what: &str) {
-    let start = *since.get_or_insert_with(std::time::Instant::now);
-    let mins = start.elapsed().as_secs() / 60;
-    ctx.activity(&format!("{what}: busy for {mins} min with no news; Council checks again every couple of minutes."));
-    if !*warned && start.elapsed() >= cloud_quiet_warn() {
-        *warned = true;
-        let task = ctx.codex_thread.clone().unwrap_or_default();
-        let text = format!("The cloud task has been busy for {mins} minutes with no news. Council can't see inside a running cloud turn; it may still be building (see chatgpt.com/codex, task {task}). Messages sent now wait until that turn ends. Council keeps checking.");
-        ctx.add("system", "Council", &text, Some(json!({"cloud_task": task, "quiet_minutes": mins})), None, None);
-        if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
-            super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker thread {} \"{}\" has been busy for {mins} min with no news (task {task}). It may still be running; don't restart it unless the user agrees (that would redo the work).", t.number, t.title)).await;
-        }
+fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
+    let now = now_ms();
+    if monitor.since == 0 {
+        monitor.since = now;
     }
+    if transport {
+        monitor.transport_error = Some(now);
+    }
+    let notify = !monitor.disconnected;
+    monitor.disconnected = true;
+    monitor.state = if monitor.warned { "stale" } else { "unknown" }.into();
+    publish(ctx, monitor)?;
+    if notify {
+        ctx.add("system", "Council", "No live cloud stream. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.", None, None, None);
+    }
+    Ok(())
+}
+
+fn quiet_timer(monitor: &CloudMonitor) -> tokio::time::Sleep {
+    let age = now_ms().saturating_sub(monitor.since).max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis((45 * 60_000u64).saturating_sub(age)))
+}
+
+async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
+    monitor.warned = true;
+    monitor.state = "stale".into();
+    publish(ctx, monitor)?;
+    let mins = (now_ms() - monitor.since).max(0) / 60_000;
+    let text = format!("No new cloud progress observed for {mins} minutes. Current task status unknown. Check chatgpt.com/codex before sending a follow-up or starting another task.");
+    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": mins})), None, None);
+    if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
+        super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker {}. {text}", t.number)).await;
+    }
+    Ok(())
 }
 
 /// Wait before checking back, still taking commands. false = stop.
@@ -974,7 +993,40 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+fn rejected_busy(message: &str) -> bool {
+    message.lines().any(|l| l.trim().trim_start_matches("Error: ").eq_ignore_ascii_case("remote thread already has an active turn"))
+}
+
+fn stream_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["stream ended", "stream disconnected", "reconnect", "connection reset", "timed out", "transport error"]
+        .iter().any(|s| lower.contains(s))
+}
+
+// Only use the documented prompt-bearing interface. A cloud flag alone
+// never authorizes a passive probe, empty prompt or synthetic check-in.
+async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
+    let mut command = tokio::process::Command::new(&launch.program);
+    command.stdin(std::process::Stdio::null());
+    command.arg("exec");
+    if resume {
+        command.arg("resume");
+    }
+    let output = command.arg("--help").kill_on_drop(true).output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(5), output).await else { return false };
+    let help = String::from_utf8_lossy(&out.stdout);
+    out.status.success() && ["--cloud", "--json"].iter().all(|flag| help.split_whitespace().any(|word| word == *flag))
+}
+
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor) -> Result<CloudTurn> {
+    let supported = supports_cloud(launch, ctx.codex_thread.is_some()).await;
+    monitor.last_check = Some(now_ms());
+    if !supported {
+        monitor.state = "unsupported".into();
+        publish(ctx, monitor)?;
+        bail!("Could not verify Codex exec --cloud --json support. No prompt sent.");
+    }
+    publish(ctx, monitor)?;
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -993,35 +1045,89 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
             s.push_str(&String::from_utf8_lossy(&buf[..n]));
             if s.len() > 32_000 {
-                let cut = s.len() - 16_000;
+                let mut cut = s.len() - 16_000;
+                while !s.is_char_boundary(cut) { cut += 1; }
                 s.drain(..cut);
             }
         }
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
-    let mut failed: Option<String> = None;
+    let mut failed = false;
+    let mut busy = false;
+    let mut started = false;
+    let mut seen = std::collections::HashSet::new();
     loop {
         tokio::select! {
+            _ = quiet_timer(monitor), if !monitor.warned && !done && !failed => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    ctx.raw.push(l.clone());
-                    for e in codex::parse_exec_line(&l) {
-                        match &e {
-                            BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
-                                    ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_run_field(&ctx.thread_id, ctx.generation, "session_id", session_id);
+                    let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                    let kind = v["type"].as_str().unwrap_or("");
+                    if kind == "error" || kind == "turn.failed" {
+                        let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
+                        busy |= rejected_busy(message);
+                        if kind == "turn.failed" && !busy && !stream_error(message) {
+                            failed = true;
+                        }
+                        continue;
+                    }
+                    if done || failed { continue; }
+                    let now = now_ms();
+                    match kind {
+                        "thread.started" => {
+                            let id = v["thread_id"].as_str().unwrap_or_default();
+                            if id.is_empty() || id.len() > 128 || id.starts_with('-')
+                                || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                                || ctx.codex_thread.as_deref().is_some_and(|old| old != id) {
+                                bail!("Invalid or changed cloud task ID. Check Codex before continuing.");
+                            }
+                            if ctx.codex_thread.is_none() {
+                                if !ctx.st.store.set_run_field(&ctx.thread_id, ctx.generation, "session_id", id)? {
+                                    bail!("Cloud worker changed during launch");
                                 }
+                                ctx.codex_thread = Some(id.to_owned());
                             }
-                            BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
+                        }
+                        "turn.started" => {
+                            if started { continue; }
+                            started = true;
+                            monitor.state = "live".into();
+                            monitor.disconnected = false;
+                            monitor.since = now;
+                            monitor.warned = false;
+                        }
+                        "item.started" | "item.completed" => {
+                            // Exec item IDs can repeat in a subsequent turn.
+                            if let Some(id) = v["item"]["id"].as_str().filter(|s| !s.is_empty()) {
+                                if !seen.insert((kind.to_owned(), id.to_owned())) { continue; }
                             }
-                            _ => {}
+                            started = true;
+                            monitor.disconnected = false;
+                            monitor.state = "live".into();
+                            monitor.since = now;
+                            monitor.warned = false;
+                            monitor.last_activity = Some(now);
+                            monitor.activity = Some(match v["item"]["type"].as_str() {
+                                Some("agent_message") => "Assistant message",
+                                Some("command_execution") => "Command",
+                                Some("file_change") => "File change",
+                                Some("todo_list") => "Plan",
+                                _ => "Task activity",
+                            }.into());
                         }
-                        if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
-                            ctx.apply(e);
+                        "turn.completed" if ctx.codex_thread.is_some() => {
+                            done = true;
+                            monitor.state = "completed".into();
+                            monitor.disconnected = false;
+                            monitor.warned = false;
                         }
+                        _ => continue,
+                    }
+                    monitor.last_event = Some(now);
+                    publish(ctx, monitor)?;
+                    for e in codex::parse_exec_line(&l) {
+                        ctx.apply(e);
                     }
                 }
                 _ => break,
@@ -1049,18 +1155,18 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if done {
         return Ok(CloudTurn::Done);
     }
-    if let Some(m) = failed {
-        return Ok(CloudTurn::Failed(m));
-    }
-    let lower = err.to_lowercase();
-    if lower.contains("active turn") {
+    if !started && !failed && (busy || rejected_busy(&err)) {
         return Ok(CloudTurn::Busy);
     }
-    if lower.contains("stream ended") || lower.contains("stream disconnected") || lower.contains("reconnect") {
-        return Ok(CloudTurn::Dropped);
+    if failed && !stream_error(&err) {
+        monitor.last_event = Some(now_ms());
+        monitor.state = "failed".into();
+        publish(ctx, monitor)?;
+        return Ok(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into()));
     }
-    let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
-    Ok(CloudTurn::Failed(tail))
+    // EOF, transport errors and unrecognised diagnostics are ambiguous.
+    // Never resubmit a possibly accepted prompt or echo raw stderr.
+    Ok(CloudTurn::Dropped)
 }
 
 #[cfg(test)]
