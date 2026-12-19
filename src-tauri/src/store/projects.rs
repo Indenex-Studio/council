@@ -424,9 +424,12 @@ impl Store {
         Ok(())
     }
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
-        self.set_thread(id, "worktree_path", &path)?;
-        self.set_thread(id, "branch", &branch)?;
-        self.set_thread(id, "base", &base)
+        let changed = self.conn().execute(
+            "UPDATE threads SET worktree_path = ?1, branch = ?2, base = ?3, updated_at = ?4 WHERE id = ?5",
+            params![path, branch, base, now_ms(), id],
+        )?;
+        anyhow::ensure!(changed == 1, "Missing thread for worktree");
+        Ok(())
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.set_thread(id, "backend", &backend)?;

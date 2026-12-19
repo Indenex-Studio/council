@@ -1,0 +1,120 @@
+//! Keep created worktrees recoverable even if the target goes offline during setup.
+
+use super::git;
+use crate::store::{Store, Thread};
+use anyhow::{ensure, Result};
+use std::path::Path;
+
+pub(super) enum Folder {
+    Scratch(String),
+    Git { path: String, branch: String, base: String },
+}
+
+/// Only a failure before creation can discard the placeholder thread. Persist the
+/// target first so a failed HEAD probe leaves the same thread available to resume.
+pub(super) fn attach(store: &Store, thread: &Thread, setup: Result<Folder>, head: impl FnOnce(&Path) -> Result<String>) -> Result<()> {
+    let (path, branch, base) = match setup {
+        Err(e) => {
+            store.delete_thread(&thread.id)?;
+            return Err(e);
+        }
+        Ok(Folder::Scratch(path)) => return store.set_thread_worktree(&thread.id, &path, None, None),
+        Ok(Folder::Git { path, branch, base }) => (path, branch, base),
+    };
+    let result = store.set_thread_worktree(&thread.id, &path, Some(&branch), Some(&base))
+        .and_then(|_| head(Path::new(&path)))
+        .and_then(|sha| store.record_thread_start(&thread.id, &sha));
+    if let Err(e) = result {
+        let message = format!("Thread {} kept branch {branch} at {path}. Could not record the starting commit. Resume this thread when the folder is available. {e:#}", thread.number);
+        store.set_thread_status(&thread.id, "failed", Some(&message))?;
+        anyhow::bail!("{message}");
+    }
+    Ok(())
+}
+
+/// Recovery before the first launch only. Never use a later HEAD as the starting
+/// commit. With no creation record, keep the boundary unknown.
+pub(super) fn first_message(store: &Store, thread: &Thread, message: Option<String>) -> Result<Option<String>> {
+    if thread.cloud || thread.kind != "worker" || thread.started_at.is_some() || thread.session_id.is_some() {
+        return Ok(message);
+    }
+    let (Some(path), Some(branch)) = (&thread.worktree_path, &thread.branch) else { return Ok(message) };
+    let wt = Path::new(path);
+    ensure!(git::current_branch(wt)? == branch.as_str(), "Worker checkout is no longer on {branch}");
+    if thread.start_sha.is_none() {
+        let reference = format!("refs/heads/{branch}");
+        let log = git::git(wt, &["reflog", "show", "--format=%H %gs", &reference])?;
+        if let Some((sha, action)) = log.lines().last().and_then(|line| line.split_once(' ')) {
+            if action.starts_with("branch: Created from ") && git::valid_sha(sha) {
+                git::git(wt, &["merge-base", "--is-ancestor", sha, "HEAD"])?;
+                store.record_thread_start(&thread.id, sha)?;
+            }
+        }
+    }
+    Ok(Some(match message {
+        Some(extra) => format!("{}\n\nFollow-up:\n{extra}", thread.task),
+        None => thread.task.clone(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::ProjectInput;
+
+    fn worker(store: &Store) -> Thread {
+        let project = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        store.create_thread(&project.id, "Fix", "original task", "codex", "a", None, "edit_in_worktree", "user").unwrap()
+    }
+
+    #[test]
+    fn failed_head_probe_keeps_worktree_and_recovers_creation_commit() {
+        let store = Store::in_memory().unwrap();
+        let t = worker(&store);
+        let repo = git::tests::temp_repo();
+        let wt = repo.path().join("worker");
+        git::add_worktree(repo.path(), &wt, "worker", "main").unwrap();
+        let start = git::head_sha(&wt).unwrap();
+        std::fs::write(wt.join("new.txt"), "keep me").unwrap();
+        let path = wt.to_string_lossy().into_owned();
+        let folder = Folder::Git { path: path.clone(), branch: "worker".into(), base: "main".into() };
+        let result = attach(&store, &t, Ok(folder), |_| {
+            assert_eq!(store.thread(&t.id)?.worktree_path.as_deref(), Some(path.as_str()));
+            anyhow::bail!("fixture probe failed")
+        });
+        assert!(result.is_err());
+        let failed = store.thread(&t.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.as_deref().unwrap().contains("fixture probe failed"));
+        assert_eq!((failed.branch.as_deref(), failed.base.as_deref()), (Some("worker"), Some("main")));
+        assert!(failed.start_sha.is_none() && failed.started_at.is_none());
+        assert_eq!(std::fs::read_to_string(wt.join("new.txt")).unwrap(), "keep me");
+        git::git(&wt, &["commit", "--allow-empty", "-qm", "later work"]).unwrap();
+        let first = first_message(&store, &failed, Some("extra".into())).unwrap().unwrap();
+        assert!(first.contains("original task") && first.ends_with("extra"));
+        let pending = store.thread(&t.id).unwrap();
+        assert_eq!(pending.start_sha.as_deref(), Some(start.as_str()));
+        assert_eq!(first_message(&store, &pending, None).unwrap().as_deref(), Some("original task"));
+        store.set_thread_started(&t.id).unwrap();
+        let retry = store.thread(&t.id).unwrap();
+        assert_eq!(retry.start_sha, Some(start));
+        assert!(retry.started_at.is_some());
+        assert_eq!(first_message(&store, &retry, None).unwrap(), None);
+    }
+
+    #[test]
+    fn disconnected_device_preserves_target_without_contacting_it() {
+        let store = Store::in_memory().unwrap();
+        let t = worker(&store);
+        let target = "@fixture:~/work/worker";
+        let folder = Folder::Git { path: target.into(), branch: "worker".into(), base: "main".into() };
+        assert!(attach(&store, &t, Ok(folder), |path| {
+            assert_eq!(path, Path::new(target));
+            anyhow::bail!("fixture offline")
+        }).is_err());
+        let failed = store.thread(&t.id).unwrap();
+        assert_eq!(failed.worktree_path.as_deref(), Some(target));
+        assert_eq!(failed.status, "failed");
+        assert!(failed.start_sha.is_none());
+    }
+}

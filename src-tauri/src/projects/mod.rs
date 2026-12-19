@@ -8,6 +8,7 @@ pub mod heartbeat;
 pub mod routine;
 pub mod status;
 pub mod worker;
+mod worktree;
 
 use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
 use crate::chats::Sink;
@@ -442,7 +443,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let s = st.settings();
     let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
     let device = Some(device).filter(|d| !d.is_empty());
-    let setup = (|| -> Result<()> {
+    let setup = (|| -> Result<worktree::Folder> {
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
             let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
@@ -454,9 +455,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             let target = crate::devices::remote_path(dev, &dir);
-            st.store.record_thread_start(&thread.id, &git::head_sha(Path::new(&target))?)?;
-            st.store.set_thread_worktree(&thread.id, &target, Some(&branch), Some(&base))?;
-            return Ok(());
+            return Ok(worktree::Folder::Git { path: target, branch, base });
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
@@ -475,21 +474,16 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                     None => base.clone(),
                 };
                 git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
-                st.store.record_thread_start(&thread.id, &git::head_sha(&dir)?)?;
-                st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
+                Ok(worktree::Folder::Git { path: dir.to_string_lossy().into_owned(), branch, base: base.clone() })
             }
             _ => {
                 let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
                 crate::paths::private_dir(&dir)?;
-                st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
+                Ok(worktree::Folder::Scratch(dir.to_string_lossy().into_owned()))
             }
         }
-        Ok(())
     })();
-    if let Err(e) = setup {
-        st.store.delete_thread(&thread.id)?;
-        return Err(e);
-    }
+    worktree::attach(&st.store, &thread, setup, git::head_sha)?;
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     let on_device = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| format!(" on {d}")).unwrap_or_default();
@@ -777,8 +771,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     } else if thread.cloud {
         start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
-        let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+        restart_worker(st, sink, &thread, Some(labelled)).await
     }
 }
 
@@ -847,8 +840,17 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    restart_worker(st, sink, &thread, msg).await
+}
+
+async fn restart_worker(st: Arc<AppState>, sink: Sink, thread: &Thread, message: Option<String>) -> Result<()> {
+    // Validate a pending worktree before worker_spec prepares launch permissions.
+    let first = worktree::first_message(&st.store, thread, message)?;
+    let spec = worker_spec(&st, thread).await?;
+    if thread.started_at.is_none() && thread.kind == "worker" {
+        st.store.set_thread_started(&thread.id)?;
+    }
+    worker::spawn(st, sink, thread.id.clone(), spec, first).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
