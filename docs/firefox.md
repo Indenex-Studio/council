@@ -79,7 +79,7 @@ produces a delivery warning without replaying the message.
 Council checks the deadline before processing buffered replies too. A late
 rejection cannot put an expired steer back on the queue.
 
-Council delays idle status, scratch cleanup and supervisor completion until
+Council delays idle status and supervisor completion until
 the queue drains and outstanding turns and steer requests settle. If the
 output stream closes with work pending, the worker fails with a timeline
 warning. Both Claude and Codex check for pipe hangup before dispatch and
@@ -89,9 +89,10 @@ Council counts unsent messages separately from uncertain deliveries.
 This includes accepted follow-ups during discovery, account validation,
 process spawn, initialization and inventory verification. Cancellation
 also reports the count of discarded prompts.
-Stop cancels a blocked input write and closes the session. Council treats the
-interrupted prompt as uncertain, reports the unsent queue separately and
-never retries a partial frame.
+Stop or Interrupt during a blocked prompt write closes the session. A
+partial JSON frame cannot safely be followed by an interrupt command.
+Council counts a zero-byte write as unsent and a partial write as uncertain.
+It reports the remaining queue separately and never retries a partial frame.
 Check the thread before manually resending anything.
 
 Local Claude workers send one user prompt at a time because Claude can
@@ -104,8 +105,27 @@ the unsent queue separately and never automatically replays it.
 
 Startup and turn completion use the same idle check. Council waits for the
 active prompt and accepted queue to clear before notifying the supervisor
-of idle and cleaning scratch. A terminal Claude usage limit ends the session
-with `usage_limit`, preserves scratch and reports any unsent follow-ups.
+of idle. A rejected Claude usage limit seals the queue immediately. Council
+allows up to 250 ms for a final result and another 250 ms for process exit
+before killing the owned group. It reaps the launcher and unregisters the
+worker before notifying the supervisor of `usage_limit`. A missing result
+leaves delivery uncertain.
+
+## Local worker scratch
+
+Each local worker launch and its Codex discovery probes get separate
+private tmpfs mounts at `/var/tmp`, mode 0700. Council sets `TMPDIR`, `TMP`
+and `TEMP` inside the child. The mount lasts for the namespace lifetime,
+including follow-ups and descendants. Linux frees it after the last user
+exits. No status transition traverses, modifies or removes legacy
+`.council-tmp` entries, even when a worker replaces the root.
+
+The launcher requires a non-root account, unprivileged Linux user and
+mount namespaces, and a separate `/var/tmp` outside the program and working
+directory. Isolation failure blocks launch. The child sets up the mount
+before exec to preserve process-group leadership and pipe EOF detection.
+When integrating T15, retain one private mount per process launch and
+preserve its workspace identity checks. Remote execution is unchanged.
 
 ## Worker interface
 
@@ -222,7 +242,7 @@ T74 tests check the worker lifecycle.
 - `idle_scratch_and_supervisor_wait_for_queue_and_steer_reply` holds the
   next turn or the steer acknowledgement. It checks the scratch file and
   supervisor channel before releasing the fixture and verifies one final
-  idle event and scratch cleanup.
+  idle event with the legacy sentinel intact.
 
 T111 adds the following T74 regressions and extends the discovery process-tree
 fixture to cover a descendant retaining stdout after a successful probe.
@@ -271,7 +291,7 @@ T148 and T157 use offline Claude fixtures in T74.
 - `claude_first_result_does_not_finish_outstanding_followups_on_eof` checks
   that EOF after the second write leaves one uncertain delivery and one
   unsent follow-up. There is no idle event, scratch cleanup or replay.
-- `claude_final_result_publishes_one_idle_and_cleans_scratch` checks normal
+- `claude_final_result_publishes_one_idle_and_preserves_legacy_scratch` checks normal
   serial dispatch and a single idle notification after three results.
 - `claude_terminal_limit_supersedes_deferred_idle_and_seals_queue` tests
   a limit immediately behind success and a limit on the next turn.
@@ -280,6 +300,18 @@ T148 and T157 use offline Claude fixtures in T74.
   startup paths with no initial brief.
 - `claude_control_frames_bypass_queued_prompts` verifies denial, Interrupt
   and Stop while two follow-ups wait.
+
+T169 adds four T74 regressions.
+
+- `private_scratch_never_walks_existing_or_substituted_roots` checks fresh
+  private mounts, a pre-existing symlink, a root swapped after launch and
+  intact synthetic sentinels through idle, stop and done.
+- `claude_rejection_without_result_reaps_before_notifying_supervisor`
+  holds stdout open without a final result and checks teardown order,
+  the delivery warning and the unsent count.
+- `claude_interrupt_aborts_partial_write_without_replay` and
+  `interrupt_cancels_full_pipe_start_and_steer_without_replay` interrupt
+  full pipes with a queued follow-up and verify a single launch and no replay.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
