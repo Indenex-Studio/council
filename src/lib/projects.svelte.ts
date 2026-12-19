@@ -1,7 +1,7 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
 import { OpeningThread } from "./openingThread";
-import { observeThreads, streamText } from "./timeline.svelte";
+import { observeThreads, processSnapshot, streamText } from "./timeline.svelte";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
@@ -155,7 +155,7 @@ class ProjectStore {
       return;
     }
     const visit = this.chatVisit;
-    const processRevision = this.processRevision;
+    const changed = processSnapshot();
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
@@ -163,10 +163,10 @@ class ProjectStore {
       const live: Record<string, string> = {};
       for (const seat of [chat.coordinator, chat.reviewer]) {
         if (!seat) continue;
-        const process = this.processes.get(seat.id);
-        if (process && process.revision > processRevision) {
-          if (seat === chat.coordinator) chat.coordinator_running = process.running;
-          else chat.reviewer_running = process.running;
+        const running = changed(seat.id);
+        if (running !== undefined) {
+          if (seat === chat.coordinator) chat.coordinator_running = running;
+          else chat.reviewer_running = running;
         }
         const text = streamText(seat.id);
         if (text) live[seat.id] = text;
@@ -209,8 +209,6 @@ class ProjectStore {
   private headerRequest = 0;
   private activityRevision = 0;
   private planRevision = 0;
-  private processRevision = 0;
-  private processes = new Map<string, { generation: number; running: boolean; revision: number }>();
   async openThread(id: string | null) {
     this.opening = null;
     this.itemPositions.clear();
@@ -247,14 +245,6 @@ class ProjectStore {
 
   private onEvent(e: ThreadEvent) {
     const id = e.thread_id;
-    if (e.kind === "process") {
-      // A registration starts once and ends once. Ignore delayed exits
-      // from earlier runs, and starts delivered after their own exit.
-      const last = this.processes.get(id);
-      if (last && (e.generation < last.generation ||
-          (e.generation === last.generation && (!last.running || e.running)))) return;
-      this.processes.set(id, { ...e, revision: ++this.processRevision });
-    }
     if (e.kind === "status" || e.kind === "activity" || e.kind === "process") this.scheduleRefresh();
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;

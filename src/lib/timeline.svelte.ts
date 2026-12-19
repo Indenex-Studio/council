@@ -42,14 +42,29 @@ export function anchor(s?: HTMLElement) {
 // even while the originating component is unmounted. Only copy matching thread IDs
 // into a view once its snapshot establishes which seats belong to it.
 const streams = new Map<string, string>();
+// Filter process events before they can clear a newer stream or patch any
+// observer. A snapshot only needs overrides that arrived during its read.
+const processes = new Map<string, { generation: number; running: boolean; revision: number }>();
+let processRevision = 0;
+export function processSnapshot() {
+  const start = processRevision;
+  return (id: string) => {
+    const event = processes.get(id);
+    return event && event.revision > start ? event.running : undefined;
+  };
+}
 onForget(removal => {
   if (!removal) {
+    processes.clear();
     drafts.clear();
     streams.clear();
     return;
   }
   const { kind, id } = removal;
-  if (kind === "thread") streams.delete(id);
+  if (kind === "thread") {
+    streams.delete(id);
+    processes.delete(id);
+  }
   if (kind === "chat") {
     drafts.delete("ask:" + id);
     for (const key of drafts.keys()) {
@@ -72,6 +87,13 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
   if (!listening) {
     listening = true;
     void onEvent<ThreadEvent>("thread-event", e => {
+      if (e.kind === "process") {
+        const last = processes.get(e.thread_id);
+        if (last && (e.generation < last.generation ||
+            (e.generation === last.generation && (!last.running || e.running)))) return;
+        processes.set(e.thread_id, { ...e, revision: ++processRevision });
+        if (!e.running) streams.delete(e.thread_id);
+      }
       if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
       else if (ended(e)) streams.delete(e.thread_id);
       if (e.kind === "activity" || e.kind === "plan") historyCache.progress(e);
@@ -185,6 +207,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.thread_id !== id) return;
     if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
     this.opening?.record(e);
+    if (e.kind === "process") {
+      if (!e.running) delete this.live[id];
+      if (v && "thread" in v) this.view = { ...v, running: e.running };
+      else if (v?.coordinator?.id === id) this.view = { ...v, coordinator_running: e.running };
+      else if (v?.reviewer?.id === id) this.view = { ...v, reviewer_running: e.running };
+      return;
+    }
     if (!v && e.kind === "delta") return;
     if (e.kind === "delta") {
       this.live[id] = streams.get(id) ?? (this.live[id] ?? "") + e.text;
@@ -233,7 +262,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   }
 
   private async checkRunning(request: number, statusRequest: number) {
-    const current = () => this.active && this.request === request && this.gitRequest === statusRequest;
+    const changed = processSnapshot();
+    const current = () => this.active && this.request === request && this.gitRequest === statusRequest && changed(this.id) === undefined;
     try {
       const running = await api.threadRunning(this.id);
       if (current() && this.view) this.view = { ...this.view, running };
@@ -267,6 +297,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   async refresh() {
     if (!this.active) return;
     const request = ++this.request;
+    const changed = processSnapshot();
     const opening = this.opening = this.worker ? new OpeningThread(this.id) : undefined;
     this.loading = true;
     this.error = "";
@@ -292,6 +323,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         v = { ...v, thread: { ...v.thread }, items: v.items.slice() };
         opening.merge(v);
         if (opening.changedItems) v.revision = "";
+      } else if ("coordinator" in v) {
+        if (v.coordinator) v.coordinator_running = changed(v.coordinator.id) ?? v.coordinator_running;
+        if (v.reviewer) v.reviewer_running = changed(v.reviewer.id) ?? v.reviewer_running;
       }
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
