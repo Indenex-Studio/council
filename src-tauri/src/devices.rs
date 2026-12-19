@@ -88,10 +88,20 @@ fn council_on(d: &DeviceConfig) -> String {
     if d.council.trim().is_empty() { "council".into() } else { d.council.trim().to_string() }
 }
 
-/// SSH options: never prompt, share one connection per device, notice dead links.
+/// Tailscale SSH in "check" mode wants a browser sign-in now and then, which a background connection can't do.
+fn tailscale_check(stderr: &str) -> Option<String> {
+    if !stderr.contains("requires an additional check") {
+        return None;
+    }
+    let url = stderr.split_whitespace().find(|w| w.starts_with("https://login.tailscale.com/")).unwrap_or("the link it shows");
+    Some(format!("Tailscale SSH wants you to confirm it's you: open {url} once. To stop it asking again (Council connects in the background), set your tailnet's SSH rule to \"accept\" instead of \"check\" at https://login.tailscale.com/admin/acls."))
+}
+
+/// SSH options: never prompt, share one connection per device, notice dead links. A device's host key is
+/// trusted the first time (the tailnet already vouches for the machine); a changed key still fails.
 fn ssh_args(d: &DeviceConfig, forwards: &[(String, PathBuf)]) -> Vec<OsString> {
     let control = RUNTIME.get().cloned().unwrap_or_else(std::env::temp_dir).join("ssh-%C");
-    let mut a: Vec<OsString> = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "StreamLocalBindUnlink=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=600"].iter().map(OsString::from).collect();
+    let mut a: Vec<OsString> = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30", "-o", "StreamLocalBindUnlink=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=600"].iter().map(OsString::from).collect();
     a.push("-o".into());
     a.push(format!("ControlPath={}", control.display()).into());
     for (remote, local) in forwards {
@@ -144,6 +154,11 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
         }
         if std::time::Instant::now() > until {
             let _ = child.kill();
+            let _ = child.wait();
+            let err = ereader.join().unwrap_or_default();
+            if let Some(m) = tailscale_check(&err) {
+                bail!("{m}");
+            }
             bail!("{} didn't answer in time", d.name);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -152,7 +167,13 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
     let stderr = ereader.join().unwrap_or_default();
     if !status.success() {
         let msg = stderr.trim();
-        if msg.contains("Permission denied") || msg.contains("Host key verification") {
+        if let Some(m) = tailscale_check(msg) {
+            bail!("{m}");
+        }
+        if msg.contains("Host key verification") {
+            bail!("{}'s SSH host key changed since Council first connected: {msg}. If you reinstalled it, remove its old key with `ssh-keygen -R {}` and press Check again.", d.name, d.host);
+        }
+        if msg.contains("Permission denied") {
             bail!("Can't log in to {} over SSH without a prompt: {msg}. On the device, turn on Tailscale SSH (`sudo tailscale up --ssh`).", d.name);
         }
         if msg.contains("command not found") || msg.contains("No such file") && msg.contains("council") {
