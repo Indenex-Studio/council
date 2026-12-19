@@ -153,11 +153,14 @@
     }
   }
   async function alwaysAllow(i: Item) {
+    // Navigation can reuse this component while either settings call waits.
+    const threadId = id;
+    const requestId = i.id;
     const host = webHost(i);
     if (!host) return;
     const s = await api.settingsGet();
     if (!s.allowed_sites.includes(host)) await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
-    await api.threadAnswer(id, i.id, true);
+    await api.threadAnswer(threadId, requestId, true);
   }
 </script>
 

@@ -5,6 +5,8 @@ import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
+type PartialReply = { text: string; turn: symbol };
+
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
   // and history item add dependencies on each navigation.
@@ -128,13 +130,28 @@ class ProjectStore {
   private chatDirty = false;
   // Only retain streaming text, never whole histories. Events may arrive
   // before the initial snapshot identifies the two seat threads.
-  private streams = new Map<string, string>();
+  private streams = new Map<string, PartialReply>();
   private changedWhileOpening = new Set<string>();
 
   private clearStream(id: string) {
     this.streams.delete(id);
     delete this.chatLive[id];
     if (this.view?.thread.id === id) this.live = "";
+  }
+
+  // A process may stay alive after a missed completion. An idle snapshot
+  // retires the prefix present when the read began, never a newer turn.
+  private reconcileIdle(id: string, before: PartialReply | undefined) {
+    const current = this.streams.get(id);
+    if (!before || current?.turn !== before.turn) return;
+    const text = current.text.slice(before.text.length);
+    if (!text) {
+      this.clearStream(id);
+      return;
+    }
+    this.streams.set(id, { text, turn: Symbol() });
+    if (this.view?.thread.id === id) this.live = text;
+    if (this.chatLive[id] !== undefined) this.chatLive[id] = text;
   }
 
   async openChat(projectId: string | null) {
@@ -162,6 +179,9 @@ class ProjectStore {
     }
     const visit = this.chatVisit;
     const processRevision = this.processRevision;
+    // Seat IDs are unknown until the response arrives. Only active replies
+    // are tracked, and the immutable values share their text with the cache.
+    const before = new Map(this.streams);
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
@@ -176,7 +196,8 @@ class ProjectStore {
         }
         const running = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
         if (!running) this.clearStream(seat.id);
-        const text = this.streams.get(seat.id);
+        else if (seat.status === "idle") this.reconcileIdle(seat.id, before.get(seat.id));
+        const text = this.streams.get(seat.id)?.text;
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
       }
@@ -227,16 +248,19 @@ class ProjectStore {
     this.view = null;
     if (!id) return;
     const opening = new OpeningThread(id);
+    const before = this.streams.get(id);
     this.opening = opening;
     try {
       const view = await api.threadGet(id);
       if (this.opening !== opening) return;
+      const wasIdle = view.thread.status === "idle";
       this.itemPositions = opening.merge(view);
       this.view = view;
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
-      this.live = this.streams.get(id) ?? "";
+      else if (wasIdle && view.thread.status !== "waiting_for_you") this.reconcileIdle(id, before);
+      this.live = this.streams.get(id)?.text ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
     } catch (e) {
@@ -267,6 +291,7 @@ class ProjectStore {
     const running = scope === "header" ? ++this.runningRequest : null;
     const activity = this.activityRevision;
     const plan = this.planRevision;
+    const before = this.streams.get(view.thread.id);
     try {
       const fresh = await api.threadGet(view.thread.id, 0);
       if (this.view !== view || request !== this.headerRequest) return;
@@ -279,6 +304,9 @@ class ProjectStore {
       if (running === null) return;
       this.applyRunning(view, running, fresh.running);
       const current = view.thread;
+      if (fresh.thread.status === "idle" && current.status !== "waiting_for_you") {
+        this.reconcileIdle(current.id, before);
+      }
       view.thread = {
         ...fresh.thread,
         status: current.status,
@@ -311,11 +339,17 @@ class ProjectStore {
       if (c?.coordinator?.id === id) this.chat = { ...c, coordinator_running: e.running };
       else if (c?.reviewer?.id === id) this.chat = { ...c, reviewer_running: e.running };
     } else if (e.kind === "delta") {
-      const text = (this.streams.get(id) ?? "") + e.text;
-      this.streams.set(id, text);
+      const partial = this.streams.get(id);
+      const text = (partial?.text ?? "") + e.text;
+      this.streams.set(id, { text, turn: partial?.turn ?? Symbol() });
       if (seat) this.chatLive[id] = text;
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if (endsReply(e)) this.clearStream(id);
+      else if (e.kind === "status" && e.status === "waiting_for_you") {
+        // A pause observed during an older read protects the full prefix.
+        const partial = this.streams.get(id);
+        if (partial) this.streams.set(id, { text: partial.text, turn: Symbol() });
+      }
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }

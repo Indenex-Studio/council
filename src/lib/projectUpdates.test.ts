@@ -652,3 +652,63 @@ it("retains a seat's paused response across project switches until the final ite
     vi.useRealTimers();
   }
 });
+
+it.each(["worker", "coordinator", "reviewer"])("retires only the old partial on a running idle %s snapshot", async role => {
+  await projects.init();
+  const id = "idle-" + role;
+  const seat = { id, status: "idle" } as Thread;
+  const answer = { id: "final", thread_id: id, kind: "assistant", text: "persisted" } as ThreadView["items"][number];
+  const worker = role === "worker";
+  const live = () => worker ? projects.live : projects.chatLive[id] ?? "";
+  const delta = (text: string) => emit({ kind: "delta", thread_id: id, text });
+  const open = () => {
+    if (worker) {
+      vi.mocked(api.threadGet).mockResolvedValueOnce({ ...workerSnapshot(id, true), thread: seat, items: [answer] });
+      return projects.openThread(id);
+    }
+    app.view = { kind: "project", id, section: "chat" };
+    vi.mocked(api.projectChat).mockResolvedValueOnce({
+      coordinator: role === "coordinator" ? seat : null, reviewer: role === "reviewer" ? seat : null,
+      coordinator_running: true, reviewer_running: true, items: [answer], decisions: [],
+    });
+    return projects.openChat(id);
+  };
+  try {
+    delta("missed completion");
+    await open();
+    expect(live()).toBe("");
+    expect((worker ? projects.view : projects.chat)?.items[0].text).toBe("persisted");
+    delta("new");
+    expect(live()).toBe("new");
+    const pending = open();
+    delta("fresh");
+    await pending;
+    expect(live()).toBe("fresh");
+    delta(" turn");
+    expect(live()).toBe("fresh turn");
+  } finally {
+    await projects.openThread(null);
+    await projects.openChat(null);
+  }
+});
+
+it("a late idle snapshot preserves a new worker generation, even with identical partial text", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "new-idle-generation";
+    const snapshot = workerSnapshot(id, true);
+    snapshot.thread.status = "idle";
+    vi.mocked(api.threadGet).mockResolvedValueOnce(snapshot);
+    emit({ kind: "delta", thread_id: id, text: "same" });
+    const opening = projects.openThread(id);
+    emit({ kind: "process", thread_id: id, generation: 91, running: true });
+    emit({ kind: "delta", thread_id: id, text: "same" });
+    await opening;
+    expect(projects.live).toBe("same");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
