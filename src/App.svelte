@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { innerWidth } from "svelte/reactivity/window";
   import { app } from "./lib/state.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import RightPane from "./lib/RightPane.svelte";
@@ -32,6 +33,7 @@
   import LiveCaption from "./lib/LiveCaption.svelte";
   import SyncBanner from "./lib/SyncBanner.svelte";
 
+  const sidebarWidth = 240;
   const currentProject = $derived(
     app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
   );
@@ -46,10 +48,14 @@
     layout.navOpen = false;
   });
 
+  // An open desktop pane must not cover the chat when switching to the phone layout.
+  $effect(() => {
+    if (layout.narrow) app.rightOpen = false;
+  });
+
   onMount(() => {
     startRemote();
     installShortcut();
-    if (layout.narrow) app.rightOpen = false;
     if (popoutId) {
       void app.load();
       return;
@@ -80,7 +86,7 @@
   </div>
 {:else}
 {#if selftest}<SandboxSelfTest control={selftest === "sandbox-control"} />{/if}
-<div class="shell" class:no-right={!app.rightOpen} class:narrow={layout.narrow} class:nav-open={layout.navOpen}>
+<div class="shell" style:--sidebar-width={sidebarWidth + "px"} class:no-right={!app.rightOpen} class:narrow={layout.narrow} class:nav-open={layout.navOpen}>
   {#if layout.narrow}
     <header class="topbar">
       <button class="ghost menu" onclick={() => (layout.navOpen = !layout.navOpen)} aria-label="Menu" aria-expanded={layout.navOpen}>☰</button>
@@ -130,7 +136,7 @@
     {/if}
   </main>
   {#if app.rightOpen}
-    <RightPane />
+    <RightPane availableWidth={layout.narrow || !innerWidth.current ? undefined : innerWidth.current - sidebarWidth} />
   {/if}
 </div>
 
@@ -146,7 +152,7 @@
      which pushed the bottom of the window under the taskbar). */
   /* One row exactly the window's height: an auto row grows to the tallest column (a long workers list),
      pushing the composer below the window. */
-  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); height: 100%; width: 100%; overflow: hidden; }
+  .shell { display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); height: 100%; width: 100%; overflow: hidden; }
   .shell > :global(*) { min-height: 0; }
   .centre { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
   /* Give chat the remaining height below update, sync and error banners. */
