@@ -56,7 +56,9 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
         CREATE UNIQUE INDEX IF NOT EXISTS pending_capture ON captures(project,author) WHERE acknowledged=0;
         CREATE TABLE IF NOT EXISTS cloud_bases(
           project TEXT, author TEXT, oid TEXT NOT NULL, PRIMARY KEY(project,author));
-        CREATE TABLE IF NOT EXISTS verified_reviews(
+        -- Older verified_reviews may have relied on unrelated launcher objects.
+        -- Keep the old evidence intact, but only isolated checks authorize review.
+        CREATE TABLE IF NOT EXISTS isolated_reviews(
           ticket TEXT PRIMARY KEY, base TEXT NOT NULL, head TEXT NOT NULL,
           patch TEXT NOT NULL, bundle TEXT NOT NULL, verified_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS abandoned_captures(

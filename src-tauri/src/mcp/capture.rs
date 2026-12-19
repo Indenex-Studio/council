@@ -228,7 +228,7 @@ Repeat with the first chunk increased by the count until the end marker appears.
         if exact {
             let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
             review::verify(&self.data,&self.source,&m.base,&m.head,&patch,&bundle)?;
-            tx.execute("INSERT INTO verified_reviews VALUES(?,?,?,?,?,?)",
+            tx.execute("INSERT INTO isolated_reviews VALUES(?,?,?,?,?,?)",
                 params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
         }
         ensure!(tx.execute("UPDATE captures SET acknowledged=1 WHERE ticket=? AND acknowledged=0", [&self.ticket])? == 1, "stale ticket");

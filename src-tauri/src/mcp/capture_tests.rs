@@ -16,6 +16,43 @@ fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+#[test]
+fn launcher_with_unrelated_objects_cannot_complete_a_bundle() -> Result<()> {
+    use std::process::Stdio;
+    let host = tempfile::tempdir()?;
+    let repo = host.path().join("projects/p/cloud-launcher");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo,&["init","-q","-b","main"]);
+    std::fs::write(repo.join("base"),b"prerequisite")?;
+    git(&repo,&["add","base"]);
+    git(&repo,&["commit","-qm","base"]);
+    let base = String::from_utf8(git(&repo,&["rev-parse","HEAD"]))?;
+    let base = base.trim();
+    git(&repo,&["switch","-qc","later"]);
+    std::fs::write(repo.join("extra"),b"only in the later tree")?;
+    git(&repo,&["add","extra"]);
+    git(&repo,&["commit","-qm","later"]);
+    let head = String::from_utf8(git(&repo,&["rev-parse","HEAD"]))?;
+    let head = head.trim();
+    let patch = git(&repo,&["diff","--binary","--full-index",base,head]);
+    let complete = git(&repo,&["bundle","create","--version=2","-","main..HEAD"]);
+    let g = Grant { owner:Owner::Worker,project_id:"p".into(),thread_id:"w".into() };
+    review::verify(host.path(),&g,base,head,&patch,&complete)?;
+
+    // Without --revs, pack-objects writes just the named commit. Its tree
+    // and blob are present in the launcher but absent from the prerequisite.
+    let mut child = Command::new("git").current_dir(&repo)
+        .args(["pack-objects","--stdout"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(),format!("{head}\n").as_bytes())?;
+    let one = child.wait_with_output()?;
+    assert!(one.status.success());
+    assert_eq!(&one.stdout[8..12],&1u32.to_be_bytes());
+    let mut incomplete = complete[..complete.windows(2).position(|w| w==b"\n\n").unwrap()+2].to_vec();
+    incomplete.extend(one.stdout);
+    assert!(review::verify(host.path(),&g,base,head,&patch,&incomplete).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     use crate::{mcp::{tools::call,transfer},paths::Paths,state::AppState,store::{ProjectInput,Store}};

@@ -53,23 +53,30 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     let dir = temp.path();
     let run = |args: &[&str]| git(dir,args,Stdio::null());
     run(&["init","--bare","--quiet","--template="])?;
-    let objects = data.join("projects").join(&source.project_id).join("cloud-launcher/.git/objects").canonicalize()?;
-    let path = objects.to_str().context("invalid launcher path")?;
-    ensure!(!path.contains(['\n','\r']), "invalid launcher path");
-    std::fs::create_dir_all(dir.join("objects/info"))?;
-    std::fs::write(dir.join("objects/info/alternates"),format!("{path}\n"))?;
-    std::fs::write(dir.join("shallow"),format!("{trusted}\n"))?;
+    // Give the importer only the declared prerequisite and its tree. The
+    // launcher may already contain a later checkout, even the submitted HEAD.
+    // Force the same depth-one boundary regardless of the launcher's history.
+    let launcher = data.join("projects").join(&source.project_id).join("cloud-launcher");
+    ensure!(launcher.join(".git").is_dir(), "missing cloud launcher");
+    let shallow = dir.join("shallow");
+    std::fs::write(&shallow,format!("{trusted}\n"))?;
+    let prefix = dir.join("objects/pack/pack");
+    git(&launcher,&["--shallow-file",shallow.to_str().context("invalid shallow path")?,
+        "pack-objects","--revs","--no-use-bitmap-index","--no-reuse-delta","--no-include-tag",
+        prefix.to_str().context("invalid pack path")?],std::fs::File::open(&shallow)?.into())?;
     run(&["cat-file","-e",&format!("{trusted}^{{commit}}")])?;
     let input = dir.join("incoming");
     std::fs::File::create(&input)?.write_all(pack)?;
-    git(dir,&["index-pack","--strict","--fix-thin","--stdin"],std::fs::File::open(input)?.into())?;
-    let idx = dir.join("objects/pack").read_dir()?.flatten().map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "idx")).context("no imported pack")?;
+    let imported = git(dir,&["index-pack","--strict","--fix-thin","--stdin"],std::fs::File::open(input)?.into())?;
+    let oid = std::str::from_utf8(&imported)?.split_whitespace().last().context("no imported pack")?;
+    ensure!(oid.len()==40 && oid.bytes().all(|b| b.is_ascii_hexdigit()), "invalid pack index");
+    let idx = dir.join("objects/pack").join(format!("pack-{oid}.idx"));
     let index = git(dir,&["show-index"],std::fs::File::open(idx)?.into())?;
     ensure!(std::str::from_utf8(&index)?.lines().any(|l| l.split_whitespace().nth(1) == Some(head)),
         "claimed HEAD missing from bundle");
     ensure!(run(&["cat-file","-t",head])?.as_slice() == b"commit\n", "HEAD is not a commit");
     run(&["merge-base","--is-ancestor",trusted,head])?;
+    run(&["fsck","--connectivity-only","--no-dangling",head])?;
     let diff = run(&["diff","--no-ext-diff","--no-textconv","--binary","--full-index","--no-color",
         "--no-renames","--no-relative","--src-prefix=a/","--dst-prefix=b/",trusted,head,"--"])?;
     ensure!(diff == patch, "patch differs from verified Git objects");
@@ -82,7 +89,7 @@ pub(super) fn receipt(db: &Connection, g: &Grant, author: &str) -> Result<Value>
     ensure!(g.thread_id != author, "self review is unavailable");
     let (ticket,base,head,patch,bundle,at): (String,String,String,String,String,i64) =
         db.query_row("SELECT v.ticket,v.base,v.head,v.patch,v.bundle,v.verified_at
-          FROM verified_reviews v JOIN captures c ON c.ticket=v.ticket
+          FROM isolated_reviews v JOIN captures c ON c.ticket=v.ticket
           JOIN cloud_bases b ON b.project=c.project AND b.author=c.author AND b.oid=v.base
           WHERE c.project=?1 AND c.author=?2 AND c.acknowledged=1
           AND c.rowid=(SELECT max(rowid) FROM captures WHERE project=?1 AND author=?2)",
