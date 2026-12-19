@@ -104,7 +104,25 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
           file TEXT, pos INTEGER, bytes BLOB NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(file,pos)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS readers(
           file TEXT, reader TEXT, PRIMARY KEY(file,reader)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS by_project ON files(project,complete,updated);")?;
+        CREATE INDEX IF NOT EXISTS by_project ON files(project,complete,updated);
+        CREATE TABLE IF NOT EXISTS recovery_revisions(
+          project TEXT NOT NULL, author TEXT NOT NULL, revision INTEGER NOT NULL,
+          PRIMARY KEY(project,author));
+        CREATE TRIGGER IF NOT EXISTS recovery_manifest AFTER UPDATE OF manifest ON captures
+        WHEN NEW.acknowledged=0 BEGIN
+          INSERT INTO recovery_revisions VALUES(NEW.project,NEW.author,1)
+          ON CONFLICT(project,author) DO UPDATE SET revision=revision+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recovery_block AFTER UPDATE OF received ON files
+        WHEN EXISTS(SELECT 1 FROM captures WHERE project=NEW.project AND author=NEW.author AND acknowledged=0)
+        BEGIN
+          INSERT INTO recovery_revisions VALUES(NEW.project,NEW.author,1)
+          ON CONFLICT(project,author) DO UPDATE SET revision=revision+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recovery_pin AFTER INSERT ON worker_launches BEGIN
+          INSERT INTO recovery_revisions VALUES(NEW.project,NEW.author,1)
+          ON CONFLICT(project,author) DO UPDATE SET revision=revision+1;
+        END;")?;
     Ok(db)
 }
 
@@ -183,8 +201,11 @@ pub(super) fn put(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, 
     let now = crate::store::now_ms();
     if offset == 0 {
         let cutoff = now - 7 * 86_400_000;
-        tx.execute("DELETE FROM blocks WHERE file IN (SELECT id FROM files WHERE project=? AND NOT complete AND updated<?)", params![g.project_id,cutoff])?;
-        tx.execute("DELETE FROM files WHERE project=? AND NOT complete AND updated<?", params![g.project_id,cutoff])?;
+        // Pending cloud snapshots must survive unrelated uploads and stale dialogs.
+        let expired = "SELECT id FROM files f WHERE project=? AND NOT complete AND updated<?
+            AND NOT EXISTS(SELECT 1 FROM captures c WHERE c.project=f.project AND c.author=f.author AND c.acknowledged=0)";
+        tx.execute(&format!("DELETE FROM blocks WHERE file IN ({expired})"), params![g.project_id,cutoff])?;
+        tx.execute(&format!("DELETE FROM files WHERE id IN ({expired})"), params![g.project_id,cutoff])?;
     }
     let inserted = tx.execute("INSERT OR IGNORE INTO files(id,project,author,name,size,sha,updated) VALUES(?,?,?,?,?,?,?)",
         params![id, g.project_id, g.thread_id, info.name, info.size, info.sha256, now])?;

@@ -622,11 +622,13 @@ pub async fn recover_cloud_base(st: State<'_, Shared>, window: tauri::WebviewWin
 pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::WebviewWindow, app: AppHandle, id: String, reason: String) -> R<()> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     if window.label() != "main" { return Err("Only the main desktop window can abandon a capture".into()); }
+    let workers = st.workers.lock().await;
     let t = st.store.thread(&id).map_err(err)?;
-    if !t.cloud || projects::is_running(&st,&id).await {
+    if !t.cloud || workers.contains_key(&id) {
         return Err("Stop the cloud worker before abandoning capture".into());
     }
     let capture = crate::mcp::capture::owner_recovery(&st.paths.data,&t).map_err(err)?;
+    drop(workers);
     let prompt = if capture.is_legacy() {
         format!("Abandon recovery for legacy cloud worker #{}?\n\nCouncil has no capture record for this session. If it has expired, unsaved work may be unrecoverable. Confirm only if recovery is impossible. This records abandonment and allows removal. It deletes no files and records no success or review.",t.number)
     } else {

@@ -624,6 +624,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        let t = st.store.thread(&thread_id)?;
+        capture::recovery_started(&st.paths.data,&t.project_id,&thread_id)?;
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {

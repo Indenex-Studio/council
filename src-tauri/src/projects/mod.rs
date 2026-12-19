@@ -871,6 +871,7 @@ async fn resume_inner(st: Arc<AppState>, sink: Sink, thread_id: &str, message: O
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
     if thread.cloud {
+        crate::mcp::capture::recovery_started(&st.paths.data,&thread.project_id,thread_id)?;
         cloud_delivery::reconcile(&st,&sink,thread_id)?;
         crate::mcp::capture::dispatchable(&st.paths.data,&thread)?;
     }
@@ -1270,6 +1271,12 @@ mod tests {
         let proposal = capture::owner_recovery(&st.paths.data,&t)?;
         assert!(proposal.is_legacy());
         assert!(proposal.abandon("   ").is_err());
+        // A missing fixture account stops Resume before CLI discovery. Even
+        // this short attempt invalidates a dialog with unchanged session ID.
+        assert!(resume(st.clone(),sink.clone(),&t.id,None).await.is_err());
+        assert!(!is_running(&st,&t.id).await);
+        assert!(proposal.abandon("Expired").is_err());
+        let proposal = capture::owner_recovery(&st.paths.data,&t)?;
         assert!(remove_thread(&st,&t.id,false,true).await.is_err());
         assert!(delete_project(&st,&project.id).await.is_err());
         assert_eq!(proposal.abandon("Legacy workspace expired")?,0);

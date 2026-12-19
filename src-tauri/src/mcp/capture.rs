@@ -48,6 +48,7 @@ pub(crate) struct Capture {
     data: PathBuf,
     source: Grant,
     ticket: String,
+    confirmation_revision: Option<i64>,
 }
 
 pub(crate) fn pending(data: &Path, project: &str, thread: &str) -> Result<Option<Capture>> {
@@ -56,7 +57,7 @@ pub(crate) fn pending(data: &Path, project: &str, thread: &str) -> Result<Option
         "SELECT ticket FROM captures WHERE project=? AND author=? AND acknowledged=0",
         params![project,thread], |r| r.get(0)).optional()?;
     Ok(ticket.map(|ticket| Capture {
-        data: data.into(), ticket,
+        data: data.into(), ticket, confirmation_revision:None,
         source: Grant { owner: Owner::Worker, project_id: project.into(), thread_id: thread.into() },
     }))
 }
@@ -95,7 +96,7 @@ pub(crate) fn prepare(data: &Path, project: &str, thread: &str, first: bool,
         params![project,thread,ticket])? == 1,"A previous cloud dispatch requires owner recovery");
     tx.execute("INSERT INTO cloud_dispatch(ticket,item,unsent) VALUES(?,?,?)",params![ticket,item,message])?;
     tx.commit()?;
-    Ok(Capture { data:data.into(),ticket,source:Grant {
+    Ok(Capture { data:data.into(),ticket,confirmation_revision:None,source:Grant {
         owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
 }
 
@@ -128,12 +129,25 @@ pub(crate) fn abandoned(data: &Path, project: &str, thread: &str) -> Result<bool
         params![project,thread], |r| r.get::<_,bool>(0)).optional()?.unwrap_or(false))
 }
 
+fn revision(db: &Connection, project: &str, author: &str) -> Result<i64> {
+    Ok(db.query_row("SELECT revision FROM recovery_revisions WHERE project=? AND author=?",
+        params![project,author],|r|r.get(0)).optional()?.unwrap_or(0))
+}
+
+pub(crate) fn recovery_started(data: &Path, project: &str, author: &str) -> Result<()> {
+    private::open(data)?.execute("INSERT INTO recovery_revisions VALUES(?,?,1)
+        ON CONFLICT(project,author) DO UPDATE SET revision=revision+1",params![project,author])?;
+    Ok(())
+}
+
 /// Prepare the desktop confirmation without manufacturing a pending upload.
 /// A pre-upgrade session has no ticket. Its audit ID exists only in memory
 /// until the owner confirms and the transaction rechecks the missing history.
 pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Capture> {
     ensure!(t.cloud && t.kind == "worker", "Expected a cloud worker");
-    if let Some(c) = pending(data,&t.project_id,&t.id)? {
+    let confirmation_revision = Some(revision(&private::open(data)?,&t.project_id,&t.id)?);
+    if let Some(mut c) = pending(data,&t.project_id,&t.id)? {
+        c.confirmation_revision = confirmation_revision;
         return Ok(c);
     }
     ensure!(t.session_id.is_some() && !can_close(data,&t.project_id,&t.id,true)?,
@@ -142,6 +156,7 @@ pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Ca
         data:data.into(),
         source:Grant { owner:Owner::Worker, project_id:t.project_id.clone(), thread_id:t.id.clone() },
         ticket:format!("legacy-{}",uuid::Uuid::new_v4().simple()),
+        confirmation_revision,
     })
 }
 
@@ -210,6 +225,8 @@ impl Capture {
         let mut db = private::open(&self.data)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let g = &self.source;
+        ensure!(self.confirmation_revision==Some(revision(&tx,&g.project_id,&g.thread_id)?),
+            "Recovery activity changed during confirmation. Inspect the pending capture again.");
         if self.is_legacy() {
             ensure!(tx.execute("INSERT INTO captures(project,author,ticket,acknowledged)
                 SELECT ?1,?2,?3,-1 WHERE NOT EXISTS

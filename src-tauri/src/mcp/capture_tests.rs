@@ -519,22 +519,42 @@ fn expiry_never_succeeds_and_owner_abandonment_is_scoped() -> Result<()> {
     let other = begin(root,"q","w")?;
     let mut db = private::open(root)?;
     let data: Vec<u8> = (0..134232).map(|n| n as u8).collect();
+    let snapshot = || -> Result<Capture> {
+        let mut proposal = c.clone();
+        proposal.confirmation_revision = Some(revision(&private::open(root)?,"p","w")?);
+        Ok(proposal)
+    };
     let info = private::FileInfo { name:"model.bin".into(),size:data.len() as u64,
         sha256:format!("{:x}",Sha256::digest(&data)) };
     let part = STANDARD.encode(&data[..3072]);
     private::put(&mut db,&c.source,&info,0,&part)?;
     private::put(&mut db,&other.source,&info,0,&part)?;
+    let before_resume = snapshot()?;
+    recovery_started(root,"p","w")?;
+    assert!(before_resume.abandon("Stopped again").is_err());
+    let before_upload = snapshot()?;
+    private::put(&mut db,&c.source,&info,3072,&STANDARD.encode(&data[3072..6144]))?;
+    drop(db);
+    let mut db = private::open(root)?;
+    assert!(before_upload.abandon("Expired").is_err());
+    assert!(!abandoned(root,"p","w")?);
+    let id = private::identity("p","w",&info)?;
+    assert_eq!(db.query_row("SELECT received FROM files WHERE id=?",[&id],|r|r.get::<_,u64>(0))?,6144);
+    assert_eq!(db.query_row("SELECT bytes FROM blocks WHERE file=? AND pos=3072",[&id],
+        |r|r.get::<_,Vec<u8>>(0))?,data[3072..6144]);
     db.execute("UPDATE files SET updated=0",[])?;
     let keep = private::FileInfo { name:"keep.bin".into(),..info };
     let done = private::put(&mut db,&c.source,&keep,0,&STANDARD.encode(&data))?;
-    assert_eq!(db.query_row("SELECT count(*) FROM files WHERE project='p' AND complete=0",[],|r| r.get::<_,i64>(0))?,0);
+    assert_eq!(db.query_row("SELECT count(*) FROM files WHERE project='p' AND complete=0",[],|r| r.get::<_,i64>(0))?,1);
     assert!(!can_close(root,"p","w",true)?);
     assert!(!c.acknowledged()?);
     let retry = private::FileInfo { name:"retry.bin".into(),..keep };
     private::put(&mut db,&c.source,&retry,0,&part)?;
-    assert!(c.abandon("").is_err());
-    assert_eq!(c.abandon("Workspace expired")?,1);
-    assert!(c.abandon("again").is_err());
+    let confirmed = snapshot()?;
+    recovery_started(root,"q","w")?;
+    assert!(confirmed.abandon("").is_err());
+    assert_eq!(confirmed.abandon("Workspace expired")?,2);
+    assert!(confirmed.abandon("again").is_err());
     assert!(!c.acknowledged()?);
     assert!(abandoned(root,"p","w")? && can_close(root,"p","w",true)?);
     assert!(!can_close(root,"q","w",true)?);
