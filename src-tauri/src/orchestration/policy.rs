@@ -877,6 +877,181 @@ mod tests {
         assert_eq!(route(&input)["model"], "b");
     }
 
+    fn usage(provider: &str, remaining: f64, weekly: f64, until: u64) -> Value {
+        json!({"provider":provider,"remaining_pct":remaining,"weekly_remaining_pct":weekly,
+            "observed_at_ms":NOW-60_000, "reset_at_ms":NOW+until,"weekly_reset_at_ms":NOW+3*DAY})
+    }
+
+    #[test]
+    fn subscription_snapshot_table() {
+        let healthy = usage("claude", 56.5, 72.0, 2 * HOUR);
+        let mut stale = usage("codex", 100.0, 100.0, HOUR);
+        stale["observed_at_ms"] = json!(NOW - 16 * 60_000);
+        let mut future = stale.clone();
+        future["observed_at_ms"] = json!(NOW + 1000);
+        let mut post_reset = usage("codex", 0.0, 80.0, 0);
+        post_reset["weekly_reset_at_ms"] = json!(NOW - 1);
+        let mut partial = usage("codex", 98.5, 80.0, HOUR);
+        partial["weekly_remaining_pct"] = Value::Null;
+        let cases = [
+            ("absent", json!([]), "a", "unknown"),
+            ("unknown vs observed", json!([healthy]), "b", "unknown"),
+            ("stale", json!([stale, healthy]), "b", "stale"),
+            ("future", json!([future, healthy]), "b", "unknown"),
+            (
+                "reset passed",
+                json!([post_reset, healthy]),
+                "b",
+                "reset_passed",
+            ),
+            ("partial", json!([partial, healthy]), "a", "fresh"),
+            (
+                "low, reset distant",
+                json!([usage("codex", 20.0, 85.0, 4 * HOUR), healthy]),
+                "b",
+                "fresh",
+            ),
+            (
+                "low, reset near",
+                json!([usage("codex", 20.0, 85.0, 60_000), healthy]),
+                "a",
+                "fresh",
+            ),
+            (
+                "weekly pressure",
+                json!([usage("codex", 99.0, 12.0, HOUR), healthy]),
+                "b",
+                "fresh",
+            ),
+            (
+                "protected reserve",
+                json!([usage("codex", 5.0, 60.0, HOUR), healthy]),
+                "b",
+                "rejected",
+            ),
+            (
+                "weekly reserve",
+                json!([usage("codex", 90.0, 4.9, HOUR), healthy]),
+                "b",
+                "rejected",
+            ),
+            (
+                "exhausted",
+                json!([
+                    usage("codex", 0.0, 50.0, HOUR),
+                    usage("claude", 52.0, 0.0, HOUR)
+                ]),
+                "",
+                "rejected",
+            ),
+        ];
+        for (name, signals, want, state) in cases {
+            let mut input = pair();
+            input["usage"] = signals;
+            let out = route(&input);
+            assert_eq!(string(&out["model"]), want, "{name} → {out}");
+            assert_eq!(
+                out["status"],
+                if want.is_empty() {
+                    "blocked"
+                } else {
+                    "selected"
+                }
+            );
+            let first = &out["trace"]["candidates"][0];
+            if state == "rejected" {
+                assert!(first["rejected"].is_string(), "{name} → {out}");
+            } else {
+                assert_eq!(first["short"], state, "{name} → {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn reset_does_not_replenish_weekly_or_override_pin() {
+        let mut input = pair();
+        input["model"] = json!("a");
+        input["pinned"] = json!(true);
+        let mut older = usage("codex", 85.0, 50.0, HOUR);
+        older["observed_at_ms"] = json!(NOW - 120_000);
+        input["usage"] = json!([usage("codex", 0.0, 0.0, 0), older]);
+        assert_eq!(
+            route(&input)["reason"],
+            "weekly allowance exhausted or reserved"
+        );
+        input["usage"][0]["weekly_remaining_pct"] = json!(60);
+        assert_eq!(route(&input)["model"], "a");
+    }
+
+    #[test]
+    fn profiles_and_time_band() {
+        let mut input = pair();
+        input["models"][0]["estimated_ms"] = json!(10000);
+        input["models"][1]["estimated_ms"] = json!(11000);
+        input["models"][1]["quality"] = json!(90);
+        input["usage"] = json!([
+            usage("codex", 22.0, 21.0, 4 * HOUR),
+            usage("claude", 70.0, 64.0, HOUR)
+        ]);
+        for (profile, custom, blocking, expected) in [
+            ("balanced", json!({}), false, "b"),
+            ("quality", json!({}), true, "b"),
+            ("performance", json!({}), false, "a"),
+            ("conservation", json!({}), false, "b"),
+            ("balanced", json!({}), true, "a"),
+            ("custom", json!({"time_tolerance_pct":9}), false, "a"),
+            ("custom", json!({"min_quality":85}), true, "b"),
+            ("custom", json!({"weekly_reserve_pct":30}), true, "b"),
+            ("custom", json!({"reserve_pct":25}), true, "b"),
+        ] {
+            input["profile"] = json!(profile);
+            input["custom"] = custom;
+            input["blocking"] = json!(blocking);
+            let out = route(&input);
+            assert_eq!(out["model"], expected, "{input} → {out}");
+        }
+    }
+
+    #[test]
+    fn deterministic_without_a_provider_target() {
+        let mut input = pair();
+        let expected = route(&input);
+        assert_eq!(route(&input), expected);
+        input["models"].as_array_mut().unwrap().reverse();
+        assert_eq!(route(&input)["model"], expected["model"]);
+        input["models"][0]["provider"] = json!("codex");
+        input["models"][1]["provider"] = json!("claude");
+        assert_eq!(route(&input)["model"], expected["model"]);
+    }
+
+    #[test]
+    #[ignore = "local timing only"]
+    fn routing_overhead() {
+        use std::{hint::black_box, time::Instant};
+        let mut input = pair();
+        let ids = ["a", "b", "c", "d", "e", "f", "g"];
+        input["models"] = Value::Array(
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| model(id, if i % 2 == 0 { "codex" } else { "claude" }))
+                .collect(),
+        );
+        input["usage"] = json!([
+            usage("codex", 67.0, 54.5, HOUR),
+            usage("claude", 35.5, 45.0, 2 * HOUR)
+        ]);
+        input["history"] = Value::Array((0..70).map(|i| json!({
+            "model":ids[i%7],"elapsed_ms":45000+i*100,"verification_ms":12000,"corrections":i%3
+        })).collect());
+        assert_eq!(route(&input)["status"], "selected");
+        let start = Instant::now();
+        for _ in 0..10000 {
+            black_box(route(black_box(&input)));
+        }
+        let elapsed = start.elapsed();
+        eprintln!("10000 routes: {elapsed:?}, mean {:?}", elapsed / 10000);
+    }
+
     #[test]
     fn restrictions_accumulate_and_pins_survive_more_specific_preferences() {
         let input = json!({
