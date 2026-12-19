@@ -182,22 +182,22 @@ pub(crate) async fn publish_reviewed(
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
     let check = || approved.check(st, t, None).map(|_| ());
-    check()?;
-    if let Some(url) = existing {
-        ensure!(Some(url) == t.pr_url.as_deref(), "Unexpected pull request");
-        github::check_pr_url(repo, url)?;
-    } else if let Some(url) = t.pr_url.as_deref() {
-        // Desktop entry points must not turn an update into a new PR. Check again
-        // after an MCP confirmation in case a closed PR was reopened.
-        github::check_pr_url(repo, url)?;
-        let pr = github::pr_state(st, url).await?;
-        ensure!(
-            pr.url == url && matches!(pr.state.as_str(), "CLOSED" | "MERGED"),
-            "An existing pull request must be verified as an update"
-        );
-        check()?;
-    }
     let result: Result<String> = async {
+        check()?;
+        if let Some(url) = existing {
+            ensure!(Some(url) == t.pr_url.as_deref(), "Unexpected pull request");
+            github::check_pr_url(repo, url)?;
+        } else if let Some(url) = t.pr_url.as_deref() {
+            // Desktop entry points must not turn an update into a new PR. Check again
+            // after an MCP confirmation in case a closed PR was reopened.
+            github::check_pr_url(repo, url)?;
+            let pr = github::pr_state(st, url).await?;
+            ensure!(
+                pr.url == url && matches!(pr.state.as_str(), "CLOSED" | "MERGED"),
+                "An existing pull request must be verified as an update"
+            );
+            check()?;
+        }
         if !t.cloud {
             if let Some(url) = existing {
                 // A branch push also updates the PR. Validate its destination first.

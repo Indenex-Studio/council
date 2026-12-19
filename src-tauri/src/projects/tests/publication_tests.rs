@@ -149,7 +149,7 @@ fn local_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
 #[tokio::test]
 async fn local_creation_and_update_refuse_retarget_even_with_matching_new_origin() {
     for update in [false, true] {
-        let (d, st, sink, t, _) = local_fixture();
+        let (d, st, sink, t, sha) = local_fixture();
         let t = if update { attach_pr(&st, &t) } else { t };
         let approved = review_gate(&st, &t).await.unwrap();
         let mut input = project_input(&st.store.project(&t.project_id).unwrap());
@@ -159,6 +159,7 @@ async fn local_creation_and_update_refuse_retarget_even_with_matching_new_origin
             .await
             .unwrap_err();
         assert!(err.to_string().contains("reservation"), "{err}");
+        verdict(&st, &t, &sha, true);
         // Replacing origin as well must not manufacture a valid reservation.
         git::git(
             &d.path().join("worker"),
@@ -234,6 +235,10 @@ async fn same_sha_replacement_during_confirmation_requires_a_new_confirmation() 
             .await
             .unwrap_err();
         assert!(err.to_string().contains("sign-off changed"), "{err}");
+        if visual {
+            assert!(review_gate(&st, &t).await.is_err());
+            verdict(&st, &t, &sha, true);
+        }
         review_gate(&st, &t).await.unwrap();
     }
 }
@@ -322,4 +327,34 @@ async fn same_sha_supersession_before_create_after_create_and_during_update() {
             assert_eq!(latest.status.as_deref(), Some("failed"));
         }
     }
+}
+
+#[tokio::test]
+async fn stale_before_first_write_updates_only_the_captured_verdict() {
+    let (d, st, _, t, _) = local_fixture();
+    let original = st.store.items(&t.id, None).unwrap().pop().unwrap();
+    let approved = review_gate(&st, &t).await.unwrap();
+    git::git(
+        &d.path().join("worker"),
+        &["commit", "--allow-empty", "-qm", "new head"],
+    )
+    .unwrap();
+    let newer = verdict(&st, &t, &publication::local_head(&t).unwrap(), true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = Arc::new(move |_, e| {
+        if e["kind"] == "item_updated" {
+            tx.send(e).unwrap()
+        }
+    });
+    assert!(publish_reviewed(&st, &sink, &t, &approved, "", false, None)
+        .await
+        .is_err());
+    let events: Vec<_> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["item"]["id"], original.id);
+    assert_eq!(events[0]["item"]["status"], "stale");
+    assert_eq!(
+        st.store.item(&newer.id).unwrap().status.as_deref(),
+        Some("passed")
+    );
 }
