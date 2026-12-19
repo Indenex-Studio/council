@@ -69,7 +69,7 @@ it("keeps cached group actions unavailable until verification and passes the ver
 
 it("renders both active and offscreen seat updates before and after delayed revalidation", async () => {
   const project = { id: "A", coordinator_account_id: "c", reviewer_account_id: "r" } as Project;
-  const seat = (id: string, kind: string) => ({ id, kind, project_id: "A", status: "working", last_activity: "old" });
+  const seat = (id: string, kind: string) => ({ id, kind, project_id: "A", account_id: id, generation: 2, status: "idle", last_activity: null });
   const view = {
     coordinator: seat("c", "coordinator"), reviewer: seat("r", "reviewer"),
     items: [], decisions: [], revision: "r", unchanged: true,
@@ -79,7 +79,10 @@ it("renders both active and offscreen seat updates before and after delayed reva
   const second = deferred<ProjectChat>();
   const get = vi.spyOn(api, "projectChat").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
   const open = () => mount(ProjectChatView, { target, props: { project } });
-  const emit = (thread_id: string, text: string) => events.get("thread-event")!({ kind: "activity", thread_id, text });
+  const send = (thread_id: string, data: object) => events.get("thread-event")!({
+    thread_id, account_id: thread_id, project_id: "A", generation: 2, ...data,
+  });
+  const emit = (thread_id: string, text: string) => send(thread_id, { kind: "activity", text });
   const check = async (prefix: string) => {
     await tick();
     expect(target.textContent).toContain("Coordinator: " + prefix + "C");
@@ -89,22 +92,36 @@ it("renders both active and offscreen seat updates before and after delayed reva
   let component = open();
   try {
     await tick();
+    for (const id of ["c", "r"]) send(id, { kind: "status", status: "working" });
     emit("c", "activeC");
     emit("r", "activeR");
     await check("active");
     await unmount(component);
+    for (const id of ["c", "r"]) {
+      send(id, { kind: "status", status: "idle" });
+      send(id, { kind: "status", status: "working" });
+    }
     emit("c", "awayC");
     emit("r", "awayR");
     component = open();
     await check("away");
     emit("r", "latestR");
     emit("c", "latestC");
+    for (const id of ["c", "r"]) {
+      send(id, { kind: "status", status: "working" });
+      send(id, { generation: 1, kind: "status", status: "idle" });
+      send(id, { generation: 1, kind: "activity", text: "foreign" });
+    }
     emit("other", "foreign");
     second.resolve(view);
     await second.promise;
     first.resolve(view);
     await first.promise;
     await check("latest");
+    for (const id of ["c", "r"]) send(id, { kind: "status", status: "idle" });
+    await tick();
+    expect(target.textContent).not.toContain("latestC");
+    expect(target.textContent).not.toContain("latestR");
     expect(get).toHaveBeenCalledTimes(2);
   } finally {
     await unmount(component);

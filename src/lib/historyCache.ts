@@ -1,7 +1,38 @@
 import type { ChatView, ProjectChat, ThreadView, ThreadEvent } from "./api.svelte";
 
 export type History = ChatView | ProjectChat | ThreadView;
-export type Progress = Partial<Pick<ThreadView["thread"], "plan" | "last_activity">>;
+type Seat = ThreadView["thread"];
+export type Progress = Partial<Pick<Seat, "plan" | "last_activity" | "status" | "error" | "generation" | "session_id">>;
+
+export function seatFor(v: ProjectChat | ThreadView, id: string) {
+  const t = "thread" in v ? v.thread : v.coordinator?.id === id ? v.coordinator : v.reviewer;
+  return t?.id === id ? t : undefined;
+}
+
+export function progressPatch(e: ThreadEvent): Progress | undefined {
+  if (e.kind === "activity") return { last_activity: e.text };
+  if (e.kind === "plan") return { plan: e.plan };
+  if (e.kind === "status") {
+    const patch: Progress = { status: e.status, error: e.error ?? null };
+    if (e.status !== "working" && e.status !== "waiting_for_you") patch.last_activity = null;
+    return patch;
+  }
+}
+
+// Persisted items can also originate outside a runner (e.g. a user message).
+export function matchesRun(t: Seat, e: ThreadEvent) {
+  return (!e.project_id || t.project_id === e.project_id) &&
+    (e.account_id === undefined || t.account_id === e.account_id) &&
+    (e.generation === t.generation || (e.generation === undefined && (e.kind === "item" || e.kind === "item_updated")));
+}
+
+// Only a status from the same account may advance a preview to a new run.
+// A changed account requires a fresh snapshot and a new cache scope.
+export function restartPatch(t: Seat, e: ThreadEvent): Progress | undefined {
+  if (e.kind !== "status" || e.project_id !== t.project_id || !e.account_id || e.account_id !== t.account_id ||
+      e.generation === undefined || e.generation <= (t.generation ?? -1)) return;
+  return { generation: e.generation, session_id: null, last_activity: null, plan: null };
+}
 
 export function withProgress<T extends ProjectChat | ThreadView>(view: T, id: string, patch: Progress): T {
   if ("thread" in view) {
@@ -9,7 +40,16 @@ export function withProgress<T extends ProjectChat | ThreadView>(view: T, id: st
   }
   for (const role of ["coordinator", "reviewer"] as const) {
     const seat = view[role];
-    if (seat?.id === id) return { ...view, [role]: { ...seat, ...patch } };
+    if (seat?.id !== id) continue;
+    const next = { ...view, [role]: { ...seat, ...patch } };
+    // Idle local CLIs may still be attached. Preserve that flag until a
+    // process start or exit establishes it, or a snapshot confirms it.
+    if (patch.status) {
+      const key = role === "coordinator" ? "coordinator_running" : "reviewer_running";
+      if (["starting", "working", "waiting_for_you"].includes(patch.status)) next[key] = true;
+      else if (["stopped", "done", "failed"].includes(patch.status)) next[key] = false;
+    }
+    return next;
   }
   return view;
 }
@@ -75,20 +115,31 @@ export class HistoryCache {
   // Keep the warm preview current even while a seat is offscreen. Account
   // for the changed fields without serializing the message history per event.
   progress(event: ThreadEvent) {
-    if (event.kind !== "activity" && event.kind !== "plan") return;
-    const patch = event.kind === "plan" ? { plan: event.plan } : { last_activity: event.text };
+    const fields = progressPatch(event);
+    if (!fields) return;
     for (const entry of this.entries.values()) {
       const view = entry.view;
       if ("chat" in view) continue;
-      const thread = "thread" in view ? view.thread :
-        view.coordinator?.id === event.thread_id ? view.coordinator : view.reviewer;
-      if (thread?.id !== event.thread_id) continue;
-      const previous = event.kind === "plan" ? { plan: thread.plan } : { last_activity: thread.last_activity };
-      const change = 2 * (JSON.stringify(patch).length - JSON.stringify(previous).length);
+      const thread = seatFor(view, event.thread_id);
+      if (!thread) continue;
+      const restart = restartPatch(thread, event);
+      if (!restart && !matchesRun(thread, event)) {
+        if (event.project_id === thread.project_id && (event.generation ?? -1) > (thread.generation ?? -1)) this.remove(entry.key);
+        continue;
+      }
+      const patch = restart ? { ...restart, ...fields } : fields;
+      const previous = Object.fromEntries(Object.keys(patch).map(k => [k, thread[k as keyof Progress]]));
+      const next = withProgress(view, event.thread_id, patch);
+      let change = 2 * (JSON.stringify(patch).length - JSON.stringify(previous).length);
+      if (patch.status && "coordinator" in view && "coordinator" in next) {
+        for (const key of ["coordinator_running", "reviewer_running"] as const) {
+          if (next[key] !== view[key]) change += 2 * (JSON.stringify({ [key]: next[key] }).length - JSON.stringify({ [key]: view[key] }).length);
+        }
+      }
       entry.bytes += change;
       this.bytes += change;
       if (this.bytes > this.budget) this.remove(entry.key);
-      else entry.view = withProgress(view, event.thread_id, patch);
+      else entry.view = next;
     }
   }
 
@@ -101,8 +152,8 @@ export class HistoryCache {
     for (const entry of [...this.entries.values()]) {
       const v = entry.view;
       if ("chat" in v) continue;
-      if ("thread" in v ? v.thread.id !== item.thread_id :
-          v.coordinator?.id !== item.thread_id && v.reviewer?.id !== item.thread_id) continue;
+      const seat = seatFor(v, item.thread_id);
+      if (!seat || !matchesRun(seat, event)) continue;
       const items = v.items.slice();
       const index = items.findIndex(i => i.id === item.id);
       if (index >= 0 && event.kind === "item") continue;

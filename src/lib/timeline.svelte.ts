@@ -2,7 +2,7 @@ import { tick } from "svelte";
 import { endsReply, OpeningThread } from "./openingThread";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
-import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, type Progress } from "./historyCache";
+import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, matchesRun, seatFor, progressPatch, restartPatch, type Progress } from "./historyCache";
 export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
@@ -41,7 +41,9 @@ export function anchor(s?: HTMLElement) {
 // The backend only persists completed replies. Keep unfinished text across switches,
 // even while the originating component is unmounted. Only copy matching thread IDs
 // into a view once its snapshot establishes which seats belong to it.
-const streams = new Map<string, string>();
+type Stream = { generation?: number; account_id?: string | null; project_id?: string; text: string };
+const streams = new Map<string, Stream>();
+type Pending = { generation?: number; account?: string | null; patch: Progress; refresh: boolean; status?: ThreadEvent };
 // Filter process events before they can clear a newer stream or patch any
 // observer. A snapshot only needs overrides that arrived during its read.
 const processes = new Map<string, { generation: number; running: boolean; revision: number }>();
@@ -65,6 +67,9 @@ onForget(removal => {
     streams.delete(id);
     processes.delete(id);
   }
+  if (kind === "project") {
+    for (const [key, s] of streams) if (s.project_id === id) streams.delete(key);
+  }
   if (kind === "chat") {
     drafts.delete("ask:" + id);
     for (const key of drafts.keys()) {
@@ -75,7 +80,7 @@ onForget(removal => {
 const observers = new Set<(e: ThreadEvent) => void>();
 let listening = false;
 export function streamText(id: string) {
-  return streams.get(id);
+  return streams.get(id)?.text;
 }
 
 export function clearStream(id: string) {
@@ -87,16 +92,20 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
   if (!listening) {
     listening = true;
     void onEvent<ThreadEvent>("thread-event", e => {
+      const last = processes.get(e.thread_id);
+      if (last && e.generation !== undefined && e.generation < last.generation) return;
       if (e.kind === "process") {
-        const last = processes.get(e.thread_id);
-        if (last && (e.generation < last.generation ||
-            (e.generation === last.generation && (!last.running || e.running)))) return;
+        if (last && e.generation === last.generation && (!last.running || e.running)) return;
         processes.set(e.thread_id, { ...e, revision: ++processRevision });
         clearStream(e.thread_id);
       }
-      if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
-      else if (endsReply(e)) streams.delete(e.thread_id);
-      if (e.kind === "activity" || e.kind === "plan") historyCache.progress(e);
+      const prior = streams.get(e.thread_id);
+      if (prior && (e.generation ?? -1) < (prior.generation ?? -1) && e.generation !== undefined) return;
+      if (e.kind === "delta") {
+        const prefix = prior && prior.generation === e.generation ? prior.text : "";
+        streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id, text: prefix + e.text });
+      } else if (endsReply(e) || (prior && (e.generation ?? -1) > (prior.generation ?? -1))) streams.delete(e.thread_id);
+      if (e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
       else historyCache.item(e);
       for (const notify of observers) notify(e);
     }).catch(() => { listening = false; });
@@ -116,7 +125,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private opening?: OpeningThread;
   private trailing = false;
   private gitRequest = 0;
-  private progress?: Map<string, Progress>;
+  private progress?: Map<string, Pending>;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
   private expansion?: { previous: number | undefined; restore: boolean };
@@ -148,8 +157,11 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   }
 
   private syncLive(v: ProjectChat | ThreadView) {
-    const ids = "thread" in v ? [v.thread.id] : [v.coordinator?.id, v.reviewer?.id];
-    this.live = Object.fromEntries(ids.flatMap(id => id && streams.has(id) ? [[id, streams.get(id)!]] : []));
+    const seats = "thread" in v ? [v.thread] : [v.coordinator, v.reviewer];
+    this.live = Object.fromEntries(seats.flatMap(t => {
+      const s = t && streams.get(t.id);
+      return t && s && s.generation === t.generation && (s.account_id === undefined || s.account_id === t.account_id) && (!s.project_id || s.project_id === t.project_id) ? [[t.id, s.text]] : [];
+    }));
   }
 
   start() {
@@ -207,15 +219,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const id = e.thread_id;
     if (this.worker && id !== this.id) return;
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.thread_id !== id) return;
-    if (e.kind === "activity" || e.kind === "plan") {
-      const patch = e.kind === "plan" ? { plan: e.plan } : { last_activity: e.text };
-      // A cold read or seat replacement may still be establishing membership.
-      // Only publish progress against a matching thread in a validated view.
-      if (this.progress) this.progress.set(id, { ...this.progress.get(id), ...patch });
-      if (v) this.view = withProgress(v, id, patch);
-      return;
-    }
-    if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
+    const project = this.worker ? this.projectId : this.id;
+    if (project && e.project_id && e.project_id !== project) return;
+    if (!this.worker && e.thread_kind === "worker") return;
+    const seat = v && seatFor(v, id);
+    const patch = progressPatch(e);
+    const newer = seat && (e.generation ?? -1) > (seat.generation ?? -1);
+    if (seat && !newer && !matchesRun(seat, e)) return;
     this.opening?.record(e);
     if (e.kind === "process") {
       delete this.live[id];
@@ -231,9 +241,39 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       else if (v?.reviewer?.id === id) this.view = { ...v, reviewer_running: e.running };
       return;
     }
-    if (!v && e.kind === "delta") return;
+
+    // Never replace a cold read on speculation. Retain only the latest fields
+    // per runner until the response establishes membership and generation.
+    if (this.progress && e.kind !== "delta") {
+      let pending = this.progress.get(id);
+      if (!pending || (e.generation ?? -1) > (pending.generation ?? -1)) {
+        pending = { generation: e.generation, account: e.account_id, patch: {}, refresh: false };
+        this.progress.set(id, pending);
+      }
+      if (pending.account !== undefined && e.account_id !== undefined && pending.account !== e.account_id) return;
+      if (pending.generation === e.generation && patch) Object.assign(pending.patch, patch);
+      if (pending.generation === e.generation && e.kind === "status") pending.status = e;
+      if (!patch || e.kind === "status") pending.refresh = true;
+    }
+    const restart = seat && restartPatch(seat, e);
+    if (!v || !seat || (newer && !restart)) {
+      if (!this.loading && (newer || (!seat && e.project_id === this.id && e.thread_kind && e.kind === "status"))) this.schedule();
+      return;
+    }
+    if (patch) {
+      if (restart) delete this.live[id];
+      this.view = withProgress(v, id, restart ? { ...restart, ...patch } : patch);
+      if (e.kind === "status") {
+        if (endsReply(e)) delete this.live[id];
+        if (this.opening) return;
+        if (this.worker) void this.metadata();
+        if (!this.loading) this.schedule();
+      }
+      return;
+    }
     if (e.kind === "delta") {
-      this.live[id] = streams.get(id) ?? (this.live[id] ?? "") + e.text;
+      const stream = streams.get(id);
+      this.live[id] = stream && stream.generation === e.generation ? stream.text : (this.live[id] ?? "") + e.text;
       return;
     }
     if (endsReply(e)) delete this.live[id];
@@ -254,10 +294,6 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     // Keep the first visible row when new items arrive while reading older history.
     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
         (this.limit > PAGE || this.worker)) this.limit++;
-    if (this.worker && e.kind === "status") {
-      if (this.opening) return;
-      void this.metadata();
-    }
     if (e.kind === "item" || e.kind === "item_updated") this.cached = undefined;
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const items = v.items.slice();
@@ -318,7 +354,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const opening = this.opening = this.worker ? new OpeningThread(this.id) : undefined;
     // Rust persists progress before emitting it. Only events received after this
     // read began need to override its snapshot, including on a cold mount.
-    const progress = this.progress = new Map<string, Progress>();
+    const progress = this.progress = new Map<string, Pending>();
     this.loading = true;
     this.error = "";
     try {
@@ -348,8 +384,20 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         if (v.reviewer) v.reviewer_running = changed(v.reviewer.id) ?? v.reviewer_running;
       }
       for (const seat of seats) {
-        const patch = seat && progress.get(seat.id);
-        if (seat && patch) v = withProgress(v, seat.id, patch);
+        const pending = seat && progress.get(seat.id);
+        if (!seat || !pending) continue;
+        if (pending.account !== undefined && pending.account !== seat.account_id) {
+          if ((pending.generation ?? -1) > (seat.generation ?? -1)) this.schedule();
+          continue;
+        }
+        const restart = pending.status && restartPatch(seat, pending.status);
+        if (restart) v = withProgress(v, seat.id, { ...restart, ...pending.patch });
+        else if (pending.generation === seat.generation && Object.keys(pending.patch).length) v = withProgress(v, seat.id, pending.patch);
+        if ((pending.generation ?? -1) > (seat.generation ?? -1) ||
+            (pending.refresh && (pending.generation === undefined || pending.generation === seat.generation))) this.schedule();
+      }
+      for (const [id, pending] of progress) {
+        if (pending.status?.project_id === this.id && pending.status.thread_kind && !seatFor(v, id)) this.schedule();
       }
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
