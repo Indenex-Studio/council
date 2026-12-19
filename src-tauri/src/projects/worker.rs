@@ -455,7 +455,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 }
 
 async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, answers: bool) -> Result<()> {
-    if ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
+    if ctx.interrupting || ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
         return Ok(());
     }
     let mut batch = if answers {
@@ -601,6 +601,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     send(ctx, stdin, q).await?;
                 }
             } else if ctx.heartbeat.rejected(&v) {
+                if ctx.codex_turn.is_none() { ctx.interrupting = false; }
                 ctx.add("error", "Codex", v["error"]["message"].as_str().unwrap_or("Missing heartbeat turn ID"), None, None, None);
                 if ctx.codex_turn.is_none() && ctx.status == "working" && id == ctx.rpc_next {
                     // Let the next scheduled heartbeat retry. A supervisor idle
@@ -623,6 +624,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+            }
+            if m == "turn/completed" && v["params"]["turn"]["status"] == "interrupted" {
+                ctx.st.store.set_delivery_paused(&ctx.thread_id, true)?;
+                ctx.interrupting = true;
             }
             if let Some(ids) = ctx.heartbeat.codex_done(&v, ctx.interrupting) {
                 ctx.receipt(ids);

@@ -81,7 +81,7 @@ impl Store {
         let ids = {
             let c = self.conn();
             let mut q=c.prepare("SELECT i.id FROM thread_items i JOIN threads t ON t.id=json_extract(i.data,'$.source')
-                WHERE i.thread_id=?1 AND i.kind='note' AND i.status='pending' AND substr(i.ref,1,10)='heartbeat:'
+                WHERE i.thread_id=?1 AND t.manual_resume=0 AND i.kind='note' AND i.status='pending' AND substr(i.ref,1,10)='heartbeat:'
                 AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.answer IS NULL AND (d.thread_id=t.id OR d.signoff_for=t.id))
                 AND (json_extract(i.data,'$.reason') NOT LIKE 'delegate:%' OR
                     (json_extract(i.data,'$.window')=?2 AND EXISTS(SELECT 1 FROM thread_items a

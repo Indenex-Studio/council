@@ -503,6 +503,7 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  delivery_paused: boolean;
   thread: Thread;
   items: Item[];
   running: boolean;

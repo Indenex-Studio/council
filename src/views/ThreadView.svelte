@@ -184,7 +184,7 @@
         {#if busy}
           <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
-        {:else if !v.running && t.status !== "done"}
+        {:else if (!v.running || v.delivery_paused) && t.status !== "done"}
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>

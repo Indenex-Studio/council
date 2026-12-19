@@ -156,6 +156,7 @@ class ProjectStore {
         void api.threadGet(v.thread.id).then((nv) => {
           if (this.view?.thread.id === nv.thread.id) {
             this.view.running = nv.running;
+            this.view.delivery_paused = nv.delivery_paused;
             this.view.dirty = nv.dirty;
             this.view.thread = nv.thread;
           }

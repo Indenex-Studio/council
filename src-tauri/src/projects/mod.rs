@@ -782,6 +782,11 @@ pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, 
 }
 
 pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {
+    // Persist before enqueueing: a concurrent idle event or restart must
+    // not race the user and redispatch the interrupted delivery.
+    if !st.store.thread(thread_id)?.cloud && is_running(st, thread_id).await {
+        st.store.set_delivery_paused(thread_id, true)?;
+    }
     command(st, thread_id, Cmd::Interrupt).await
 }
 
@@ -804,7 +809,12 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
     st.store.require_owner_clear(thread_id)?;
     if is_running(&st, thread_id).await {
-        bail!("This worker is already running");
+        if !st.store.delivery_paused(thread_id)? || st.store.thread(thread_id)?.status != "idle" || message.is_some() {
+            bail!("This worker is already running");
+        }
+        st.store.set_delivery_paused(thread_id, false)?;
+        emit(&sink, thread_id, "status", json!({"status":"idle"}));
+        return command(&st, thread_id, Cmd::PendingAnswers).await;
     }
     st.store.set_delivery_paused(thread_id, false)?;
     resume_session(st, sink, thread_id, message).await
@@ -962,6 +972,7 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
 
 #[derive(Serialize)]
 pub struct ThreadView {
+    pub delivery_paused: bool,
     pub thread: Thread,
     pub items: Vec<Item>,
     pub running: bool,
@@ -974,7 +985,7 @@ pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    Ok(ThreadView { delivery_paused: st.store.delivery_paused(thread_id)?, items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).

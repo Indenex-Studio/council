@@ -142,6 +142,61 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_answers_stay_parked_through_idle_and_restart_until_resume() {
+        use crate::store::{ProjectInput, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused.db");
+        for backend in ["claude", "codex"] {
+            let s = Store::open(&path).unwrap();
+            let p = s
+                .create_project(&ProjectInput {
+                    name: backend.into(),
+                    short: backend.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let t = s
+                .create_thread(
+                    &p.id,
+                    "Task",
+                    "Task",
+                    backend,
+                    "a",
+                    None,
+                    "read_only",
+                    "user",
+                )
+                .unwrap();
+            let d = s
+                .add_decision(&p.id, &t.id, "Worker", "Color?", &[], None)
+                .unwrap();
+            s.answer_decision(&d.id, "Red").unwrap();
+            s.route_answer(&t.id, &d.id, false).unwrap();
+            let notes = s.answer_batch(&t.id).unwrap();
+            assert_eq!(notes.len(), 1);
+            let ids = notes.iter().map(|i| i.id.clone()).collect();
+            s.set_thread_status(&t.id, "working", None).unwrap();
+            s.set_delivery_paused(&t.id, true).unwrap();
+            let receipt = if backend == "codex" {
+                Dispatch::Running("mine".into(), ids).codex_done(&done("mine", "interrupted"), true)
+            } else {
+                Dispatch::Claude(ids).claude_done(false)
+            };
+            assert!(receipt.is_none());
+            s.set_thread_status(&t.id, "idle", None).unwrap();
+            assert!(s.answer_batch(&t.id).unwrap().is_empty());
+            assert!(!super::super::unattended::may_prompt(&s, &t.id));
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            s.mark_threads_interrupted().unwrap();
+            assert!(s.answer_batch(&t.id).unwrap().is_empty());
+            assert!(s.require_dispatch_clear(&t.id).is_err());
+            s.set_delivery_paused(&t.id, false).unwrap();
+            assert_eq!(s.answer_batch(&t.id).unwrap(), notes);
+        }
+    }
+
+    #[test]
     fn unrelated_completion_preserves_turn_and_interrupt() {
         let active = Some("active");
         let mut d = Dispatch::Running("active".into(), vec!["note".into()]);

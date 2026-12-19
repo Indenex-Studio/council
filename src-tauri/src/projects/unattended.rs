@@ -63,6 +63,9 @@ pub fn eligible(t: &Thread, blocked: &[Thread]) -> bool {
 /// Both automatic notice sources fail closed on a decision lookup error.
 /// Check before claiming a finding so it can be delivered after resolution.
 pub fn may_prompt(store: &Store, thread: &str) -> bool {
+    if store.delivery_paused(thread).unwrap_or(true) {
+        return false;
+    }
     store
         .open_decisions()
         .is_ok_and(|ds| !ds.iter().any(|d| d.blocks_worker(thread)))
@@ -404,7 +407,7 @@ mod tests {
             let s = Store::open(&path).unwrap();
             assert!(s.mark_threads_interrupted().unwrap().is_empty());
             assert!(s.open_decisions().unwrap().is_empty());
-            assert!(may_prompt(&s, &blocked));
+            assert!(!may_prompt(&s, &blocked));
             assert_eq!(next(&s).unwrap().unwrap().id, related);
             assert_eq!(s.thread(&blocked).unwrap().status, "stopped");
             for card in cards {
