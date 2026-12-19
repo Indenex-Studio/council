@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 pub enum Cmd {
     Send(String),
     /// `remember`: also allow the same thing for the rest of this thread.
-    Answer { item_id: String, allow: bool, remember: bool },
+    Answer { item_id: String, allow: bool, remember: bool, delegated: bool, reply: tokio::sync::oneshot::Sender<Result<()>> },
     Interrupt,
     Stop,
 }
@@ -89,8 +89,9 @@ struct Ctx {
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
-    /// approval item id → (CLI request id, tool input)
-    approvals: HashMap<String, (Value, Value)>,
+    /// approval item id → (CLI request id, tool input, Codex file request)
+    approvals: HashMap<String, (Value, Value, bool)>,
+    files: super::file_approval::Pending,
     /// Codex protocol state
     rpc_next: u64,
     init_id: u64,
@@ -135,7 +136,8 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
-        if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
+        // Publish approval status only after the card exists for the supervisor.
+        if let Some(s) = status::after_event(&self.status, &e, self.interrupting).filter(|_| !matches!(&e, BackendEvent::ApprovalNeeded { .. })) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
                 self.set_status(s, None);
@@ -178,13 +180,25 @@ impl Ctx {
                     // Codex: the JSON-RPC id, kept in its original type.
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
-                if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
-                    self.approvals.insert(it.id.clone(), (req_id, input.clone()));
+                let file = self.kind == BackendKind::Codex && tool == "fileChange";
+                let mut data = json!({"tool": tool, "input": input});
+                let summary = if file {
+                    data["fileChange"] = self.files.claim(&req_id, &input);
+                    if data["fileChange"]["verified"] == true { "Review proposed file changes" } else { "File changes could not be verified. Only denial is available." }.to_owned()
+                } else { summary };
+                if let Some(it) = self.add("approval", &tool, &summary, Some(data), Some("open"), Some(&id)) {
+                    self.approvals.insert(it.id.clone(), (req_id, input.clone(), file));
+                    self.set_status("waiting_for_you", None);
+                    if file {
+                        let (st, sink) = (self.st.clone(), self.sink.clone());
+                        let card = it.clone();
+                        tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card).await; });
+                    }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
                     let mode = self.st.settings().auto_approve;
-                    let auto = if coordinator {
+                    let auto = if coordinator || file {
                         None
                     } else if mode == "reads" || mode == "routine" {
                         super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| super::routine::stdin_routine(&input).map(|c| ("input to a terminal it already started", c))).or_else(|| {
@@ -250,6 +264,14 @@ impl Ctx {
                 }
                 self.interrupting = false;
                 self.codex_turn = None;
+                self.files.turn(None, None);
+                if self.kind == BackendKind::Codex {
+                    for (key, _) in self.approvals.drain() {
+                        if let Ok(it) = self.st.store.update_item(&key, None, None, Some("expired")) {
+                            emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+                        }
+                    }
+                }
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -289,6 +311,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             interrupting: false,
             stopping: false,
             raw: vec![],
+            files: super::file_approval::Pending::new(
+                (account.kind == BackendKind::Codex && spec.role == crate::backends::Role::Worker && spec.remote.is_none() && !thread.cloud
+                    && thread.kind == "worker" && matches!(thread.profile.as_str(), "edit_in_worktree" | "edit_and_push")
+                    && spec.profile != crate::backends::PermissionProfile::ReadOnly
+                    && thread.worktree_path.as_deref() == spec.cwd.to_str())
+                    .then_some(spec.cwd.as_path())),
             approvals: HashMap::new(),
             rpc_next: 0,
             init_id: 0,
@@ -362,7 +390,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         break;
                     }
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Answer { item_id, allow, remember, delegated, reply }) => {
+                        let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated).await;
+                        if !ctx.approvals.contains_key(&item_id) && result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
+                            let _ = reply.send(result);
+                            bail!("Could not write the approval response to the worker");
+                        }
+                        let _ = reply.send(result);
+                    }
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
@@ -437,10 +472,24 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
     Ok(())
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
-    let Some((req, input)) = ctx.approvals.remove(item_id) else {
-        bail!("That request isn't open any more");
-    };
+async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
+    let (req, input, file) = ctx.approvals.get(item_id).context("That request isn't open any more")?;
+    if delegated {
+        let t = ctx.st.store.thread(&ctx.thread_id)?;
+        if t.kind != "worker" || !ctx.st.store.project(&t.project_id)?.worker_tools.coordinator_approves {
+            bail!("Worker delegation is disabled");
+        }
+    }
+    if *file && allow {
+        let t = ctx.st.store.thread(&ctx.thread_id)?;
+        if remember || ctx.interrupting || t.kind != "worker" || t.cloud ||
+            !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") ||
+            t.worktree_path.as_deref() != ctx.spec.cwd.to_str() ||
+            ctx.files.verified(req, input).is_none() {
+            bail!("Cannot verify this exact file change. Deny it and request a fresh patch.");
+        }
+    }
+    let (req, input, file) = ctx.approvals.remove(item_id).unwrap();
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
@@ -459,7 +508,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             }
         }
         BackendKind::Codex => {
-            let decision = codex::approval_decision(&input, allow, remember);
+            let decision = if file { codex::approval_result(allow) } else { codex::approval_decision(&input, allow, remember) };
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
@@ -537,9 +586,16 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
         }
         (Some(m), _) => {
-            if m == "turn/started" {
+            if has_id && ctx.approvals.values().any(|(rpc, _, _)| rpc == &v["id"]) {
+                bail!("Codex reused a pending approval request ID");
+            }
+            if m == "turn/started" && !has_id && v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref() {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
             }
+            if !has_id && m == "turn/started" {
+                ctx.files.turn(ctx.codex_thread.as_deref(), v["params"]["turn"]["id"].as_str().filter(|_| v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref()));
+            }
+            ctx.files.observe(&v);
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
             if has_id && !handled_request {
@@ -652,6 +708,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         interrupting: false,
         stopping: false,
         raw: vec![],
+        files: Default::default(),
         approvals: HashMap::new(),
         rpc_next: 0,
         init_id: 0,

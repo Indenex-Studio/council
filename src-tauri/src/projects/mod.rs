@@ -769,11 +769,17 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 }
 
 pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+    answer_request(st, thread_id, item_id, allow, remember, false).await
+}
+
+pub(crate) async fn answer_request(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
     let it = st.store.item(item_id)?;
     if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
         bail!("That request isn't open any more");
     }
-    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember }).await
+    let (reply, received) = tokio::sync::oneshot::channel();
+    command(st, thread_id, Cmd::Answer { item_id: item_id.to_string(), allow, remember, delegated, reply }).await?;
+    received.await.context("Worker stopped before answering the request")?
 }
 
 pub async fn interrupt(st: &AppState, thread_id: &str) -> Result<()> {
