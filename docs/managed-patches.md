@@ -1,6 +1,6 @@
 # Council-managed Codex patches
 
-Council can publish one verified **new file** at a time. Managed edits are disabled for owners and coordinators. An edit can still be inspected and denied. The owner or an authorized coordinator can approve the live evidence once. The provider receives a decline before publication so it cannot apply a duplicate change. A broken pipe prevents publication. Codex may describe the request as denied even when Council published the file. Inspect the result before retrying.
+Council can publish one verified **new file directly in the assigned checkout root** at a time. Managed edits are disabled for owners and coordinators. An edit can still be inspected and denied. The owner or an authorized coordinator can approve the live evidence once. The provider receives a decline before publication so it cannot apply a duplicate change. A broken pipe prevents publication. Codex may describe the request as denied even when Council published the file. Inspect the result before retrying.
 
 ## Provider confirmation
 
@@ -14,15 +14,14 @@ This depends on an ordered provider stream and definitive terminal item semantic
 
 Only a local, writable Codex worker in its assigned Council Git worktree is eligible. The MCP tool accepts the current request ID. Council takes the path, operation and contents from the verified pending event. A verified card can still be denial-only. Look for `fileChange.managed` on the live card.
 
-| Contents | Lowercase extensions | Locations |
+| Contents | Lowercase extensions | Location |
 | --- | --- | --- |
-| Documents | md, txt, rst | Worktree root or under docs, src, tests, fixtures |
-| Source | rs, ts, tsx, js, jsx, svelte, py, css, go, c, h, cpp | Worktree root except build.rs, or under src, tests, fixtures, src-tauri/src, src-tauri/tests |
-| Fixture data | json, jsonl, csv, xml | Under fixtures, tests/fixtures, src-tauri/tests/fixtures |
+| Documents | md, txt, rst | Worktree root |
+| Source | rs, ts, tsx, js, jsx, svelte, py, css, go, c, h, cpp | Worktree root except build.rs |
 
 Every component is checked case-insensitively against protected instruction names including `COORDINATION.md`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md` and `CLAUDE.local.md`. These requests cannot become verified evidence for either creation or editing.
 
-All parent directories must exist. Every nested target also requires Linux Landlock ABI 2 or later and successful restriction of the publication thread. Unsupported kernels, filesystems or syscalls fail closed. No directories are created. The adapter rejects hidden components, Git and agent metadata, several sensitive name patterns, moves, removals, multiple targets, symlink traversal and multiply linked inputs. Extension checks do not establish content safety. Inspect the entire diff, particularly source code that could run during a later build.
+Nested creates and all edits are disabled on every kernel, including kernels with Landlock. This excludes nested documentation, source and test fixture publication. A verified diff alone cannot enable publication. Unsupported kernels, filesystems or syscalls fail closed. No directories are created. The adapter rejects hidden components, Git and agent metadata, several sensitive name patterns, moves, removals, multiple targets, symlink traversal and multiply linked inputs. Extension checks do not establish content safety. Inspect the entire diff, particularly source code that could run during a later build.
 
 Creates use the complete proposed text and mode 0600. The event limit is 128 KiB of serialized changes. Edit requests have no managed publication capability or scoped policy request, even if the diff is verified and policy would otherwise allow editing.
 
@@ -32,13 +31,15 @@ The worker keeps the prepared bytes and pinned descriptors private. It rechecks 
 
 Council writes only an anonymous Linux `O_TMPFILE` in the pinned checkout root. Direct creates link that inode without replacement. Failure before linking closes the descriptor without touching any named entry. A successful direct create leaves no staging name.
 
-Nested creates require an existing pinned parent. Council resolves it with `openat2` using BENEATH, NO_SYMLINKS and NO_XDEV. A fresh OS thread under no-new-privileges applies a Landlock rule limited to the checkout. It checks the parent again and uses a cross-directory `RENAME_NOREPLACE` from the checkout root into the pinned directory. This places the kernel access check inside the filesystem rename lock. A successful rename consumes the staging name. The adapter checks the result and never opens the destination for writing.
+The sole publication syscall is `linkat` with `AT_EMPTY_PATH` using the still-open anonymous file and the pinned root directory. No pathname selects the source. The new entry must be absent. This assumes a trusted Council process with private descriptors. It does not protect against an actor that can access Council's process memory or duplicate its descriptors. A successful save by another writer after publication is outside this operation.
 
 ## Cleanup and recovery
 
-Linux does not provide an atomic unlink conditioned on the inode Council reviewed. A read lease cannot prevent a name from being replaced. Council therefore performs no named deletion on either success or failure. The former edit exchange would have left a displaced original needing unsafe cleanup, so managed edits remain disabled. This applies to both owner and delegated approvals at every depth. If an editor atomically saves a new inode at the target, Council never exchanges names to restore an earlier version. A failed final create check reports a conflict and leaves the editor’s save at the visible target, even when the saved bytes match the proposal. There is no fallback to a provider write.
+A named stage would allow another writer to replace the source inode or modify its bytes before rename. Landlock constrains location and cannot bind that name to the reviewed contents. Council has removed the nested rename path. It never creates, consumes or deletes a named staging entry. If linking fails, Council reports a failure and closes the anonymous file. A competing target stays in place. There is no rollback, automatic retry, or fallback to a provider write.
 
-If a nested transfer or post-publication check fails after staging, Council expires the request and reports that automatic cleanup was unsafe. Inspect the target and any `.council-patch-*` entry at the checkout root before retrying or committing. The staging name may point to another writer’s file, or the writer may already have moved it. Do not blindly delete or stage it. A concurrent rename within the pinned checkout can still change which name refers to an inode. A failure does not establish whether publication occurred. There is no automatic rollback or retry.
+Old `.council-patch-*` entries from previous versions may contain another writer's work. Inspect them individually before committing. Council does not assume ownership of those names.
+
+See [Safe editing requirements](managed-edit-design.md) for a possible future implementation and its acceptance criteria.
 
 ## Scoped policy integration
 
@@ -66,4 +67,6 @@ T15 at `a8d59e454de99b98d6f483e84aa072b7bb4a5094` provides private scratch as a 
 
 ## Validation
 
-Run `cargo test --lib managed_ -- --nocapture` using isolated fixtures. Check the output for the explicit Landlock SKIP line. The harness counts an early return as successful. On a kernel without ABI 2, the preimage, parent replacement, symlink rejection, fail-closed behavior and direct publication tests still run. Failure tests inject an unsuccessful transfer after linking a real staging inode. They exercise replacement with another file, symlink substitution, removal by rename and an unchanged staging entry. Positive nested creation, replay and the stale-directory kernel rename test require Landlock. A passing harness total alone does not verify those operations.
+Run `cargo test --lib managed_ -- --nocapture` using isolated fixtures. The two staging regressions substitute a different inode and change bytes in place at the same length. Their synthetic controls demonstrate successful pathname renames of the tampered data. The production direct create links the original anonymous inode with the reviewed bytes. The nested request has no publication capability and cannot be flattened to its basename.
+
+The former Landlock transfer is removed. Tests cover unconditional nested denial, including checks at policy and publication boundaries. There is no positive nested or Landlock publication test in this configuration. Shutdown regressions cover closed channels and a paused publication with a fake worker. The removal timeout returns an error and preserves the thread and worktree.
