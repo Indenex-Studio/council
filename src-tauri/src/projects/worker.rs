@@ -689,7 +689,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         }
     }
     loop {
-        let (msg,work,delivery) = if let Some(previous) = busy.take() {
+        let (msg,work,mut delivery) = if let Some(previous) = busy.take() {
             previous
         } else if active.is_some() && ctx.codex_thread.is_some() {
             (format!("Council check-in: {}",capture::RETRY),false,None)
@@ -728,7 +728,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         if let Some(id) = &delivery {
             cloud_delivery::reserve(&st.store,&sink,id,ticket.ticket())?;
         }
-        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work).await {
+        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work,&mut delivery).await {
             Ok(turn) => turn,
             Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
             Err(e) => {
@@ -757,7 +757,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         let acknowledged = ticket.acknowledged()?;
         if !acknowledged && matches!(&turn, CloudTurn::Done | CloudTurn::Dropped | CloudTurn::Failed(_)) {
             if retries >= 3 {
-                bail!("Private cloud capture remains incomplete after three retries. Resume to retry while the workspace exists.");
+                let original = ticket.task_error()?.unwrap_or_else(||"Original task completed.".into());
+                bail!("{original} Private cloud capture remains incomplete after three retries. Resume while the workspace exists.");
             }
             retries += 1;
             let why = match &turn {
@@ -876,7 +877,8 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, ticket: &capture::Capture, work: bool) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ticket: &capture::Capture, work: bool, delivery: &mut Option<String>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -902,11 +904,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
+    let mut saw_output = false;
     let mut failed: Option<String> = None;
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
+                    saw_output |= !l.trim().is_empty();
                     if capture::marked(&l) {
                         if ctx.codex_thread.is_none() { continue; }
                         let capture = ticket.clone();
@@ -939,6 +943,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                                     let reason = message.clone().unwrap_or_else(|| "The cloud task failed".into());
                                     if work { ticket.record_task(Some(&reason))?; }
                                     failed = Some(reason);
+                                }
+                                // A terminal task error still proves the message was delivered.
+                                if let Some(id) = delivery.take() {
+                                    cloud_delivery::finish(&ctx.st.store,&ctx.sink,&id,ticket.ticket(),"delivered")?;
                                 }
                             }
                             _ => {}
@@ -978,7 +986,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         return Ok(CloudTurn::Failed(m));
     }
     let lower = err.to_lowercase();
-    if lower.contains("active turn") {
+    // Retry a busy rejection only when there was no evidence of acceptance.
+    if !saw_output && lower.contains("already has an active turn") {
         return Ok(CloudTurn::Busy);
     }
     if lower.contains("stream ended") || lower.contains("stream disconnected") || lower.contains("reconnect") {

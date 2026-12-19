@@ -13,6 +13,10 @@ if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/nu
 fi
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
+case "$first" in fail-before-capture*)
+  echo '{"type":"turn.failed","error":{"message":"fixture task failed"}}'
+  exit 1;;
+esac
 case "$msg" in *drop-me*)
   echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2; exit 1;;
 esac

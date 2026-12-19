@@ -1339,11 +1339,20 @@ mod tests {
         assert!(items.iter().any(|i| i.text.contains("No verified receipt")));
         assert_eq!(items.iter().filter(|i| i.text.starts_with("Private capture verified")).count(),3);
         assert!(!items.iter().any(|i| i.text.contains("COUNCIL_FILE_")));
+        // The retry seals the failed task's files. It cannot replace the task result.
+        command(&st,&th.id,Cmd::Send("fail-before-capture".into())).await.unwrap();
+        assert_eq!(wait_status(&st,&th.id,&["failed"]).await,"failed");
+        let failed = st.store.thread(&th.id).unwrap();
+        assert_eq!(failed.error.as_deref(),Some("fixture task failed"));
+        let items = st.store.items(&th.id,None).unwrap();
+        assert_eq!(items.iter().filter(|i| i.text.starts_with("Private capture verified")).count(),4);
+        assert!(items.iter().any(|i|i.text=="fail-before-capture" && i.status.as_deref()==Some("delivered")));
+        assert!(!crate::mcp::capture::successful(&st.paths.data,&proj.id,&th.id).unwrap());
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
         stop(&st, &th.id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
+        assert_eq!(st.store.thread(&th.id).unwrap().status, "failed");
         crate::mcp::capture::begin(&st.paths.data,&proj.id,&th.id).unwrap();
         assert!(mark_done(&st,&sink,&th.id).await.is_err());
         assert!(remove_thread(&st,&th.id,false,true).await.is_err());
