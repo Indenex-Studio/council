@@ -1156,6 +1156,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_heartbeat_and_answer_pipes_allow_unrelated_launches_without_overbooking() {
+        for answers in [false, true] {
+            let (_dir, st, sink, _, p) = setup(false);
+            st.settings.write().unwrap().max_workers = if answers { 2 } else { 1 };
+            let kind = if answers { "worker" } else { "coordinator" };
+            let recipient = st.store.create_thread_kind(&p.id,"Recipient","Task","claude","a",None,"read_only","user",kind).unwrap();
+            st.store.set_thread_status(&recipient.id,"idle",None).unwrap();
+            if answers {
+                let d = st.store.add_decision(&p.id,&recipient.id,"Worker","Which?",&[],None).unwrap();
+                st.store.answer_decision(&d.id,"Pending").unwrap();
+                st.store.route_answer(&recipient.id,&d.id,false).unwrap();
+            } else {
+                st.store.queue_heartbeat(&recipient.id,"stall:test","Check progress",1).unwrap().unwrap();
+            }
+            for task in ["Next", "Later"] {
+                let t = st.store.create_thread(&p.id,task,task,"claude","a",None,"read_only","user").unwrap();
+                st.store.set_thread_kind_status_queued(&t.id).unwrap();
+            }
+            let (log, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            coordinator::TEST_LAUNCH.scope(log, async {
+                worker::stalled_pipe(&st,&sink,&recipient.id,answers).await;
+                assert!(starts.try_recv().is_ok());
+                assert!(starts.try_recv().is_err());
+                assert_eq!(st.store.queued_threads().unwrap().len(),1);
+                let pending = if answers { st.store.answer_batch(&recipient.id) }
+                    else { st.store.heartbeat_batch(&recipient.id,2) };
+                assert_eq!(pending.unwrap().len(),1);
+            }).await;
+        }
+    }
+
+    #[tokio::test]
     async fn rejected_codex_start_advances_queue_outside_window_without_answer_retry_loop() {
         for error in [true, false] {
             let (_dir, st, sink, _, p) = setup(false);

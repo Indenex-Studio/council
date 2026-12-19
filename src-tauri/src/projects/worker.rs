@@ -586,6 +586,12 @@ async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite +
         super::unattended::active(&ctx.st) && super::unattended::delegated_command(&ctx.st.store, &t, &card).is_some()
     });
     if batch.is_empty() { return Ok(()); }
+    // Reserve the worker slot before releasing admission. Neither a
+    // coordinator heartbeat nor an answer write may hold up the scheduler.
+    if thread.kind == "worker" && !super::status::RUNNING.contains(&thread.status.as_str()) {
+        state.store.set_thread_status(&thread.id, "starting", None)?;
+    }
+    drop(deferred);
     let text = super::dispatch::note_text(&batch);
     send(ctx, stdin, text).await?;
     let ids = batch.into_iter().map(|i| i.id).collect();
@@ -688,6 +694,27 @@ async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite
         send(ctx, stdin, text).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn stalled_pipe(st: &Arc<AppState>, sink: &Sink, id: &str, answers: bool) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.status = "idle".into();
+    let (mut stdin, reader) = tokio::io::duplex(1);
+    let write = send_heartbeat(&mut ctx, &mut stdin, answers);
+    tokio::pin!(write);
+    // Poll the write until the pipe is full. No sleeps or wall-clock races.
+    tokio::select! {
+        biased;
+        result = &mut write => panic!("expected a stalled write: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(st.queue_lock.try_lock().is_ok());
+    assert_eq!(super::coordinator::running_workers(st, None), usize::from(answers));
+    super::coordinator::start_queued(st, sink).await;
+    assert_eq!(super::coordinator::running_workers(st, None), st.settings().max_workers as usize);
+    drop(reader);
+    assert!(write.await.is_err());
 }
 
 #[cfg(test)]
