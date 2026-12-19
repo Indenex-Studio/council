@@ -901,3 +901,19 @@ it.each(["ask", "group"] as const)("verifies %s during matching bursts and coale
     vi.useRealTimers();
   }
 });
+
+it("drops only the deleted project's worker drafts and ignores delayed dictation after reopening", () => {
+  const a = draftFor("ThreadView:WA", "A");
+  const b = draftFor("ThreadView:WB", "B");
+  a.text = "private A";
+  b.text = "keep B";
+  const append = (before: string, text: string) => before + text;
+  const lateA = a.capture(append), lateB = b.capture(append);
+  forgetHistory({ kind: "project", id: "A" });
+  const reopened = draftFor("ThreadView:WA", "A");
+  lateA(" late");
+  lateB(" active");
+  expect(a.text).toBe("private A");
+  expect(reopened.text).toBe("");
+  expect(draftFor("ThreadView:WB", "B").text).toBe("keep B active");
+});

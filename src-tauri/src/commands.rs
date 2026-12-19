@@ -462,7 +462,7 @@ pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<projects::Pr
     for group in &removed.groups {
         chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group}));
     }
-    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id}));
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id, "threads": removed.threads}));
     Ok(removed)
 }
 
