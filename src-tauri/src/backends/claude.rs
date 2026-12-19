@@ -6,7 +6,8 @@ use serde_json::json;
 const READ_TOOLS: &str = "Read,Grep,Glob";
 const READ_ONLY_COMMANDS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "pwd", "git status", "git diff", "git log", "git show",
-    "git branch", "git rev-parse",
+    "git branch", "git rev-parse", "git ls-tree", "git ls-files", "git cat-file", "git blame", "git grep", "git merge-base",
+    "git rev-list", "git describe", "git shortlog", "git show-ref", "git name-rev", "stat", "du", "file", "tree", "which", "realpath",
 ];
 const ALWAYS_DENIED: &[&str] = &["Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(sudo:*)", "WebSearch"];
 

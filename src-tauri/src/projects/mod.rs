@@ -336,7 +336,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 // folder read-only unless it's named. Only there: with the older sandbox settings, naming
                 // it makes the sandbox fail to start at all (bwrap: "Can't create file <git dir>/.git:
                 // Read-only file system"), so every command, even `git status`, asked the user.
-                if !spec.allowed_sites.is_empty() {
+                {
                 if let Ok(own) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
                     let own = PathBuf::from(own.trim());
                     if !spec.writable_roots.contains(&own) {
@@ -669,16 +669,29 @@ fn worker_tmp(wt: &Path) -> Result<PathBuf> {
     Ok(tmp)
 }
 
-/// Empty a worker's temp folder (when it finishes a turn, stops or is done).
+/// Empty a worker's temp folder (when it finishes a turn, stops or is done). The folder itself stays:
+/// a session that goes on (its next message) still has TMPDIR pointing at it, and Codex's sandbox
+/// won't start without it.
 pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     let Ok(t) = st.store.thread(thread_id) else { return };
     let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
     let tmp = Path::new(&wt).join(WORKER_TMP);
     if tmp.is_dir() {
-        std::thread::spawn(move || {
-            let _ = std::fs::remove_dir_all(&tmp);
-        });
+        std::thread::spawn(move || empty_dir(&tmp));
     }
+}
+
+fn empty_dir(d: &Path) {
+    let Ok(entries) = std::fs::read_dir(d) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        // Codex keeps its sandbox's mount targets here while a session runs.
+        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("codex-")) {
+            continue;
+        }
+        let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    }
+    let _ = std::fs::create_dir_all(d);
 }
 
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
@@ -1087,6 +1100,12 @@ mod tests {
         assert_eq!(ex.matches("/.council-tmp/").count(), 1, "{ex}");
         let out = std::process::Command::new("git").arg("-C").arg(repo).args(["status", "--porcelain"]).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "git doesn't see it");
+        std::fs::create_dir_all(tmp.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(tmp.join("codex-bwrap-x")).unwrap();
+        empty_dir(&tmp);
+        assert!(tmp.is_dir(), "the folder stays");
+        assert!(!tmp.join("x").exists() && !tmp.join("sub").exists());
+        assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
     }
 
     #[test]

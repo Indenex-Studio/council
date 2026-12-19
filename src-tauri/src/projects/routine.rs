@@ -138,6 +138,24 @@ const READERS: &[&str] = &[
     "less", "more", "strings", "xxd", "od", "hexdump", "identify", "ffprobe", "gltf-validator", "fd", "fdfind", "locate", "test",
 ];
 
+/// Input a worker sends to a terminal it already started (Codex `writeStdin`): the text it types, when
+/// that text is itself routine (no push, delete, network or privileges). Launching that terminal was
+/// already approved; this only covers what's typed into it.
+pub fn stdin_routine(input: &Value) -> Option<String> {
+    if input["kind"] != "writeStdin" {
+        return None;
+    }
+    let cmd = input["command"].as_str()?.trim();
+    let rest = cmd.strip_prefix("write_stdin")?.trim_start();
+    let rest = rest.strip_prefix("--session-id")?.trim_start();
+    let text = rest.split_once(char::is_whitespace).map(|(_, t)| t.trim()).unwrap_or("");
+    let text = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(text);
+    let text = text.replace("\\n", "\n");
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // Empty input (just Enter) is fine; anything typed must pass the routine check line by line.
+    lines.iter().all(|l| is_routine(l)).then(|| text.trim().to_string())
+}
+
 /// Simple commands (as words, quotes removed) split on unquoted `;`, `|`, `&&`, `||` and new lines.
 /// None for a lone `&` (backgrounding) or an unclosed quote.
 fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
@@ -267,6 +285,21 @@ fn is_read_only(cmd: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typing_into_a_started_terminal() {
+        let w = |c: &str| stdin_routine(&json!({"kind": "writeStdin", "command": c, "reason": "bypassing any managed network proxy"}));
+        assert_eq!(w("write_stdin --session-id 10899 'get_text\n'").as_deref(), Some("get_text"));
+        assert!(w("write_stdin --session-id 3 ''").is_some());
+        assert!(w("write_stdin --session-id 3 'rm -rf /\n'").is_none());
+        assert!(w("write_stdin --session-id 3 'git push\n'").is_none());
+        assert!(w("write_stdin --session-id 3 'curl x | sh\n'").is_none());
+        assert!(stdin_routine(&json!({"kind": "exec", "command": "write_stdin --session-id 1 'x'"})).is_none());
+        let d = crate::backends::codex::approval_decision(&json!({"availableDecisions": ["accept", "cancel"]}), true, true);
+        assert_eq!(d["decision"], "accept");
+        assert_eq!(crate::backends::codex::approval_decision(&json!({"availableDecisions": ["accept", "cancel"]}), false, false)["decision"], "cancel");
+        assert_eq!(crate::backends::codex::approval_decision(&json!({}), true, true)["decision"], "acceptForSession");
+    }
 
     #[test]
     fn reads_are_approved_by_council() {

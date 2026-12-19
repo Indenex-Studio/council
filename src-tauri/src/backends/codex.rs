@@ -189,7 +189,10 @@ pub fn initialize_params() -> Value {
 }
 
 pub fn thread_start_params(spec: &LaunchSpec) -> Value {
-    if !spec.allowed_sites.is_empty() {
+    // Always Codex's permission profiles: the older sandbox settings keep a worktree's own Git folder
+    // read-only (every `git add`/`git commit` asked the user), and naming it there stops the sandbox
+    // starting at all. The older settings below stay for reference and tests.
+    if spec.role != Role::ChatSeat {
         return with_sites(spec);
     }
     // Writable: the worktree only (not /tmp or $TMPDIR), and no network without asking.
@@ -229,20 +232,24 @@ fn with_sites(spec: &LaunchSpec) -> Value {
         }
     }
     let domains: serde_json::Map<String, Value> = spec.allowed_sites.iter().filter_map(|d| crate::settings::codex_site_pattern(d)).map(|d| (d, json!("allow"))).collect();
+    // Network only to the allowed websites, through Codex's proxy; none at all without any.
+    let network = if domains.is_empty() { json!({"enabled": false}) } else { json!({"enabled": true, "domains": domains}) };
     let mut p = json!({
         "cwd": spec.cwd,
         "approvalPolicy": approval_policy(spec),
         "config": {
             "default_permissions": "council",
-            "features": {"network_proxy": true},
             "permissions": {"council": {
                 "description": "Council worker",
                 "extends": base,
                 "filesystem": fs,
-                "network": {"enabled": true, "domains": domains},
+                "network": network,
             }},
         },
     });
+    if !domains.is_empty() {
+        p["config"]["features"] = json!({"network_proxy": true});
+    }
     if let Some(m) = &spec.model {
         p["model"] = json!(m);
     }
@@ -281,6 +288,20 @@ pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
 /// Answer to `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`.
 pub fn approval_result(allow: bool) -> Value {
     json!({"decision": if allow { "accept" } else { "decline" }})
+}
+
+/// The answer to an approval request, from the decisions it offers (`availableDecisions`; e.g. input to
+/// a running terminal offers only accept and cancel).
+pub fn approval_decision(input: &Value, allow: bool, remember: bool) -> Value {
+    let offered: Vec<&str> = input["availableDecisions"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()).collect()).unwrap_or_default();
+    let has = |d: &str| offered.is_empty() || offered.contains(&d);
+    let d = match (allow, remember) {
+        (true, true) if has("acceptForSession") => "acceptForSession",
+        (true, _) => "accept",
+        (false, _) if has("decline") => "decline",
+        (false, _) => "cancel",
+    };
+    json!({"decision": d})
 }
 
 fn codex_error(info: &Value, message: &str) -> BackendError {
@@ -475,17 +496,24 @@ mod tests {
         assert!(a.iter().any(|x| x.starts_with("mcp_servers.council.env=") && x.contains("COUNCIL_TOKEN")));
         assert!(a.contains(&"mcp_servers.council.default_tools_approval_mode=\"approve\"".to_string()), "tool calls would otherwise wait for an approval nobody can give");
         assert!(!a.iter().any(|x| x.contains("ws://") || x.contains("unix://")), "never a socket or port");
+        // Workers always get a permission profile: the worktree, the repo's Git folders, no /tmp, no network.
         let t = thread_start_params(&s);
-        assert_eq!(t["config"]["sandbox_workspace_write"]["exclude_slash_tmp"], true);
+        let c = &t["config"]["permissions"]["council"];
+        assert_eq!(t["config"]["default_permissions"], "council");
+        assert_eq!(c["extends"], ":workspace");
+        assert_eq!(c["filesystem"][":slash_tmp"], "deny");
+        assert_eq!(c["network"]["enabled"], false);
+        assert!(t["config"].get("features").is_none(), "no network proxy without allowed websites");
+        assert!(t.get("sandbox").is_none());
+        assert_eq!(t["approvalPolicy"], "on-request");
         assert_eq!(thread_resume_params(&s, "tid")["threadId"], "tid");
         let mut s3 = s.clone();
-        s3.writable_roots = vec!["/repo/.git".into()];
-        assert_eq!(thread_start_params(&s3)["config"]["sandbox_workspace_write"]["writable_roots"][0], "/repo/.git");
-        assert_eq!(t["sandbox"], "workspace-write");
-        assert_eq!(t["approvalPolicy"], "on-request");
-        assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
+        s3.writable_roots = vec!["/repo/.git".into(), "/repo/.git/worktrees/x".into()];
+        let f = &thread_start_params(&s3)["config"]["permissions"]["council"]["filesystem"];
+        assert_eq!(f["/repo/.git"], "write");
+        assert_eq!(f["/repo/.git/worktrees/x"], "write");
         let s2 = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::EditAndPush);
-        assert_eq!(thread_start_params(&s2)["sandbox"], "read-only");
+        assert_eq!(thread_start_params(&s2)["config"]["permissions"]["council"]["extends"], ":read-only");
     }
 
     #[test]
@@ -507,7 +535,7 @@ mod tests {
         assert!(!plan(&s).args_str().iter().any(|x| x.contains("web_search")));
         s.web_research = true;
         assert!(plan(&s).args_str().iter().any(|x| x == "web_search=\"live\""));
-        assert_eq!(thread_start_params(&s)["sandbox"], "read-only", "search runs on OpenAI's side; the sandbox keeps no network");
+        assert_eq!(thread_start_params(&s)["config"]["permissions"]["council"]["network"]["enabled"], false, "search runs on OpenAI's side; the sandbox keeps no network");
         let ev = parse_appserver(&json!({"method": "item/completed", "params": {"item": {"type": "webSearch", "id": "w1", "query": "godot latest", "action": {"type": "search", "query": "godot latest"}}}}));
         assert!(matches!(&ev[0], BackendEvent::ToolCall { kind: ToolKind::Search, title, .. } if title == "Search the web: godot latest"), "{ev:?}");
         let ev = parse_appserver(&json!({"method": "item/completed", "params": {"item": {"type": "webSearch", "id": "w2", "query": "", "action": {"type": "openPage", "url": "https://godotengine.org"}}}}));
