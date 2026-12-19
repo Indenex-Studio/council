@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
-import { api, type ChatView, type Project, type ProjectChat, type ThreadView } from "./api.svelte";
+import { api, type Artifact, type Chat, type ChatView, type Project, type ProjectChat, type ThreadView } from "./api.svelte";
 import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
 import { dictation, installShortcut } from "./voice.svelte";
 import { draftFor } from "./timeline.svelte";
 import { mockInvoke } from "./devmock";
+import ArtifactPreview from "./ArtifactPreview.svelte";
+import { app } from "./state.svelte";
+import ProjectGroup from "../views/ProjectGroup.svelte";
 import Thread from "../views/ThreadView.svelte";
 import Ask from "../views/Ask.svelte";
 import ProjectChatView from "../views/ProjectChat.svelte";
@@ -29,6 +32,7 @@ function deferred<T>() {
 const target = document.createElement("main");
 HTMLElement.prototype.scrollTo = vi.fn();
 afterEach(() => {
+  app.view = { kind: "ask" };
   forgetHistory(null);
   vi.restoreAllMocks();
 });
@@ -150,6 +154,43 @@ it("keeps cached group actions unavailable until verification and passes the ver
   } finally {
     await unmount(component);
   }
+});
+
+it.each(["linked", "unlinked", "navigated"])("uses the current chat association for an artifact source (%s)", async mode => {
+  const artifact = { id: "art", chat_id: "G", project_id: "stale", kind: "md", title: "Note", latest: 1 } as Artifact;
+  vi.spyOn(api, "artifactGet").mockResolvedValue({ artifact, versions: [] });
+  vi.spyOn(api, "artifactRead").mockResolvedValue("note");
+  const info = deferred<Chat>();
+  const lookup = vi.spyOn(api, "chatInfo").mockReturnValueOnce(info.promise);
+  const source = { id: "G", project_id: mode === "unlinked" ? null : "current", kind: "group", association_generation: 4 } as Chat;
+  const get = vi.spyOn(api, "chatGet").mockResolvedValue({ chat: source, seats: [], messages: [] } as unknown as ChatView);
+  app.view = { kind: "artifacts" };
+  const component = mount(ArtifactPreview, { target, props: { id: "art" } });
+  try {
+    await vi.waitFor(() => expect(target.textContent).toContain("from chat"));
+    action("from chat").click();
+    expect(lookup).toHaveBeenCalledExactlyOnceWith("G");
+    if (mode === "navigated") app.view = { kind: "settings" };
+    info.resolve(source);
+    await info.promise;
+    await tick();
+    if (mode === "navigated") {
+      expect(app.view.kind).toBe("settings");
+      expect(get).not.toHaveBeenCalled();
+    } else if (mode === "linked") {
+      expect(app.view).toEqual({ kind: "project", id: "current", section: "group", chat: "G" });
+      const group = mount(ProjectGroup, { target, props: { chatId: "G" } });
+      try {
+        await vi.waitFor(() => expect(chat.contextReady).toBe(true));
+        expect(chat.view?.chat.project_id).toBe("current");
+      } finally { await unmount(group); }
+    } else {
+      expect(app.view.kind).toBe("ask");
+      await vi.waitFor(() => expect(chat.contextReady).toBe(true));
+      expect(chat.view?.chat.project_id).toBeNull();
+    }
+    expect(get).toHaveBeenCalledTimes(mode === "navigated" ? 0 : 1);
+  } finally { await unmount(component); }
 });
 
 function action(label: string) {

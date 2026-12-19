@@ -125,6 +125,7 @@ pub fn run() {
             commands::setup_status,
             commands::setup_test_prompt,
             commands::chats_recent,
+            commands::chat_info,
             commands::chat_get,
             commands::chat_rename,
             commands::chat_delete,

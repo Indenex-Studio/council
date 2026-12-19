@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { autoClear } from "./flash.svelte";
   import { save } from "@tauri-apps/plugin-dialog";
   import { api, isRemote, type Artifact, type ArtifactVersion } from "./api.svelte";
@@ -117,10 +118,29 @@
     msg = t;
     setTimeout(() => (msg = null), 2000);
   }
-  function openSource() {
-    if (!a?.chat_id) return;
-    app.view = { kind: "ask" };
-    void chat.open(a.chat_id);
+  let sourceRequest = 0;
+  onDestroy(() => { sourceRequest++; });
+  async function openSource() {
+    if (!a?.chat_id || a.id !== id) return;
+    const source = a.chat_id;
+    const route = app.view;
+    const request = ++sourceRequest;
+    const current = () => request === sourceRequest && route === app.view && a?.id === id && a?.chat_id === source;
+    err = null;
+    try {
+      const info = await api.chatInfo(source);
+      if (!current()) return;
+      if (info.id !== source || (info.project_id && info.kind !== "group")) throw new Error("Invalid source chat");
+      if (info.project_id) {
+        // ProjectGroup owns the read and verifies the association again.
+        app.view = { kind: "project", id: info.project_id, section: "group", chat: source };
+      } else {
+        app.view = { kind: "ask" };
+        await chat.open(source, null);
+      }
+    } catch (e) {
+      if (current()) err = String(e);
+    }
   }
 </script>
 

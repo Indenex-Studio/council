@@ -220,9 +220,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
       case "chats_recent": return chats.filter(c => !c.project_id).sort((a, b) => b.updated_at - a.updated_at);
+      case "chat_info":
       case "chat_get": {
         const chat = chats.find((c) => c.id === args.id);
-        if (!chat) throw new Error("no chat");
+        if (!chat) throw new Error("no chat with id " + args.id);
+        if (cmd === "chat_info") return { ...chat };
         const all = messages.filter(m => m.chat_id === chat.id);
         let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
         while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
