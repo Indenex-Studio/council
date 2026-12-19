@@ -1,6 +1,7 @@
 <script lang="ts">
   import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
+  import FileApproval from "../lib/FileApproval.svelte";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -304,9 +305,12 @@
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
+          {#if i.label === "fileChange"}<FileApproval item={i} />{/if}
           {#if i.status === "open" && c?.coordinator}
             <div class="row">
-              <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
+              {#if i.label !== "fileChange" || i.data?.fileChange?.verified === true}
+                <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
+              {/if}
               <button onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
             </div>
           {:else}<span class="small muted">{i.status}</span>{/if}
