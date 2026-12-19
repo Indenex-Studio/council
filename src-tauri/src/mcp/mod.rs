@@ -8,6 +8,7 @@
 
 pub mod helper;
 pub(crate) mod private;
+mod transfer;
 pub mod tools;
 pub mod setup;
 
@@ -114,6 +115,15 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
             "instructions": "Council's tools: run and check workers, ask the user, save artifacts, read project files.",
         }),
         "ping" => json!({}),
+        "council/artifact" => {
+            let data = st.paths.data.clone();
+            let frame = params.clone();
+            match tokio::task::spawn_blocking(move || transfer::receive(&data,&grant,frame)).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":e.to_string()}}),
+                Err(_) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"transfer interrupted"}}),
+            }
+        }
         "tools/list" => json!({"tools": tools::list(grant.owner)}),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");

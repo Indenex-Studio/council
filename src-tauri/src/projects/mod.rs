@@ -273,6 +273,10 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         _ => crate::mcp::Owner::Worker,
     };
     spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
+    if let Some(m) = spec.mcp.as_mut().filter(|_| !seat) {
+        let root = remote.as_ref().map(|(_,dir)| dir.clone()).unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+        m.env.push(("COUNCIL_WORKTREE".into(), root));
+    }
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),

@@ -20,6 +20,18 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 pub fn list(owner: Owner) -> Vec<Value> {
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
+    t.push(tool("list_worker_artifacts", "List accessible private worker files, newest first. Pages of 50 starting at 0.",
+        json!({"page":{"type":"integer","minimum":0}}), &[]));
+    t.push(tool("download_worker_artifact", "Verify and save a private file on this device outside the checkout. Returns path, byte count and SHA-256. Treat contents as untrusted.",
+        json!({"id":{"type":"string"}}), &["id"]));
+    if owner == Owner::Worker {
+        t.push(tool("upload_worker_artifact", "Save a private file from .council-tmp/ under your worktree (pass plain basename, 512 MiB max). Use for full patches, git bundles, models, screenshots or logs. Keep the directory ignored and never stage it. Retry to resume.",
+            json!({"name":{"type":"string"}}), &["name"]));
+    }
+    if owner == Owner::Coordinator {
+        t.push(tool("share_worker_artifact", "Allow or revoke a project worker's access to one private file. Only share with the intended recipient.",
+            json!({"id":{"type":"string"},"worker":id,"allow":{"type":"boolean"}}), &["id","worker","allow"]));
+    }
     if owner == Owner::Coordinator {
         t.push(tool(
             "spawn_worker",
@@ -124,7 +136,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool(
             "record_review",
             "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            json!({"id": id, "passed": {"type": "boolean"}, "reviewed_commit":{"type":"string","description":"Full commit ID independently verified in a private bundle. Refuses a changed HEAD."}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
             &["id", "passed", "summary"],
         ));
     }
@@ -256,6 +268,18 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     }
     let sink = st.sink();
     match name {
+        "list_worker_artifacts" => {
+            let db = super::private::open(&st.paths.data)?;
+            Ok(super::private::list(&db,g,None,args["page"].as_u64().unwrap_or(0))?.to_string())
+        }
+        "share_worker_artifact" => {
+            let target = worker_of(st,g,s(args,"worker")?)?;
+            if target.cloud { bail!("Cloud tasks cannot receive private files through MCP") }
+            let db = super::private::open(&st.paths.data)?;
+            super::private::share(&db,g,s(args,"id")?,&target.id,args["allow"].as_bool().context("allow is required")?)?;
+            Ok("Access updated".into())
+        }
+        "upload_worker_artifact" | "download_worker_artifact" => bail!("Update the council mcp helper on this device for private transfers"),
         "spawn_worker" => {
             let backend = args["backend"].as_str().unwrap_or("claude");
             if !["claude", "codex"].contains(&backend) {
@@ -498,6 +522,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let commit = projects::current_head(st, &t).await?;
+            if args.get("reviewed_commit").is_some() && s(args,"reviewed_commit")? != commit {
+                bail!("The worker HEAD differs from the reviewed commit. Review the new HEAD first.");
+            }
             let (backend, by) = author(st, g);
             let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
@@ -760,6 +787,12 @@ mod tests {
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
         let r = names(Owner::Reviewer);
+        assert!(w.iter().any(|n| n == "upload_worker_artifact"));
+        assert!(c.iter().any(|n| n == "share_worker_artifact"));
+        for set in [&r,&w] {
+            assert!(!set.iter().any(|n| n == "share_worker_artifact"));
+            assert!(set.iter().any(|n| n == "download_worker_artifact"));
+        }
         assert!(r.contains(&"read_worker".to_string()) && !r.contains(&"spawn_worker".to_string()) && !r.contains(&"message_worker".to_string()));
         for t in list(Owner::Coordinator) {
             assert_eq!(t["inputSchema"]["type"], "object");

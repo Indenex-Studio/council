@@ -39,7 +39,14 @@ pub(super) fn directory(data: &Path, dir: &str) -> Result<std::path::PathBuf> {
 
 pub(super) fn open(data: &Path) -> Result<Connection> {
     let path = directory(data, "worker-artifacts")?.join("private.sqlite");
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
+    }
+    let m = path.symlink_metadata()?;
+    ensure!(m.is_file() && m.nlink() == 1 && m.mode() & 0o077 == 0, "unsafe artifact database");
+    let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(15))?;
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS files(

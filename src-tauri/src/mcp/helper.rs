@@ -42,7 +42,8 @@ pub fn run() -> i32 {
         }
         let (socket, token, out) = (socket.clone(), token.clone(), out.clone());
         handles.push(std::thread::spawn(move || {
-            let reply = relay(&socket, &token, &msg);
+            let reply = super::transfer::intercept(&msg, |frame| relay(&socket,&token,&frame))
+                .unwrap_or_else(|| relay(&socket, &token, &msg));
             let mut o = out.lock().unwrap_or_else(|p| p.into_inner());
             let _ = writeln!(o, "{reply}");
             let _ = o.flush();
