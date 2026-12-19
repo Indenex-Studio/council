@@ -373,7 +373,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.extra_dirs.clear();
         let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).collect() };
         let github = crate::mcp::tools::worker_github(st, project.github_repo.as_deref());
-        for tool in crate::mcp::tools::worker_tools(github, thread.branch.is_some() && profile != PermissionProfile::ReadOnly) {
+        for tool in crate::mcp::tools::worker_tools(github, &thread.profile, thread.branch.is_some()) {
             let name = tool["name"].as_str().unwrap_or_default();
             if matches!(name, "share_media" | "request_visual_signoff" | "open_pr") || name.starts_with("github_") {
                 spec.required_probes.push(("council".into(), name.into()));

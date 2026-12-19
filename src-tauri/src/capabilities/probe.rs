@@ -60,6 +60,34 @@ trait Rpc {
 
 impl Rpc for Transport {
     async fn rpc(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
+        let reply = self.exchange(id, method, params).await?;
+        if id == 0 {
+            return Ok(Value::Null);
+        }
+        let reply = relay_reply(reply, id, &json!(id))?;
+        reply
+            .get("result")
+            .filter(|v| v.is_object())
+            .cloned()
+            .context("probe request failed")
+    }
+}
+
+// A JSON-RPC application error is a valid reply. Only the startup probes
+// require a successful result. Worker calls receive the original error.
+fn relay_reply(mut reply: Value, expected: u32, caller: &Value) -> Result<Value> {
+    if reply["id"] != expected
+        || reply.get("result").is_some() == reply.get("error").is_some()
+        || reply.get("error").is_some_and(|e| !e.is_object())
+    {
+        bail!("invalid reply");
+    }
+    reply["id"] = caller.clone();
+    Ok(reply)
+}
+
+impl Transport {
+    async fn exchange(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
         let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
         if id != 0 {
             msg["id"] = json!(id);
@@ -123,10 +151,7 @@ impl Rpc for Transport {
                 )?
             }
         };
-        if reply["id"] != id || !reply["result"].is_object() || reply.get("error").is_some() {
-            bail!("invalid reply");
-        }
-        Ok(reply["result"].clone())
+        Ok(reply)
     }
 }
 
@@ -274,7 +299,7 @@ pub(super) async fn relay(m: McpServer, expected: String) -> Result<()> {
         };
         let rpc_id = if method == "initialize" { 1 } else { next };
         next = next.checked_add(2).context("request limit")?;
-        let result = match method {
+        let response = match method {
             "tools/list" if !ready => {
                 let list = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -282,12 +307,11 @@ pub(super) async fn relay(m: McpServer, expected: String) -> Result<()> {
                 )
                 .await??;
                 ready = true;
-                list
+                json!({"jsonrpc":"2.0","id":id,"result":list})
             }
             "tools/call" if !ready => bail!("MCP not ready"),
-            _ => io.rpc(rpc_id, method, params).await?,
+            _ => relay_reply(io.exchange(rpc_id, method, params).await?, rpc_id, id)?,
         };
-        let response = json!({"jsonrpc":"2.0","id":id,"result":result});
         output.write_all(format!("{response}\n").as_bytes()).await?;
         output.flush().await?;
         if ready {
@@ -477,6 +501,34 @@ mod tests {
         assert_eq!(firefox.calls, 1);
         assert_eq!(list["tools"].as_array().unwrap().len(), 2);
         assert!(!list.to_string().contains("private tabs"));
+    }
+
+    #[test]
+    fn relay_preserves_rpc_error_and_next_success_with_original_ids() -> Result<()> {
+        let error = json!({"code":-32602,"message":"invalid parameters","data":{"field":"scene"}});
+        let replies = [
+            (8, json!("a"), json!({"jsonrpc":"2.0","id":8,"error":error})),
+            (
+                10,
+                json!(0),
+                json!({"jsonrpc":"2.0","id":10,"result":{"content":[]}}),
+            ),
+        ];
+        let forwarded = replies
+            .into_iter()
+            .map(|(id, caller, reply)| relay_reply(reply, id, &caller))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            forwarded[0],
+            json!({"jsonrpc":"2.0","id":"a","error":error})
+        );
+        assert_eq!(
+            forwarded[1],
+            json!({"jsonrpc":"2.0","id":0,"result":{"content":[]}})
+        );
+        assert!(relay_reply(json!({"id":9,"error":error}), 8, &json!(1)).is_err());
+        assert!(relay_reply(json!({"id":8,"error":error,"result":{}}), 8, &json!(1)).is_err());
+        Ok(())
     }
 
     #[test]
