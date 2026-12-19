@@ -423,6 +423,16 @@ impl Store {
         self.conn().execute("UPDATE threads SET start_sha = ?1 WHERE id = ?2 AND start_sha IS NULL", params![sha, id])?;
         Ok(())
     }
+    /// Commit the complete device intent before SSH can create anything.
+    pub fn plan_device_worktree(&self, id: &str, path: &str, branch: &str, base: &str, sha: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET worktree_path = ?1, branch = ?2, base = ?3, start_sha = ?4, updated_at = ?5
+             WHERE id = ?6 AND worktree_path IS NULL AND start_sha IS NULL AND started_at IS NULL",
+            params![path, branch, base, sha, now_ms(), id],
+        )?;
+        anyhow::ensure!(changed == 1, "Missing or already initialized device thread");
+        Ok(())
+    }
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         let changed = self.conn().execute(
             "UPDATE threads SET worktree_path = ?1, branch = ?2, base = ?3, updated_at = ?4 WHERE id = ?5",

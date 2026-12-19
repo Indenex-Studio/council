@@ -186,8 +186,12 @@ pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Res
 
 /// Run git on the device (in `cwd` there).
 pub fn git(device: &str, cwd: &str, args: &[&str]) -> Result<String> {
-    let d = get(device)?;
-    let out = run_blocking(&d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), Duration::from_secs(120))?;
+    git_on(&get(device)?, cwd, args)
+}
+
+/// Keep one device configuration throughout an operation, including identity checks.
+pub(crate) fn git_on(d: &DeviceConfig, cwd: &str, args: &[&str]) -> Result<String> {
+    let out = run_blocking(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), Duration::from_secs(120))?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -211,26 +215,24 @@ pub fn repo_on(d: &DeviceConfig, project_id: &str) -> Result<String> {
     d.repos.get(project_id).cloned().with_context(|| format!("Set this project's repo folder on {} first (Settings → Devices)", d.name))
 }
 
-/// Make the worker's worktree on the device: fetch the base branch and branch off what's on GitHub
-/// (the device's checkout may be behind). Returns the folder there.
-pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str) -> Result<String> {
+/// Resolve on the device before issuing a worktree creation request. A retry
+/// must use the same object even if the source has moved in the meantime.
+pub fn worktree_start(d: &DeviceConfig, project_id: &str, base: &str) -> Result<String> {
     let repo = repo_on(d, project_id)?;
-    let dir = format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"));
-    let _ = git(&d.name, &repo, &["fetch", "-q", "origin", base]);
-    let start = if git(&d.name, &repo, &["rev-parse", "-q", "--verify", &format!("origin/{base}")]).is_ok() { format!("origin/{base}") } else { base.to_string() };
-    git(&d.name, &repo, &["worktree", "add", "-q", "-b", branch, &dir, &start]).with_context(|| format!("making the worktree on {}", d.name))?;
-    Ok(dir)
+    let _ = git_on(d, &repo, &["fetch", "-q", "origin", base]);
+    let resolve = |reference: &str| git_on(d, &repo, &["rev-parse", "--verify", "--end-of-options", &format!("{reference}^{{commit}}")]);
+    let sha = resolve(&format!("refs/remotes/origin/{base}")).or_else(|_| resolve(&format!("refs/heads/{base}")))?;
+    Ok(sha.trim().to_owned())
 }
 
-pub fn remove_worktree(device: &str, project_id: &str, dir: &str, force: bool) -> Result<()> {
-    let d = get(device)?;
-    let repo = repo_on(&d, project_id)?;
+pub(crate) fn remove_worktree(d: &DeviceConfig, project_id: &str, dir: &str, force: bool) -> Result<()> {
+    let repo = repo_on(d, project_id)?;
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
     }
     args.push(dir);
-    git(device, &repo, &args).map(|_| ())
+    git_on(d, &repo, &args).map(|_| ())
 }
 
 #[cfg(test)]

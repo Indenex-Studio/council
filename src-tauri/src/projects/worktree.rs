@@ -5,7 +5,10 @@ use crate::store::{Store, Thread};
 use anyhow::{ensure, Result};
 use std::path::Path;
 
+pub(super) mod device;
+
 pub(super) enum Folder {
+    Device(device::Target),
     Scratch(String),
     Git { path: String, branch: String, base: String },
 }
@@ -18,6 +21,7 @@ pub(super) fn attach(store: &Store, thread: &Thread, setup: Result<Folder>, head
             store.delete_thread(&thread.id)?;
             return Err(e);
         }
+        Ok(Folder::Device(target)) => return target.create(store, thread),
         Ok(Folder::Scratch(path)) => return store.set_thread_worktree(&thread.id, &path, None, None),
         Ok(Folder::Git { path, branch, base }) => (path, branch, base),
     };
@@ -39,6 +43,9 @@ pub(super) fn first_message(store: &Store, thread: &Thread, message: Option<Stri
         return Ok(message);
     }
     let (Some(path), Some(branch)) = (&thread.worktree_path, &thread.branch) else { return Ok(message) };
+    if let Some((name, dir)) = crate::devices::split(path) {
+        device::reconcile(thread, name, dir)?;
+    }
     let wt = Path::new(path);
     ensure!(git::current_branch(wt)? == branch.as_str(), "Worker checkout is no longer on {branch}");
     if thread.start_sha.is_none() {

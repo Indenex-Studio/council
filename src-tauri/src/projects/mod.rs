@@ -453,9 +453,8 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 BackendKind::Codex => &s.codex_branch_pattern,
             };
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
-            let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
-            let target = crate::devices::remote_path(dev, &dir);
-            return Ok(worktree::Folder::Git { path: target, branch, base });
+            let pin = crate::devices::worktree_start(&d, &project.id, n.start_from.as_deref().unwrap_or(&base))?;
+            return worktree::device::plan(&d, &thread, branch, base, pin).map(worktree::Folder::Device);
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
@@ -867,8 +866,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     st.store.set_thread_session(thread_id, None)?;
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    restart_worker(st, sink, &thread, Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
@@ -951,7 +949,11 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     if let (Some((dev, dir)), Some(_)) = (thread.worktree_path.as_deref().and_then(crate::devices::split), &thread.branch) {
         if delete_worktree {
             let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
-            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+            let target = thread.clone();
+            tokio::task::spawn_blocking(move || {
+                let device = worktree::device::verify_removal(&target, &dev, &dir)?;
+                crate::devices::remove_worktree(&device, &pid, &dir, force)
+            }).await??;
         }
     } else if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
         match (&thread.branch, &project.repo_path) {
