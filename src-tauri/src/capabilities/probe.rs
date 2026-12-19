@@ -15,6 +15,11 @@ pub struct Status {
 }
 
 const LIMIT: usize = 2 << 20;
+struct HttpSession {
+    id: Option<reqwest::header::HeaderValue>,
+    version: String,
+}
+
 enum Transport {
     #[cfg(test)]
     Script(std::collections::VecDeque<(&'static str, Value)>),
@@ -22,11 +27,7 @@ enum Transport {
         tokio::process::Child,
         BufReader<tokio::process::ChildStdout>,
     ),
-    Http(
-        reqwest::Client,
-        reqwest::Url,
-        Option<reqwest::header::HeaderValue>,
-    ),
+    Http(reqwest::Client, reqwest::Url, Option<HttpSession>),
 }
 
 impl Transport {
@@ -139,20 +140,45 @@ impl Transport {
                     .post(url.clone())
                     .header("accept", "application/json, text/event-stream")
                     .json(&msg);
-                if let Some(s) = session {
-                    req = req.header("mcp-session-id", s.clone());
-                }
-                if id != 1 {
-                    req = req.header("mcp-protocol-version", "2025-06-18");
+                let initializing = method == "initialize";
+                if initializing {
+                    if id == 0 || session.is_some() {
+                        bail!("Invalid MCP initialization");
+                    }
+                } else {
+                    let negotiated = session
+                        .as_ref()
+                        .context("HTTP MCP session not initialized")?;
+                    if let Some(s) = &negotiated.id {
+                        req = req.header("mcp-session-id", s.clone());
+                    }
+                    req = req.header("mcp-protocol-version", &negotiated.version);
                 }
                 let res = req.send().await?.error_for_status()?;
-                if id == 1 {
-                    *session = res.headers().get("mcp-session-id").cloned();
-                }
                 if id == 0 {
                     return Ok(Value::Null);
                 }
-                http_reply(res, id).await?
+                let session_id = res.headers().get("mcp-session-id").cloned();
+                let reply = http_reply(res, id).await?;
+                if initializing {
+                    if reply["id"] != id
+                        || reply.get("error").is_some()
+                        || reply.get("method").is_some()
+                    {
+                        bail!("Invalid HTTP MCP initialization response");
+                    }
+                    let version = reply["result"]["protocolVersion"]
+                        .as_str()
+                        .context("Missing HTTP MCP protocol version")?;
+                    if !matches!(version, "2025-03-26" | "2025-06-18" | "2025-11-25") {
+                        bail!("Unsupported HTTP MCP protocol version");
+                    }
+                    *session = Some(HttpSession {
+                        id: session_id,
+                        version: version.into(),
+                    });
+                }
+                reply
             }
         };
         Ok(reply)
@@ -685,6 +711,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_negotiation_is_per_session_and_required_before_followups() -> Result<()> {
+        async fn session(version: Option<&'static str>, supported: bool) -> Result<()> {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/mcp", listener.local_addr()?);
+            let server: McpServer = serde_json::from_value(json!({"name":"fixture","url":url}))?;
+            let mut io = Transport::open(&server)?;
+            let fixture = async {
+                for (i, method) in [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "tools/call",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let (socket, _) = listener.accept().await?;
+                    let mut socket = BufReader::new(socket);
+                    let mut headers = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if socket.read_line(&mut line).await? == 0 {
+                            bail!("missing request");
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        headers.push_str(&line.to_ascii_lowercase());
+                    }
+                    let len = headers
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<usize>()?;
+                    let mut body = vec![0; len];
+                    socket.read_exact(&mut body).await?;
+                    let msg: Value = serde_json::from_slice(&body)?;
+                    assert_eq!(msg["method"], *method);
+                    if i == 0 {
+                        assert!(!headers.contains("mcp-protocol-version:"));
+                        assert!(!headers.contains("mcp-session-id:"));
+                    } else {
+                        assert!(headers
+                            .contains(&format!("mcp-protocol-version: {}\r\n", version.unwrap())));
+                        assert!(headers.contains("mcp-session-id: fixture\r\n"));
+                    }
+                    let result = if i == 0 {
+                        json!({"protocolVersion":version})
+                    } else {
+                        json!({})
+                    };
+                    let body = json!({"jsonrpc":"2.0","id":msg["id"],"result":result}).to_string();
+                    let sid = if i == 0 {
+                        "Mcp-Session-Id: fixture\r\n"
+                    } else {
+                        ""
+                    };
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\n{sid}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
+                    if !supported {
+                        break;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let client = async {
+                let result = io
+                    .rpc(1, "initialize", json!({"protocolVersion":"2025-06-18"}))
+                    .await;
+                assert_eq!(result.is_ok(), supported);
+                if !supported {
+                    let err = io.rpc(2, "tools/list", json!({})).await.unwrap_err();
+                    assert!(err.to_string().contains("not initialized"));
+                } else {
+                    io.rpc(0, "notifications/initialized", json!({})).await?;
+                    io.rpc(2, "tools/list", json!({})).await?;
+                    io.rpc(3, "tools/call", json!({})).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(fixture, client)?;
+            Ok(())
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session(Some("2025-03-26"), true),
+                session(Some("2025-06-18"), true),
+                session(Some("2025-11-25"), true),
+                session(Some("2099-01-01"), false),
+                session(None, false)
+            )
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_stream_matches_id_after_notifications_without_waiting_for_eof() -> Result<()> {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -713,7 +835,7 @@ mod tests {
             for part in [
                 ": keepalive\r\n\r\nevent: message\r\nid: 1\r\ndata: {\"method\":\"notifications/progress\"}\r\n\r",
                 "\ndata: {\"id\":8,\"result\":{}}\n\ndata: {\"id\":7,\"method\":\"ping\"}\n\nevent: message\nid: 2\nda",
-                "ta: {\"id\":7,\r\ndata: \"result\":{\"ok\":true}}\r", "\n\r\n: still open\r\n",
+                "ta: {\"id\":7,\r\ndata: \"result\":{\"protocolVersion\":\"2025-03-26\"}}\r", "\n\r\n: still open\r\n",
             ] {
                 socket.write_all(format!("{:x}\r\n{part}\r\n",part.len()).as_bytes()).await?;
             }
@@ -722,10 +844,12 @@ mod tests {
         });
         let server: McpServer = serde_json::from_value(json!({"name":"fixture","url":url}))?;
         let mut io = Transport::open(&server)?;
-        let reply =
-            tokio::time::timeout(Duration::from_secs(3), io.rpc(7, "tools/list", json!({})))
-                .await??;
-        assert_eq!(reply, json!({"ok":true}));
+        let reply = tokio::time::timeout(
+            Duration::from_secs(3),
+            io.rpc(7, "initialize", json!({"protocolVersion":"2025-06-18"})),
+        )
+        .await??;
+        assert_eq!(reply, json!({"protocolVersion":"2025-03-26"}));
         done.send(()).unwrap();
         fixture.await??;
         Ok(())
