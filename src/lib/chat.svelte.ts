@@ -27,6 +27,7 @@ class ChatStore {
   /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
   onFinished: ((messageId: string) => void) | null = null;
   private started = false;
+  private sidebar?: { again: boolean; done: Promise<void> };
   private target: string | null = null;
   private expectedProject: string | null = null;
   private relinking = new Set<string>();
@@ -59,6 +60,8 @@ class ChatStore {
   constructor() {
     onForget(removal => {
       if (!removal) {
+        this.sidebar = undefined;
+        this.recent = [];
         this.removedChats.clear();
         this.live = {};
         this.activity = {};
@@ -94,6 +97,7 @@ class ChatStore {
     await onEvent<{ chat_id: string; project_id: string | null; association_generation?: number }>("chat-relinked", e => {
       const generation = e.association_generation;
       this.observeProject(e.chat_id, e.project_id, generation);
+      void this.loadRecent();
       if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation >= generation) return;
       historyCache.drop("chat", e.chat_id);
       if (this.target !== e.chat_id || this.relinking.has(e.chat_id)) return;
@@ -119,12 +123,30 @@ class ChatStore {
     await this.loadRecent();
   }
 
-  async loadRecent() {
-    try {
-      this.recent = (await api.chatsRecent()).filter(c => !this.removedChats.has(c.id));
-    } catch (e) {
-      this.error = String(e);
+  loadRecent(): Promise<void> {
+    // One list read per burst, plus one trailing read if it was superseded.
+    // A reset detaches the old owner, including its queued follow-up.
+    if (this.sidebar) {
+      this.sidebar.again = true;
+      return this.sidebar.done;
     }
+    const owner = { again: false, done: Promise.resolve() };
+    this.sidebar = owner;
+    owner.done = (async () => {
+      do {
+        owner.again = false;
+        try {
+          const rows = await api.chatsRecent();
+          if (this.sidebar !== owner) return;
+          if (!owner.again) this.recent = rows.filter(c => !this.removedChats.has(c.id));
+        } catch (e) {
+          if (this.sidebar !== owner) return;
+          if (!owner.again) this.error = String(e);
+        }
+      } while (owner.again);
+      if (this.sidebar === owner) this.sidebar = undefined;
+    })();
+    return owner.done;
   }
 
   async open(id: string | null, projectId: string | null = null) {
