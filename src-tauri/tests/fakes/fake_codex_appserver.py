@@ -154,6 +154,13 @@ def block_input():
     while unread[0] < capacity:
         fcntl.ioctl(0, termios.FIONREAD, unread)
         time.sleep(.001)
+    if mode.startswith("session-partial-exit-"):
+        # Fork only after the pipe fills. Neither process drains stdin.
+        fork_descendant(False)
+        Path("full").write_text(f"{os.getpid()} ready")
+        while not Path("release").exists():
+            time.sleep(.001)
+        os._exit(0)
     Path("full").write_text(f"{os.getpid()} ready")
     signal.pause()
 
@@ -208,11 +215,11 @@ while True:
         if mode == "session-invalid":
             result = {}
         send({"jsonrpc": "2.0", "id": mid, "result": result})
-        if mode == "session-block-start":
+        if mode in ("session-block-start", "session-partial-exit-start"):
             block_input()
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
-    elif mode == "session-block-steer" and meth == "turn/start":
+    elif mode in ("session-block-steer", "session-partial-exit-steer") and meth == "turn/start":
         send({"id": mid, "result": {"turn": {"id": "busy"}}})
         block_input()
     elif mode.startswith("session-exit-queued-") and meth == "turn/start":

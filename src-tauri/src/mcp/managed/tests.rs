@@ -1228,14 +1228,29 @@ async fn t74_exited_launcher_drains_final_frames_and_kills_stdout_holder() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn t74_stop_cancels_full_pipe_start_and_steer_without_replay() {
+    full_pipe(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_launcher_exit_during_partial_write_kills_stdin_holder_without_replay() {
+    if in_subreaper() {
+        full_pipe(true).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn full_pipe(launcher_exit: bool) {
     use crate::projects::{self, worker::Cmd};
     use std::time::Duration;
     for steer in [false, true] {
-        let (folder, st, t) = discovery(if steer {
-            "session-block-steer"
+        let behavior = if launcher_exit {
+            "partial-exit"
         } else {
-            "session-block-start"
-        });
+            "block"
+        };
+        let request = if steer { "steer" } else { "start" };
+        let (folder, st, t) = discovery(&format!("session-{behavior}-{request}"));
         let requests = folder.path().join("requests");
         let first = steer.then(|| "first".to_string());
         projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), first)
@@ -1266,15 +1281,25 @@ async fn t74_stop_cancels_full_pipe_start_and_steer_without_replay() {
         projects::command(&st, &t.id, Cmd::Send("tail".into()))
             .await
             .unwrap();
-        projects::stop(&st, &t.id).await.unwrap();
+        if launcher_exit {
+            std::fs::write(folder.path().join("release"), "").unwrap();
+        } else {
+            projects::stop(&st, &t.id).await.unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(2), async {
             while projects::is_running(&st, &t.id).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("Stop waited for a blocked write");
-        assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
+        .expect("teardown waited for a blocked write");
+        if launcher_exit {
+            assert_tree_gone(&folder.path().join("tree")).await;
+        }
+        assert_eq!(
+            st.store.thread(&t.id).unwrap().status,
+            if launcher_exit { "failed" } else { "stopped" }
+        );
         // SAFETY: only test whether our positive fixture PID still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
