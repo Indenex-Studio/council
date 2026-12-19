@@ -13,6 +13,18 @@ from pathlib import Path
 control = Path("discovery-mode")
 mode = control.read_text().strip() if control.is_file() else "normal"
 account = Path(os.environ["CODEX_HOME"]).name if "CODEX_HOME" in os.environ else "default"
+if mode.startswith("block-probe-"):
+    import signal
+    phase = {"features": 1, "mcp": 2}.get(sys.argv[1])
+    if phase is None:
+        Path("unexpected-launch").touch()
+    else:
+        if "--disable" in sys.argv:
+            phase += 2
+        with Path("probes").open("a") as log:
+            print(phase, file=log)
+        if mode == f"block-probe-{phase}":
+            signal.pause()
 if sys.argv[1:3] == ["features", "list"]:
     if mode == "feature-error":
         sys.exit(1)

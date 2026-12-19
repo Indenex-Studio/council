@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -28,7 +29,23 @@ pub enum Cmd {
     Stop,
 }
 
-pub type Workers = tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>;
+pub type Workers = tokio::sync::Mutex<HashMap<String, Commands>>;
+
+/// Discovery and spawn retries wait on this signal without consuming the
+/// ordered command stream. Once running, the worker handles the queued command.
+pub struct Commands {
+    tx: mpsc::UnboundedSender<Cmd>,
+    startup: CancellationToken,
+}
+
+impl Commands {
+    pub fn send(&self, cmd: Cmd) -> Result<(), mpsc::error::SendError<Cmd>> {
+        if matches!(cmd, Cmd::Stop | Cmd::Interrupt) {
+            self.startup.cancel();
+        }
+        self.tx.send(cmd)
+    }
+}
 
 pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
     let mut v = json!({"thread_id": thread_id, "kind": kind});
@@ -42,29 +59,50 @@ pub fn emit_item(sink: &Sink, item: &Item) {
     emit(sink, &item.thread_id, "item", json!({"item": item}));
 }
 
-/// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+/// All local and device launches register before even the first CLI probe.
+/// Report discovery errors to the caller while the task owns cleanup.
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    {
+    let startup = CancellationToken::new();
+    if let Some(m) = first {
+        let _ = tx.send(Cmd::Send(m));
+    }
+    let thread = {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
-    }
-    if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
-    }
-    let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-    st.store.set_thread_status(&thread_id, "starting", None)?;
+        let thread = st.store.thread(&thread_id)?;
+        st.store.set_thread_status(&thread_id, "starting", None)?;
+        w.insert(thread_id.clone(), Commands { tx, startup: startup.clone() });
+        thread
+    };
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
-    super::status_changed(&st, &thread_id, &old, "starting");
+    super::status_changed(&st, &thread_id, &thread.status, "starting");
+    let (ready, launched) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
-        st.workers.lock().await.remove(&thread_id);
+        let prepared = tokio::select! {
+            biased;
+            _ = startup.cancelled() => None,
+            result = super::worker_spec(&st, &thread) => Some(result),
+        };
+        let mut ready = Some(ready);
+        let r = match prepared {
+            None => {
+                let _ = st.store.set_thread_status(&thread_id, "stopped", None);
+                emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
+                super::status_changed(&st, &thread_id, "starting", "stopped");
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            Some(Ok(spec)) => {
+                let _ = ready.take().unwrap().send(Ok(()));
+                run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, startup).await
+            }
+        };
         st.grants.revoke_thread(&thread_id);
-        if let Err(e) = r {
+        if let Err(e) = &r {
             let msg = format!("{e:#}");
             let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
             let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
@@ -74,8 +112,12 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
             }
             emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
         }
+        st.workers.lock().await.remove(&thread_id);
+        if let Some(ready) = ready {
+            let _ = ready.send(r);
+        }
     });
-    Ok(())
+    launched.await.context("Worker startup ended unexpectedly")?
 }
 
 struct Ctx {
@@ -273,7 +315,7 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, startup: CancellationToken) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     if account != spec.account { bail!("Worker account changed after discovery"); }
@@ -301,7 +343,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
-        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        let mut child = tokio::select! {
+            biased;
+            _ = startup.cancelled() => {
+                ctx.set_status("stopped", None);
+                return Ok(());
+            }
+            child = plan.spawn_piped() => child.with_context(|| format!("could not start {}", plan.program.display()))?,
+        };
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -670,7 +719,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
+        w.insert(thread_id.clone(), Commands { tx, startup: CancellationToken::new() });
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;

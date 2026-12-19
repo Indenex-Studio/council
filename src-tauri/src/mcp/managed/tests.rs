@@ -491,16 +491,9 @@ async fn t74_failed_discovery_or_unverified_disables_block_launch() {
 async fn t74_refused_override_never_retries_unprotected() {
     for name in ["other", "claude-in-firefox", "still-running"] {
         let (folder, st, t) = discovery(&format!("refuse-{name}"));
-        let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
-        crate::projects::worker::spawn(
-            st.clone(),
-            st.sink(),
-            t.id.clone(),
-            spec,
-            Some("fixture".into()),
-        )
-        .await
-        .unwrap();
+        crate::projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("fixture".into()))
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(6), async {
             while crate::projects::is_running(&st, &t.id).await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -533,16 +526,9 @@ async fn t74_app_server_session_must_confirm_isolation_before_first_turn() {
         st.store
             .set_thread_session(&t.id, Some("resume-fixture"))
             .unwrap();
-        let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
-        crate::projects::worker::spawn(
-            st.clone(),
-            st.sink(),
-            t.id.clone(),
-            spec,
-            Some("fixture".into()),
-        )
-        .await
-        .unwrap();
+        crate::projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("fixture".into()))
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(6), async {
             while crate::projects::is_running(&st, &t.id).await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -596,7 +582,6 @@ async fn cancel_startup(stop: bool, blocked: bool) {
     } else {
         "session-ready"
     });
-    let spec = projects::worker_spec(&st, &t).await.unwrap();
     let requests = folder.path().join("requests");
     let cancel = move || if stop { Cmd::Stop } else { Cmd::Interrupt };
     let sink: crate::chats::Sink = if blocked {
@@ -615,7 +600,7 @@ async fn cancel_startup(stop: bool, blocked: bool) {
             }
         })
     };
-    projects::worker::spawn(st.clone(), sink, t.id.clone(), spec, Some("first".into()))
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("first".into()))
         .await
         .unwrap();
     if blocked {
@@ -674,4 +659,75 @@ async fn t74_stop_at_dispatch_boundary_sends_zero_prompts() {
 #[tokio::test]
 async fn t74_interrupt_at_dispatch_boundary_sends_zero_prompts() {
     cancel_startup(false, false).await;
+}
+
+async fn wait_for_file(path: &Path, expected: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .contains(expected)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture did not report {expected} in {}", path.display()));
+}
+
+async fn cancel_discovery(stop: bool) {
+    use crate::projects;
+    for phase in 1..=4 {
+        let (folder, st, t) = discovery(&format!("block-probe-{phase}"));
+        // Use the same thread for the initial launch and the resume. Both must
+        // register before probing, and each gets an independent cancellation.
+        for resume in [false, true] {
+            let probes = folder.path().join("probes");
+            std::fs::write(&probes, "").unwrap();
+            let launch = async {
+                if resume {
+                    st.store
+                        .set_thread_session(&t.id, Some("saved-session"))
+                        .unwrap();
+                    projects::resume(st.clone(), st.sink(), &t.id, Some("resume".into())).await
+                } else {
+                    projects::send(st.clone(), st.sink(), &t.id, "initial", "Council").await
+                }
+            };
+            let cancel = async {
+                wait_for_file(&probes, &format!("{phase}\n")).await;
+                assert!(projects::is_running(&st, &t.id).await);
+                projects::command(&st, &t.id, projects::worker::Cmd::Send("queued".into()))
+                    .await
+                    .unwrap();
+                if stop {
+                    projects::stop(&st, &t.id).await.unwrap();
+                } else {
+                    projects::interrupt(&st, &t.id).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(launch, cancel)
+            })
+            .await
+            .expect("discovery did not cancel promptly");
+            result.unwrap();
+            assert!(!projects::is_running(&st, &t.id).await);
+            assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
+            assert_eq!(
+                std::fs::read_to_string(&probes).unwrap().lines().count(),
+                phase
+            );
+            assert!(!folder.path().join("unexpected-launch").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn t74_stop_cancels_each_discovery_probe_and_resume() {
+    cancel_discovery(true).await;
+}
+
+#[tokio::test]
+async fn t74_interrupt_cancels_each_discovery_probe_and_resume() {
+    cancel_discovery(false).await;
 }

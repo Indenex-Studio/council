@@ -511,13 +511,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
         return st.store.thread(&thread.id);
     }
-    let spec = worker_spec(&st, &thread).await.inspect_err(|error| {
-        let msg = format!("{error:#}");
-        let _ = st.store.set_thread_status(&thread.id, "failed", Some(&msg));
-        emit(&sink, &thread.id, "status", json!({"status":"failed","error":msg}));
-        status_changed(&st, &thread.id, &thread.status, "failed");
-    })?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -764,8 +758,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     } else if thread.cloud {
         start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
-        let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+        worker::spawn(st.clone(), sink, thread_id.to_string(), Some(labelled)).await
     }
 }
 
@@ -834,8 +827,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         };
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), msg).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -851,9 +843,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
     st.store.set_thread_session(thread_id, None)?;
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
-    let thread = st.store.thread(thread_id)?;
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.

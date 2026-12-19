@@ -170,9 +170,7 @@ pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind
     if super::is_running(st, thread_id).await {
         super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
     } else {
-        let t = st.store.thread(thread_id)?;
-        let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), Some(sent.to_string())).await
     }
 }
 
@@ -263,12 +261,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     }
     let text = notes.join("\n");
     let started = async {
-        let spec = super::worker_spec(st, &t).await?;
         for n in &notes {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), Some(text.clone())).await
     }
     .await;
     if let Err(e) = started {
@@ -382,11 +379,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
             return;
         }
         let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
-        }
-        .await;
+        let started = super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), Some(t.task.clone())).await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
             let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
