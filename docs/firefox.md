@@ -83,7 +83,9 @@ Council delays idle status, scratch cleanup and supervisor completion until
 the queue drains and outstanding turns and steer requests settle. If the
 output stream closes with work pending, the worker fails with a timeline
 warning. Both Claude and Codex check for pipe hangup before dispatch and
-count unsent messages separately from uncertain deliveries.
+again during writes. While stdin is blocked, a timer rechecks stdout every
+10 ms so EOF can end the session even when the launcher stays alive.
+Council counts unsent messages separately from uncertain deliveries.
 This includes accepted follow-ups during discovery, account validation,
 process spawn, initialization and inventory verification. Cancellation
 also reports the count of discarded prompts.
@@ -91,6 +93,12 @@ Stop cancels a blocked input write and closes the session. Council treats the
 interrupted prompt as uncertain, reports the unsent queue separately and
 never retries a partial frame.
 Check the thread before manually resending anything.
+
+Claude follow-ups can stream before an earlier result arrives. Council
+counts each fully written user message until a terminal `result` arrives.
+This assumes one result per message. If a CLI combines several prompts
+into one result, Council may keep the worker busy until Stop or EOF. On
+EOF, unanswered writes and a partial write count as uncertain deliveries.
 
 ## Worker interface
 
@@ -247,6 +255,17 @@ T135 adds three T74 cases.
 - `claude_eof_reports_accepted_unsent_followups_without_replay` closes
   stdout while leaving stdin open. Two accepted follow-ups produce a single
   warning and no further writes.
+
+T148 adds three fake Claude cases to T74.
+
+- `claude_stdout_eof_aborts_partial_write_with_live_launcher` checks that
+  closing stdout with a full stdin pipe triggers teardown within two seconds.
+  The warning identifies one uncertain delivery and one unsent follow-up.
+- `claude_first_result_does_not_finish_outstanding_followups_on_eof` checks
+  that one result leaves one or two written follow-ups unconfirmed. There
+  is no idle event, scratch cleanup or automatic replay.
+- `claude_final_result_publishes_one_idle_and_cleans_scratch` checks normal
+  completion when all three results arrive.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
