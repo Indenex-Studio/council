@@ -141,8 +141,10 @@
 {/if}
 
 <style>
-  .popout { height: 100vh; padding: 12px 16px; }
-  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; height: 100vh; }
+  .popout { height: 100%; padding: 12px 16px; }
+  /* 100% of the window (not 100vh: after a maximize WebKitGTK on Wayland can report a stale vh,
+     which pushed the bottom of the window under the taskbar). */
+  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; height: 100%; width: 100%; overflow: hidden; }
   .centre { position: relative; min-width: 0; overflow: hidden; }
   .banner { margin: 8px 12px 0; }
   .show-right { position: absolute; right: 8px; top: 8px; z-index: 3; }
