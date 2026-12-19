@@ -83,6 +83,22 @@ pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> 
 /// The absence of a dispatch row (legacy tickets) never proves non-delivery.
 pub(crate) fn prepare(data: &Path, project: &str, thread: &str, first: bool,
     item: Option<&str>, message: &str) -> Result<Capture> {
+    prepare_work(data,project,thread,first,item,message,None)
+}
+
+/// Commit the request, queue ID and target before any launcher operation.
+/// Legacy queue rows alone can never create this evidence.
+pub(crate) fn prepare_initial(data: &Path,t: &crate::store::Thread,repo: &str,label: &str,message: &str) -> Result<()> {
+    ensure!(t.cloud && t.session_id.is_none(),"Invalid new cloud worker");
+    let item = uuid::Uuid::new_v4().to_string();
+    let target = (repo,t.base.as_deref().context("Missing launch base")?,
+        t.branch.as_deref().context("Missing worker branch")?,label);
+    prepare_work(data,&t.project_id,&t.id,true,Some(&item),message,Some(target))?;
+    Ok(())
+}
+
+fn prepare_work(data: &Path, project: &str, thread: &str, first: bool,
+    item: Option<&str>, message: &str, target: Option<(&str,&str,&str,&str)>) -> Result<Capture> {
     let ticket = uuid::Uuid::new_v4().simple().to_string();
     let mut db = private::open(data)?;
     let tx = db.transaction()?;
@@ -95,6 +111,9 @@ pub(crate) fn prepare(data: &Path, project: &str, thread: &str, first: bool,
     ensure!(tx.execute(insert,
         params![project,thread,ticket])? == 1,"A previous cloud dispatch requires owner recovery");
     tx.execute("INSERT INTO cloud_dispatch(ticket,item,unsent) VALUES(?,?,?)",params![ticket,item,message])?;
+    if let Some((repo,base,branch,label)) = target {
+        tx.execute("INSERT INTO cloud_initial VALUES(?,?,?,?,?)",params![ticket,repo,base,branch,label])?;
+    }
     tx.commit()?;
     Ok(Capture { data:data.into(),ticket,confirmation_revision:None,source:Grant {
         owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
@@ -176,6 +195,11 @@ pub(crate) fn last_failure(data: &Path, project: &str, thread: &str) -> Result<O
 }
 
 impl Capture {
+    pub(crate) fn initial_label(&self) -> Result<Option<String>> {
+        Ok(private::open(&self.data)?.query_row("SELECT label FROM cloud_initial WHERE ticket=?",
+            [&self.ticket],|r|r.get(0)).optional()?)
+    }
+
     pub(crate) fn prepared(&self) -> Result<Option<(String,Option<String>)>> {
         Ok(private::open(&self.data)?.query_row(
             "SELECT unsent,item FROM cloud_dispatch JOIN captures USING(ticket)

@@ -25,10 +25,13 @@ pub(crate) fn expected(data: &Path, t: &crate::store::Thread, repo: &str) -> Res
         ensure!(valid_oid(&oid), "Invalid launch revision");
         return Ok(Some(oid));
     }
+    // Only a never-dispatched initial ticket for this exact target may
+    // predate its pin. Repeat this predicate atomically when inserting it.
     let prior: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
+        AND ticket NOT IN (SELECT ticket FROM awaiting_launch_pin WHERE repo=?3 COLLATE NOCASE AND base=?4 AND branch=?5)
         UNION ALL SELECT 1 FROM launch_pins WHERE project=?1 AND author=?2
         UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2)",
-        params![t.project_id,t.id],|r|r.get(0))?;
+        params![t.project_id,t.id,repo,t.base,t.branch],|r|r.get(0))?;
     ensure!(!prior && t.session_id.is_none(),
         "No trusted launch pin. Use Recover launch base on the desktop with independent launch evidence");
     Ok(None)
@@ -55,6 +58,7 @@ pub(crate) fn record_pin(data: &Path, t: &crate::store::Thread, repo: &str, oid:
     ensure!(db.execute("INSERT INTO worker_launches
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE ?6='desktop-owner' OR
         (?7 IS NULL AND NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
+            AND ticket NOT IN (SELECT ticket FROM awaiting_launch_pin WHERE repo=?3 COLLATE NOCASE AND base=?4 AND branch=?9)
             UNION ALL SELECT 1 FROM launch_pins WHERE project=?1 AND author=?2
         UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2))",
         params![t.project_id,t.id,repo,branch,oid,provenance,t.session_id,crate::store::now_ms(),worker])? == 1,

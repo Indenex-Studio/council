@@ -50,6 +50,15 @@ pub(super) fn reconcile(st: &AppState, sink: &Sink, thread: &str) -> Result<()> 
     let t = st.store.thread(thread)?;
     if let Some(c) = crate::mcp::capture::pending(&st.paths.data,&t.project_id,thread)? {
         if let Some((_,Some(id))) = c.prepared()? {
+            // The private ticket commits first. A crash before the timeline
+            // insert is repaired using its original ID, never a second brief.
+            if let Some(label) = c.initial_label()? {
+                let added = st.store.conn().execute("INSERT INTO thread_items
+                    (id,thread_id,kind,label,text,data,status,created_at)
+                    VALUES(?,?,'user',?,?,?,'queued',?) ON CONFLICT(id) DO NOTHING",
+                    params![id,thread,label,t.task,json!({"cloud_brief":true}).to_string(),crate::store::now_ms()])?;
+                if added==1 { emit_item(sink,&st.store.item(&id)?); }
+            }
             let item = st.store.item(&id)?;
             ensure!(item.thread_id==thread && item.kind=="user","Queued work changed");
             if item.status.as_deref()==Some("sending") {

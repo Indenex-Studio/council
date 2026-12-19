@@ -84,6 +84,13 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
           ticket TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_dispatch(
           ticket TEXT PRIMARY KEY, item TEXT, unsent TEXT);
+        CREATE TABLE IF NOT EXISTS cloud_initial(
+          ticket TEXT PRIMARY KEY, repo TEXT NOT NULL, base TEXT NOT NULL,
+          branch TEXT NOT NULL, label TEXT NOT NULL);
+        CREATE VIEW IF NOT EXISTS awaiting_launch_pin AS
+          SELECT c.ticket,i.repo,i.base,i.branch FROM captures c
+          JOIN cloud_initial i USING(ticket) JOIN cloud_dispatch d USING(ticket)
+          WHERE c.acknowledged=0 AND c.manifest IS NULL AND d.unsent IS NOT NULL AND d.item IS NOT NULL;
         CREATE TABLE IF NOT EXISTS cloud_outcomes(
           ticket TEXT PRIMARY KEY, error TEXT, recorded_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS launcher_keys(

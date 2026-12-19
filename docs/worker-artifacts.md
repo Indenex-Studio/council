@@ -59,6 +59,8 @@ Pending capture blocks coordinator Stop, Mark Done, thread removal and project d
 
 ### Task results and queued messages
 
+Before CLI discovery or launcher preparation, Council stores the original brief, timeline ID, repository and branches with the first ticket. If preparation fails, the same thread shows **Failed** and can be resumed immediately. Resume uses the saved request ahead of later messages. A new target cannot inherit it. Only this initial ticket with an unsent request may precede the first trusted launcher pin.
+
 Only creation can authorize a new cloud brief. A sessionless legacy thread without a ticket cannot establish delivery. Ordinary Resume never reconstructs its task. Inspect the original workspace before deciding whether to create a separate worker. Council retries a busy rejection only for the complete standalone provider diagnostic with exit code 1 and empty stdout. Mixed busy and disconnect diagnostics leave delivery uncertain.
 
 Council commits the exact unsent message and its timeline ID with the capture ticket. Immediately before launching the CLI it clears the unsent marker. A crash after that boundary can require manual recovery even if the process never started. Older tickets without this evidence are treated as uncertain. With restart recovery enabled, Council also resumes idle cloud threads with queued work. It restores pre-launch reservations, retries only known unsent messages and uses capture-only requests for unresolved turns with a known session. An unidentified attempted dispatch requires desktop owner recovery.
@@ -68,6 +70,8 @@ The original task result and the artifact receipt are separate records. A succes
 Cloud messages are saved in timeline order before Council wakes the worker. **Queued** messages wait through capture recovery and remain available on Resume after retry exhaustion or a restart. **Sending** means Council reserved the message before launching the CLI. **Delivered** means the CLI reported a terminal result, including a failed task. A definite busy rejection returns the message to the queue. **Delivery unknown** means a disconnect or interruption left acceptance uncertain. Check the original session before deciding whether to send it again. Council never automatically resends an uncertain message.
 
 ## Irrecoverable expiry
+
+For legacy workers missing both the session ID and capture history, delivery is unknown. Council blocks completion, forced removal and project deletion. Check the provider independently. If recovery is impossible, the main desktop owner can record a reason and confirm abandonment. This permits removal without recording success or canceling any remote task.
 
 The desktop confirmation covers one recovery revision for the worker and project. Resuming, receiving a manifest or new block, or recovering the launch pin invalidates the open dialog even if the worker stops again. A stale confirmation preserves partial files and requires a new inspection and confirmation.
 

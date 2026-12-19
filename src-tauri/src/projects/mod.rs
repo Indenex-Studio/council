@@ -559,36 +559,49 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
     st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
     let thread = st.store.thread(&thread.id)?;
-    st.store.set_thread_started(&thread.id)?;
-    note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
-    if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
-            let branch = branch.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, "codex", &branch, &next).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
-    cloud_delivery::enqueue(&st,&sink,&thread.id,&label,&thread.task,true)?;
-    // Only creation may authorize the original brief. Pin the launcher first.
-    let launch = cloud_launch(&st,&thread).await?;
-    let item = cloud_delivery::next(&st.store,&thread.id)?.context("Missing original cloud brief")?;
-    anyhow::ensure!(item.data.as_ref().is_some_and(|d|d["cloud_brief"]==true),"Cloud queue changed before launch");
-    let message = cloud_delivery::message(&st,&thread,&item)?;
-    crate::mcp::capture::prepare(&st.paths.data,&thread.project_id,&thread.id,true,Some(&item.id),&message)?;
-    worker::spawn_cloud(st.clone(),sink,thread.id.clone(),launch,None).await?;
+    let message = cloud::brief(project,&thread,&house_rules(&st.settings(),&thread));
+    let result: Result<()> = async {
+        crate::mcp::capture::prepare_initial(&st.paths.data,&thread,
+            project.github_repo.as_deref().context("Missing cloud repository")?,&label,&message)?;
+        cloud_delivery::reconcile(&st,&sink,&thread.id)?;
+        st.store.set_thread_started(&thread.id)?;
+        note(&st, &sink, &thread.id, &format!("Preparing a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
+        if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
+            if st.settings().github_enabled {
+                let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
+                let branch = branch.clone();
+                tokio::spawn(async move {
+                    let msg = match crate::github::claim(&st2, &repo, issue, "codex", &branch, &next).await {
+                        Ok(()) => format!("Claimed issue #{issue} on GitHub."),
+                        Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
+                    };
+                    note(&st2, &sink2, &tid, &msg);
+                });
+            }
+        }
+        start_cloud(st.clone(),sink.clone(),&thread,None).await
+    }.await;
+    if let Err(error) = result {
+        // Return the existing worker ID so callers can Resume without creating
+        // a duplicate thread. Never overwrite a concurrently started worker.
+        let workers = st.workers.lock().await;
+        if !workers.contains_key(&thread.id) {
+            let reason = format!("Cloud launch failed before dispatch. Resume this worker to retry. {error:#}");
+            st.store.set_thread_status(&thread.id,"failed",Some(&reason))?;
+            drop(workers);
+            note(&st,&sink,&thread.id,&reason);
+            emit(&sink,&thread.id,"status",json!({"status":"failed","error":reason}));
+            status_changed(&st,&thread.id,&thread.status,"failed");
+        }
+        return st.store.thread(&thread.id);
+    }
     st.store.thread(&thread.id)
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    static OFFLINE_LAUNCH: worker::CloudLaunch;
+    static OFFLINE_LAUNCH: Option<worker::CloudLaunch>;
 }
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
@@ -596,7 +609,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     crate::mcp::capture::dispatchable(&st.paths.data,thread)?;
     #[cfg(test)]
     if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
-        return worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await;
+        return worker::spawn_cloud(st,sink,thread.id.clone(),launch.context("fixture launcher unavailable")?,first).await;
     }
     let launch = cloud_launch(&st,thread).await?;
     worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await
@@ -1291,6 +1304,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_first_launcher_resumes_same_brief_once_without_restart() -> Result<()> {
+        use crate::mcp::{capture,review};
+        let (root,st,sink,_,p) = setup_disk(false,true);
+        st.store.conn().execute("UPDATE projects SET github_repo='example/fixture' WHERE id=?",[&p.id])?;
+        let mut request = new(&p,&st,BackendKind::Codex,"Launch offline");
+        request.cloud = true;
+        let t = OFFLINE_LAUNCH.scope(None,start_thread(st.clone(),sink.clone(),request)).await?;
+        assert_eq!(t.status,"failed");
+        assert!(t.error.as_deref().unwrap().contains("fixture launcher unavailable"));
+        assert!(!is_running(&st,&t.id).await);
+        let ticket = capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap();
+        let saved = ticket.prepared()?.unwrap();
+        let brief = cloud_delivery::next(&st.store,&t.id)?.unwrap();
+        assert_eq!(saved.1.as_deref(),Some(brief.id.as_str()));
+        assert!(saved.0.contains(&t.task));
+        assert_eq!(review::expected(&st.paths.data,&t,"example/fixture")?,None);
+        assert!(review::expected(&st.paths.data,&t,"fork/fixture").is_err());
+        assert!(review::record_pin(&st.paths.data,&t,"fork/fixture",&"a".repeat(40),false).is_err());
+        assert!(require_cloud_receipt(&st,&t).is_err());
+        st.store.conn().execute("UPDATE projects SET instructions='changed after failure' WHERE id=?",[&p.id])?;
+        cloud_delivery::enqueue(&st,&sink,&t.id,"Owner","second message",false)?;
+        assert!(OFFLINE_LAUNCH.scope(None,resume(st.clone(),sink.clone(),&t.id,None)).await.is_err());
+        assert_eq!(ticket.prepared()?.unwrap(),saved);
+        review::record_pin(&st.paths.data,&t,"example/fixture",&"a".repeat(40),false)?;
+        let account = st.store.account(t.account_id.as_deref().unwrap())?;
+        let launch = worker::CloudLaunch { program:fake("fake_codex_cloud.sh").into(),account,
+            cwd:root.path().into(),env:None,model:None };
+        OFFLINE_LAUNCH.scope(Some(launch),resume(st.clone(),sink.clone(),&t.id,None)).await?;
+        assert_eq!(wait_status(&st,&t.id,&["idle"]).await,"idle");
+        stop_and_wait(&st,&t.id).await;
+        assert!(ticket.acknowledged()?);
+        assert!(cloud_delivery::next(&st.store,&t.id)?.is_none());
+        let items = st.store.items(&t.id,None)?;
+        let messages: Vec<_> = items.iter().filter(|i|i.kind=="user").collect();
+        assert_eq!(messages.len(),2);
+        assert_eq!(messages[0].id,brief.id);
+        assert_eq!(messages[1].text,"second message");
+        assert!(messages.iter().all(|m|m.status.as_deref()==Some("delivered")));
+        let echoes: Vec<_> = items.iter().filter(|i|i.text.starts_with("Cloud says:")).collect();
+        assert_eq!(echoes.len(),2);
+        assert!(echoes[0].text.starts_with("Cloud says: You are a cloud worker"));
+        assert_eq!(echoes[1].text,"Cloud says: second message");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn startup_recovers_only_unsent_tickets_and_idle_queues() -> Result<()> {
         use crate::mcp::{capture,review};
         for crash in ["ticket","reserved","uncertain","idle"] {
@@ -1322,7 +1381,7 @@ mod tests {
             *st.interrupted.lock().unwrap() = ids;
             let launch = worker::CloudLaunch { program:fake("fake_codex_cloud.sh").into(),account,
                 cwd:root.path().into(),env:None,model:None };
-            OFFLINE_LAUNCH.scope(launch,resume_interrupted(&st)).await;
+            OFFLINE_LAUNCH.scope(Some(launch),resume_interrupted(&st)).await;
             if crash=="uncertain" {
                 assert!(!is_running(&st,&t.id).await);
                 assert_eq!(st.store.item(&id)?.status.as_deref(),Some("uncertain"));
