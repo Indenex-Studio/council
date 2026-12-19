@@ -117,3 +117,18 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
 /* A message the Index jumped to. */
 .flash { animation: council-flash 2.2s ease-out; border-radius: 6px; }
 @keyframes council-flash { 0%, 30% { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); } 100% { background: transparent; box-shadow: none; } }
+
+/* The chat fills the space left by banners. Only its timeline scrolls. */
+.centre:has(> :is(.chat, .thread, .ask, .group)) {
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+}
+.centre > :is(.chat, .thread, .ask, .group) { flex: 1; min-height: 0; }
+:is(.chat, .thread, .ask, .group) > .scroll {
+  min-height: 0;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+:is(.chat, .thread, .ask, .group) > .scroll > * { flex-shrink: 0; min-width: 0; }
+:is(.chat, .thread, .ask, .group) > :is(.composer, .controls) { flex: none; }
