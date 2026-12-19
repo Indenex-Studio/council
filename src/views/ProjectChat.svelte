@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -109,9 +110,7 @@
   $effect(() => {
     void c?.items.length;
     void Object.values(projects.chatLive).join("").length;
-    queueMicrotask(() => {
-      if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 240) scroller.scrollTop = scroller.scrollHeight;
-    });
+    queueMicrotask(() => follow(scroller));
   });
 
   // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.

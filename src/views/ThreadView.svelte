@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -77,9 +78,7 @@
   $effect(() => {
     void v?.items.length;
     void projects.live.length;
-    queueMicrotask(() => {
-      if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 240) scroller.scrollTop = scroller.scrollHeight;
-    });
+    queueMicrotask(() => follow(scroller));
   });
 
   async function loadChanges() {

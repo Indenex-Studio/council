@@ -52,7 +52,12 @@
     sending = false;
     if (ok) {
       prompt = "";
-      queueMicrotask(() => scroller?.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }));
+      // Your question near the top, its answers growing below it.
+      setTimeout(() => {
+        const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
+        const el = all?.[all.length - 1];
+        if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
+      }, 60);
     }
   }
   function onKey(e: KeyboardEvent) {

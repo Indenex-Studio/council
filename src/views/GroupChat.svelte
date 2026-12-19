@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -27,11 +28,7 @@
   $effect(() => {
     void v.messages.length;
     void Object.values(chat.live).join("").length;
-    queueMicrotask(() => {
-      if (!scroller) return;
-      const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 200;
-      if (near) scroller.scrollTop = scroller.scrollHeight;
-    });
+    queueMicrotask(() => follow(scroller));
   });
 
   function seatKind(seatId: string | null) {
