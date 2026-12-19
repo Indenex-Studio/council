@@ -545,7 +545,8 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
     let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
-    let (cwd, start) = match cloud::prepare_launcher(&st, project, start_from).await {
+    let source = start_from.unwrap_or(&base);
+    let (cwd, start) = match cloud::prepare_launcher(&st, project, source, None).await {
         Ok(launch) => launch,
         Err(e) => return fail(e),
     };
@@ -578,11 +579,11 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
-    let (cwd, _) = cloud::prepare_launcher(&st, &project, None).await?;
+    let (cwd, _) = cloud::prepare_launcher(&st, &project, thread.base.as_deref().unwrap_or("main"), thread.start_sha.as_deref()).await?;
     launch_cloud(st, sink, thread, first, cwd).await
 }
 
-async fn launch_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, cwd: PathBuf) -> Result<()> {
+async fn launch_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, cwd: Arc<tempfile::TempDir>) -> Result<()> {
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
@@ -1177,7 +1178,7 @@ mod tests {
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
-        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: t.path().to_path_buf(), env: Some("env_1".into()), model: None };
+        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: Arc::new(tempfile::tempdir_in(t.path()).unwrap()), env: Some("env_1".into()), model: None };
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.

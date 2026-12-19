@@ -12,10 +12,11 @@
 use super::{Project, Thread};
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn launcher_dir(st: &AppState, project_id: &str) -> PathBuf {
-    st.paths.data.join("projects").join(project_id).join("cloud-launcher")
+    st.paths.data.join("projects").join(project_id).join("cloud-launches")
 }
 
 fn gh_helper(st: &AppState) -> Result<String> {
@@ -23,42 +24,90 @@ fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
-/// Snapshot the selected GitHub branch. A continuation can start away from the PR base.
-pub async fn prepare_launcher(st: &AppState, project: &Project, start_from: Option<&str>) -> Result<(PathBuf, String)> {
-    // The launcher is shared. Keep concurrent starts from changing FETCH_HEAD or
-    // the checkout between fetch, checkout and recording the pinned commit.
-    static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = PREPARE.lock().await;
-    let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
-    let base = start_from.or(project.base_branch.as_deref()).unwrap_or("main").to_owned();
-    let dir = launcher_dir(st, &project.id);
-    let helper = gh_helper(st)?;
-    let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
-        let mut c = tokio::process::Command::new("git");
-        if let Some(d) = &cwd {
-            c.arg("-C").arg(d);
-        }
-        let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
-        if !out.status.success() {
-            bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    anyhow::ensure!(!base.starts_with('-'), "Invalid cloud starting branch");
-    run(vec!["check-ref-format".into(), format!("refs/heads/{base}")], None).await?;
-    if !dir.join(".git").exists() {
-        std::fs::create_dir_all(dir.parent().unwrap())?;
-        run(
-            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--filter=blob:none".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
-            None,
-        )
-        .await?;
-    } else {
-        run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), format!("refs/heads/{base}")], Some(dir.clone())).await?;
-        run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], Some(dir.clone())).await?;
+async fn run(args: Vec<String>, cwd: Option<PathBuf>) -> Result<String> {
+    let mut c = tokio::process::Command::new("git");
+    if let Some(d) = &cwd {
+        c.arg("-C").arg(d);
     }
-    let sha = super::git::head_sha(&dir)?;
+    let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+// Council creates HTTPS clones. Check Git's effective URLs (including rewrites)
+// and reject extra destinations. Never include a cached URL in diagnostics.
+async fn matches_origin(dir: &Path, repo: &str) -> bool {
+    for path in [dir.to_owned(), dir.join(".git")] {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    for push in [false, true] {
+        let mut args = vec!["--git-dir=.git".into(), "remote".into(), "get-url".into(), "--all".into()];
+        if push {
+            args.push("--push".into());
+        }
+        args.push("origin".into());
+        let Ok(urls) = run(args, Some(dir.to_owned())).await else { return false };
+        let url = urls.strip_suffix('\n').unwrap_or(&urls);
+        let url = url.to_ascii_lowercase();
+        let Some(path) = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+            .iter()
+            .find_map(|prefix| url.strip_prefix(*prefix))
+        else {
+            return false;
+        };
+        if !path.eq_ignore_ascii_case(&format!("{repo}.git")) && !path.eq_ignore_ascii_case(repo) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Each launch owns its checkout until the last cloud turn exits. No other
+/// worker or concurrent reconnect can move this HEAD after it was recorded.
+pub async fn prepare_launcher(st: &AppState, project: &Project, branch: &str, pin: Option<&str>) -> Result<(Arc<tempfile::TempDir>, String)> {
+    let repo = project.github_repo.as_deref().context("Cloud workers need a GitHub repo")?;
+    crate::github::check_repo(repo)?;
+    anyhow::ensure!(!repo.split('/').any(|p| matches!(p, "." | "..")), "Invalid GitHub repository");
+    let root = launcher_dir(st, &project.id);
+    let dir = new_launcher(&root, repo).await?;
+    let sha = checkout(dir.path(), branch, pin, "origin", &gh_helper(st)?).await?;
     Ok((dir, sha))
+}
+
+async fn new_launcher(root: &Path, repo: &str) -> Result<Arc<tempfile::TempDir>> {
+    std::fs::create_dir_all(root)?;
+    let dir = Arc::new(tempfile::tempdir_in(root)?);
+    let cwd = Some(dir.path().to_owned());
+    run(vec!["init".into(), "-q".into()], cwd.clone()).await?;
+    run(vec!["remote".into(), "add".into(), "origin".into(), format!("https://github.com/{repo}.git")], cwd).await?;
+    anyhow::ensure!(matches_origin(dir.path(), repo).await, "Cannot verify the cloud launcher for {repo}");
+    Ok(dir)
+}
+
+async fn checkout(dir: &Path, branch: &str, pin: Option<&str>, source: &str, helper: &str) -> Result<String> {
+    anyhow::ensure!(!branch.starts_with('-'), "Invalid cloud starting branch");
+    let reference = format!("refs/heads/{branch}");
+    let cwd = Some(dir.to_owned());
+    run(vec!["check-ref-format".into(), reference.clone()], cwd.clone()).await?;
+    if let Some(sha) = pin {
+        anyhow::ensure!(super::git::valid_sha(sha), "Invalid cloud starting commit");
+    }
+    // Fetch the exact object on retry, even if the source branch moved or disappeared.
+    let auth = || vec!["-c".to_string(), "credential.helper=".into(), "-c".into(), helper.to_owned()];
+    let mut fetch = auth();
+    fetch.extend(["fetch", "--quiet", "--depth=1", "--filter=blob:none", source, pin.unwrap_or(&reference)].map(String::from));
+    run(fetch, cwd.clone()).await?;
+    run(vec!["sparse-checkout".into(), "init".into(), "--cone".into()], cwd.clone()).await?;
+    let mut checkout = auth();
+    checkout.extend(["checkout", "-q", "-b", branch, "FETCH_HEAD"].map(String::from));
+    run(checkout, cwd).await?;
+    let sha = super::git::head_sha(dir)?;
+    anyhow::ensure!(pin.map_or(true, |p| p == sha) && super::git::current_branch(dir)? == branch, "Cloud launch checkout changed");
+    Ok(sha)
 }
 
 /// What a cloud worker is told (its first message, before the task).
@@ -100,6 +149,41 @@ pub fn check_cloud_ok(project: &Project) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::{ProjectInput, Store};
+
+    use crate::projects::git::{current_branch, git, head_sha, tests::temp_repo};
+
+    async fn fixture_launch(root: &Path, repo: &Path, branch: &str, pin: Option<&str>) -> (Arc<tempfile::TempDir>, String) {
+        let dir = new_launcher(root, "fixture/project").await.unwrap();
+        git(dir.path(), &["remote", "add", "fixture", repo.to_str().unwrap()]).unwrap();
+        let sha = checkout(dir.path(), branch, pin, "fixture", "credential.helper=").await.unwrap();
+        (dir, sha)
+    }
+
+    #[tokio::test]
+    async fn concurrent_launchers_keep_distinct_heads_until_consumed() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let main = head_sha(r).unwrap();
+        git(r, &["checkout", "-qb", "continuation"]).unwrap();
+        git(r, &["commit", "--allow-empty", "-qm", "continued"]).unwrap();
+        let selected = head_sha(r).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ((a, first), (b, second)) = tokio::join!(
+            fixture_launch(root.path(), r, "main", None),
+            fixture_launch(root.path(), r, "continuation", None)
+        );
+        assert_ne!(a.path(), b.path());
+        assert_eq!((first, second), (main.clone(), selected.clone()));
+        // Simulate the delayed consumer reading both checkouts after both prepares.
+        assert_eq!(head_sha(a.path()).unwrap(), main);
+        assert_eq!(head_sha(b.path()).unwrap(), selected);
+        assert_eq!(current_branch(a.path()).unwrap(), "main");
+        assert_eq!(current_branch(b.path()).unwrap(), "continuation");
+        git(b.path(), &["remote", "set-url", "--push", "origin", "https://github.com/fixture/other.git"]).unwrap();
+        assert!(!matches_origin(b.path(), "fixture/project").await);
+        drop((a, b));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn brief_pins_start_separately_from_pr_base() {

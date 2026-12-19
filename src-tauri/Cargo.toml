@@ -38,8 +38,6 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures-util = { version = "0.3", default-features = false }
 whisper-rs = { version = "0.16", features = ["vulkan"] }
 webkit2gtk = "=3.1.0"
-
-[dev-dependencies]
 tempfile = "3"
 
 [profile.release]

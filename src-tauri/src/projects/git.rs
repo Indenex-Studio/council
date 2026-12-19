@@ -42,7 +42,7 @@ pub fn head_sha(dir: &Path) -> Result<String> {
     Ok(sha.to_owned())
 }
 
-fn valid_sha(sha: &str) -> bool {
+pub(super) fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

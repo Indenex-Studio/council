@@ -565,7 +565,8 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
 pub struct CloudLaunch {
     pub program: std::path::PathBuf,
     pub account: crate::backends::Account,
-    pub cwd: std::path::PathBuf,
+    /// Keep this checkout alive through every turn and automatic retry.
+    pub cwd: std::sync::Arc<tempfile::TempDir>,
     pub env: Option<String>,
     pub model: Option<String>,
 }
@@ -660,7 +661,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: first.into_iter().collect(),
-        spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
+        spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.path().to_path_buf()),
     };
     // When the live stream ended mid-turn: check back later.
     let mut detached = false;
@@ -799,7 +800,7 @@ async fn report_branch(ctx: &Ctx) {
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
-    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.path().to_path_buf(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
