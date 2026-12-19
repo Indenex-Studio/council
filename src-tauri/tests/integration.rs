@@ -216,17 +216,21 @@ async fn coordinator_runs_workers_through_mcp() {
     };
     let out = review_error().await;
     assert!(out.contains("No review yet"), "{out}");
-    let (err, out) = h.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
+    let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (err, out) = h.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "x"}));
     assert!(err && out.contains("isn't available"), "the coordinator can't review: {out}");
     let reviewer = st.store.create_thread_kind(&project.id,"Reviewer","Review","claude",&claude.id,None,"read_only","user","reviewer").unwrap();
     let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &reviewer.id).unwrap();
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": false, "summary": "Missing tests for the login path."}));
+    let (err, out) = rv.tool("record_review", json!({"id":"1","passed":true,"summary":"Missing snapshot"}));
+    assert!(err && out.contains("expected_sha"), "{out}");
+    assert!(review_error().await.contains("No review yet"));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
     assert!(!err, "{out}");
     let out = review_error().await;
     assert!(out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Looks good; tests pass."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -240,8 +244,14 @@ async fn coordinator_runs_workers_through_mcp() {
     projects::git::git(&wt, &["commit", "-qm", "more"]).unwrap();
     let out = review_error().await;
     assert!(out.contains("new commits since the review"), "{out}");
+    for passed in [true, false] {
+        let (err, out) = rv.tool("record_review", json!({"id":"1","expected_sha":reviewed,"passed":passed,"summary":"Stale verdict"}));
+        assert!(err && out.contains("expected_sha"), "{out}");
+        assert!(review_error().await.contains("new commits since the review"));
+    }
+    let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
     // Graphical work also needs the user's visual sign-off of the current commit.
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Re-reviewed."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Re-reviewed."}));
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
     let out = review_error().await;
@@ -277,9 +287,9 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(err && out.contains("isn't available"), "{out}");
     let (err, out) = wk.tool("open_pr", json!({}));
     assert!(err && out.contains("isn't available"), "{out}");
-    let (err, out) = wk.tool("record_review", json!({"id": "2", "passed": true, "summary": "me"}));
+    let (err, out) = wk.tool("record_review", json!({"id": "2", "expected_sha": reviewed, "passed": true, "summary": "me"}));
     assert!(err && out.contains("own branch"), "{out}");
-    let (err, out) = wk.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
+    let (err, out) = wk.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "x"}));
     assert!(err && out.contains("Only read-only workers"), "{out}");
     let (err, out) = wk.tool("request_visual_signoff", json!({"id": "1", "question": "ok?"}));
     assert!(err && out.contains("only ask about their own"), "{out}");

@@ -128,9 +128,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
-            &["id", "passed", "summary"],
+            "Record another worker's review. Before inspecting changes resolve the full SHA of the worker branch. Review that immutable commit against its base, then supply that same SHA as expected_sha. If the branch moved, review again.",
+            json!({"id": id, "expected_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$", "description": "Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"}}),
+            &["id", "expected_sha", "passed", "summary"],
         ));
     }
     if owner == Owner::Coordinator {
@@ -574,9 +574,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
+            let expected = args["expected_sha"].as_str().context("expected_sha is required")?;
             let commit = projects::current_head(st, &t).await?;
+            council_permissions::publication::verify_review(Some(expected), &commit)?;
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "expected_sha": expected, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;

@@ -1,6 +1,15 @@
 //! Publication inputs must come from one approved snapshot. No branch-name refspecs.
 use anyhow::{ensure, Result};
 
+/// The reviewer must supply the snapshot inspected before starting the review.
+pub fn verify_review(expected: Option<&str>, current: &str) -> Result<()> {
+    ensure!(
+        current.len() == 40 && current.bytes().all(|b| b.is_ascii_hexdigit()) && expected == Some(current),
+        "The expected_sha must be the full commit reviewed and still match the worker branch. Review again."
+    );
+    Ok(())
+}
+
 pub fn branch_head(branch: &str, mut git: impl FnMut(&[&str]) -> Result<String>) -> Result<String> {
     ensure!(
         !branch.is_empty()
@@ -90,6 +99,17 @@ mod tests {
     const SHA: &str = "1234567890123456789012345678901234567890";
     const OTHER: &str = "abcd567890123456789012345678901234567890";
     const URL: &str = "https://github.com/org/game.git\n";
+    #[test]
+    fn verdict_cannot_follow_a_moving_branch() {
+        assert!(verify_review(Some(SHA), SHA).is_ok());
+        for expected in [None, Some(""), Some(&SHA[..8]), Some(OTHER)] {
+            assert!(verify_review(expected, SHA).is_err());
+        }
+        for invalid in ["HEAD", &SHA[..8], &"x".repeat(40)] {
+            assert!(verify_review(Some(invalid), invalid).is_err());
+        }
+    }
+
     fn plan(fetch: &str, push: &str, symbolic: &str, head: &str, tip: &str) -> Result<Push> {
         prepare("org/game", "topic", SHA, |args| {
             Ok(match args {
