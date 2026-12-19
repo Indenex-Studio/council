@@ -1,7 +1,9 @@
 //! Lifecycle of a private process group created by CommandPlan::to_command.
 //! Only this guard may reap its leader. Never signal a cached numeric PID.
 use std::{
+    future::Future,
     io,
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     pin::Pin,
     process::ExitStatus,
     task::{Context, Poll},
@@ -13,8 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 /// A pipe hangup can precede Tokio's next readiness notification. Once
 /// observed, drain the remaining frames without sending more prompts.
-pub(super) fn output_closed(stdout: &ChildStdout) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
+pub(super) fn output_closed(stdout: &impl AsRawFd) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: stdout.as_raw_fd(),
         events: 0, // HUP and errors are always reported
@@ -103,6 +104,8 @@ impl OwnedGroup {
         GroupInput {
             group: self,
             pipe,
+            output: None,
+            recheck: None,
             wrote: false,
         }
     }
@@ -164,10 +167,19 @@ impl Drop for OwnedGroup {
 pub(super) struct GroupInput<'a> {
     group: &'a OwnedGroup,
     pipe: ChildStdin,
+    output: Option<OwnedFd>,
+    recheck: Option<Pin<Box<tokio::time::Sleep>>>,
     wrote: bool,
 }
 
 impl GroupInput<'_> {
+    pub fn watch_output(&mut self, stdout: &ChildStdout) -> io::Result<()> {
+        // Keep an owned descriptor for hangup checks while the reader owns
+        // stdout. Never consume the buffered protocol frames here.
+        self.output = Some(stdout.as_fd().try_clone_to_owned()?);
+        Ok(())
+    }
+
     pub fn begin_prompt(&mut self) {
         self.wrote = false;
     }
@@ -189,7 +201,28 @@ impl AsyncWrite for GroupInput<'_> {
                 "Worker launcher exited before write",
             )));
         }
+        if let Some(output) = &self.output {
+            if output_closed(output)? {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Worker stdout closed during input write",
+                )));
+            }
+        }
         let result = Pin::new(&mut self.pipe).poll_write(cx, buf);
+        if result.is_pending() && self.output.is_some() {
+            // Stdin readiness cannot wake us for stdout EOF. Recheck only
+            // while blocked, even if the live launcher never reads again.
+            let timer = self
+                .recheck
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(10))));
+            if timer.as_mut().poll(cx).is_ready() {
+                self.recheck = None;
+                cx.waker().wake_by_ref();
+            }
+        } else {
+            self.recheck = None;
+        }
         if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
             self.wrote = true;
         }

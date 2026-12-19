@@ -532,6 +532,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         let mut stdin = child.input(input);
         let mut initialized = account.kind == BackendKind::Claude;
         let session = child.supervise(async {
+            stdin.watch_output(&stdout)?;
             if let Some(preamble) = &plan.preamble {
                 tokio::select! {
                     biased;

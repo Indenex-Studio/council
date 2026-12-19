@@ -1509,11 +1509,8 @@ async fn t74_conflicting_steer_replies_in_either_order_cancel_only_the_retry() {
     }
 }
 
-#[tokio::test]
-async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
-    use crate::projects::{self, worker::Cmd};
-    use std::time::Duration;
-    let (folder, st, t) = discovery("claude-eof");
+fn claude_fixture(mode: &str) -> (tempfile::TempDir, Arc<AppState>, crate::store::Thread) {
+    let (folder, st, t) = discovery(mode);
     let a = st
         .store
         .add_account(BackendKind::Claude, "Fixture", None)
@@ -1522,6 +1519,14 @@ async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
         .set_thread_runner(&t.id, "claude", &a.id, None)
         .unwrap();
     st.settings.write().unwrap().claude_path = fake_codex();
+    (folder, st, t)
+}
+
+#[tokio::test]
+async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = claude_fixture("claude-eof");
     let sink: crate::chats::Sink = {
         let st = st.clone();
         let id = t.id.clone();
@@ -1577,4 +1582,69 @@ async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
         std::fs::read_to_string(folder.path().join("after-eof")).unwrap(),
         ""
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = claude_fixture("claude-block-eof");
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    projects::worker::spawn(
+        st.clone(),
+        st.sink(),
+        t.id.clone(),
+        Some("x".repeat(2 << 20)),
+    )
+    .await
+    .unwrap();
+    let dir = folder.path();
+    wait_for_file(&dir.join("full"), "ready").await;
+    let pid: i32 = std::fs::read_to_string(dir.join("launches"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
+    std::fs::write(&scratch, "fixture").unwrap();
+    projects::command(&st, &t.id, Cmd::Send("tail".into()))
+        .await
+        .unwrap();
+    std::fs::write(dir.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("stdout EOF did not wake a full stdin pipe");
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    let thread = st.store.thread(&t.id).unwrap();
+    assert_eq!(thread.status, "failed");
+    let warning = thread.error.unwrap();
+    assert!(
+        warning.contains("stdout closed during input write"),
+        "{warning}"
+    );
+    assert!(warning.contains("One queued message was not sent"));
+    assert!(warning.contains("One in-flight request may have been delivered"));
+    assert!(warning.contains("did not replay"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(scratch.exists());
+    while let Ok(change) = changes.try_recv() {
+        assert_ne!(change.new, "idle");
+    }
 }

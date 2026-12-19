@@ -162,6 +162,11 @@ def block_input():
             time.sleep(.001)
         os._exit(0)
     Path("full").write_text(f"{os.getpid()} ready")
+    if mode == "claude-block-eof":
+        while not Path("release").exists():
+            time.sleep(.001)
+        # Keep stdin full and the launcher alive. Only stdout changes.
+        os.close(1)
     signal.pause()
 
 TID = "thread-fake-1"
@@ -175,6 +180,11 @@ def read():
                 print("drained", file=f)
         sys.exit(0)
     return json.loads(line)
+
+if mode == "claude-block-eof":
+    with Path("launches").open("a") as log:
+        print(os.getpid(), file=log)
+    block_input()
 
 if mode == "claude-eof":
     # Use the same isolated pipe fixture with Claude's stream-json protocol.
