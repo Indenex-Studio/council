@@ -94,11 +94,18 @@ interrupted prompt as uncertain, reports the unsent queue separately and
 never retries a partial frame.
 Check the thread before manually resending anything.
 
-Claude follow-ups can stream before an earlier result arrives. Council
-counts each fully written user message until a terminal `result` arrives.
-This assumes one result per message. If a CLI combines several prompts
-into one result, Council may keep the worker busy until Stop or EOF. On
-EOF, unanswered writes and a partial write count as uncertain deliveries.
+Local Claude workers send one user prompt at a time because Claude can
+combine overlapping prompts in a single result. Follow-ups wait for the
+active turn's terminal result. Approval answers, Interrupt and Stop bypass
+the prompt queue. If the CLI stays connected without returning a result,
+the queue waits until the turn ends or the user cancels it. On EOF, only
+the active or partially written prompt can be uncertain. Council reports
+the unsent queue separately and never automatically replays it.
+
+Startup and turn completion use the same idle check. Council waits for the
+active prompt and accepted queue to clear before notifying the supervisor
+of idle and cleaning scratch. A terminal Claude usage limit ends the session
+with `usage_limit`, preserves scratch and reports any unsent follow-ups.
 
 ## Worker interface
 
@@ -256,16 +263,23 @@ T135 adds three T74 cases.
   stdout while leaving stdin open. Two accepted follow-ups produce a single
   warning and no further writes.
 
-T148 adds three fake Claude cases to T74.
+T148 and T157 use offline Claude fixtures in T74.
 
 - `claude_stdout_eof_aborts_partial_write_with_live_launcher` checks that
   closing stdout with a full stdin pipe triggers teardown within two seconds.
   The warning identifies one uncertain delivery and one unsent follow-up.
 - `claude_first_result_does_not_finish_outstanding_followups_on_eof` checks
-  that one result leaves one or two written follow-ups unconfirmed. There
-  is no idle event, scratch cleanup or automatic replay.
+  that EOF after the second write leaves one uncertain delivery and one
+  unsent follow-up. There is no idle event, scratch cleanup or replay.
 - `claude_final_result_publishes_one_idle_and_cleans_scratch` checks normal
-  completion when all three results arrive.
+  serial dispatch and a single idle notification after three results.
+- `claude_terminal_limit_supersedes_deferred_idle_and_seals_queue` tests
+  a limit immediately behind success and a limit on the next turn.
+- `claude_startup_followup_prevents_initial_idle` and
+  `claude_empty_startup_publishes_one_idle_without_dispatch` check both
+  startup paths with no initial brief.
+- `claude_control_frames_bypass_queued_prompts` verifies denial, Interrupt
+  and Stop while two follow-ups wait.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
