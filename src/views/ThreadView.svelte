@@ -198,7 +198,7 @@
         {#if !t.cloud}<button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
         {#if t.status !== "done"}<button class="ghost" disabled={claudeWeb && busy} onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
-        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>{t.cloud ? "Open reviewed draft" : "Push and open PR"}</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>{t.cloud ? "Open reviewed draft" : "Push and open draft"}</button>{/if}
         {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
         <button class="ghost danger" disabled={claudeWeb && busy} onclick={remove}>Remove</button>
@@ -207,8 +207,8 @@
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" onclick={openPr}>{t.cloud ? "Open reviewed draft" : "Push and open PR"}</button>
-          <span class="small muted grow">{#if t.cloud}Council verifies the reviewed commit and leaves the PR in draft. Check the current SHA on GitHub before marking it ready.{:else}Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.{/if}</span>
+          <button class="primary" onclick={openPr}>{t.cloud ? "Open reviewed draft" : "Push and open draft"}</button>
+          <span class="small muted grow">{#if t.cloud}Council verifies the reviewed commit and leaves the PR in draft. Check the current SHA on GitHub before marking it ready.{:else}Pushes the reviewed commit to {t.branch} and opens a draft into {t.base}. Check the current SHA on GitHub before marking it ready.{/if}</span>
         </div>
       {/if}
       {#if shown}

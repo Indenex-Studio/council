@@ -416,10 +416,23 @@ session. Recovery requires the original metadata and an existing session ID. If 
 before confirmation, inspect claude.ai/code or chatgpt.com/codex before starting another worker.
 Council cannot tell whether the provider created a session before the interruption.
 
+Council binds publication to the original checkout, GitHub repository, branch, base and
+the exact review and visual sign-off entries. Replacing either decision, even at the same
+SHA, requires a fresh confirmation. Older visual approvals without branch metadata need
+a new sign-off. A stale review updates the open timeline immediately.
+
+For local workers, Council checks that the clean worktree belongs to the reserved checkout
+and that origin has exactly one fetch and one push destination for the configured repository.
+It pushes the reviewed SHA to that branch over HTTPS from an isolated Git repository. Device
+worktrees cannot use this isolated push path. Existing local PR updates require an open PR
+in the same repository with the expected branch and base. Existing cloud PRs must remain drafts.
+
 GitHub accepts a mutable branch for PR creation and offers no expected-head condition there.
-For both cloud backends Council checks the reviewed SHA again after label setup, creates only
+For local and cloud workers Council checks the reviewed SHA after label setup, creates only
 a draft and verifies the returned PR URL, repository, branch, base, open draft state and head SHA.
-If verification fails, the verdict becomes stale. A draft may already exist on GitHub.
+Council checks the remote SHA again and records the URL and success note in the same SQLite
+transaction that checks the latest decisions. GitHub actions and SQLite writes cannot be
+atomic together. If verification fails, a push or draft may already exist on GitHub.
 Inspect it before retrying. Repositories without draft support cannot use this flow.
 Council never promotes the draft. Check the latest SHA and review again after any push before
 marking it ready. Use repository rules to dismiss stale approvals and require current checks.
