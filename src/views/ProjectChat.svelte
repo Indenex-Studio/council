@@ -12,10 +12,25 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
+  import ChatIndex from "../lib/ChatIndex.svelte";
   import { parkMessage, saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
   let text = $state("");
+  let showIndex = $state(false);
+  function jumpTo(id: string) {
+    const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 2200);
+  }
+  function onWinKey(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      showIndex = true;
+    }
+  }
   // Images pasted, dropped or attached, saved and waiting to go with the next message.
   let pending = $state<{ id: string; url: string }[]>([]);
   let adding = $state(0);
@@ -169,12 +184,15 @@
   }
 </script>
 
+<svelte:window onkeydown={onWinKey} />
+
 <div class="chat">
   <header class="row">
     <div class="grow head">
       <h1 class="title">{project.name}</h1>
       <span class="small muted sub" title="The coordinator plans the work and runs workers; you can talk to any worker directly from its thread.">Project chat</span>
     </div>
+    <button class="ghost" class:on={showIndex} onclick={() => (showIndex = !showIndex)} aria-expanded={showIndex} title="Your questions in this chat, and search (Ctrl+F)">🔎 Index</button>
     <div class="menu-wrap">
       <button class="ghost more" onclick={() => (menuOpen = !menuOpen)} aria-expanded={menuOpen} aria-label="More" title="More">⋯</button>
       {#if menuOpen}
@@ -213,6 +231,7 @@
       {/if}
     </span>
   </div>
+  {#if showIndex}<ChatIndex projectId={project.id} items={c?.items ?? []} seatIds={[c?.coordinator?.id, c?.reviewer?.id].filter((x): x is string => !!x)} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
 
   {#if !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
     <div class="setup-tip row small">
@@ -344,6 +363,8 @@
   .picker { display: flex; flex-direction: column; gap: 6px; padding: 10px; max-height: 45%; }
   .ilist { overflow: auto; display: flex; flex-direction: column; }
   .irow { text-align: left; gap: 8px; padding: 4px 6px; }
+  header .on { background: var(--selected); }
+  header button { white-space: nowrap; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   .composer.dragging { outline: 2px dashed var(--accent); }
   .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

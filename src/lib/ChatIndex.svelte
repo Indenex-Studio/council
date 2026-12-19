@@ -1,0 +1,101 @@
+<script lang="ts">
+  // The project chat's own index: one line per question (from Council's Index), and a search over every
+  // message in the chat. Picking a line jumps to that message.
+  import { api, type IndexTopic, type Item } from "./api.svelte";
+
+  let { projectId, items, seatIds, onJump, onClose }: { projectId: string; items: Item[]; seatIds: string[]; onJump: (itemId: string) => void; onClose: () => void } = $props();
+
+  let q = $state("");
+  let topics = $state<IndexTopic[]>([]);
+  let input: HTMLInputElement | undefined = $state();
+
+  $effect(() => {
+    const ids = seatIds;
+    void api
+      .indexList({ project_id: projectId, limit: 2000 })
+      .then((d) => (topics = d.items.filter((t) => t.source_kind === "thread" && ids.includes(t.source_id))))
+      .catch(() => (topics = []));
+  });
+  $effect(() => {
+    input?.focus();
+  });
+
+  const words = $derived(q.toLowerCase().split(/\s+/).filter(Boolean));
+  const has = (s: string) => words.every((w) => s.toLowerCase().includes(w));
+  const byId = $derived(new Map(items.map((i) => [i.id, i])));
+
+  // The question each topic came from (its item, else the nearest of your messages before it).
+  function itemFor(t: IndexTopic): string | null {
+    if (t.item_id && byId.has(t.item_id)) return t.item_id;
+    const mine = items.filter((i) => i.kind === "user" && i.created_at <= t.created_at);
+    return mine.length ? mine[mine.length - 1].id : null;
+  }
+
+  const shownTopics = $derived(topics.filter((t) => !words.length || has(`${t.title} ${t.category} ${t.tags.join(" ")}`)));
+  const indexed = $derived(new Set(topics.map(itemFor).filter(Boolean)));
+  // Without a search: your messages that aren't indexed yet. With one: every matching message.
+  const messages = $derived(
+    items
+      .filter((i) => (i.kind === "user" || i.kind === "assistant") && i.text.trim())
+      .filter((i) => (words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id)))
+      .slice()
+      .reverse()
+      .slice(0, 200),
+  );
+
+  function snippet(text: string): string {
+    const t = text.replace(/\s+/g, " ").trim();
+    if (!words.length) return t.slice(0, 140);
+    const at = t.toLowerCase().indexOf(words[0]);
+    const start = Math.max(0, at - 50);
+    return (start > 0 ? "…" : "") + t.slice(start, start + 160) + (start + 160 < t.length ? "…" : "");
+  }
+  function when(ms: number): string {
+    const d = new Date(ms);
+    return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+  function jump(id: string | null) {
+    if (id) onJump(id);
+  }
+</script>
+
+<div class="cindex card">
+  <div class="row">
+    <input bind:this={input} type="search" class="grow" placeholder="Search this chat…" bind:value={q} aria-label="Search this chat" onkeydown={(e) => e.key === "Escape" && onClose()} />
+    <button class="ghost" onclick={onClose} aria-label="Close index" title="Close (Esc)">×</button>
+  </div>
+  <div class="list">
+    {#if shownTopics.length}
+      <div class="small muted h">Questions ({shownTopics.length})</div>
+      {#each shownTopics as t (t.id)}
+        {@const id = itemFor(t)}
+        <button class="ghost line" onclick={() => jump(id)} disabled={!id} title={t.tags.length ? t.tags.join(", ") : t.title}>
+          <span class="t grow">{t.title}</span>{#if t.category}<span class="cat small">{t.category}</span>{/if}<span class="small muted when">{when(t.created_at)}</span>
+        </button>
+      {/each}
+    {/if}
+    {#if messages.length}
+      <div class="small muted h">{words.length ? `Messages (${messages.length})` : "Not indexed yet"}</div>
+      {#each messages as i (i.id)}
+        <button class="ghost line msg" onclick={() => jump(i.id)}>
+          <span class="small muted who">{i.kind === "user" ? "You" : i.label}</span><span class="t grow">{snippet(i.text)}</span><span class="small muted when">{when(i.created_at)}</span>
+        </button>
+      {/each}
+    {/if}
+    {#if !shownTopics.length && !messages.length}
+      <p class="small muted">{words.length ? "Nothing in this chat matches." : "No questions yet."}</p>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .cindex { display: flex; flex-direction: column; gap: 6px; padding: 8px; flex: none; }
+  .list { overflow: auto; max-height: min(40vh, 360px); display: flex; flex-direction: column; }
+  .h { margin: 6px 4px 2px; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
+  .line { display: flex; gap: 8px; align-items: baseline; text-align: left; padding: 4px 6px; border-radius: 6px; min-width: 0; }
+  .line:hover { background: var(--hover); }
+  .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .cat { background: var(--hover); border-radius: 999px; padding: 0 7px; white-space: nowrap; }
+  .when { white-space: nowrap; }
+  .who { white-space: nowrap; min-width: 3.5em; }
+</style>
