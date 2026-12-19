@@ -543,6 +543,7 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent =
+  | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null }
   | { thread_id: string; kind: "delta" | "activity"; text: string }
