@@ -72,6 +72,10 @@ impl Target {
     /// Only a successful listing can establish absence. An identity mismatch,
     /// incomplete checkout or transport error must stop the retry.
     fn registered(&self, git: &impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
+        self.inspect(git, true)
+    }
+
+    fn inspect(&self, git: &impl Fn(&[&str]) -> Result<String>, pending: bool) -> Result<bool> {
         let list = git(&["worktree", "list", "--porcelain", "-z"])?;
         ensure!(list.starts_with("worktree ") && list.ends_with("\0\0"), "Incomplete worktree list");
         let suffix = self.dir.strip_prefix('~').context("Expected a home-relative device path")?;
@@ -109,6 +113,23 @@ impl Target {
             // rev-parse validates a relative filename without creating or refreshing
             // the index. A lost lock alone is not proof that checkout finished.
             git(&["-C", admin, "rev-parse", "--end-of-options", "./index"]).context("Device checkout has no complete index")?;
+            if pending {
+                // A missing index reads like an empty one, hence the separate
+                // existence check above. Let Git honor sparse skip-worktree bits.
+                // Never refresh, populate or repair an uncertain checkout.
+                let inspect = |args: &[&str]| {
+                    let mut cmd = vec!["-C", self.dir.as_str(), "--no-optional-locks", "-c", "core.fsmonitor=false"];
+                    cmd.extend_from_slice(args);
+                    git(&cmd)
+                };
+                let missing = inspect(&["ls-files", "--deleted", "--unmerged", "-z"])
+                    .context("Cannot read device checkout index")?;
+                ensure!(missing.is_empty(), "Device checkout has missing or unresolved files");
+                // An empty or partial index can hide missing files from ls-files.
+                // Staged deletions are indistinguishable here. Leave them intact.
+                let omitted = inspect(&["diff-index", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z", head, "--"])?;
+                ensure!(omitted.is_empty(), "Device index omits files from the launch checkout");
+            }
             git(&["-C", &self.dir, "merge-base", "--is-ancestor", &self.pin, "HEAD"])?;
             // A branch created independently at a later descendant is not this
             // launch. Check the original creation entry if the worktree advanced.
@@ -163,7 +184,7 @@ pub(crate) fn verify_removal(thread: &Thread, name: &str, dir: &str) -> Result<D
         return devices::get(name); // Existing workers from before per-thread device folders.
     }
     let target = saved(thread, name, dir)?;
-    ensure!(target.registered(&|args| target.git(args))?, "Device worktree is missing");
+    ensure!(target.inspect(&|args| target.git(args), thread.started_at.is_none())?, "Device worktree is missing");
     Ok(target.device)
 }
 
@@ -265,7 +286,35 @@ mod tests {
             }
             if disconnect == Disconnect::AfterAdd {
                 std::fs::write(wt.join("keep"), "untouched").unwrap();
-                git(&wt, &["commit", "--allow-empty", "-qm", "work before retry"]).unwrap();
+                let admin = git(&wt, &["rev-parse", "--git-dir"]).unwrap();
+                let index = Path::new(admin.trim()).join("index");
+                let original = std::fs::read(&index).unwrap();
+                std::fs::write(&index, b"broken").unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert_eq!(std::fs::read(&index).unwrap(), b"broken");
+                std::fs::write(&index, &original).unwrap();
+
+                std::fs::remove_file(wt.join("a.txt")).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert_eq!(std::fs::read(&index).unwrap(), original);
+                git(&wt, &["read-tree", "--empty"]).unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert!(!wt.join("a.txt").exists());
+                assert_eq!(adds.get(), 1);
+
+                // Only the fixture completes checkout. Legitimate sparse paths,
+                // staged edits and dirty files must survive both retries.
+                git(&wt, &["read-tree", "HEAD"]).unwrap();
+                git(&wt, &["checkout-index", "-a", "-u"]).unwrap();
+                std::fs::create_dir(wt.join("excluded")).unwrap();
+                std::fs::write(wt.join("excluded/file"), "sparse").unwrap();
+                git(&wt, &["add", "excluded"]).unwrap();
+                git(&wt, &["commit", "-qm", "work before retry"]).unwrap();
+                git(&wt, &["sparse-checkout", "set", "--cone", "included"]).unwrap();
+                assert!(!wt.join("excluded/file").exists());
+                std::fs::write(wt.join("a.txt"), "staged").unwrap();
+                git(&wt, &["add", "a.txt"]).unwrap();
+                std::fs::write(wt.join("a.txt"), "dirty").unwrap();
             }
             git(&repo, &["commit", "--allow-empty", "-qm", "base moved"]).unwrap();
             assert!(target.retry(&|_| anyhow::bail!("still offline")).is_err());
@@ -277,6 +326,9 @@ mod tests {
             }
             if disconnect == Disconnect::AfterAdd {
                 assert_ne!(head_sha(&wt).unwrap(), pin);
+                assert!(!wt.join("excluded/file").exists());
+                assert_eq!(git(&wt, &["show", ":a.txt"]).unwrap(), "staged");
+                assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty");
             } else {
                 assert_eq!(head_sha(&wt).unwrap(), pin);
             }
