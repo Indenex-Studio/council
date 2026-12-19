@@ -1,6 +1,6 @@
 //! Claude Code web sessions. A launch receipt is never a turn result.
 use super::{account_env, Account, BackendKind};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{fs::File, io::Read, os::fd::FromRawFd, path::Path, process::Stdio, time::Duration};
 use tokio::{
     process::Command,
@@ -151,6 +151,17 @@ impl Client<'_> {
         remember: impl Fn(&str) -> Result<()>,
         persist: impl Fn(&str) -> Result<()>,
     ) -> Result<String> {
+        self.launch_with_timeout(brief, remember, persist, Duration::from_secs(60))
+            .await
+    }
+
+    async fn launch_with_timeout(
+        &self,
+        brief: &str,
+        remember: impl Fn(&str) -> Result<()>,
+        persist: impl Fn(&str) -> Result<()>,
+        limit: Duration,
+    ) -> Result<String> {
         self.check().await?;
         let (mut master, mut slave) = (-1, -1);
         let size = libc::winsize {
@@ -195,12 +206,10 @@ impl Client<'_> {
             .stdout(terminal.try_clone()?)
             .stderr(terminal)
             .spawn()?;
-        let result = timeout(Duration::from_secs(60), async {
+        let result = timeout(limit, async {
             let mut receipts = Receipts::default();
             let mut total = 0;
             let mut buf = [0; 4096];
-            let mut last_read = tokio::time::Instant::now();
-            let mut detached = false;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -208,36 +217,30 @@ impl Client<'_> {
                         total += n;
                         ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
                         receipts.push(&buf[..n], &remember)?;
-                        last_read = tokio::time::Instant::now();
                     }
                     Err(e) if e.raw_os_error() == Some(libc::EIO) => break, // Linux PTY slave closed
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Some versions stay attached. Continue reading during the
-                        // settling interval and drain queued bytes after detaching.
-                        if receipts.first.is_some()
-                            && !detached
-                            && last_read.elapsed() >= Duration::from_millis(500)
-                            && child.try_wait()?.is_none()
-                        {
-                            child.kill().await?;
-                            detached = true;
-                        }
                         sleep(Duration::from_millis(20)).await;
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
             let id = receipts.finish()?;
+            // PTY EOF alone is insufficient: the process can close its output
+            // before exiting. Only a natural, successful exit confirms creation.
+            ensure!(
+                child.wait().await?.success(),
+                "Claude reported a launch error. Check {URL}{id} before retrying."
+            );
             persist(&id).with_context(|| {
                 format!("Save failed for {URL}{id}. Check it manually before retrying")
             })?;
-            if !detached && !child.wait().await?.success() {
-                bail!("Claude reported a launch error. Check {URL}{id} before retrying.");
-            }
             Ok(id)
         })
         .await;
-        let _ = child.kill().await;
+        if !matches!(result, Ok(Ok(_))) {
+            let _ = child.kill().await;
+        }
         result.context("Claude launch timed out. Check claude.ai/code for a session or a pending trust prompt. No automatic retry.")?
     }
 }
@@ -289,7 +292,10 @@ else:
         print('{"ok":true,"session_id":"session_12345678"}')
     else:
         assert args[3:]==['--cloud','Council task'] and sys.stdin.isatty()
-        print('View: https://claude.ai/code/session_12345678')
+        print('View: https://claude.ai/code/session_12345678', flush=True)
+        if mode=='hang':
+            import time
+            time.sleep(30)
 "#).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let account = Account {
@@ -311,6 +317,22 @@ else:
                 .is_err());
             assert_eq!(d.path().join("called").exists(), mode == "denied");
         }
+        std::fs::write(d.path().join("mode"), "hang").unwrap();
+        let recovery = std::cell::RefCell::new(Vec::new());
+        let err = client
+            .launch_with_timeout(
+                "Council task",
+                |id| {
+                    recovery.borrow_mut().push(id.to_owned());
+                    Ok(())
+                },
+                |_| panic!("timed-out receipt was promoted"),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(recovery.into_inner(), ["session_12345678"]);
         std::fs::write(d.path().join("mode"), "ok").unwrap();
         let id = client
             .launch("Council task", |_| Ok(()), |_| Ok(()))

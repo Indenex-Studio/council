@@ -1353,7 +1353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflicting_web_links_are_recovery_only_even_after_restart() {
+    async fn delayed_conflicting_web_links_are_recovery_only_even_after_restart() {
         let (d, st, sink, proj) = web_fixture();
         std::fs::write(d.path().join("split"), "").unwrap();
         let mut req = new(&proj, &st, BackendKind::Claude, "conflict");
@@ -1464,11 +1464,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_launcher_retains_only_a_manual_recovery_link() {
+        let (d, st, sink, proj) = web_fixture();
+        std::fs::write(d.path().join("fail-after-receipt"), "").unwrap();
+        let mut req = new(&proj, &st, BackendKind::Claude, "failure");
+        req.cloud = true;
+        assert!(start_thread(st.clone(), sink.clone(), req).await.is_err());
+        let t = st.store.threads(Some(&proj.id)).unwrap().remove(0);
+        assert_eq!(t.status, "failed");
+        assert!(t.session_id.is_none());
+        let launches = std::fs::read_to_string(d.path().join("launches")).unwrap();
+        assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains(launches.trim())));
+        assert!(resume(st.clone(), sink, &t.id, None).await.is_err());
+        assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap(), launches);
+    }
+
+    #[tokio::test]
     async fn cloud_launch_blocks_removal_and_recovers_receipts() {
         let (d, st, sink, proj) = web_fixture();
-        for name in ["pause", "fail-after-receipt"] {
-            std::fs::write(d.path().join(name), "").unwrap();
-        }
+        std::fs::write(d.path().join("pause"), "").unwrap();
         let mut req = new(&proj, &st, BackendKind::Claude, "pause");
         req.cloud = true;
         let launch = start_thread(st.clone(), sink.clone(), req);
@@ -1487,9 +1501,9 @@ mod tests {
             t.id
         };
         let (result, id) = tokio::join!(launch, while_starting);
-        assert!(result.is_err());
+        result.unwrap();
         let t = st.store.thread(&id).unwrap();
-        assert_eq!(t.status, "failed");
+        assert_eq!(t.status, "cloud_pending");
         let receipt = claude_cloud::session(&t).unwrap();
         assert!(st.store.save_cloud_receipt(&id, "session_overwrite").is_err());
         // Simulate a crash after persisting the receipt but before the final status write.

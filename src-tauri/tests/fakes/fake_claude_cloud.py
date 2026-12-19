@@ -49,7 +49,7 @@ elif '--cloud' in a:
     print('View: https://claude.ai/code/'+sid, flush=True)
     if (root/'split').exists():
         import time
-        time.sleep(0.06)
+        time.sleep(0.85)
         print('View: https://claude.ai/code/cse_conflict123', flush=True)
     if (root/'fail-after-receipt').exists(): sys.exit(1)
 else: sys.exit('unexpected command')

@@ -453,7 +453,7 @@ impl Store {
         Ok(())
     }
 
-    /// A receipt can arrive before the CLI exits. Commit it before any further await.
+    /// Promote the single validated receipt only after a successful launcher exit.
     pub(crate) fn save_cloud_receipt(&self, id: &str, session: &str) -> Result<()> {
         let n = self.conn().execute(
             "UPDATE threads SET session_id=?2, updated_at=?3
