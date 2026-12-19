@@ -102,11 +102,20 @@ fn decompose<'a>(rows: &'a [Value], retries: u64) -> Result<(Tasks<'a>, Option<&
             if units.is_empty() || groups.insert(group, Vec::new()).is_some() {
                 return Err(format!("empty or duplicate group {group}"));
             }
-            if !matches!(row["status"].as_str(), None | Some("pending"))
+            if (!row["status"].is_null() && row["status"] != "pending")
                 || row["task_kind"] == "integration"
-                || ["files", "provider", "resources", "attempts", "max_retries"]
-                    .iter()
-                    .any(|k| !row[k].is_null())
+                || [
+                    "files",
+                    "provider",
+                    "resources",
+                    "attempts",
+                    "max_retries",
+                    "priority",
+                    "estimate",
+                    "stalled_corrections",
+                ]
+                .iter()
+                .any(|k| !row[k].is_null())
             {
                 return Err(format!(
                     "{group}: assign ownership, limits and status on each unit"
@@ -195,15 +204,14 @@ fn policy(raw: &Value, parent: &Value) -> Result<(Risk, bool), String> {
                 .as_bool()
                 .ok_or("expected visual boolean")?;
         }
-        match source["task_kind"].as_str() {
-            Some("security" | "destructive") => risk = Risk::Critical,
-            Some("architecture" | "design" | "migration" | "integration") => {
-                risk = risk.max(Risk::High)
-            }
-            Some(
-                "visual" | "graphics" | "graphical" | "blender" | "godot" | "animation" | "model"
-                | "texture" | "level" | "ui_art",
-            ) => visual = true,
+        if source["task_kind"].is_null() {
+            continue;
+        }
+        match name(&source["task_kind"])? {
+            "security" | "destructive" => risk = Risk::Critical,
+            "architecture" | "design" | "migration" | "integration" => risk = risk.max(Risk::High),
+            "visual" | "graphics" | "graphical" | "blender" | "godot" | "animation" | "model"
+            | "texture" | "level" | "ui_art" => visual = true,
             _ => {}
         }
     }
@@ -322,7 +330,11 @@ impl<'a> Task<'a> {
             inputs.push(name(&self.parent["objective"])?);
         }
         let mut boundaries = self.context("boundaries")?;
-        boundaries.push(if self.files.is_empty() {
+        let read_only = self.files.is_empty()
+            || [self.raw, self.parent]
+                .iter()
+                .any(|v| matches!(v["task_kind"].as_str(), Some("review" | "design_review")));
+        boundaries.push(if read_only {
             "Read only. No writes."
         } else {
             "Write only within the listed paths in your own worktree."
@@ -332,7 +344,7 @@ impl<'a> Task<'a> {
         }
         let mut outputs = self.context("expected_outputs")?;
         if outputs.is_empty() {
-            outputs.push(if self.files.is_empty() {
+            outputs.push(if read_only {
                 "Findings with supporting evidence"
             } else {
                 "Worker branch, commit SHA and change summary"
@@ -357,8 +369,13 @@ impl<'a> Task<'a> {
             "visual":self.visual, "unavailable_checks":self.gaps,
             "attempts":self.attempts,"findings":self.context("findings")?
         });
-        if self.visual {
+        if read_only {
+            brief["permission_profile"] = json!("read_only");
+        }
+        if read_only || self.visual {
             brief["cloud"] = json!(false);
+        }
+        if self.visual {
             brief["visual_workflow"] = visual_recipe(self.context("references")?);
         }
         if self.attempts > 0 {
@@ -401,6 +418,7 @@ impl<'a> Task<'a> {
             "prefer_cross_provider":self.risk >= Risk::High,
             "evidence":evidence, "unavailable_checks":self.gaps,
             "pr_gate":{"current_branch_and_commit_review":true, "clean_worktree":true,
+                "honor_existing_visual_decisions":true,
                 "user_concept_approval":self.visual, "user_visual_signoff":self.visual}
         })
     }
@@ -572,7 +590,7 @@ impl<'a> Pool<'a> {
         }
     }
 
-    fn choose(&self, task: &Task<'a>) -> Result<Option<&'a str>, Value> {
+    fn choose(&self, task: &Task<'a>, pins: &Counts<'_>) -> Result<Option<&'a str>, Value> {
         if self.slots == 0 {
             return Err(json!({"reason":"parallel_limit"}));
         }
@@ -594,7 +612,14 @@ impl<'a> Pool<'a> {
             .filter(|&(&p, &free)| {
                 free > 0 && (task.provider.is_none() || task.provider == Some(p))
             })
-            .max_by_key(|&(&p, &free)| (free, Reverse(p)))
+            // Prefer capacity that no later pinned task depends on.
+            .max_by_key(|&(&p, &free)| {
+                (
+                    free.saturating_sub(*pins.get(p).unwrap_or(&0)),
+                    free,
+                    Reverse(p),
+                )
+            })
             .map(|(&p, _)| Some(p))
             .ok_or_else(|| json!({"reason":"provider_limit","provider":task.provider}))
     }
@@ -662,21 +687,22 @@ fn schedule(input: &Value) -> Result<Value, String> {
     }
 
     let graph = graph(&tasks);
-    let mut briefs = BTreeMap::new();
+    let mut briefs = serde_json::Map::new();
     let mut reviews = Vec::new();
     let mut escalations = Vec::new();
     let mut blocked = Vec::new();
     let mut candidates = Vec::new();
     for (&id, task) in &tasks {
-        briefs.insert(
-            id,
-            task.brief(id, integration)
-                .map_err(|e| format!("{id}: {e}"))?,
-        );
+        let mut brief = task
+            .brief(id, integration)
+            .map_err(|e| format!("{id}: {e}"))?;
+        let review = task.review(id, profile);
+        brief["risk"] = review["risk"].clone();
+        briefs.insert(id.to_owned(), brief);
+        reviews.push(review);
         if task.done() {
             continue;
         }
-        reviews.push(task.review(id, profile));
         if let Some(action) = task.escalation(id) {
             escalations.push(action);
         }
@@ -708,9 +734,16 @@ fn schedule(input: &Value) -> Result<Value, String> {
     let mut ready = Vec::new();
     let mut assignments = BTreeMap::new();
     let mut opportunities = Vec::new();
+    let mut pins = Counts::new();
+    for p in candidates.iter().filter_map(|id| tasks[id].provider) {
+        *pins.entry(p).or_default() += 1;
+    }
     for id in candidates {
         let task = &tasks[id];
-        match pool.choose(task) {
+        if let Some(p) = task.provider {
+            *pins.get_mut(p).unwrap() -= 1;
+        }
+        match pool.choose(task, &pins) {
             Ok(provider) => {
                 if let Some(p) = provider {
                     if let Some((_, other)) = occupied.iter().find(|(&prior, _)| prior != p) {
@@ -734,14 +767,20 @@ fn schedule(input: &Value) -> Result<Value, String> {
         blocked.len(),
         limit
     );
-    Ok(json!({
-        "ready":ready, "blocked":blocked, "reviews":reviews, "reason":reason, "briefs":briefs,
-        "escalations":escalations, "integration_task":integration,
+    let mut output = json!({
+        "ready":ready, "reason":reason, "integration_task":integration,
         "profile":profile, "max_parallel":limit, "max_retries":retries,
-        "assignments":assignments, "cross_provider":opportunities,
+        "assignments":assignments,
         "cycles":graph.cycles, "critical_path":graph.critical_path,
         "remaining":graph.remaining, "integration_owner":integration.unwrap_or("integrator")
-    }))
+    });
+    // Move the per-task payloads, avoiding a second serialization of each brief.
+    output["briefs"] = Value::Object(briefs);
+    output["reviews"] = Value::Array(reviews);
+    output["blocked"] = Value::Array(blocked);
+    output["escalations"] = Value::Array(escalations);
+    output["cross_provider"] = Value::Array(opportunities);
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -835,6 +874,64 @@ mod tests {
         assert_eq!(p["escalations"][1]["reason"], "verify_worker");
         assert_eq!(p["escalations"][2]["reason"], "retries_exhausted");
         assert_eq!(reason(&p, "d"), "file_conflict");
+    }
+
+    #[test]
+    fn review_scopes_do_not_grant_edit_or_cloud_authority() {
+        let p = plan(&json!({"tasks":[{"id":"r","task_kind":"review","files":["src"]}]}));
+        assert_eq!(p["briefs"]["r"]["permission_profile"], "read_only");
+        assert_eq!(p["briefs"]["r"]["cloud"], false);
+        assert_eq!(
+            p["reviews"][0]["pr_gate"]["honor_existing_visual_decisions"],
+            true
+        );
+    }
+
+    #[test]
+    fn flexible_work_leaves_scarce_seats_for_later_pins() {
+        let p = plan(&json!({"provider_caps":{"claude":1,"codex":1},"tasks":[
+            {"id":"a","priority":10},{"id":"b","provider":"claude"}
+        ]}));
+        assert_eq!(p["ready"], json!(["a", "b"]));
+        assert_eq!(p["assignments"], json!({"a":"codex","b":"claude"}));
+        assert_eq!(
+            p["cross_provider"],
+            json!([{"id":"b","provider":"claude","alongside":"a"}])
+        );
+    }
+
+    #[test]
+    fn compare_cycle_detection_with_reachability_for_all_three_node_graphs() {
+        let ids = ["a", "b", "c"];
+        for edges in 0..512 {
+            let mut reachable = [[false; 3]; 3];
+            let mut rows = Vec::new();
+            for (i, row) in reachable.iter_mut().enumerate() {
+                let mut deps = Vec::new();
+                for (j, dep) in ids.iter().enumerate() {
+                    row[j] = edges & (1 << (3 * i + j)) != 0;
+                    if row[j] {
+                        deps.push(dep);
+                    }
+                }
+                rows.push(json!({"id":ids[i],"dependencies":deps}));
+            }
+            for k in 0..3 {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        reachable[i][j] |= reachable[i][k] && reachable[k][j];
+                    }
+                }
+            }
+            let (tasks, _) = decompose(&rows, 1).unwrap();
+            let g = graph(&tasks);
+            for (i, &id) in ids.iter().enumerate() {
+                let cycle = reachable[i][i];
+                let downstream = (0..3).any(|j| reachable[i][j] && reachable[j][j]);
+                assert_eq!(g.invalid.get(id) == Some(&"cycle"), cycle, "{edges}: {id}");
+                assert_eq!(g.remaining.contains_key(id), !downstream, "{edges}: {id}");
+            }
+        }
     }
 
     #[test]
