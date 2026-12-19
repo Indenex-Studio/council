@@ -335,7 +335,7 @@
       </div>
     {/if}
 
-    {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
+    <div class="decisions">{#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}</div>
     <div class="composer card">
       <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
@@ -347,9 +347,9 @@
   .warn-text { color: var(--warn, #c98a1b); }
   .instr { margin-top: 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; }
   .instr pre { white-space: pre-wrap; margin: 6px 0 10px; }
-  .thread { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
-  @media (max-width: 760px) { .thread { padding: 8px; gap: 4px; } }
-  header { display: flex; flex-direction: column; gap: 4px; padding-right: 36px; }
+  .thread { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  @media (max-width: 1000px) { .thread { padding: 8px; gap: 4px; } }
+  header { overflow: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 36px; }
   .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .status { gap: 6px; }
   .meta { flex-wrap: wrap; gap: 4px; }
@@ -364,7 +364,7 @@
   .tabs { flex-wrap: wrap; border-bottom: 1px solid var(--border); gap: 0; }
   .tab { border-radius: 6px 6px 0 0; border-bottom: 2px solid transparent; }
   .tab.on { border-bottom-color: var(--accent); font-weight: 600; }
-  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+  .scroll { flex: 1; min-height: min(7rem, 20%); overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; }
   .assistant { --reply-width: none; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
@@ -390,6 +390,8 @@
   .diff .a { background: color-mix(in srgb, var(--ok) 18%, transparent); display: block; }
   .diff .d { background: color-mix(in srgb, var(--bad) 18%, transparent); display: block; }
   .diff .h { color: var(--muted); display: block; }
+  .decisions { overflow: auto; display: grid; gap: 8px; }
+  .decisions:empty { display: none; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   textarea { resize: vertical; }
   .mact { display: flex; justify-content: flex-end; opacity: 0; }

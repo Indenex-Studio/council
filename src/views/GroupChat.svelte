@@ -171,11 +171,11 @@
 <style>
   .proj { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
   .proj select { width: auto; max-width: 100%; }
-  .group { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 18px 28px; gap: 10px; }
-  @media (max-width: 760px) { .group { padding: 8px; gap: 4px; } }
-  .top { padding-right: 36px; gap: 6px; }
+  .group { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 18px 28px; gap: 10px; }
+  @media (max-width: 1000px) { .group { padding: 8px; gap: 4px; } }
+  .top { overflow: auto; padding-right: 36px; gap: 6px; }
   .title { font-size: 18px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .scroll { flex: 1; min-height: min(7rem, 20%); overflow: auto; display: flex; flex-direction: column; gap: 10px; }
   .user { align-self: flex-end; max-width: 75%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; }
   .system { text-align: center; padding: 4px; }
@@ -186,6 +186,7 @@
   .who-sel { width: auto; max-width: 200px; }
   .notice { background: color-mix(in srgb, var(--warn) 12%, transparent); border-radius: 6px; padding: 6px 10px; }
   textarea { resize: vertical; }
+  .controls > .row:first-child { overflow: auto; }
   .controls > .row:last-child .grow { flex-basis: 12em; }
   .to { width: auto; max-width: 100%; }
   .hov { opacity: 0; }

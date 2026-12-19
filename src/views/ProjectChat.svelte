@@ -221,6 +221,7 @@
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
 
+  <div class="options">
   <div class="seats row wrap small">
     <span class="seat row">
       <span class="muted">Coordinator</span>
@@ -267,6 +268,7 @@
     </div>
   {/if}
 
+  </div>
   <div class="scroll" bind:this={scroller}>
     {#if !c || c.items.length === 0}
       <div class="empty muted">
@@ -328,7 +330,7 @@
     <JumpNav {scroller} key={project.id} mine=".user" />
     </div>
 
-  {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
+  <div class="decisions">{#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}</div>
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
   <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
@@ -344,11 +346,13 @@
 </div>
 
 <style>
-  .chat { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
-  @media (max-width: 760px) { .chat { padding: 8px; gap: 4px; } }
+  .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
+  @media (max-width: 1000px) { .chat { padding: 8px; gap: 4px; } }
   header { position: relative; container-type: inline-size; flex-wrap: wrap; padding-right: 36px; gap: 8px; }
+  @media (max-width: 760px) { header { padding-right: 0; } }
   .title { font-size: 18px; margin: 0; }
   .wrap { flex-wrap: wrap; }
+  .options { overflow: auto; }
   .seats { gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--border); }
   .head { flex: 1 1 210px; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .head .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -367,7 +371,7 @@
   .seat { gap: 6px; max-width: 100%; }
   .seat select { width: auto; min-width: 0; padding: 3px 6px; }
   .seat button { padding: 2px 8px; }
-  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
+  .scroll { flex: 1; min-height: min(7rem, 20%); overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
   .empty { padding: 30px 10px; text-align: center; }
   .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
@@ -392,6 +396,8 @@
   .picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
   .pick { border: 1px solid var(--accent); border-radius: 999px; padding: 4px 12px; text-align: left; }
   .pick:hover { background: var(--selected); }
+  .decisions { overflow: auto; display: grid; gap: 8px; }
+  .decisions:empty { display: none; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   .composer.dragging { outline: 2px dashed var(--accent); }
   .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

@@ -139,16 +139,16 @@
 {/if}
 
 <style>
-  .ask { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 18px 28px 18px; gap: 12px; }
-  @media (max-width: 760px) { .ask { padding: 8px; gap: 4px; } }
+  .ask { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 18px 28px 18px; gap: 12px; }
+  @media (max-width: 1000px) { .ask { padding: 8px; gap: 4px; } }
   .top { gap: 6px; padding-right: 36px; }
   .title { font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .scroll { flex: 1; min-height: 8rem; overflow: auto; display: flex; flex-direction: column; gap: 12px; padding-bottom: 6px; }
+  .scroll { flex: 1; min-height: min(7rem, 20%); overflow: auto; display: flex; flex-direction: column; gap: 12px; padding-bottom: 6px; }
   .empty { max-width: 640px; }
   .prompt { align-self: flex-end; max-width: 75%; background: var(--selected); border-radius: 12px; padding: 8px 14px; }
   .panels { --reply-width: none; flex: none; display: grid; grid-template-columns: repeat(var(--n), minmax(min(300px, 100%), 1fr)); gap: 10px; overflow-x: auto; }
   .composer { display: flex; flex-direction: column; gap: 8px; }
-  .seats { flex-wrap: wrap; gap: 6px; }
+  .seats { overflow: auto; flex-wrap: wrap; gap: 6px; }
   .seat { border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px 3px 6px; font-size: 13px; cursor: pointer; gap: 6px; }
   .seat.off { opacity: 0.55; }
   .lim { font-size: 11px; color: var(--warn); }

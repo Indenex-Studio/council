@@ -28,5 +28,6 @@
 
 <style>
   .banner { gap: 8px; padding: 8px 12px; margin: 8px 12px 0; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); }
+  .banner .grow { max-height: 12dvh; overflow: auto; overflow-wrap: anywhere; }
   .err { color: var(--danger, #c33); margin-left: 6px; }
 </style>
