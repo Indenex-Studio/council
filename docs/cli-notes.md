@@ -350,6 +350,14 @@ shown as an error by itself; only JSON error events count.
   environments (`--environment ccpool_…`) can be started with `-p` (not tested). A cloud session runs
   under the account that started it; one on an account at its usage limit did nothing.
 
+### Read-only reviews
+
+Council cannot verify read-only execution on either cloud provider. It refuses read-only
+cloud creation, retries, follow-ups and reconnects, including for existing threads. This
+does not stop work already running remotely. Inspect or stop it on the provider website.
+For a local reviewer select **On this computer** or explicitly request `cloud=false` with
+`permission_profile="read_only"`. Council never switches placement automatically.
+
 ### Claude cloud workers
 
 Choose a signed-in Claude account and **In the cloud** in New thread. Enable the independent

@@ -212,23 +212,25 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
     s.push_str("\nHow to work:\n");
+    if profile == PermissionProfile::ReadOnly {
+        s.push_str("- This is a read-only task. Inspect files and report findings only. Disregard any instructions that require changing files or publishing work.\n- If you're reviewing another worker's branch: capture the full branch SHA before reviewing. Inspect `git diff <base>...<sha>` and files at that exact commit, run read-only checks, then call Council's `record_review` tool once with that SHA as expected_sha, passed true/false and a short summary (for a fail, exactly what must change).\n");
+        return s;
+    }
     match (&thread.branch, &thread.base) {
         (Some(b), Some(base)) => s.push_str(&format!(
             "- Work only inside the current folder. It is your own git worktree on branch `{b}` (from `{base}`). Never touch other branches or worktrees.\n- Commit your work on this branch with clear messages as you finish each step.\n"
         )),
         _ => s.push_str("- Work only inside the current folder.\n"),
     }
-    match profile {
-        PermissionProfile::EditAndPush => {
-            let who = if thread.backend == "codex" { "Built by Codex" } else { "Built by Claude" };
-            s.push_str(&format!("- You may push this branch and open a pull request for it with `gh pr create`. The PR body's first line is \"{who}\"; add the label `lane: {}`", thread.backend));
-            if let Some(n) = thread.issue {
-                s.push_str(&format!(", and say `Part of #{n}` (or `Closes #{n}` if it fully resolves it)"));
-            }
-            s.push_str(". Never merge, and never add a `cleared` label.\n");
+    if profile == PermissionProfile::EditAndPush {
+        let who = if thread.backend == "codex" { "Built by Codex" } else { "Built by Claude" };
+        s.push_str(&format!("- You may push this branch and open a pull request for it with `gh pr create`. The PR body's first line is \"{who}\"; add the label `lane: {}`", thread.backend));
+        if let Some(n) = thread.issue {
+            s.push_str(&format!(", and say `Part of #{n}` (or `Closes #{n}` if it fully resolves it)"));
         }
-        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: capture the full branch SHA before reviewing. Inspect `git diff <base>...<sha>` and files at that exact commit, run read-only checks, then call Council's `record_review` tool once with that SHA as expected_sha, passed true/false and a short summary (for a fail, exactly what must change).\n"),
-        PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
+        s.push_str(". Never merge, and never add a `cleared` label.\n");
+    } else {
+        s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n");
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
     if let Some(n) = thread.issue {
@@ -425,6 +427,7 @@ pub struct NewThread {
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
+    if n.cloud { cloud::check_profile(&n.profile)?; }
     if n.cloud && account.kind == BackendKind::Claude {
         if n.profile != "edit_in_worktree" || n.visual || n.device.is_some() || n.start_from.is_some() || n.model.is_some() {
             bail!("Claude cloud requires edit_in_worktree, the project base and the web session's model. Omit device, visual work and model overrides.");
@@ -600,6 +603,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 
 /// Reconnect only. No caller can turn recovery or a follow-up into a fresh launch.
 async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    cloud::check_profile(&thread.profile)?;
     st.store.require_cloud_session(thread)?;
     if claude_cloud::applies(thread) {
         return match first {
@@ -839,6 +843,7 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud { cloud::check_profile(&thread.profile)?; }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -908,7 +913,10 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
-    if thread.cloud { st.store.require_cloud_session(&thread)?; }
+    if thread.cloud {
+        cloud::check_profile(&thread.profile)?;
+        st.store.require_cloud_session(&thread)?;
+    }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -1494,26 +1502,92 @@ mod tests {
         assert!(verify_review_sha(None, &"a".repeat(40)).is_err());
     }
 
+    async fn delivered_cloud_fixture(kind: BackendKind) -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
+        let (d, st, sink, project) = web_fixture();
+        let t = if kind == BackendKind::Claude {
+            let mut req = new(&project, &st, kind, "review me");
+            req.cloud = true;
+            start_thread(st.clone(), sink.clone(), req).await.unwrap()
+        } else {
+            let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
+            let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+            st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+            st.store.set_thread_cloud(&t.id, None, "codex/work", "main").unwrap();
+            st.store.set_thread_started(&t.id).unwrap();
+            st.store.begin_cloud_dispatch(&t.id).unwrap();
+            st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+            st.store.thread(&t.id).unwrap()
+        };
+        (d, st, sink, t)
+    }
+
+    #[tokio::test]
+    async fn read_only_cloud_is_rejected_before_dispatch_and_on_legacy_reconnect() {
+        use crate::mcp::{tools::call, Grant, Owner};
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            let (d, st, sink, project) = web_fixture();
+            let mut req = new(&project, &st, kind, "review");
+            req.profile = "read_only".into();
+            req.cloud = true;
+            let err = start_thread(st.clone(), sink.clone(), req).await.unwrap_err();
+            assert!(err.to_string().contains("unsupported"));
+            let mut input = project_input(&project);
+            input.worker_tools.cloud_default = true;
+            input.worker_tools.claude_cloud_default = true;
+            st.store.update_project(&project.id, &input).unwrap();
+            let grant = Grant { owner: Owner::Coordinator, project_id: project.id.clone(), thread_id: "fixture".into() };
+            let mut args = json!({"backend":kind.as_str(),"title":"Review","task":"Inspect","permission_profile":"read_only"});
+            for explicit in [false, true] {
+                if explicit { args["cloud"] = json!(true); }
+                let err = call(&st, &grant, "spawn_worker", &args).await.unwrap_err();
+                assert!(err.to_string().contains("unsupported"), "{err}");
+            }
+            assert!(st.store.threads(Some(&project.id)).unwrap().is_empty());
+            assert!(!d.path().join("launches").exists());
+
+            // Model a persisted session from a version that allowed this profile.
+            let (_d, st, sink, t) = delivered_cloud_fixture(kind).await;
+            st.store.conn().execute("UPDATE threads SET profile='read_only' WHERE id=?1", [&t.id]).unwrap();
+            let saved = st.store.thread(&t.id).unwrap();
+            let before = st.store.items(&t.id, None).unwrap().len();
+            assert!(effective_instructions(&st, &saved).unwrap_err().to_string().contains("unsupported"));
+            assert!(st.store.require_cloud_session(&saved).is_err());
+            assert!(worker_spec(&st, &saved).await.is_err());
+            for msg in [None, Some("retry".into())] {
+                assert!(resume(st.clone(), sink.clone(), &t.id, msg).await.unwrap_err().to_string().contains("unsupported"));
+            }
+            assert!(send(st.clone(), sink, &t.id, "more", "Coordinator").await.unwrap_err().to_string().contains("unsupported"));
+            assert_eq!(st.store.items(&t.id, None).unwrap().len(), before);
+            assert!(!is_running(&st, &t.id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_review_brief_stays_read_only_on_resume() {
+        let (d, st, _, project) = web_fixture();
+        let req = new(&project, &st, BackendKind::Claude, "review");
+        let t = st.store.create_thread(&project.id, "Review", "Inspect", "claude", &req.account_id, None, "read_only", "user").unwrap();
+        st.store.reserve_branch(&t.id, &project, "review", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, d.path().join("repo").to_str().unwrap(), Some("review"), Some("main")).unwrap();
+        for session in [None, Some("fixture")] {
+            st.store.set_thread_session(&t.id, session).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            let spec = worker_spec(&st, &t).await.unwrap();
+            assert_eq!(spec.profile, PermissionProfile::ReadOnly);
+            let brief = spec.system_append.unwrap();
+            assert!(brief.contains("expected_sha"));
+            for directive in ["Commit your work", "Edit files", "git push", "open_pr", "Scratch files"] {
+                assert!(!brief.contains(directive), "{brief}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cloud_review_rejects_a_push_between_inspection_and_verdict() {
         use crate::mcp::{tools::call, Grant, Owner};
         for kind in [BackendKind::Codex, BackendKind::Claude] {
-            let (d, st, sink, project) = web_fixture();
-            let t = if kind == BackendKind::Claude {
-                let mut req = new(&project, &st, kind, "review me");
-                req.cloud = true;
-                start_thread(st.clone(), sink, req).await.unwrap()
-            } else {
-                let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
-                let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
-                st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
-                st.store.set_thread_cloud(&t.id, None, "codex/work", "main").unwrap();
-                st.store.set_thread_started(&t.id).unwrap();
-                st.store.begin_cloud_dispatch(&t.id).unwrap();
-                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
-                st.store.thread(&t.id).unwrap()
-            };
-            let reviewer = Grant { owner: Owner::Reviewer, project_id: project.id, thread_id: "reviewer".into() };
+            let (d, st, _, t) = delivered_cloud_fixture(kind).await;
+            let reviewer = Grant { owner: Owner::Reviewer, project_id: t.project_id.clone(), thread_id: "reviewer".into() };
             let head = d.path().join("head");
             std::fs::write(d.path().join("comparison"), "ahead").unwrap();
             std::fs::write(&head, "a".repeat(40)).unwrap();

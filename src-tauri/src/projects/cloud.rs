@@ -64,8 +64,19 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     Ok(dir)
 }
 
+/// Neither cloud CLI currently verifies a remote read-only sandbox. A prompt
+/// or the launcher's local filesystem permissions cannot enforce one remotely.
+pub(crate) fn check_profile(profile: &str) -> Result<()> {
+    match profile {
+        "edit_in_worktree" | "edit_and_push" => Ok(()),
+        "read_only" => bail!("Read-only cloud workers are unsupported. Council cannot verify read-only enforcement remotely. Choose local execution explicitly for review."),
+        _ => bail!("Unknown cloud permission profile"),
+    }
+}
+
 /// What a cloud worker is told (its first message, before the task).
 pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> {
+    check_profile(&thread.profile)?;
     let base = thread.base.as_deref().filter(|s| !s.trim().is_empty()).context("Missing cloud base")?;
     let branch = thread.branch.as_deref().filter(|s| !s.trim().is_empty()).context("Missing cloud branch")?;
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);

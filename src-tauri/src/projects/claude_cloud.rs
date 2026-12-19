@@ -101,6 +101,7 @@ pub async fn create(
     account: &Account,
     brief: &str,
 ) -> Result<String> {
+    super::cloud::check_profile(&t.profile)?;
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
@@ -161,6 +162,7 @@ pub async fn create(
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
+    super::cloud::check_profile(&t.profile)?;
     pinned(&st.store.project(&t.project_id)?, t)?;
     github::enabled(st)?;
     let account = st

@@ -429,6 +429,7 @@ impl Store {
         let n = self.conn().execute(
             "UPDATE threads SET cloud_phase='sent'
              WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
+               AND profile IN ('edit_in_worktree','edit_and_push')
                AND started_at IS NOT NULL AND session_id IS NULL AND length(trim(branch))>0
                AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
                AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
@@ -444,6 +445,7 @@ impl Store {
         let valid: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
              WHERE t.id=?1 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id=?3
+               AND t.profile IN ('edit_in_worktree','edit_and_push')
                AND length(trim(t.session_id))>0 AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
                AND t.cloud_env IS ?4 AND p.github_repo=t.reserved_repo COLLATE NOCASE

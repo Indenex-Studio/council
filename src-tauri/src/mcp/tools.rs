@@ -30,11 +30,11 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only requires cloud=false for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting. For Claude omit device and start_from_branch, use edit_in_worktree. Set false for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud execution is unsupported. Set false explicitly for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -267,11 +267,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 None if backend == "claude" => project.worker_tools.claude_cloud_default,
                 None => project.worker_tools.cloud_default,
             };
+            let profile = match args.get("permission_profile") {
+                Some(value) => value.as_str().context("permission_profile must be a string")?,
+                None => "edit_in_worktree",
+            }.to_string();
+            if cloud { projects::cloud::check_profile(&profile)?; }
             if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                 bail!("Claude cloud starts only from the configured base");
             }
             let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
-            let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
             let issue = args["issue"].as_i64();
             let t = projects::start_thread(
                 st.clone(),

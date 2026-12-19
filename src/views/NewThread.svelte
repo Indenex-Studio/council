@@ -26,7 +26,8 @@
   });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
   let cloud = $derived(isCodex ? project.worker_tools.cloud_default : project.worker_tools.claude_cloud_default);
-  const cloudError = $derived(!project.github_repo ? "Cloud requires a GitHub repository." : visual ? "Choose local for graphical work." :
+  const cloudError = $derived(profile === "read_only" ? "Read-only cloud execution is unsupported. Choose On this computer for local review." :
+    !project.github_repo ? "Cloud requires a GitHub repository." : visual ? "Choose local for graphical work." :
     !isCodex && (!app.settings?.github_enabled || profile !== "edit_in_worktree" || model.trim()) ? "Claude cloud requires GitHub features, Edit in worktree and an empty model override." : "");
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
