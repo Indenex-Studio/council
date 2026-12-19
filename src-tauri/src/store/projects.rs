@@ -513,18 +513,26 @@ impl Store {
     }
 
     /// Open approvals left over when a process died can't be answered any more.
+    #[cfg(test)]
     pub fn close_open_approvals(&self, thread_id: &str) -> Result<Option<Decision>> {
+        Ok(self.expire_approvals(thread_id)?.1)
+    }
+
+    /// Return exactly the rows that changed, after their hold commits.
+    pub fn expire_approvals(&self, thread_id: &str) -> Result<(Vec<Item>, Option<Decision>)> {
         let c = self.conn();
         let tx = c.unchecked_transaction()?;
         let now = now_ms();
-        let expired = tx.execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
-        let review = if expired > 0 {
+        let expired = tx.prepare(&format!("UPDATE thread_items SET status='expired'
+            WHERE thread_id=?1 AND kind='approval' AND status='open' RETURNING {ITEM_COLS}"))?
+            .query_map([thread_id], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let review = if !expired.is_empty() {
             let window = super::unattended::active(&tx, now)?;
             super::unattended::hold_for_review(&tx, window.as_deref(), thread_id, now)?
         } else { None };
         tx.commit()?;
         drop(c);
-        review.map(|id| self.decision(&id)).transpose()
+        Ok((expired, review.map(|id| self.decision(&id)).transpose()?))
     }
 }
 

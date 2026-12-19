@@ -156,8 +156,11 @@
     const host = webHost(i);
     if (!host) return;
     const s = await api.settingsGet();
-    if (!s.allowed_sites.includes(host)) await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
+    if (!projects.approvals.open(i)) return;
     await api.threadAnswer(id, i.id, true);
+    if (projects.approvals.open(i) && !s.allowed_sites.includes(host)) {
+      await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
+    }
   }
 </script>
 
@@ -264,11 +267,11 @@
               {/if}
             </div>
           {:else if i.kind === "approval"}
-            <div class="approval card" class:open={i.status === "open"}>
-              <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
+            <div class="approval card" class:open={projects.approvals.open(i)}>
+              <div class="small muted">{projects.approvals.open(i) ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${projects.approvals.status(i)}`}</div>
               <div><b>{i.text}</b></div>
               {#if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
-              {#if i.status === "open"}
+              {#if projects.approvals.open(i)}
                 <div class="row">
                   <button class="primary" onclick={() => projects.run(() => api.threadAnswer(id, i.id, true))}>Approve</button>
                   <button onclick={() => projects.run(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>

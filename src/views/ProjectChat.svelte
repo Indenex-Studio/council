@@ -304,12 +304,12 @@
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
-          {#if i.status === "open" && c?.coordinator}
+          {#if projects.approvals.open(i) && c?.coordinator}
             <div class="row">
               <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
               <button onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
             </div>
-          {:else}<span class="small muted">{i.status}</span>{/if}
+          {:else}<span class="small muted">{projects.approvals.status(i)}</span>{/if}
         </div>
       {:else if i.kind === "error"}
         <div class="error-box small">{i.text}</div>

@@ -320,7 +320,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, delivery_paused: pausedThreads.has(t.id), items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
-      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
+      case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId && i.thread_id === args.id); if (!it || it.kind !== "approval" || it.status !== "open") throw new Error("Request expired"); it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
       case "thread_interrupt": case "thread_resume": {
@@ -332,7 +332,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         fire("thread-event", { thread_id: t.id, kind: "status", status: "idle" });
         return null;
       }
-      case "thread_send": case "thread_stop": case "thread_mark_done": return null;
+      case "thread_stop": {
+        for (const item of mockItems) {
+          if (item.thread_id !== args.id || item.kind !== "approval" || item.status !== "open") continue;
+          item.status = "expired";
+          fire("thread-event", { thread_id: item.thread_id, kind: "item_updated", item });
+        }
+        return null;
+      }
+      case "thread_send": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {

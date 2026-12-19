@@ -107,6 +107,38 @@ struct Ctx {
     spec: LaunchSpec,
 }
 
+fn expire_cards(store: &crate::store::Store, thread: &str, sink: &Sink) -> Result<()> {
+    let (expired, review) = store.expire_approvals(thread)?;
+    for item in expired {
+        emit(sink, thread, "item_updated", json!({"item": item}));
+    }
+    if let Some(review) = review {
+        sink("decision", json!({"decision": review}));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn expiry_emits_each_changed_card_before_review_once() {
+    let store = crate::store::Store::in_memory().unwrap();
+    let p = store.create_project(&crate::store::ProjectInput { name:"Demo".into(), short:"demo".into(), ..Default::default() }).unwrap();
+    let t = store.create_thread(&p.id,"Worker","Task","codex","a",None,"read_only","user").unwrap();
+    let cards = ["open","open","denied"].map(|status| store.add_item(&t.id,"approval","Bash","Run?",None,Some(status),None).unwrap());
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    let sink: Sink = std::sync::Arc::new(move |name, value| log.lock().unwrap().push((name.to_string(),value)));
+    for _ in 0..2 { expire_cards(&store,&t.id,&sink).unwrap(); }
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(),3);
+    assert_eq!(events[2].0,"decision");
+    for card in &cards[..2] {
+        assert!(events[..2].iter().any(|(name,e)| name=="thread-event" && e["kind"]=="item_updated"
+            && e["thread_id"]==t.id && e["item"]["id"]==card.id && e["item"]["status"]=="expired"));
+    }
+    assert_eq!(store.item(&cards[2].id).unwrap().status.as_deref(),Some("denied"));
+}
+
 // Early returns from the protocol loop (including failed approval writes)
 // and task cancellation must release dead CLI requests before a restart.
 impl Drop for Ctx {
@@ -119,13 +151,8 @@ impl Drop for Ctx {
 impl Ctx {
     fn expire_all(&mut self) {
         if self.approvals.is_empty() { return; }
-        match self.st.store.close_open_approvals(&self.thread_id) {
-            Ok(review) => {
-                self.approvals.clear();
-                if let Some(review) = review {
-                    (self.sink)("decision", json!({"decision": review}));
-                }
-            }
+        match expire_cards(&self.st.store, &self.thread_id, &self.sink) {
+            Ok(()) => self.approvals.clear(),
             Err(err) => eprintln!("Council could not expire worker approvals: {err:#}"),
         }
     }

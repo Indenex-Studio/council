@@ -1,8 +1,10 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { ApprovalState } from "./approvalState";
 import { Flash } from "./flash.svelte";
 
 class ProjectStore {
+  approvals = new ApprovalState();
   list = $state<Project[]>([]);
   threads = $state<Record<string, Thread[]>>({});
   groupChats = $state<Record<string, Chat[]>>({});
@@ -124,6 +126,7 @@ class ProjectStore {
   }
 
   private onEvent(e: ThreadEvent) {
+    if (e.kind === "item_updated") this.approvals.update(e.item);
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
     // Project chat seats.
