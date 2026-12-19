@@ -141,7 +141,7 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 | Version | `claude --version` | `2.1.351 (Claude Code)` |
 
 **Never used:** `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`,
-`--permission-mode bypassPermissions`, `--bg`, `--cloud`, `--remote-control`, `--plugin-url`,
+`--permission-mode bypassPermissions`, `--bg`, `--remote-control`, `--plugin-url`,
 `--chrome`, `-w/--worktree` (Council makes its own worktrees).
 
 `--restricted` looks useful for chat seats and read-only workers (drops code-running tools, confines file
@@ -242,7 +242,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
 
 **Never used:** `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
 `-s danger-full-access`, `--approve-for-me` (that hands approvals to an automatic reviewer instead of the
-user), `--search`, `--cloud`, `--remote` with `ws://`, `--trust` (persists trust into the user's config).
+user), `--search`, `--remote` with `ws://`, `--trust` (persists trust into the user's config).
 
 `-c` is marked "Deprecated" in help but still works; it is the only way to set MCP servers per run.
 Wrap all `-c` building in one function so it is easy to switch to a profile file
@@ -349,6 +349,32 @@ shown as an error by itself; only JSON error events count.
   `{ok, session_id, url}`; stream-json is refused), so replies can't be read from the CLI. Self-hosted
   environments (`--environment ccpool_…`) can be started with `-p` (not tested). A cloud session runs
   under the account that started it; one on an account at its usage limit did nothing.
+
+### Claude cloud workers
+
+Choose a signed-in Claude account and **In the cloud** in New thread. Enable the independent
+`claude_cloud_default` in project settings to make this the default. GitHub features, an accessible
+GitHub base and [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)
+with repository access are required. The web environment controls the model and permissions.
+Only send cloud-safe tasks, house rules, project instructions and follow-ups. Council launches in
+a fresh temporary clone and supplies no Council tools, local attachments or working tree changes.
+
+For MCP, use `spawn_worker` with `backend="claude"`, `cloud=true` and `edit_in_worktree`.
+Omit device and start_from_branch. Choose `cloud=false` for local tools, graphical work or review.
+The launcher checks the selected account and CLI help (2.1.353 advertises
+`--cloud [description|session_id|url]`). It never types into the terminal. Handle permissions,
+onboarding and login yourself. On a timeout or missing receipt check claude.ai/code before
+starting another worker. The remote task may already exist.
+
+Council saves the session ID and the GitHub repo and base SHA (`cloud_env` for Claude).
+`cloud_pending` means a session exists. Use the web link to read replies, check completion
+and stop the session. Marking a thread done or removing it does not cancel remote work.
+Messages require a matching CLI acknowledgement. Restart and **Check GitHub delivery** never
+send another prompt. The project heartbeat reports new pushes to an existing coordinator.
+`read_worker.cloud_delivery.verified_head` reports a pushed branch only
+when GitHub confirms it descends from the launch commit. A checkpoint may still change.
+After confirming completion, have a local reviewer inspect that exact commit and pass its
+full SHA to `record_review` as `commit`. A new push requires another review.
 
 ## Open questions for later milestones
 
