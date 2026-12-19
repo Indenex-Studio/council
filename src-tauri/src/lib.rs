@@ -11,6 +11,7 @@ pub mod knowledge;
 pub mod mcp;
 pub mod projects;
 pub mod remote;
+mod replies;
 pub mod paths;
 pub mod settings;
 mod selftest;

@@ -249,6 +249,8 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // Inline replies on Ask and group messages. Thread items already have JSON data.
+    "ALTER TABLE messages ADD COLUMN reply TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

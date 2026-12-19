@@ -326,6 +326,11 @@ pub(crate) fn title_from(prompt: &str) -> String {
 }
 
 pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
+    ask_send_reply(st, app, chat_id, prompt, account_ids, None).await
+}
+
+pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, reply_to: Option<&str>) -> Result<AskSent> {
+    let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(chat_id.as_deref().unwrap_or_default()), reply_to)?;
     validate_prompt(&prompt)?;
     if account_ids.is_empty() {
         bail!("Pick at least one seat");
@@ -349,7 +354,8 @@ pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, pro
     }
     let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
     let user_name = st.settings().user_name;
-    st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange })?;
+    st.store.add_quoted_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange }, reply.as_ref())?;
+    let prompt = crate::replies::context(&prompt, reply.as_ref());
     for a in &accounts {
         let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
         let m = st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange })?;
@@ -390,7 +396,7 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
         .messages(&chat.id)?
         .into_iter()
         .find(|x| x.speaker == "user" && x.exchange == m.exchange)
-        .map(|x| x.text)
+        .map(|x| crate::replies::context(&x.text, x.reply.as_ref()))
         .ok_or_else(|| anyhow!("Couldn't find the prompt for this reply"))?;
     st.store.restart_message(&message_id)?;
     start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
@@ -427,13 +433,18 @@ pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Resul
 }
 
 pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: String) -> Result<()> {
+    group_post_reply(st, app, chat_id, text, None).await
+}
+
+pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, text: String, reply_to: Option<&str>) -> Result<()> {
+    let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(&chat_id), reply_to)?;
     validate_prompt(&text)?;
     let chat = st.store.chat(&chat_id)?;
     if chat.kind != "group" {
         bail!("Not a group chat");
     }
     let user_name = st.settings().user_name;
-    st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 })?;
+    st.store.add_quoted_message(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 }, reply.as_ref())?;
     emit(&app, ChatEvent::Changed { chat_id });
     Ok(())
 }

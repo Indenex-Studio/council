@@ -33,7 +33,7 @@ pub fn transcript_lines(messages: &[Message]) -> Vec<Line> {
                 "summary" => format!("{} (summary)", m.label),
                 _ => m.label.clone(),
             },
-            text: m.text.trim().to_string(),
+            text: crate::replies::context(m.text.trim(), m.reply.as_ref()),
         })
         .collect()
 }
@@ -110,6 +110,7 @@ mod tests {
 
     fn msg(speaker: &str, label: &str, text: &str, status: &str) -> Message {
         Message {
+            reply: None,
             id: "x".into(),
             chat_id: "c".into(),
             seat_id: None,

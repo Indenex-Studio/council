@@ -28,6 +28,7 @@ pub struct Seat {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Message {
+    pub reply: Option<crate::replies::Quote>,
     pub id: String,
     pub chat_id: String,
     pub seat_id: Option<String>,
@@ -63,6 +64,7 @@ fn seat_row(r: &Row) -> rusqlite::Result<Seat> {
 }
 fn msg_row(r: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
+        reply: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
         id: r.get(0)?,
         chat_id: r.get(1)?,
         seat_id: r.get(2)?,
@@ -78,7 +80,7 @@ fn msg_row(r: &Row) -> rusqlite::Result<Message> {
 }
 const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at";
 const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
-const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at";
+const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at, reply";
 
 impl Store {
     pub fn create_chat(&self, kind: &str, title: &str) -> Result<Chat> {
@@ -183,10 +185,15 @@ impl Store {
     }
 
     pub fn add_message(&self, m: NewMessage) -> Result<Message> {
+        self.add_quoted_message(m, None)
+    }
+
+    pub fn add_quoted_message(&self, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {
+        let reply = reply.map(serde_json::to_string).transpose()?;
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
-            "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms()],
+            "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms(), reply],
         )?;
         self.touch_chat(m.chat_id)?;
         self.message(&id)

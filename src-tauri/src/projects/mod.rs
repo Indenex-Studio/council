@@ -745,14 +745,21 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
+    send_reply(st, sink, thread_id, text, from, None).await
+}
+
+pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, reply_to: Option<&str>) -> Result<()> {
+    let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Thread(thread_id), reply_to)?;
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
-    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
+    let data = reply.as_ref().map(|q| serde_json::json!({"reply": q}));
+    let it = st.store.add_item(thread_id, "user", from, text, data.as_ref(), None, None)?;
     emit_item(&sink, &it);
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    let labelled = crate::replies::context(&labelled, reply.as_ref());
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;

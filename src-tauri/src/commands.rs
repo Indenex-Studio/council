@@ -159,8 +159,8 @@ pub async fn chat_delete(st: State<'_, Shared>, id: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> R<chats::AskSent> {
-    chats::ask_send(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids).await.map_err(err)
+pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, reply_to: Option<String>) -> R<chats::AskSent> {
+    chats::ask_send_reply(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids, reply_to.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -179,8 +179,8 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
 }
 
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String) -> R<()> {
-    chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, reply_to: Option<String>) -> R<()> {
+    chats::group_post_reply(st.inner().clone(), chats::tauri_sink(app), chat_id, text, reply_to.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -533,9 +533,9 @@ pub async fn thread_get(st: State<'_, Shared>, id: String) -> R<projects::Thread
 }
 
 #[tauri::command]
-pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String) -> R<()> {
+pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, reply_to: Option<String>) -> R<()> {
     let me = st.settings().user_name;
-    projects::send(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me).await.map_err(err)
+    projects::send_reply(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, reply_to.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -785,9 +785,9 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String) -> R<projec
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, reply_to: Option<String>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default()).await.map_err(err)
+    projects::coordinator::chat_send_with_reply(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), reply_to.as_deref()).await.map_err(err)
 }
 
 /// Save an image pasted or dropped into a chat box (base64); its id goes with the message.
