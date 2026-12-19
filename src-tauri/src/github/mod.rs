@@ -3,6 +3,7 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+mod issue_review;
 
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
@@ -35,11 +36,7 @@ fn check_args(args: &[String]) -> Result<()> {
     if args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("merge") {
         bail!("Council never merges pull requests");
     }
-    for w in args.windows(2) {
-        if (w[0] == "--add-label" || w[0] == "--label") && FORBIDDEN.contains(&w[1].to_lowercase().as_str()) {
-            bail!("Council never adds the `{}` label", w[1]);
-        }
-    }
+    issue_review::check_label_args(args)?;
     if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
         bail!("Council never merges pull requests");
     }
@@ -150,6 +147,7 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
 async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+    for label in labels { issue_review::check_single_label(label)?; }
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
@@ -186,19 +184,19 @@ impl IssueChange {
     pub fn describe(&self, number: i64) -> String {
         let mut p = vec![];
         if !self.add_labels.is_empty() {
-            p.push(format!("add labels {}", self.add_labels.join(", ")));
+            p.push(format!("add labels {:?}", self.add_labels));
         }
         if !self.remove_labels.is_empty() {
-            p.push(format!("remove labels {}", self.remove_labels.join(", ")));
+            p.push(format!("remove labels {:?}", self.remove_labels));
         }
         if !self.add_assignees.is_empty() {
-            p.push(format!("assign {}", self.add_assignees.join(", ")));
+            p.push(format!("assign {:?}", self.add_assignees));
         }
         if !self.remove_assignees.is_empty() {
-            p.push(format!("unassign {}", self.remove_assignees.join(", ")));
+            p.push(format!("unassign {:?}", self.remove_assignees));
         }
         if let Some(c) = &self.comment {
-            p.push(format!("comment: “{}”", c.chars().take(300).collect::<String>()));
+            p.push(format!("comment {c:?}"));
         }
         if self.close {
             p.push("close it".into());
@@ -230,6 +228,7 @@ pub(crate) fn check_issue_target(st: &AppState, project: &crate::store::Project,
 pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     enabled(st)?;
     check_repo(repo)?;
+    let ch = ch.normalized()?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
         check()?;
@@ -542,7 +541,7 @@ mod tests {
         assert!(b.contains("Part of #5777"));
         assert!(pr_body("claude", Some(1), true, "").contains("Closes #1"));
         let d = IssueChange { add_labels: vec!["bug".into()], comment: Some("hi".into()), ..Default::default() }.describe(7);
-        assert_eq!(d, "On issue #7: add labels bug; comment: “hi”");
+        assert_eq!(d, r#"On issue #7: add labels ["bug"]; comment "hi""#);
         assert!(check_repo("Indenex-Studio/Hearthwood").is_ok());
         assert!(check_repo("bad repo").is_err());
         assert_eq!(one_line("a\n  b\tc"), "a b c");
@@ -698,6 +697,9 @@ pub(crate) mod fake_gh_tests {
             add_labels: vec!["one".into(), "two".into()], add_assignees: vec!["@me".into()],
             comment: Some("Update".into()), close: true, ..Default::default()
         };
+        let invalid = IssueChange { add_labels: vec!["safe".into(), "bug,cleared".into()], ..ch.clone() };
+        assert!(update_issue(&st, "X/H", 5671, &invalid, || Ok(())).await.is_err());
+        assert!(!log.exists(), "validate all labels before the first gh command");
         let expected = ["label|list", "label|create|one", "label|create|two", "issue|edit", "issue|comment", "issue|close"];
         for stop in 0..=expected.len() {
             std::fs::write(&log, "").unwrap();

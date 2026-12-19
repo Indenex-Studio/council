@@ -54,7 +54,7 @@
 <style>
   .decision { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
   .decision.open { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .q { font-weight: 600; }
+  .q { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
   .opts { display: flex; flex-wrap: wrap; gap: 6px; }
   .rec { font-size: 11px; opacity: 0.85; }
   .imgs { display: flex; flex-wrap: wrap; gap: 6px; }

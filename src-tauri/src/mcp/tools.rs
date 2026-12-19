@@ -562,8 +562,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
             let (_, label) = author(st, g);
-            let question = s(args, "question")?.chars().take(2000).collect::<String>();
-            wait_decision(st, g, &question, || st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)).await
+            let question = review_question(s(args, "question")?)?;
+            wait_decision(st, g, question, || st.store.request_signoff(&g.project_id, &g.thread_id, &label, question, &images, &t.id, &head)).await
         }
         "record_review" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -671,10 +671,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = project.github_repo.as_deref().context("No project repository")?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
-            if ch.add_labels.iter().any(|l| l.eq_ignore_ascii_case("cleared")) {
-                bail!("Council never adds the cleared label");
-            }
-            if !confirm(st, g, &ch.describe(n)).await? {
+            let ch = ch.normalized()?;
+            if !ask_allow(st, g, &format!("Update {repo}? {}", ch.describe(n))).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
             }
             crate::github::update_issue(st, repo, n, &ch, || {
@@ -688,11 +686,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let title = s(args, "title")?;
             let status = args["status"].as_str().filter(|x| !x.is_empty());
             let destination = project.board.as_ref().map(|b| format!(" and add to board {b} ({})", status.unwrap_or("default status"))).unwrap_or_default();
-            let what = format!("Create issue “{title}” in {repo}{destination}");
-            if !confirm(st, g, &what).await? {
+            let body = args["body"].as_str().unwrap_or("");
+            let what = format!("Create issue {title:?} in {repo}{destination} with body {body:?}?");
+            if !ask_allow(st, g, &what).await? {
                 return Ok("The user declined; no issue was created.".into());
             }
-            let url = crate::github::board::create_project_issue(st, &project, title, args["body"].as_str().unwrap_or(""), status, || {
+            let url = crate::github::board::create_project_issue(st, &project, title, body, status, || {
                 if !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy) {
                     bail!("Session expired during issue creation");
                 }
@@ -855,15 +854,22 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     Ok(a == "The user answered: Allow")
 }
 
+fn review_question(question: &str) -> Result<&str> {
+    if question.chars().count() > 2000 {
+        bail!("The complete request exceeds 2,000 characters. Shorten it or split it for owner review.");
+    }
+    Ok(question)
+}
+
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
-    let question = s(args, "question")?.chars().take(2000).collect::<String>();
+    let question = review_question(s(args, "question")?)?;
     let options: Vec<String> = args["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.chars().take(300).collect())).collect()).unwrap_or_default();
     if options.len() == 1 || options.len() > 4 {
         bail!("Give 2 to 4 options, or none for a free answer");
     }
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
     let (_, label) = author(st, g);
-    wait_decision(st, g, &question, || st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)).await
+    wait_decision(st, g, question, || st.store.add_decision(&g.project_id, &g.thread_id, &label, question, &options, recommended)).await
 }
 
 fn decision_write<T>(st: &AppState, g: &Grant, write: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -921,6 +927,13 @@ mod tests {
             assert!(schema["required"].as_array().unwrap().iter().any(|key| key == "expected_sha"));
             assert_eq!(schema["properties"]["expected_sha"]["pattern"], "^[a-f0-9]{40}$");
         }
+    }
+
+    #[test]
+    fn review_limit_counts_the_complete_question() {
+        let full = "界".repeat(2000);
+        assert_eq!(review_question(&full).unwrap(), full);
+        assert!(review_question(&format!("{full}!")).is_err());
     }
 
     #[test]
@@ -1061,6 +1074,47 @@ mod github_tool_tests {
             assert!(result.unwrap_err().to_string().contains("authorization expired"), "{transition}");
             assert!(!std::fs::read_to_string(log).unwrap().contains("item-edit"));
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_issue_writes_never_prompt_or_dispatch_and_long_comments_are_complete() {
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(dir.path());
+        let st = Arc::new(st);
+        {
+            let mut settings = st.settings.write().unwrap();
+            settings.github_confirm_writes = false;
+            settings.notifications = false;
+        }
+        let p = st.store.create_project(&ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default()
+        }).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let g = Grant { policy: routine::stamp(&st, &c).unwrap(), session: "review".into(),
+            owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+        st.grants.issue(g.clone());
+        for (tool, args) in [
+            ("github_issue_update", json!({"number":1,"add_labels":["safe","bug, ClEaReD"],"close":true})),
+            ("github_issue_update", json!({"number":1,"comment":"x".repeat(1999),"close":true})),
+            ("github_issue_create", json!({"title":"Title","body":"x".repeat(2000)})),
+        ] {
+            let result = tokio::time::timeout(Duration::from_secs(2), call(&st, &g, tool, &args)).await.unwrap();
+            assert!(result.is_err());
+        }
+        assert!(st.store.decisions(&p.id).unwrap().is_empty());
+        assert!(!log.exists());
+
+        let comment = format!("{} last words", "x".repeat(360));
+        let args = json!({"number":1, "comment":comment, "close":true});
+        let answer = async {
+            let d = st.store.open_decisions().unwrap().pop().unwrap();
+            assert!(d.question.contains(&comment) && d.question.ends_with("close it"));
+            projects::coordinator::answer_decision(st.clone(), st.sink(), &d.id, "Deny").await.unwrap();
+        };
+        let (result, _) = tokio::join!(biased; call(&st, &g, "github_issue_update", &args), answer);
+        assert!(result.unwrap().contains("declined"));
+        assert!(!log.exists());
     }
 
     #[tokio::test]
