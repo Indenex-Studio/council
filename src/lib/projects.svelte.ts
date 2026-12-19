@@ -1,5 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
@@ -120,7 +121,11 @@ class ProjectStore {
     } catch {}
   }
 
-  private chatRequest = 0;
+  // Only navigation invalidates a read. Activity during a slow read queues
+  // one follow-up without preventing the current snapshot from publishing.
+  private chatVisit = 0;
+  private chatReading = false;
+  private chatDirty = false;
   // Only retain streaming text, never whole histories. Events may arrive
   // before the initial snapshot identifies the two seat threads.
   private streams = new Map<string, string>();
@@ -136,16 +141,24 @@ class ProjectStore {
     if (this.chatTimer !== null) window.clearTimeout(this.chatTimer);
     this.chatTimer = null;
     if (untrack(() => this.chatProject) !== projectId) {
+      this.chatVisit++;
+      this.chatReading = false;
+      this.chatDirty = false;
       this.chatProject = projectId;
       this.chat = null;
       this.chatLive = {};
       this.changedWhileOpening.clear();
     }
-    const request = ++this.chatRequest;
     if (!projectId) return;
+    if (this.chatReading) {
+      this.chatDirty = true;
+      return;
+    }
+    const visit = this.chatVisit;
+    this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
-      if (request !== this.chatRequest) return;
+      if (visit !== this.chatVisit) return;
       this.chat = chat;
       const live: Record<string, string> = {};
       for (const seat of [chat.coordinator, chat.reviewer]) {
@@ -157,12 +170,24 @@ class ProjectStore {
       this.chatLive = live;
       this.changedWhileOpening.clear();
     } catch (e) {
-      if (request === this.chatRequest) this.error = String(e);
+      if (visit === this.chatVisit) this.error = String(e);
+    } finally {
+      if (visit === this.chatVisit) {
+        this.chatReading = false;
+        if (this.chatDirty) {
+          this.chatDirty = false;
+          this.scheduleChat();
+        }
+      }
     }
   }
 
   private scheduleChat() {
     if (!this.chatProject || this.chatTimer !== null) return;
+    if (this.chatReading) {
+      this.chatDirty = true;
+      return;
+    }
     this.chatTimer = window.setTimeout(() => {
       this.chatTimer = null;
       if (this.chatProject) void this.openChat(this.chatProject);
@@ -173,20 +198,25 @@ class ProjectStore {
     this.files[projectId] = await api.filesList(projectId);
   }
 
-  private threadRequest = 0;
+  private opening: OpeningThread | null = null;
   private headerRequest = 0;
   async openThread(id: string | null) {
-    const request = ++this.threadRequest;
+    this.opening = null;
     this.live = "";
     this.view = null;
     if (!id) return;
+    const opening = new OpeningThread(id);
+    this.opening = opening;
     try {
       const view = await api.threadGet(id);
-      if (request !== this.threadRequest) return;
+      if (this.opening !== opening) return;
+      opening.merge(view);
       this.view = view;
       this.live = this.streams.get(id) ?? "";
     } catch (e) {
-      if (request === this.threadRequest) this.error = String(e);
+      if (this.opening === opening) this.error = String(e);
+    } finally {
+      if (this.opening === opening) this.opening = null;
     }
   }
 
@@ -209,6 +239,7 @@ class ProjectStore {
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }
+    this.opening?.record(e);
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {
