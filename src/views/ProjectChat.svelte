@@ -4,6 +4,6 @@
   let { project }: { project: Project } = $props();
 </script>
 
-{#key project.id}
+{#key JSON.stringify([project.id, project.coordinator_account_id, project.reviewer_account_id])}
   <ProjectTimeline {project} />
 {/key}

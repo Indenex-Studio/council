@@ -346,9 +346,11 @@
       {/if}
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
-      {#if th && timeline.live[th.id]}
+      {@const selected = k === 0 ? project.coordinator_account_id : project.reviewer_account_id}
+      {@const current = th && (th.account_id === undefined || th.account_id === selected)}
+      {#if th && current && timeline.live[th.id]}
         <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
-      {:else if th && th.status === "working"}
+      {:else if th && current && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}

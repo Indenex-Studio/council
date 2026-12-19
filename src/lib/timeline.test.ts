@@ -736,3 +736,78 @@ it.each(["chat", "project"] as const)("removing one %s preserves other active an
     vi.useRealTimers();
   }
 });
+
+it("rejects delayed old generations across refresh, cache and stream restoration", async () => {
+  const view = seats("A");
+  for (const seat of [view.coordinator!, view.reviewer!]) {
+    Object.assign(seat, { generation: 3, status: "working", last_activity: "current" });
+  }
+  historyCache.put("A", view);
+  const pending = deferred<ProjectChat>();
+  vi.mocked(api.projectChat).mockReturnValueOnce(pending.promise);
+  const t = new Timeline<ProjectChat>("A", false, () => undefined);
+  const stop = t.start();
+  const emit = listeners.get("thread-event")!;
+  try {
+    for (const thread_id of ["A-c", "A-r"]) {
+      const old = { thread_id, project_id: "A", generation: 1 };
+      emit({ ...old, generation: 3, kind: "activity", text: "fresh" });
+      emit({ ...old, generation: 3, kind: "delta", text: "live" });
+      emit({ ...old, kind: "status", status: "idle" });
+      emit({ ...old, kind: "delta", text: "obsolete" });
+      emit({ ...old, kind: "activity", text: "obsolete" });
+      emit({ ...old, kind: "plan", plan: [{ text: "obsolete" }] });
+    }
+    const expected = { status: "working", last_activity: "fresh" };
+    expect(t.view?.coordinator).toMatchObject(expected);
+    expect(historyCache.get<ProjectChat>("project", "A")?.reviewer).toMatchObject(expected);
+    pending.resolve({ ...view, unchanged: true });
+    await pending.promise;
+    await Promise.resolve();
+    expect(t.verified).toBe(true);
+    expect(t.view?.reviewer).toMatchObject(expected);
+    expect(t.view?.reviewer?.plan).toBeUndefined();
+    expect(t.live).toEqual({ "A-c": "live", "A-r": "live" });
+    expect(new Timeline<ProjectChat>("A", false, () => undefined).live).toEqual(t.live);
+  } finally { stop(); }
+});
+
+it("keeps offscreen status and activity coherent through idle and restart", () => {
+  const v = seats("A");
+  Object.assign(v.coordinator!, { status: "idle", last_activity: "old", generation: 1, account_id: "a" });
+  const listener = new Timeline<ProjectChat>("B", false, () => undefined);
+  vi.mocked(api.projectChat).mockResolvedValueOnce(seats("B"));
+  listener.start()();
+  historyCache.put("A", v);
+  const emit = (e: object) => listeners.get("thread-event")!({ project_id: "A", account_id: "a", generation: 2, ...e });
+  const seat = () => new Timeline<ProjectChat>("A", false, () => undefined).view?.coordinator;
+  emit({ thread_id: "A-c", kind: "status", status: "working" });
+  emit({ thread_id: "A-c", kind: "activity", text: "reading" });
+  expect(seat()).toMatchObject({ status: "working", last_activity: "reading" });
+  emit({ thread_id: "A-c", kind: "status", status: "idle" });
+  expect(seat()).toMatchObject({ status: "idle", last_activity: null });
+  emit({ thread_id: "A-c", kind: "status", status: "working" });
+  expect(seat()).toMatchObject({ status: "working", last_activity: null });
+});
+
+it("finishes a cold read despite sustained unrelated item and status traffic", async () => {
+  vi.useFakeTimers();
+  try {
+    const pending = deferred<ProjectChat>();
+    const get = vi.mocked(api.projectChat).mockReturnValueOnce(pending.promise);
+    const t = new Timeline<ProjectChat>("A", false, () => undefined);
+    const read = t.refresh();
+    for (let n = 0; n < 10; n++) {
+      t.event({ thread_id: "B", kind: "status", status: "working" });
+      t.event({ thread_id: "W", thread_kind: "worker", project_id: "A", kind: "status", status: "working" });
+      t.event({ thread_id: "B", kind: "item", item: snapshot("B", "foreign").items[0] });
+      await vi.advanceTimersByTimeAsync(150);
+    }
+    pending.resolve(seats("A"));
+    await read;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(t.verified).toBe(true);
+    expect(t.view?.coordinator?.id).toBe("A-c");
+  } finally { vi.useRealTimers(); }
+});

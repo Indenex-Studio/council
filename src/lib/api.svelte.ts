@@ -382,6 +382,7 @@ export interface Thread {
   model: string | null;
   profile: Profile;
   status: ThreadStatus;
+  generation?: number;
   session_id: string | null;
   worktree_path: string | null;
   branch: string | null;
@@ -556,11 +557,11 @@ export interface WorkerRow {
   running: boolean;
 }
 
-export type ThreadEvent =
+export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null }
   | { thread_id: string; kind: "delta" | "activity"; text: string }
-  | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] };
+  | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] });
 
 export type KnowledgeKind = "decision" | "design" | "work" | "review" | "signoff" | "note" | "summary" | "doc";
 
