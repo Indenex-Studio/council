@@ -581,14 +581,24 @@ pub async fn thread_allow_site(st: State<'_, Shared>, id: String, item_id: Strin
     response.await.map_err(|_| "The worker stopped before answering".to_string())?.map_err(err)
 }
 
+// Desktop and Remote share these ID-only commands. Project seats must go
+// through control_seat with the displayed account and generation.
+async fn control_worker(st: &AppState, id: &str, cmd: projects::worker::Cmd) -> R<()> {
+    let workers = st.workers.lock().await;
+    if st.store.thread(id).map_err(err)?.kind != "worker" {
+        return Err("Use the project seat controls for this thread".into());
+    }
+    workers.get(id).ok_or("This worker isn't running")?.send(cmd).map_err(err)
+}
+
 #[tauri::command]
 pub async fn thread_interrupt(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::interrupt(&st, &id).await.map_err(err)
+    control_worker(&st, &id, projects::worker::Cmd::Interrupt).await
 }
 
 #[tauri::command]
 pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::stop(&st, &id).await.map_err(err)
+    control_worker(&st, &id, projects::worker::Cmd::Stop).await
 }
 
 #[tauri::command]
@@ -705,6 +715,40 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn generic_controls_cannot_address_project_seats() {
+        use crate::projects::worker::Cmd;
+        use crate::store::{ProjectInput, Store};
+        let store = Store::in_memory().unwrap();
+        let project = store.create_project(&ProjectInput {
+            name: "Fixture".into(), short: "fx".into(),
+            coordinator_account_id: Some("c".into()), reviewer_account_id: Some("r".into()),
+            ..Default::default()
+        }).unwrap();
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = super::AppState::new(crate::paths::Paths::under(root), store, Default::default());
+        for (kind, account) in [("worker", "w"), ("coordinator", "c"), ("reviewer", "r")] {
+            let t = st.store.create_thread_kind(&project.id, kind, "test", "claude", account, None, "read_only", "user", kind).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(), tx);
+            if kind == "worker" {
+                super::control_worker(&st, &t.id, Cmd::Stop).await.unwrap();
+                super::control_worker(&st, &t.id, Cmd::Interrupt).await.unwrap();
+            } else {
+                assert!(super::control_worker(&st, &t.id, Cmd::Stop).await.is_err());
+                assert!(super::control_worker(&st, &t.id, Cmd::Interrupt).await.is_err());
+                assert!(super::control_seat(&st, &project.id, kind, &t.id, account, t.generation + 1, Cmd::Stop).await.is_err());
+                assert!(super::control_seat(&st, &project.id, kind, &t.id, "wrong", t.generation, Cmd::Interrupt).await.is_err());
+                assert!(rx.try_recv().is_err());
+                super::control_seat(&st, &project.id, kind, &t.id, account, t.generation, Cmd::Stop).await.unwrap();
+                super::control_seat(&st, &project.id, kind, &t.id, account, t.generation, Cmd::Interrupt).await.unwrap();
+            }
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn base64_round_trip() {
         for s in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0, 255, 128, 7, 9]] {
