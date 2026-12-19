@@ -132,6 +132,38 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
+    elif mode.startswith("session-delayed-") and meth == "turn/start":
+        import time
+        turn += 1
+        tid = f"turn-{turn}"
+        with Path("prompts").open("a") as f:
+            print(m["params"]["input"][0]["text"], file=f)
+        if turn == 1:
+            first_request = mid
+            while not Path("release").exists():
+                time.sleep(.005)
+            send({"id": 99999, "result": {"turn": {"id": "unrelated"}}})
+            note("turn/started", {"threadId": "foreign", "turn": {"id": "foreign"}})
+            if mode == "session-delayed-error":
+                send({"id": mid, "error": {"message": "start refused"}})
+            elif mode == "session-delayed-event":
+                note("turn/started", {"threadId": TID, "turn": {"id": tid}})
+            else:
+                send({"id": mid, "result": {"turn": {"id": tid}}})
+        else:
+            send({"id": first_request, "result": {"turn": {"id": "turn-1"}}})
+            if mode != "session-delayed-error":
+                note("turn/started", {"threadId": TID, "turn": {"id": "turn-1"}})
+                note("turn/completed", {"threadId": TID, "turn": {"id": "turn-1", "status": "failed"}})
+            send({"id": mid, "result": {"turn": {"id": tid}}})
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed"}})
+    elif mode.startswith("session-delayed-") and meth == "turn/interrupt":
+        with Path("interrupts").open("a") as f:
+            print(m["params"]["threadId"], m["params"]["turnId"], file=f)
+        send({"id": mid, "result": {}})
+        send({"id": first_request, "result": {"turn": {"id": "turn-1"}}})
+        note("turn/started", {"threadId": TID, "turn": {"id": "turn-1"}})
+        note("turn/completed", {"threadId": TID, "turn": {"id": "turn-1", "status": "interrupted"}})
     elif meth == "turn/interrupt":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "turn/start":

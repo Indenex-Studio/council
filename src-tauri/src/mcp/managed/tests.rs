@@ -731,3 +731,63 @@ async fn t74_stop_cancels_each_discovery_probe_and_resume() {
 async fn t74_interrupt_cancels_each_discovery_probe_and_resume() {
     cancel_discovery(false).await;
 }
+
+async fn delayed_turn(mode: &str, expected: &str) {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = discovery(mode);
+    let prompts = folder.path().join("prompts");
+    projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+        .await
+        .unwrap();
+    wait_for_file(&prompts, "first").await;
+    // The server is holding both ID sources. Queue a steer, discard it,
+    // repeat the interrupt, then enqueue new work before releasing the ID.
+    for cmd in [
+        Cmd::Send("discard".into()),
+        Cmd::Interrupt,
+        Cmd::Interrupt,
+        Cmd::Send("next".into()),
+    ] {
+        projects::command(&st, &t.id, cmd).await.unwrap();
+    }
+    std::fs::write(folder.path().join("release"), "").unwrap();
+    wait_for_file(&prompts, "next").await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while st.store.thread(&t.id).unwrap().status != "idle" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        projects::stop(&st, &t.id).await.unwrap();
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(prompts).unwrap(), "first\nnext\n");
+    let requests = std::fs::read_to_string(folder.path().join("requests")).unwrap();
+    assert!(!requests.contains("turn/steer"));
+    assert_eq!(
+        requests.matches("turn/interrupt").count(),
+        expected.lines().count()
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("interrupts")).unwrap_or_default(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn t74_pending_interrupt_matches_delayed_start_response_only_once() {
+    delayed_turn("session-delayed-response", "thread-fake-1 turn-1\n").await;
+}
+
+#[tokio::test]
+async fn t74_pending_interrupt_matches_delayed_started_event_only_once() {
+    delayed_turn("session-delayed-event", "thread-fake-1 turn-1\n").await;
+}
+
+#[tokio::test]
+async fn t74_failed_start_drops_pending_interrupt_before_next_turn() {
+    delayed_turn("session-delayed-error", "").await;
+}

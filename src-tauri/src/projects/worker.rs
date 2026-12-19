@@ -14,7 +14,7 @@ use crate::state::AppState;
 use crate::store::{Item, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -40,10 +40,12 @@ pub struct Commands {
 
 impl Commands {
     pub fn send(&self, cmd: Cmd) -> Result<(), mpsc::error::SendError<Cmd>> {
-        if matches!(cmd, Cmd::Stop | Cmd::Interrupt) {
+        let cancel = matches!(cmd, Cmd::Stop | Cmd::Interrupt);
+        self.tx.send(cmd)?;
+        if cancel {
             self.startup.cancel();
         }
-        self.tx.send(cmd)
+        Ok(())
     }
 }
 
@@ -139,7 +141,10 @@ struct Ctx {
     thread_req_id: u64,
     resuming: bool,
     codex_thread: Option<String>,
+    // Only one start may be in flight. Its reply and turn/started can race.
+    codex_start: Option<u64>,
     codex_turn: Option<String>,
+    retired_turns: HashSet<String>,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -291,7 +296,10 @@ impl Ctx {
                     self.add("system", "Council", "Interrupted.", None, None, None);
                 }
                 self.interrupting = false;
-                self.codex_turn = None;
+                self.codex_start = None;
+                if let Some(id) = self.codex_turn.take() {
+                    self.retired_turns.insert(id);
+                }
                 self.flush_raw();
             }
             BackendEvent::UserEcho { .. } => {}
@@ -338,7 +346,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             thread_req_id: 0,
             resuming: false,
             codex_thread: None,
+            codex_start: None,
             codex_turn: None,
+            retired_turns: HashSet::new(),
             queued: vec![],
             spec: spec.clone(),
         };
@@ -413,15 +423,16 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             terminate(pid);
                             break;
                         }
-                        if codex_worker && discarded && ctx.codex_turn.is_none() {
-                            ctx.set_status("idle", None);
-                        } else {
+                        if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
+                            if discarded { ctx.set_status("idle", None); }
+                        } else if !codex_worker || !ctx.interrupting {
                             interrupt(&mut ctx, &mut stdin).await?;
                         }
                     }
                 },
                 _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                _ = std::future::ready(()), if ctx.codex_thread.is_some() && !ctx.queued.is_empty() => {
+                _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
+                    && !ctx.interrupting && !ctx.queued.is_empty() => {
                     // recv can yield for Tokio's cooperative budget with commands pending.
                     if !rx.is_empty() {
                         tokio::task::yield_now().await;
@@ -503,6 +514,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.codex_start = Some(ctx.rpc_next);
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
             }
         },
@@ -559,6 +571,18 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/interrupt", codex::turn_interrupt_params(t, turn))).await?;
             }
         }
+    }
+    Ok(())
+}
+
+async fn bind_turn(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &str) -> Result<()> {
+    if ctx.codex_start.is_none() || ctx.retired_turns.contains(id) {
+        return Ok(());
+    }
+    ctx.codex_start = None;
+    ctx.codex_turn = Some(id.to_owned());
+    if ctx.interrupting {
+        interrupt(ctx, stdin).await?;
     }
     Ok(())
 }
@@ -629,15 +653,36 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status(if ctx.queued.is_empty() { "idle" } else { "working" }, None);
+            } else if ctx.codex_start == Some(id) {
+                if let Some(err) = v.get("error") {
+                    ctx.codex_start = None;
+                    ctx.interrupting = false;
+                    ctx.add("error", "Codex", err["message"].as_str().unwrap_or("turn start failed"), None, None, None);
+                    ctx.set_status("idle", None);
+                } else {
+                    let turn = v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty())
+                        .context("Missing Codex turn ID")?;
+                    bind_turn(ctx, stdin, turn).await?;
+                }
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
-            } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
-                ctx.codex_turn = Some(turn.to_string());
             }
         }
         (Some(m), _) => {
-            if m == "turn/started" {
-                ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+            if !has_id && matches!(m, "turn/started" | "turn/completed") {
+                let p = &v["params"];
+                if p.get("threadId").is_some() && p["threadId"].as_str() != ctx.codex_thread.as_deref() {
+                    return Ok(());
+                }
+                let Some(id) = p["turn"]["id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
+                if ctx.retired_turns.contains(id) { return Ok(()); }
+                if m == "turn/started" {
+                    bind_turn(ctx, stdin, id).await?;
+                } else if ctx.codex_turn.as_deref() != Some(id) {
+                    if ctx.codex_start.is_none() { return Ok(()); }
+                    // Completion beat both ID sources. Retire without interrupting.
+                    ctx.codex_turn = Some(id.to_owned());
+                }
             }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
@@ -757,7 +802,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         thread_req_id: 0,
         resuming: false,
         codex_thread: thread.session_id.clone(),
+        codex_start: None,
         codex_turn: None,
+        retired_turns: HashSet::new(),
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
