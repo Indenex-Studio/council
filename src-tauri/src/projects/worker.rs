@@ -78,6 +78,15 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     Ok(())
 }
 
+struct Approval {
+    rpc: Value,
+    input: Value,
+    file: bool,
+    // Sole strong reference. Dropping this entry revokes delayed coordinator
+    // notes even when SQLite cannot yet retire the displayed card.
+    live: Arc<()>,
+}
+
 struct Ctx {
     st: Arc<AppState>,
     sink: Sink,
@@ -89,8 +98,12 @@ struct Ctx {
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
-    /// approval item id → (CLI request id, tool input, Codex file request)
-    approvals: HashMap<String, (Value, Value, bool)>,
+    approvals: HashMap<String, Approval>,
+    // Only card IDs, never RPC handles, survive a failed persistence attempt.
+    pending_expiry: HashSet<String>,
+    // Replayed server requests may arrive under a new timeline card ID.
+    // JSON-RPC IDs retain their wire type and can be reused in a new turn.
+    answered_rpcs: HashSet<Value>,
     files: super::file_approval::Pending,
     /// Codex protocol state
     rpc_next: u64,
@@ -120,25 +133,42 @@ impl Ctx {
         if let Some(turn) = self.codex_turn.take() {
             self.retired_turns.insert(turn);
         }
+        self.answered_rpcs.clear();
         self.expire_all();
     }
 
     fn expire(&mut self, key: &str) -> Result<()> {
-        let Some((rpc, _, file)) = self.approvals.get(key) else { return Ok(()) };
-        let updated = self.st.store.expire_approval(&self.thread_id, key)?;
-        if *file { self.files.resolve(rpc); }
-        self.approvals.remove(key);
-        if let Some(it) = updated {
+        self.consume(key);
+        self.expire_card(key)
+    }
+
+    fn consume(&mut self, key: &str) {
+        if let Some(request) = self.approvals.remove(key) {
+            if request.file { self.files.resolve(&request.rpc); }
+        }
+    }
+
+    fn expire_card(&mut self, key: &str) -> Result<()> {
+        self.pending_expiry.insert(key.to_owned());
+        if let Some(it) = self.st.store.expire_approval(&self.thread_id, key)? {
             emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
         }
+        self.pending_expiry.remove(key);
         Ok(())
+    }
+
+    fn reconcile_cards(&mut self) {
+        for key in self.pending_expiry.clone() {
+            let _ = self.expire_card(&key);
+        }
     }
 
     fn expire_all(&mut self) {
         for key in self.approvals.keys().cloned().collect::<Vec<_>>() {
             let _ = self.expire(&key);
         }
-        if !self.approvals.is_empty() {
+        self.reconcile_cards();
+        if !self.pending_expiry.is_empty() {
             let _ = self.st.store.close_open_approvals(&self.thread_id);
         }
         self.files.turn(None, None);
@@ -182,7 +212,7 @@ impl Ctx {
             return Ok(());
         }
         let Some(req) = params.get("requestId") else { return Ok(()) };
-        let Some(key) = self.approvals.iter().find_map(|(key, (rpc, input, _))| {
+        let Some(key) = self.approvals.iter().find_map(|(key, Approval { rpc, input, .. })| {
             let same_scope = ["turnId", "itemId"].iter().all(|&k| params.get(k).is_none() || params[k] == input[k]);
             (rpc == req && same_scope).then(|| key.clone())
         }) else { return Ok(()) };
@@ -193,7 +223,7 @@ impl Ctx {
     }
 
     fn expire_file_item(&mut self, params: &Value, item: &str) -> Result<()> {
-        let keys: Vec<_> = self.approvals.iter().filter_map(|(key, (_, input, file))| {
+        let keys: Vec<_> = self.approvals.iter().filter_map(|(key, Approval { input, file, .. })| {
             (*file && input["threadId"] == params["threadId"] && input["turnId"] == params["turnId"]
                 && input["itemId"].as_str() == Some(item)).then(|| key.clone())
         }).collect();
@@ -267,12 +297,14 @@ impl Ctx {
                     if data["fileChange"]["verified"] == true { "Review proposed file changes" } else { "File changes could not be verified. Only denial is available." }.to_owned()
                 } else { summary };
                 if let Some(it) = self.add("approval", &tool, &summary, Some(data), Some("open"), Some(&id)) {
-                    self.approvals.insert(it.id.clone(), (req_id, input.clone(), file));
+                    let request = Approval { rpc: req_id, input: input.clone(), file, live: Arc::new(()) };
+                    let live = Arc::downgrade(&request.live);
+                    self.approvals.insert(it.id.clone(), request);
                     self.set_status("waiting_for_you", None);
                     if file && it.data.as_ref().is_some_and(|d| d["fileChange"]["verified"] == true) {
                         let (st, sink) = (self.st.clone(), self.sink.clone());
                         let card = it.clone();
-                        tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card).await; });
+                        tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card, live).await; });
                     }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
@@ -392,6 +424,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     && thread.worktree_path.as_deref() == spec.cwd.to_str())
                     .then_some(spec.cwd.as_path())),
             approvals: HashMap::new(),
+            pending_expiry: HashSet::new(),
+            answered_rpcs: HashSet::new(),
             rpc_next: 0,
             init_id: 0,
             thread_req_id: 0,
@@ -440,6 +474,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         }
         loop {
             tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !ctx.pending_expiry.is_empty() => ctx.reconcile_cards(),
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
@@ -550,7 +585,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
 }
 
 async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
-    let (req, input, file) = ctx.approvals.get(item_id).context("That request isn't open any more")?;
+    let Approval { rpc: req, input, file, .. } = ctx.approvals.get(item_id).context("That request isn't open any more")?;
     if delegated {
         let t = ctx.st.store.thread(&ctx.thread_id)?;
         if t.kind != "worker" || !ctx.st.store.project(&t.project_id)?.worker_tools.coordinator_approves {
@@ -566,38 +601,55 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             bail!("Cannot verify this exact file change. Deny it and request a fresh patch.");
         }
     }
-    // Keep the entry until both the pipe write and the stored transition
-    // succeed. A failed write must still leave a card for exit cleanup.
+    // A failed pipe write still needs the normal exit cleanup.
     let (req, input, file) = (req.clone(), input.clone(), *file);
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
             write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
-            // Remember exactly this command for this worker (applies from its next session start too).
-            if allow && remember {
-                if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
-                    if let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) {
-                        let rule = format!("Bash({c})");
-                        if !t.extra_allow.contains(&rule) {
-                            t.extra_allow.push(rule);
-                            let _ = ctx.st.store.set_thread_extra_allow(&ctx.thread_id, &t.extra_allow);
-                        }
-                    }
-                }
-            }
         }
         BackendKind::Codex => {
             let decision = if file { codex::approval_result(allow) } else { codex::approval_decision(&input, allow, remember) };
             write_line(stdin, &codex::rpc_result(&req, decision)).await?
         }
     }
-    if file { ctx.files.resolve(&req); }
-    let it = ctx.st.store.update_item(item_id, None, None, Some(match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" }))?;
-    ctx.approvals.remove(item_id);
-    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
-    if ctx.approvals.is_empty() {
-        ctx.set_status("working", None);
+    // Delivery is irreversible. No fallible storage operation may leave
+    // a second answer available, including a queued denial.
+    ctx.consume(item_id);
+    if ctx.kind == BackendKind::Codex {
+        ctx.answered_rpcs.insert(req);
+    } else if allow && remember {
+        // Claude remembers exactly this command for this worker.
+        if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
+            if let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) {
+                let rule = format!("Bash({c})");
+                if !t.extra_allow.contains(&rule) {
+                    t.extra_allow.push(rule);
+                    let _ = ctx.st.store.set_thread_extra_allow(&ctx.thread_id, &t.extra_allow);
+                }
+            }
+        }
     }
+    let status = match (allow, remember) { (true, true) => "approved_for_thread", (true, false) => "approved", _ => "denied" };
+    match ctx.st.store.update_item(item_id, None, None, Some(status)) {
+        Ok(it) if it.status.as_deref() == Some(status) => {
+            emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
+        }
+        _ => {
+            if ctx.expire_card(item_id).is_err() {
+                // Hide controls now even if the database is temporarily read-only.
+                if let Ok(mut it) = ctx.st.store.item(item_id) {
+                    it.status = Some("expired".into());
+                    it.text = "Decision sent. History unavailable.".into();
+                    it.data = None;
+                    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
+                }
+            }
+            ctx.resume_after_expiry("Decision delivered, but its history could not be saved");
+            bail!("The decision was sent to the worker. Council could not save its history. Do not retry.");
+        }
+    }
+    if ctx.approvals.is_empty() { ctx.set_status("working", None); }
     Ok(())
 }
 
@@ -675,7 +727,11 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
         }
         (Some(m), _) => {
-            if has_id && ctx.approvals.values().any(|(rpc, _, _)| rpc == &v["id"]) {
+            if has_id && m.ends_with("/requestApproval") && (ctx.answered_rpcs.contains(&v["id"])
+                || v["params"]["turnId"].as_str().is_some_and(|id| ctx.retired_turns.contains(id))) {
+                return Ok(());
+            }
+            if has_id && ctx.approvals.values().any(|request| request.rpc == v["id"]) {
                 bail!("Codex reused a pending approval request ID");
             }
             let p = &v["params"];
@@ -844,6 +900,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         raw: vec![],
         files: Default::default(),
         approvals: HashMap::new(),
+        pending_expiry: HashSet::new(),
+        answered_rpcs: HashSet::new(),
         rpc_next: 0,
         init_id: 0,
         thread_req_id: 0,

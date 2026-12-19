@@ -1362,7 +1362,7 @@ mod tests {
         assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
         tokio::time::timeout(Duration::from_secs(2), async {
             while !st.pending_notes.lock().unwrap().get(&proj.id).is_some_and(|notes| {
-                notes.iter().any(|n| matches!(n, coordinator::PendingNote::FileRequest(id) if id == &card.id))
+                notes.iter().any(|n| matches!(n, coordinator::PendingNote::FileRequest(id, _) if id == &card.id))
             }) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1396,7 +1396,8 @@ mod tests {
             assert_eq!(st.store.item_by_ref(&th.id, "tool", "c2").unwrap().unwrap().status.as_deref(), Some("running"));
             let notes = coordinator::take_notes(&st, &proj.id);
             assert!(notes.iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
-            coordinator::file_request(&st, &sink, &card).await;
+            let live = Arc::new(());
+            coordinator::file_request(&st, &sink, &card, Arc::downgrade(&live)).await;
             command(&st, &th.id, Cmd::Send("Invalidate it".into())).await.unwrap();
             wait_status(&st, &th.id, &[if scenario == "turn-complete" { "idle" } else { "working" }]).await;
             assert_expired(&st, &events, &th, &card);
@@ -1435,6 +1436,51 @@ mod tests {
         wait_status(&st, &th.id, &["idle"]).await;
         stop(&st, &th.id).await.unwrap();
         wait_status(&st, &th.id, &["stopped"]).await;
+    }
+
+    #[tokio::test]
+    async fn codex_file_approval_delivery_consumes_request_even_when_history_fails() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        for block_expiry in [false, true] {
+            let (th, card) = queued_file_request(&st, &sink, &proj, "db-failure").await;
+            st.store.conn().execute_batch(if block_expiry {
+                "CREATE TEMP TRIGGER fail_history BEFORE UPDATE ON thread_items
+                 WHEN OLD.kind='approval' BEGIN SELECT RAISE(ABORT, 'private-database-error'); END;"
+            } else {
+                "CREATE TEMP TRIGGER fail_history BEFORE UPDATE ON thread_items
+                 WHEN OLD.kind='approval' AND NEW.status='approved'
+                 BEGIN SELECT RAISE(ABORT, 'private-database-error'); END;"
+            }).unwrap();
+            let err = answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap_err();
+            assert!(err.to_string().contains("decision was sent"));
+            assert!(!err.to_string().contains("private-database-error"));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Received accept") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(st.store.thread(&th.id).unwrap().status, "working");
+            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some(if block_expiry { "open" } else { "expired" }));
+            assert!(events.lock().unwrap().iter().any(|(_, e)| e["kind"] == "item_updated"
+                && e["item"]["id"] == card.id && e["item"]["status"] == "expired"));
+            assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+
+            assert_eq!(st.store.items(&th.id, None).unwrap().iter().filter(|i| i.kind == "approval").count(), 1);
+            // Simulate an answer already queued before the first write completed.
+            for allow in [false, true] {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, reply }).await.unwrap();
+                assert!(result.await.unwrap().unwrap_err().to_string().contains("isn't open"));
+            }
+            st.store.conn().execute_batch("DROP TRIGGER fail_history;").unwrap();
+            command(&st, &th.id, Cmd::Send("Finish turn".into())).await.unwrap();
+            wait_status(&st, &th.id, &["idle"]).await;
+            assert_expired(&st, &events, &th, &card);
+            assert!(!json!(*events.lock().unwrap()).to_string().contains("private-database-error"));
+            stop(&st, &th.id).await.unwrap();
+            wait_status(&st, &th.id, &["stopped"]).await;
+        }
     }
 
     #[tokio::test]
@@ -1493,11 +1539,12 @@ mod tests {
                 assert!(note.contains("docs/test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
                 assert!(note.contains(&a.id));
                 assert!(coordinator::approval_routine(&a).unwrap().contains("docs/test.md"));
-                coordinator::file_request(&st, &sink, &a).await;
+                let live = Arc::new(());
+                coordinator::file_request(&st, &sink, &a, Arc::downgrade(&live)).await;
                 project.worker_tools.coordinator_approves = false;
                 st.store.update_project(&proj.id, &project).unwrap();
                 assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "revoked before delivery");
-                coordinator::file_request(&st, &sink, &a).await;
+                coordinator::file_request(&st, &sink, &a, Arc::downgrade(&live)).await;
                 assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "disabled at enqueue");
                 assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
                 project.worker_tools.coordinator_approves = true;

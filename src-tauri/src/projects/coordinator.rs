@@ -231,7 +231,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
 // Queue only an ID for a file request. A coordinator may be asleep for hours.
 pub enum PendingNote {
     Text(String),
-    FileRequest(String),
+    FileRequest(String, std::sync::Weak<()>),
 }
 
 fn drain_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
@@ -241,7 +241,10 @@ fn drain_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
 fn render_notes(st: &AppState, project_id: &str, notes: &[PendingNote]) -> Vec<String> {
     notes.iter().filter_map(|n| match n {
         PendingNote::Text(text) => Some(text.clone()),
-        PendingNote::FileRequest(id) => file_note(st, project_id, id),
+        PendingNote::FileRequest(id, live) => {
+            let text = file_note(st, project_id, id)?;
+            (live.strong_count() > 0).then_some(text)
+        }
     }).collect()
 }
 
@@ -392,10 +395,10 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
 }
 
 /// Send the exact evidence even when several requests share one waiting status.
-pub async fn file_request(st: &Arc<AppState>, sink: &Sink, i: &Item) {
+pub(super) async fn file_request(st: &Arc<AppState>, sink: &Sink, i: &Item, live: std::sync::Weak<()>) {
     let Ok(t) = st.store.thread(&i.thread_id) else { return };
     if t.kind == "worker" && file_note(st, &t.project_id, &i.id).is_some() {
-        queue_note(st, sink, &t.project_id, PendingNote::FileRequest(i.id.clone())).await;
+        queue_note(st, sink, &t.project_id, PendingNote::FileRequest(i.id.clone(), live)).await;
     }
 }
 

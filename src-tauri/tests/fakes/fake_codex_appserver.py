@@ -126,6 +126,14 @@ while True:
             a = read()
             if a.get("id") == 900 + turn and "result" in a: break
         decision = a["result"]["decision"]
+        if "db-failure" in text:
+            # Hold the turn open. A replayed approval response must never
+            # arrive before the test releases this barrier with a steer.
+            send(request)  # replay the same RPC after delivery
+            note("item/completed", {"item": {"type": "agentMessage", "id": "first-response", "text": "Received " + decision}})
+            steer = read()
+            assert steer.get("method") == "turn/steer", "approval response replayed"
+            send({"jsonrpc": "2.0", "id": steer["id"], "result": {"turnId": tid}})
         status = "completed" if decision == "accept" else "declined"
         note("item/completed", {"item": {"type": "commandExecution", "id": "c2", "command": "touch /x", "status": status, "aggregatedOutput": "", "exitCode": 0 if decision == "accept" else None}})
         note("turn/plan/updated", {"plan": [{"step": "Say hi", "status": "completed"}, {"step": "Touch /x", "status": "completed" if decision == "accept" else "pending"}]})
