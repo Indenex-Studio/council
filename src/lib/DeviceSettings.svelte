@@ -8,6 +8,7 @@
 
   let list = $state<DeviceConfig[]>([]);
   let dflt = $state("");
+  let vis = $state("");
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
   let saved = $state(false);
@@ -20,15 +21,16 @@
     if (app.settings && !loaded) {
       list = structuredClone($state.snapshot(app.settings.devices ?? []));
       dflt = app.settings.default_device ?? "";
+      vis = app.settings.visual_device ?? "";
       loaded = true;
     }
   });
-  const dirty = $derived(loaded && !!app.settings && (JSON.stringify(list) !== JSON.stringify(app.settings.devices ?? []) || dflt !== (app.settings.default_device ?? "")));
+  const dirty = $derived(loaded && !!app.settings && (JSON.stringify(list) !== JSON.stringify(app.settings.devices ?? []) || dflt !== (app.settings.default_device ?? "") || vis !== (app.settings.visual_device ?? "")));
 
   async function save() {
     err = null;
     try {
-      await api.devicesSet($state.snapshot(list), dflt);
+      await api.devicesSet($state.snapshot(list), dflt, vis);
       await app.load();
       saved = true;
       setTimeout(() => (saved = false), 1500);
@@ -47,6 +49,7 @@
     if (!confirm(`Remove ${n}? Workers already running there keep their worktrees.`)) return;
     list = list.filter((_, j) => j !== i);
     if (dflt === n) dflt = "";
+    if (vis === n) vis = "";
   }
   async function check(d: DeviceConfig) {
     checks[d.name] = "checking";
@@ -91,7 +94,14 @@
     <label class="opt" class:on={dflt === ""}><input type="radio" bind:group={dflt} value="" /> This computer</label>
     {#each list as d (d.name)}<label class="opt" class:on={dflt === d.name}><input type="radio" bind:group={dflt} value={d.name} /> {d.name}</label>{/each}
   </div>
-  <p class="small muted">The coordinator follows this too (you can also just tell it "move my local work to the laptop"). Graphical work and cloud workers aren't affected.</p>
+  <p class="small muted">The coordinator follows this too (you can also just tell it "move my local work to the laptop"). Cloud workers aren't affected, and neither are the runners: they move only with <b>Move runners here</b> below.</p>
+
+  <h3>Graphical work runs on</h3>
+  <div class="row wrap where" role="radiogroup" aria-label="Where new graphical work runs">
+    <label class="opt" class:on={vis === ""}><input type="radio" bind:group={vis} value="" /> This computer</label>
+    {#each list as d (d.name)}<label class="opt" class:on={vis === d.name}><input type="radio" bind:group={vis} value={d.name} /> {d.name}</label>{/each}
+  </div>
+  <p class="small muted">Models, textures, animation, UI art and levels. They use that computer's apps (Blender, Godot…) and its own sign-ins and tools; their images still show up here.</p>
 
   <h3>Runners</h3>
   <RunnerSettings />

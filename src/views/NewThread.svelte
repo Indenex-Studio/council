@@ -21,6 +21,10 @@
   let cloud = $state(project.worker_tools.cloud_default);
   // Which computer: starts at the default from Settings → Devices.
   let device = $state(app.settings?.default_device ?? "");
+  // Graphical work has its own default computer.
+  $effect(() => {
+    device = (visual ? app.settings?.visual_device : app.settings?.default_device) ?? "";
+  });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
   const canCloud = $derived(isCodex && !!project.github_repo && !visual);
   // svelte-ignore state_referenced_locally
@@ -88,9 +92,9 @@
         <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex cloud task: builds and tests on OpenAI's machines; pushes its branch</span></span></label>
         <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
       {:else}
-        <span class="small muted">Locally{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work stays local)"}</span>
+        <span class="small muted">Locally{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work runs on your computers)"}</span>
       {/if}
-      {#if !(canCloud && cloud) && !visual && (app.settings?.devices ?? []).length}
+      {#if !(canCloud && cloud) && (app.settings?.devices ?? []).length}
         <label class="row small dev"><span class="muted">Computer</span>
           <select bind:value={device} aria-label="Which computer runs it">
             <option value="">this computer</option>

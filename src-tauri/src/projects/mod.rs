@@ -424,10 +424,11 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if n.cloud {
         return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
     }
-    // Which computer: the request's, else the default from Settings → Devices. Graphical work stays
-    // here (it needs this computer's apps and Council's image tools on files here).
-    let device = n.device.clone().unwrap_or_else(|| st.settings().default_device.clone());
-    let device = Some(device).filter(|d| !d.is_empty() && !thread.visual);
+    // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
+    // that computer's apps; its images come back through share_media).
+    let s = st.settings();
+    let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
+    let device = Some(device).filter(|d| !d.is_empty());
     let setup = (|| -> Result<()> {
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
@@ -523,7 +524,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         return fail(e);
     }
     if thread.visual {
-        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your local apps, so it runs on this computer, not in the cloud"));
+        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your apps, so it runs on one of your computers, not in the cloud"));
     }
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);

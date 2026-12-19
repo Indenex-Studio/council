@@ -164,6 +164,7 @@ export interface Settings {
   devices: DeviceConfig[];
   runner_units: string[];
   default_device: string;
+  visual_device: string;
 }
 
 export interface RemoteDevice {
@@ -807,7 +808,7 @@ export const api = {
   indexUpdate: (id: string, title: string, category: string, tags: string[]) => invoke<unknown>("index_update", { id, title, category, tags }),
   indexDelete: (id: string) => invoke<void>("index_delete", { id }),
   indexBackfill: (limit: number) => invoke<number>("index_backfill", { limit }),
-  devicesSet: (devices: DeviceConfig[], defaultDevice: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("devices_set", { devices, defaultDevice }),
+  devicesSet: (devices: DeviceConfig[], defaultDevice: string, visualDevice?: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("devices_set", { devices, defaultDevice, visualDevice: visualDevice ?? null }),
   devicesDefault: (device: string) => invoke<void>("devices_default", { device }),
   deviceCheck: (device: DeviceConfig) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<DeviceHello>("device_check", { device }),
   deviceClone: (device: string, projectId: string, path: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("device_clone", { device, projectId, path }),

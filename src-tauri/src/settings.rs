@@ -128,6 +128,8 @@ pub struct Settings {
     pub devices: Vec<crate::devices::DeviceConfig>,
     /// Where new local workers run: "" = this computer, else a device name ("Move local work to …").
     pub default_device: String,
+    /// Where new graphical work runs ("" = this computer), separately from other local work.
+    pub visual_device: String,
     /// CI runner services to manage (systemd unit patterns), on every computer.
     pub runner_units: Vec<String>,
     /// Catch side ideas from conversations into each project's parking lot (a short model call on the
@@ -196,6 +198,7 @@ impl Default for Settings {
             device_name: String::new(),
             devices: vec![],
             default_device: String::new(),
+            visual_device: String::new(),
             runner_units: vec!["actions.runner.*".into(), "hearthwood-*".into(), "*-laptop-*".into()],
             parking_auto: true,
             index_auto: true,
@@ -281,6 +284,9 @@ impl Settings {
         }
         if !self.default_device.is_empty() && !self.devices.iter().any(|d| d.name == self.default_device) {
             bail!("Unknown device {:?}", self.default_device);
+        }
+        if !self.visual_device.is_empty() && !self.devices.iter().any(|d| d.name == self.visual_device) {
+            bail!("Unknown device {:?}", self.visual_device);
         }
         if self.runner_units.iter().any(|p| !crate::runners::valid_pattern(p)) || self.runner_units.len() > 20 {
             bail!("Runner service patterns use letters, digits, . _ - @ and *");

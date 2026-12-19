@@ -1476,10 +1476,13 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
 
 /// Save the device list and where new local workers run. Desktop only.
 #[tauri::command]
-pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String) -> R<()> {
+pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String, visual_device: Option<String>) -> R<()> {
     let mut s = st.settings();
     s.devices = devices;
     s.default_device = default_device;
+    if let Some(v) = visual_device {
+        s.visual_device = v;
+    }
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     crate::devices::set(&s.devices, &st.paths.runtime);
