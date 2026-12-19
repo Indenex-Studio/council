@@ -1,5 +1,6 @@
-//! Direct children of a pinned checkout only. No pathname is ever opened for
+//! Stage only in a pinned checkout root. No existing pathname is opened for
 //! writing. All bytes are written to an anonymous inode before publication.
+mod landlock;
 use super::{Action, Identity, VerifiedOperation};
 use anyhow::{ensure, Context, Result};
 use std::ffi::{CStr, CString};
@@ -112,7 +113,11 @@ fn directory(root: &Path, expected: &Identity) -> Result<File> {
 }
 
 fn leaf(dir: &File, name: &CStr) -> Result<File> {
-    // SAFETY: one component, no symlinks, magic links, or mount crossings.
+    beneath(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
+}
+
+fn beneath(dir: &File, name: &CStr, flags: i32) -> Result<File> {
+    // SAFETY: no symlinks, magic links, or mount crossings.
     #[repr(C)]
     struct How {
         flags: u64,
@@ -120,7 +125,7 @@ fn leaf(dir: &File, name: &CStr) -> Result<File> {
         resolve: u64,
     }
     let how = How {
-        flags: (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+        flags: (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
         mode: 0,
         resolve: 0x01 | 0x04 | 0x08, // NO_XDEV | NO_SYMLINKS | BENEATH
     };
@@ -149,8 +154,14 @@ fn check(file: &File, expected: &Identity) -> Result<u32> {
     Ok(m.mode() & 0o777)
 }
 
+struct Parent {
+    relative: CString,
+    pinned: File,
+}
+
 pub(crate) struct Prepared {
     dir: File,
+    parent: Option<Parent>,
     name: CString,
     bytes: String,
     mode: u32,
@@ -162,16 +173,50 @@ impl VerifiedOperation {
         let [c] = self.changes.as_slice() else {
             return false;
         };
-        !c.scratch
-            && c.path.parent() == Some(self.root.as_path())
-            && c.path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| !s.starts_with('.'))
-            && matches!(
-                c.path.extension().and_then(|s| s.to_str()),
-                Some("md" | "txt" | "rst")
-            )
+        let Ok(rel) = c.path.strip_prefix(&self.root) else {
+            return false;
+        };
+        if c.scratch
+            || rel.iter().any(|p| {
+                let name = p.to_string_lossy().to_ascii_lowercase();
+                name.starts_with('.')
+                    || [
+                        "credentials",
+                        "secret",
+                        "token",
+                        "id_rsa",
+                        "id_ed25519",
+                        ".pem",
+                        ".key",
+                    ]
+                    .iter()
+                    .any(|s| name.contains(s))
+            })
+        {
+            return false;
+        }
+        let nested = rel.components().count() > 1;
+        if nested && !landlock::available() {
+            return false;
+        }
+        let first = rel.iter().next().and_then(|p| p.to_str());
+        let fixture = rel.starts_with("tests/fixtures") || rel.starts_with("fixtures");
+        match rel.extension().and_then(|s| s.to_str()) {
+            Some("md" | "txt" | "rst") => {
+                !nested || matches!(first, Some("docs" | "src" | "tests" | "fixtures"))
+            }
+            Some(
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "svelte" | "py" | "css" | "go" | "c" | "h"
+                | "cpp",
+            ) => {
+                (!nested && rel != Path::new("build.rs"))
+                    || matches!(first, Some("src" | "tests" | "fixtures"))
+                    || rel.starts_with("src-tauri/src")
+                    || rel.starts_with("src-tauri/tests")
+            }
+            Some("json" | "jsonl" | "csv" | "xml") => fixture,
+            _ => false,
+        }
     }
 
     pub(crate) fn prepare(&self) -> Result<Prepared> {
@@ -186,12 +231,43 @@ impl VerifiedOperation {
                 2
             })
             .context("missing identity")?;
-        let dir = directory(&self.root, &ids[index])?;
+        let root_index = self
+            .root
+            .strip_prefix("/")?
+            .iter()
+            .count()
+            .checked_sub(1)
+            .context("invalid root")?;
+        let relative = change
+            .path
+            .strip_prefix(&self.root)?
+            .parent()
+            .context("missing parent")?;
+        ensure!(
+            index == root_index + relative.iter().count(),
+            "missing directory"
+        );
+        let dir = directory(&self.root, &ids[root_index])?;
+        let parent = if relative.as_os_str().is_empty() {
+            None
+        } else {
+            let relative = CString::new(relative.as_os_str().as_bytes())?;
+            let pinned = beneath(&dir, &relative, libc::O_DIRECTORY | libc::O_PATH)?;
+            let m = pinned.metadata()?;
+            ensure!(
+                (m.dev(), m.ino()) == (ids[index].0, ids[index].1),
+                "parent changed"
+            );
+            // A VERSION response alone does not prove restriction is allowed.
+            landlock::run(&dir, || Ok(()))?;
+            Some(Parent { relative, pinned })
+        };
+        let target = parent.as_ref().map_or(&dir, |p| &p.pinned);
         let name = CString::new(change.path.file_name().context("missing name")?.as_bytes())?;
         let (bytes, mode, original) = match change.action {
             Action::Create => (change.diff.clone(), 0o600, None),
             Action::Edit => {
-                let file = leaf(&dir, &name)?;
+                let file = leaf(target, &name)?;
                 let expected = &ids[index + 1];
                 let mode = check(&file, expected)?;
                 let mut base = String::new();
@@ -207,6 +283,7 @@ impl VerifiedOperation {
         };
         Ok(Prepared {
             dir,
+            parent,
             name,
             bytes,
             mode,
@@ -231,6 +308,49 @@ impl Prepared {
         Ok(())
     }
 
+    fn target(&self) -> &File {
+        self.parent.as_ref().map_or(&self.dir, |p| &p.pinned)
+    }
+
+    fn current_parent(&self) -> Result<()> {
+        if let Some(p) = &self.parent {
+            let live =
+                beneath(&self.dir, &p.relative, libc::O_DIRECTORY | libc::O_PATH)?.metadata()?;
+            let expected = p.pinned.metadata()?;
+            ensure!(
+                (live.dev(), live.ino()) == (expected.dev(), expected.ino()),
+                "parent changed"
+            );
+        }
+        Ok(())
+    }
+
+    // Cross-directory rename takes the filesystem rename lock. The Landlock
+    // check runs inside this operation, including on rollback. Never link or
+    // unlink via a movable nested directory.
+    fn transfer(&self, stage: &CStr, flags: u32) -> Result<()> {
+        let rename = || {
+            self.current_parent()?;
+            // SAFETY: both names are single components, both fds held live.
+            let rc = unsafe {
+                libc::renameat2(
+                    self.dir.as_raw_fd(),
+                    stage.as_ptr(),
+                    self.target().as_raw_fd(),
+                    self.name.as_ptr(),
+                    flags,
+                )
+            };
+            ensure!(rc == 0, "publication refused");
+            Ok(())
+        };
+        if self.parent.is_some() {
+            landlock::run(&self.dir, rename)
+        } else {
+            rename()
+        }
+    }
+
     pub(crate) fn publish(self) -> Result<()> {
         self.publish_at_exchange(|| {})
     }
@@ -250,41 +370,47 @@ impl Prepared {
         })?;
         temp.write_all(bytes.as_bytes())?;
         temp.set_permissions(Permissions::from_mode(mode))?;
-        let Some((original, expected, base)) = &self.original else {
+        if self.original.is_none() && self.parent.is_none() {
             return self.link(&temp, &self.name);
-        };
-        check(original, expected)?;
-        check(&leaf(&self.dir, &self.name)?, expected)?;
+        }
+        self.current_parent()?;
+        if let Some((original, expected, _)) = &self.original {
+            check(original, expected)?;
+            check(&leaf(self.target(), &self.name)?, expected)?;
+        }
         let stage = CString::new(format!(".council-patch-{}", uuid::Uuid::new_v4()))?;
         self.link(&temp, &stage)?;
         let dir = self.dir.as_raw_fd();
-        // SAFETY: both names are single components of the same pinned directory.
-        // Exchange never follows a substituted link or discards a racing target.
-        let exchange = || unsafe {
-            libc::renameat2(
-                dir,
-                stage.as_ptr(),
-                dir,
-                self.name.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        let same = |name: &CStr, f: &File| -> bool {
-            let Ok(a) = leaf(&self.dir, name).and_then(|x| Ok(x.metadata()?)) else {
+        let same = |parent: &File, name: &CStr, f: &File| -> bool {
+            let Ok(a) = leaf(parent, name).and_then(|x| Ok(x.metadata()?)) else {
                 return false;
             };
             let Ok(b) = f.metadata() else { return false };
             (a.dev(), a.ino()) == (b.dev(), b.ino())
         };
         let remove = |f: &File| {
-            if same(&stage, f) {
+            if same(&self.dir, &stage, f) {
                 unsafe {
                     libc::unlinkat(dir, stage.as_ptr(), 0);
                 }
             }
         };
         before_exchange();
-        if exchange() != 0 {
+        let Some((original, _, base)) = &self.original else {
+            if !same(&self.dir, &stage, &temp)
+                || self.transfer(&stage, libc::RENAME_NOREPLACE).is_err()
+            {
+                remove(&temp);
+                anyhow::bail!("create failed");
+            }
+            self.current_parent()?;
+            ensure!(
+                same(self.target(), &self.name, &temp),
+                "concurrent replacement"
+            );
+            return Ok(());
+        };
+        if self.transfer(&stage, libc::RENAME_EXCHANGE).is_err() {
             remove(&temp);
             anyhow::bail!("exchange failed");
         }
@@ -298,14 +424,15 @@ impl Prepared {
             let mut bytes = vec![0; text.len()];
             file.read_exact_at(&mut bytes, 0).is_ok() && bytes == text.as_bytes()
         };
-        let old_here = same(&stage, original);
-        let new_here = same(&self.name, &temp);
+        let old_here = same(&self.dir, &stage, original);
+        let new_here = same(self.target(), &self.name, &temp);
         if !old_here || !new_here || !unchanged(original, base) || !unchanged(&temp, bytes) {
-            if (old_here || new_here) && exchange() == 0 {
+            if (old_here || new_here) && self.transfer(&stage, libc::RENAME_EXCHANGE).is_ok() {
                 remove(&temp);
             }
             anyhow::bail!("concurrent replacement");
         }
+        self.current_parent()?;
         remove(original);
         Ok(())
     }
@@ -324,6 +451,156 @@ mod tests {
             &json!([{"path":name,"diff":diff,"kind":{"type":kind}}]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn managed_source_roundtrip_and_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let create = op(root, "main.rs", "fn old() {}\n", "add");
+        create.prepare().unwrap().publish().unwrap();
+        assert!(create.prepare().unwrap().publish().is_err());
+        let edit = op(
+            root,
+            "main.rs",
+            "@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n",
+            "update",
+        );
+        let stale = edit.prepare().unwrap();
+        edit.prepare().unwrap().publish().unwrap();
+        assert!(stale.publish().is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("main.rs")).unwrap(),
+            "fn new() {}\n"
+        );
+    }
+
+    #[test]
+    fn managed_nested_fail_closed_and_parent_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let target = root.join("docs/notes.md");
+        fs::write(&target, "old\n").unwrap();
+        let edit = op(
+            &root,
+            "docs/notes.md",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            "update",
+        );
+        if !landlock::available() {
+            assert!(!edit.supported());
+            assert!(edit.prepare().is_err());
+        }
+        let outside = d.path().join("moved");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                fs::rename(root.join("docs"), &outside).unwrap();
+                symlink(&outside, root.join("docs")).unwrap();
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(beneath(
+            &File::open(&root).unwrap(),
+            c"docs",
+            libc::O_DIRECTORY | libc::O_PATH
+        )
+        .is_err());
+        assert!(edit.prepare().is_err());
+        assert!(verify(
+            &root,
+            &json!([{"path":"docs/a.md","kind":{"type":"add"},"diff":"data"}])
+        )
+        .is_none());
+        assert_eq!(
+            fs::read_to_string(outside.join("notes.md")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[test]
+    fn managed_nested_landlock_publication_and_parent_move() {
+        if !landlock::available() {
+            eprintln!("SKIP nested publication and final rename race: Landlock ABI 2 unavailable");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("work");
+        for name in [
+            "docs/api/intro.md",
+            "src/lib/code.rs",
+            "tests/fixtures/items.json",
+        ] {
+            let target = root.join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let create = op(&root, name, "1\n", "add");
+            create.prepare().unwrap().publish().unwrap();
+            assert!(create.prepare().unwrap().publish().is_err());
+            let edit = op(&root, name, "@@ -1 +1 @@\n-1\n+2\n", "update");
+            let stale = edit.prepare().unwrap();
+            edit.prepare().unwrap().publish().unwrap();
+            assert!(stale.publish().is_err());
+            assert_eq!(fs::read_to_string(target).unwrap(), "2\n");
+        }
+        let outside = d.path().join("outside");
+        let edit = op(
+            &root,
+            "docs/api/intro.md",
+            "@@ -1 +1 @@\n-2\n+3\n",
+            "update",
+        );
+        let ready = edit.prepare().unwrap();
+        let pinned = ready.target().try_clone().unwrap();
+        assert!(ready
+            .publish_at_exchange(|| {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        fs::rename(root.join("docs"), &outside).unwrap();
+                        fs::create_dir_all(root.join("docs/api")).unwrap();
+                        fs::write(root.join("docs/api/intro.md"), "replacement\n").unwrap();
+                    })
+                    .join()
+                    .unwrap()
+                });
+            })
+            .is_err());
+        // Exercise the kernel boundary independently of all userspace checks:
+        // even with a valid stale parent fd the final syscall must be denied.
+        let checkout = File::open(&root).unwrap();
+        fs::write(root.join("stage"), "3\n").unwrap();
+        landlock::run(&checkout, || {
+            for (name, flags) in [
+                (c"intro.md", libc::RENAME_EXCHANGE),
+                (c"create.md", libc::RENAME_NOREPLACE),
+            ] {
+                let rc = unsafe {
+                    libc::renameat2(
+                        checkout.as_raw_fd(),
+                        c"stage".as_ptr(),
+                        pinned.as_raw_fd(),
+                        name.as_ptr(),
+                        flags,
+                    )
+                };
+                assert_eq!(rc, -1);
+                assert!(matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EACCES | libc::EXDEV)
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("docs/api/intro.md")).unwrap(),
+            "replacement\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("api/intro.md")).unwrap(),
+            "2\n"
+        );
+        assert!(!outside.join("api/create.md").exists());
     }
 
     #[test]
@@ -486,6 +763,10 @@ mod tests {
             ".council-tmp/foo.md",
             ".hidden.md",
             "tool.sh",
+            "build.rs",
+            "credentials.ts",
+            "config.json",
+            "scripts/install.py",
         ] {
             assert!(op(d.path(), name, "text", "add").prepare().is_err());
         }
