@@ -177,7 +177,13 @@ Tauri IPC, the CLIs or your files. `scripts/sandbox-selftest.sh` proves this in 
 
 Settings → Devices: add another computer (Linux, on your tailnet) and Council can run workers there, for example the laptop doing builds and tests while you play on the desktop. Council reaches it over Tailscale SSH and runs only the fixed command `council node` there; each worker's Claude or Codex runs on that computer, in a worktree of its copy of the repo (set the folder per project, or Clone from GitHub), with its own sign-ins. Pick where new local work runs (Settings → Devices, the Workers pane, or New thread), or tell the coordinator ("move my local work to the laptop"). Graphical work stays on this computer.
 
-Setting up a computer: install Council there, sign in to `claude`, `codex` and `gh`, and run `sudo tailscale up --ssh`.
+Setting up a computer: on it, run [scripts/setup-device.sh](scripts/setup-device.sh) (Tailscale SSH, Council at
+`~/.local/bin/council`, and the runner rule; `--clis` adds `claude`/`codex`, `--runners` installs the Hearthwood CI runners
+through its `tools/laptop-runners.sh`). It ends by printing what to enter in Settings → Devices.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-device.sh -o setup-device.sh && bash setup-device.sh --runners --clis
+```
 
 **Runners** (same page): your GitHub self-hosted runners on each computer (systemd services matching `actions.runner.*` and `hearthwood-d*`, editable). "Move runners here" starts them on that computer and stops them on the others; the coordinator can do it when you ask. User services need nothing more; system services need a one-time polkit rule that Council shows you (it allows starting and stopping only those services).
 
