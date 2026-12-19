@@ -279,7 +279,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud": t.cloud, "cloud_task": t.session_id}).to_string())
+            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud": t.cloud, "cloud_task": if t.cloud { t.session_id } else { None }}).to_string())
         }
         "list_workers" => {
             let rows: Vec<Value> = st

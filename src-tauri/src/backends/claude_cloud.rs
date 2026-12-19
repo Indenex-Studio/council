@@ -158,20 +158,31 @@ impl Client<'_> {
             .stdout(terminal.try_clone()?)
             .stderr(terminal)
             .spawn()?;
-        let result=timeout(Duration::from_secs(60),async{
-            let mut bytes=Vec::new();
-            let mut buf=[0;4096];
-            loop{
-                match reader.read(&mut buf){
-                    Ok(0)=>break,
-                    Ok(n)=>bytes.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{sleep(Duration::from_millis(50)).await;continue;}
-                    Err(_)=>break
+        let result = timeout(Duration::from_secs(60), async {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(_) => break,
                 }
-                ensure!(bytes.len()<256*1024,"Unexpected Claude terminal output");
-                let text=String::from_utf8_lossy(&bytes);
-                if let Some((lines,_))=text.rsplit_once('\n'){
-                    if let Some(id)=receipt(lines){return Ok(id)}
+                ensure!(bytes.len() < 256 * 1024, "Unexpected Claude terminal output");
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some((lines, _)) = text.rsplit_once('\n') {
+                    if let Some(id) = receipt(lines) {
+                        // The CLI may stay attached after creation. Give an immediate refusal
+                        // a chance to exit before detaching the local terminal.
+                        sleep(Duration::from_millis(100)).await;
+                        if child.try_wait()?.is_some_and(|status| !status.success()) {
+                            bail!("Claude reported a launch error. Check {URL}{id} before retrying.");
+                        }
+                        return Ok(id);
+                    }
                 }
             }
             bail!("Claude launch unconfirmed. Check version, permissions, sign-in and claude.ai/code before creating another worker.")

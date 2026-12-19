@@ -44,6 +44,7 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    if st.store.thread(&thread_id)?.cloud { bail!("Cloud workers cannot run locally"); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
@@ -614,6 +615,7 @@ impl CloudLaunch {
 /// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
 /// follow-up when resuming.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+    if launch.account.kind != BackendKind::Codex || st.store.thread(&thread_id)?.backend != "codex" { bail!("Expected a Codex cloud worker"); }
     let (tx, rx) = mpsc::unbounded_channel();
     {
         let mut w = st.workers.lock().await;

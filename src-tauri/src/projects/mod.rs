@@ -440,7 +440,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             bail!("Model name {m:?} has unexpected characters");
         }
     }
-    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    let thread = st.store.insert_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by, "worker", n.cloud)?;
     if let Some(i) = n.issue {
         if i <= 0 {
             st.store.delete_thread(&thread.id)?;
@@ -1260,30 +1260,7 @@ mod tests {
         input.github_repo = Some("org/demo".into());
         let proj = update_project(&st, &proj.id, input).unwrap();
         let program = d.path().join("fake");
-        std::fs::write(&program, r#"#!/usr/bin/python3
-import sys, pathlib, subprocess, os
-root=pathlib.Path(__file__).parent
-a=sys.argv[1:]
-git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
-if a[:2]==['repo','clone']:
-    git('clone','-q',str(root/'repo'),a[3])
-    git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
-elif a[0]=='api':
-    assert a[1].startswith('repos/org/demo/')
-    if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
-    elif '/compare/' in a[1]: print((root/'comparison').read_text())
-    elif (root/'head').exists(): print((root/'head').read_text())
-    else: sys.exit('Branch not found')
-elif a==['--help']: print('--cloud [description|session_id|url] --print --strict-mcp-config --setting-sources --output-format')
-elif a[0]=='auth': print('{"loggedIn":true,"authMethod":"claude.ai"}')
-elif '--cloud' in a and '-p' not in a:
-    assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
-    assert 'private-file' not in os.listdir()
-    sid='session_0000'+str(os.getpid())
-    with open(root/'launches','a') as f: print(sid,file=f)
-    print('View: https://claude.ai/code/'+sid)
-else: sys.exit('unexpected command')
-"#).unwrap();
+        std::fs::copy(fake("fake_claude_cloud.py"), &program).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         {
             let mut s = st.settings.write().unwrap();
@@ -1297,9 +1274,15 @@ else: sys.exit('unexpected command')
             req.cloud = true;
             start_thread(st.clone(), sink.clone(), req)
         };
+        let mut disallowed = new(&proj, &st, BackendKind::Claude, "review");
+        disallowed.cloud = true;
+        disallowed.profile = "read_only".into();
+        assert!(start_thread(st.clone(), sink.clone(), disallowed).await.is_err());
+        assert!(!d.path().join("launches").exists());
         let (one, two) = tokio::join!(launch("one"), launch("two"));
         let (one, two) = (one.unwrap(), two.unwrap());
         assert_ne!(one.session_id, two.session_id);
+        send(st.clone(), sink.clone(), &one.id, "more", "Coordinator").await.unwrap();
         assert_eq!(one.status, "cloud_pending");
         assert!(worker_spec(&st, &one).await.is_err());
         assert!(stop(&st, &one.id).await.is_err());
@@ -1311,6 +1294,12 @@ else: sys.exit('unexpected command')
         assert!(resume(st.clone(), sink.clone(), &two.id, None).await.is_err());
         assert!(send(st.clone(), sink, &two.id, "oops", "Coordinator").await.is_err());
         assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 2);
+        let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: proj.id.clone(), thread_id: "fake".into() };
+        let args = json!({"title":"third", "task":"cloud task", "cloud":true, "account":"Claude", "backend":"claude"});
+        let spawned = crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&spawned).unwrap();
+        assert_eq!(result["cloud"], true);
+        assert_eq!(result["status"], "cloud_pending");
         let head = "a".repeat(40);
         std::fs::write(d.path().join("head"), &head).unwrap();
         std::fs::write(d.path().join("comparison"), "diverged").unwrap();

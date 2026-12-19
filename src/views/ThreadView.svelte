@@ -170,7 +170,7 @@
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
-        {#if t.cloud}<span class="chip cloud" >☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
+        {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
         <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>

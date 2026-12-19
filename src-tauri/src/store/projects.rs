@@ -345,6 +345,12 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
+        self.insert_thread(project_id, title, task, backend, account_id, model, profile, created_by, kind, false)
+    }
+
+    /// Persist placement in the initial insert. A crash before branch setup must never turn a cloud request into a local worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, cloud: bool) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -364,8 +370,8 @@ impl Store {
         // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
         let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
-            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
-            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
+            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind, cloud) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12, ?13)",
+            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind, cloud],
         )?;
         drop(c);
         self.thread(&id)

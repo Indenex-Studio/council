@@ -139,11 +139,12 @@ pub async fn create(
         github::branch_head(st, repo, branch).await?.is_none(),
         "Claude worker branch already exists on GitHub"
     );
+    git::valid_branch(&cwd, branch)?;
     clean(&cwd, repo, base, &expected)?;
     // Pin the repository and commit before crossing the launch boundary.
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
-    let task=format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR.\n{brief}");
+    let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR.\n{brief}");
     let id = Client {
         program: &program,
         account,
@@ -152,7 +153,7 @@ pub async fn create(
     .launch(&task)
     .await?;
     st.store.set_thread_session(&t.id, Some(&id))?;
-    note(st,sink,&t.id,&format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
+    note(st, sink, &t.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
     Ok(())
 }
 
@@ -202,13 +203,18 @@ pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<S
 
 pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
     let head = cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await?;
-    let text=match head{
-        Some(head)=>format!("Verified {} at {head} on GitHub. This may be a checkpoint. Confirm completion in Claude before review.",t.branch.as_deref().unwrap_or_default()),
-        None=>"No pushed branch yet. Check the Claude web session for progress or pending prompts.".into()
+    let text = match head {
+        Some(head) => format!("Verified {} at {head} on GitHub. This may be a checkpoint. Confirm completion in Claude before review.",t.branch.as_deref().unwrap_or_default()),
+        None => "No pushed branch yet. Check the Claude web session for progress or pending prompts.".into()
     };
     if t.status == "stopped" && st.store.thread(&t.id)?.status == "stopped" {
         st.store.set_thread_status(&t.id, "cloud_pending", None)?;
-        super::emit(sink, &t.id, "status", serde_json::json!({"status":"cloud_pending"}));
+        super::emit(
+            sink,
+            &t.id,
+            "status",
+            serde_json::json!({"status":"cloud_pending"}),
+        );
     }
     note(st, sink, &t.id, &text);
     Ok(())
