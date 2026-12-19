@@ -757,6 +757,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     crate::chats::validate_prompt(text)?;
     let _guard = st.queue_lock.lock().await;
     let thread = st.store.thread(thread_id)?;
+    coordinator::require_available(&thread)?;
     // A running process is not permission to bypass a project or manual hold.
     coordinator::require_slot(&st, &thread, coordinator::Entry::Direct)?;
     if thread.status == "done" {
@@ -1152,6 +1153,23 @@ mod tests {
         for t in [&local,&cloud] {
             st.store.require_dispatch_clear(&t.id).unwrap();
             assert_eq!(st.store.answer_batch(&t.id).unwrap().len(),1);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_usage_limit_before_or_during_chat_send_rejects_without_submission() {
+        for behind_turn in [false, true] {
+            let (_dir, st, sink, _, p) = setup(false);
+            let t = st.store.create_thread_kind(&p.id,"Seat","Chat","claude","a",None,"read_only","user","coordinator").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(),tx);
+            let submit = || coordinator::deliver(&st,&sink,&t.id,"user","Owner","Draft","Draft",None);
+            let (result, ()) = tokio::join!(submit(),worker::limited_seat(&st,&sink,&t.id,&mut rx,behind_turn));
+            assert!(result.unwrap_err().to_string().contains("usage limit"));
+            assert_eq!(st.store.thread(&t.id).unwrap().status,"usage_limit");
+            assert!(submit().await.unwrap_err().to_string().contains("usage limit"));
+            assert!(rx.try_recv().is_err());
+            assert!(st.store.items(&t.id,None).unwrap().is_empty());
         }
     }
 

@@ -165,7 +165,9 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
-    if st.store.thread(thread_id)?.kind == "worker" { bail!("Use worker messaging for a worker"); }
+    let seat = st.store.thread(thread_id)?;
+    if seat.kind == "worker" { bail!("Use worker messaging for a worker"); }
+    require_available(&seat)?;
     st.store.require_dispatch_clear(thread_id)?;
     if super::is_running(st, thread_id).await {
         let (reply, accepted) = tokio::sync::oneshot::channel();
@@ -180,6 +182,13 @@ pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind
     }
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
+    Ok(())
+}
+
+pub(super) fn require_available(t: &Thread) -> Result<()> {
+    if t.backend == "claude" && t.status == "usage_limit" {
+        bail!(super::worker::CLAUDE_LIMIT);
+    }
     Ok(())
 }
 
@@ -214,6 +223,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
         if selected {
             if let Some(t) = st.store.seat_thread(project_id, kind)? {
                 st.store.require_dispatch_clear(&t.id)?;
+                require_available(&t)?;
             }
         }
     }

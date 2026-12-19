@@ -95,6 +95,9 @@ struct Ctx {
     status: String,
     interrupting: bool,
     claude_submitted: bool,
+    // A seat submission stays pending behind an active prompt. Only a
+    // successful write can let the chat record it and clear its draft.
+    claude_queue: std::collections::VecDeque<(String, Option<tokio::sync::oneshot::Sender<Result<()>>>)>,
     claude_completion: Option<&'static str>,
     stopping: bool,
     raw: Vec<String>,
@@ -169,6 +172,7 @@ impl Ctx {
             status: "starting".into(),
             interrupting: false,
             claude_submitted: false,
+            claude_queue: Default::default(),
             claude_completion: None,
             stopping: false,
             raw: vec![],
@@ -248,6 +252,14 @@ impl Ctx {
         }
     }
 
+    fn reject_claude_queue(&mut self, reason: &str) {
+        for (_, reply) in self.claude_queue.drain(..) {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+            }
+        }
+    }
+
     fn complete_claude(&mut self, ok: bool) {
         self.claude_submitted = false;
         if let Some(ids) = self.heartbeat.claude_done(ok && !self.interrupting) {
@@ -270,6 +282,7 @@ impl Ctx {
             if self.status == "usage_limit" || next == Some("usage_limit") {
                 self.claude_completion = None;
                 self.set_status("usage_limit", None);
+                self.reject_claude_queue(CLAUDE_LIMIT);
                 return;
             }
         }
@@ -501,10 +514,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
                     Some(Cmd::SeatMessage { text, reply }) => {
-                        let accepted = accept_seat_message(&mut ctx, text);
-                        let ready = accepted.is_ok();
-                        let _ = reply.send(accepted);
-                        if ready { dispatch_message(&mut ctx, &mut stdin, None).await?; }
+                        submit_seat_message(&mut ctx, &mut stdin, text, reply).await?;
                     }
                     Some(Cmd::RetryMessages) => dispatch_message(&mut ctx, &mut stdin, None).await?,
                     Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
@@ -651,15 +661,50 @@ pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &st
     wire
 }
 
-// A successful channel send is insufficient: an interrupt may already
-// be ahead of this command in the worker's mailbox.
-fn accept_seat_message(ctx: &mut Ctx, text: String) -> Result<()> {
-    if ctx.interrupting || ctx.stopping {
-        bail!("Interruption is still in progress. Your message was not sent.");
+pub(super) const CLAUDE_LIMIT: &str = "Claude reached its usage limit. Your message was not sent.";
+
+// Recheck on the owning loop: a limit or interrupt may have arrived
+// since the coordinator checked the persisted state.
+async fn submit_seat_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+    text: String, reply: tokio::sync::oneshot::Sender<Result<()>>) -> Result<()> {
+    let available = if ctx.interrupting || ctx.stopping {
+        Err(anyhow::anyhow!("Interruption is still in progress. Your message was not sent."))
+    } else if ctx.kind == BackendKind::Claude && ctx.status == "usage_limit" {
+        Err(anyhow::anyhow!(CLAUDE_LIMIT))
+    } else {
+        ctx.st.store.require_dispatch_clear(&ctx.thread_id)
+    };
+    if let Err(err) = available {
+        let _ = reply.send(Err(err));
+        return Ok(());
     }
-    ctx.st.store.require_dispatch_clear(&ctx.thread_id)?;
-    ctx.queued.push(text);
-    Ok(())
+    if ctx.kind == BackendKind::Claude {
+        ctx.claude_queue.push_back((text, Some(reply)));
+    } else {
+        ctx.queued.push(text);
+        let _ = reply.send(Ok(()));
+    }
+    dispatch_message(ctx, stdin, None).await
+}
+
+#[cfg(test)]
+pub(super) async fn limited_seat(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, behind_turn: bool) {
+    let mut ctx = fixture_context(st, sink, id);
+    let mut wire = Vec::new();
+    let Some(Cmd::SeatMessage { text, reply }) = rx.recv().await else { panic!("missing message") };
+    let limit = BackendEvent::RateLimit { limited: true, used_pct: None, resets_at: None };
+    if behind_turn {
+        send(&mut ctx, &mut wire, "Earlier turn".into()).await.unwrap();
+        wire.clear();
+        submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        assert_eq!(ctx.claude_queue.len(), 1);
+        ctx.event_status(&limit);
+    } else {
+        ctx.event_status(&limit);
+        submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+    }
+    assert_eq!(ctx.status, "usage_limit");
+    assert!(ctx.claude_queue.is_empty() && wire.is_empty());
 }
 
 #[cfg(test)]
@@ -667,17 +712,18 @@ pub(super) async fn seat_reply(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &m
     let mut ctx = fixture_context(st, sink, id);
     ctx.interrupting = interrupting;
     let Some(Cmd::SeatMessage { text, reply }) = rx.recv().await else { panic!("missing seat message") };
-    reply.send(accept_seat_message(&mut ctx, text)).unwrap();
+    let mut wire = Vec::new();
+    submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
     if interrupting {
-        assert!(ctx.queued.is_empty());
+        assert!(wire.is_empty());
     } else {
-        assert_eq!(ctx.queued, ["Follow up"]);
+        assert!(String::from_utf8(wire).unwrap().contains("Follow up"));
     }
 }
 
 async fn settle_claude(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
     let Some(status) = ctx.claude_completion.take() else { return Ok(()) };
-    if !ctx.queued.is_empty() {
+    if !ctx.claude_queue.is_empty() {
         dispatch_message(ctx, stdin, None).await?;
     }
     if !ctx.claude_submitted {
@@ -688,14 +734,20 @@ async fn settle_claude(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + 
 
 async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: Option<String>) -> Result<()> {
     if ctx.interrupting || ctx.st.store.delivery_paused(&ctx.thread_id)? { return Ok(()); }
-    if let Some(text) = text { ctx.queued.push(text); }
-    if ctx.kind == BackendKind::Claude &&
-        (ctx.claude_submitted || ctx.claude_completion.is_some() || ctx.status == "usage_limit") {
-        return Ok(());
-    }
-    if ctx.queued.is_empty() || (ctx.kind == BackendKind::Codex &&
-        (ctx.codex_thread.is_none() || ctx.codex_start.is_some())) {
-        return Ok(());
+    if ctx.kind == BackendKind::Claude {
+        if ctx.status == "usage_limit" {
+            ctx.reject_claude_queue(CLAUDE_LIMIT);
+            return Ok(());
+        }
+        if let Some(text) = text { ctx.claude_queue.push_back((text, None)); }
+        if ctx.claude_queue.is_empty() || ctx.claude_submitted || ctx.claude_completion.is_some() {
+            return Ok(());
+        }
+    } else {
+        if let Some(text) = text { ctx.queued.push(text); }
+        if ctx.queued.is_empty() || ctx.codex_thread.is_none() || ctx.codex_start.is_some() {
+            return Ok(());
+        }
     }
 
     // The preceding turn may have finished since Cmd::Send was admitted.
@@ -718,8 +770,12 @@ async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite
     }
     drop(deferred);
     if ctx.kind == BackendKind::Claude {
-        let text = ctx.queued.remove(0);
-        return send(ctx, stdin, text).await;
+        let (text, reply) = ctx.claude_queue.pop_front().expect("checked nonempty above");
+        let result = send(ctx, stdin, text).await;
+        if let Some(reply) = reply {
+            let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}")));
+        }
+        return result;
     }
     for text in std::mem::take(&mut ctx.queued) {
         send(ctx, stdin, text).await?;
@@ -787,7 +843,7 @@ pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, o
     for _ in 0..2 { dispatch_message(&mut ctx, &mut wire, None).await.unwrap(); }
     assert_eq!(wire.iter().filter(|b| **b == b'\n').count(), 1);
     assert!(ctx.claude_submitted);
-    assert_eq!(ctx.queued.len(), 1);
+    assert_eq!(ctx.claude_queue.len(), 1);
     let project = st.store.thread(id).unwrap().project_id;
     let waiting = st.store.create_thread(&project, "Waiting", "Next task", "claude", "a", None, "read_only", "user").unwrap();
     st.store.set_thread_kind_status_queued(&waiting.id).unwrap();
@@ -797,7 +853,7 @@ pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, o
     super::coordinator::start_queued(st, sink).await;
     assert_eq!(st.store.thread(&waiting.id).unwrap().status, "queued");
     settle_claude(&mut ctx, &mut wire).await.unwrap();
-    assert!(ctx.claude_submitted && ctx.queued.is_empty());
+    assert!(ctx.claude_submitted && ctx.claude_queue.is_empty());
     let lines = String::from_utf8(wire).unwrap();
     let messages: Vec<_> = lines.lines().map(|s| {
         serde_json::from_str::<Value>(s).unwrap()["message"]["content"].as_str().unwrap().to_owned()
@@ -912,6 +968,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
 async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
     if ctx.interrupting { return Ok(()); }
     ctx.interrupting = true;
+    ctx.reject_claude_queue("Interrupted before your message was sent.");
     ctx.queued.clear();
     ctx.retire(None, None)?;
     // A canceled command can own a slot before it owns a CLI turn.
@@ -1237,6 +1294,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         status: thread.status.clone(),
         interrupting: false,
         claude_submitted: false,
+        claude_queue: Default::default(),
         claude_completion: None,
         stopping: false,
         raw: vec![],
