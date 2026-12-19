@@ -194,6 +194,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private git?: Pick<ThreadView, "dirty" | "delivery">;
 
   verified = $state(false);
+  // A failed or rate-limited turn may still have an attached CLI. Do not
+  // offer Resume from a provisional snapshot while checking the registry.
+  runningKnown = $state(false);
 
   get canAct() {
     return this.active && this.verified && !!this.view;
@@ -312,6 +315,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (seat && !newer && !matchesRun(seat, e)) return;
     this.opening?.record(e);
     if (e.kind === "process") {
+      this.runningKnown = true;
       delete this.live[id];
       if (this.worker && e.running) {
         // A replacement invalidates the previous worktree probe. An exit
@@ -447,6 +451,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
           delete this.live[this.id];
         }
         this.view = { ...this.view, running };
+        this.runningKnown = true;
       }
     } catch (e) {
       if (current()) this.error = String(e);
@@ -594,6 +599,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         }
       }
       this.view = { ...(safe ? v : this.preview(v as T)), ...this.git } as T;
+      this.runningKnown = !opening?.needsLivenessCheck;
       if (this.worker && ((!this.gitReady && !this.gitPending) || opening?.needsWorktreeCheck)) void this.metadata();
       if (opening?.needsLivenessCheck) void this.checkRunning(request, this.gitRequest);
       if (restore) {

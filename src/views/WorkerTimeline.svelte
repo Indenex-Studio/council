@@ -203,7 +203,7 @@
         {#if busy}
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
-        {:else if !v.running && t.status !== "done"}
+        {:else if timeline.runningKnown && !v.running && t.status !== "done"}
           <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Resume</button>
         {/if}
         <button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
