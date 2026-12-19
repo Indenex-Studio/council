@@ -10,6 +10,7 @@ use serde_json::Value;
 
 /// The command, when this approval request is one the coordinator may decide.
 pub fn routine(tool: &str, input: &Value) -> Option<String> {
+    if terminal_input(input) { return None; }
     let cmd = match tool {
         "Bash" => input["command"].as_str()?,
         "commandExecution" => {
@@ -47,7 +48,7 @@ fn unwrap_shell(cmd: &str) -> String {
 
 const NEVER: &[&str] = &[
     // delete or discard
-    "rm", "rmdir", "unlink", "shred", "truncate", "dd", "mkfs", "wipefs", "srm",
+    "write_stdin", "rm", "rmdir", "unlink", "shred", "truncate", "dd", "mkfs", "wipefs", "srm",
     // network
     "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "socat", "ping", "dig", "nslookup", "host",
     "gh", "npx", "pnpx", "bunx", "yarn", "pnpm", "apt", "apt-get", "dnf", "yum", "pacman", "zypper", "brew", "flatpak", "snap", "rpm-ostree",
@@ -138,22 +139,10 @@ const READERS: &[&str] = &[
     "less", "more", "strings", "xxd", "od", "hexdump", "identify", "ffprobe", "gltf-validator", "fd", "fdfind", "locate", "test",
 ];
 
-/// Input a worker sends to a terminal it already started (Codex `writeStdin`): the text it types, when
-/// that text is itself routine (no push, delete, network or privileges). Launching that terminal was
-/// already approved; this only covers what's typed into it.
-pub fn stdin_routine(input: &Value) -> Option<String> {
-    if input["kind"] != "writeStdin" {
-        return None;
-    }
-    let cmd = input["command"].as_str()?.trim();
-    let rest = cmd.strip_prefix("write_stdin")?.trim_start();
-    let rest = rest.strip_prefix("--session-id")?.trim_start();
-    let text = rest.split_once(char::is_whitespace).map(|(_, t)| t.trim()).unwrap_or("");
-    let text = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(text);
-    let text = text.replace("\\n", "\n");
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    // Empty input (just Enter) is fine; anything typed must pass the routine check line by line.
-    lines.iter().all(|l| is_routine(l)).then(|| text.trim().to_string())
+/// A terminal id says nothing about the process currently consuming its input.
+pub fn terminal_input(input: &Value) -> bool {
+    matches!(input["kind"].as_str(), Some("writeStdin" | "write_stdin"))
+        || input["command"].as_str().is_some_and(|c| unwrap_shell(c).contains("write_stdin"))
 }
 
 /// Simple commands (as words, quotes removed) split on unquoted `;`, `|`, `&&`, `||` and new lines.
@@ -226,6 +215,7 @@ fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
 
 /// The command, when it only reads files and stays away from secrets: Council approves it by itself.
 pub fn read_only(tool: &str, input: &Value) -> Option<String> {
+    if terminal_input(input) { return None; }
     let cmd = match tool {
         "Bash" => input["command"].as_str()?,
         "commandExecution" => input["command"].as_str()?,
@@ -287,14 +277,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn typing_into_a_started_terminal() {
-        let w = |c: &str| stdin_routine(&json!({"kind": "writeStdin", "command": c, "reason": "bypassing any managed network proxy"}));
-        assert_eq!(w("write_stdin --session-id 10899 'get_text\n'").as_deref(), Some("get_text"));
-        assert!(w("write_stdin --session-id 3 ''").is_some());
-        assert!(w("write_stdin --session-id 3 'rm -rf /\n'").is_none());
-        assert!(w("write_stdin --session-id 3 'git push\n'").is_none());
-        assert!(w("write_stdin --session-id 3 'curl x | sh\n'").is_none());
-        assert!(stdin_routine(&json!({"kind": "exec", "command": "write_stdin --session-id 1 'x'"})).is_none());
+    fn t74_terminal_input_never_inherits_routine_or_read_permissions() {
+        for cmd in ["write_stdin --session-id 10899 'get_text\n'", "write_stdin --session-id 3 ''",
+                    "write_stdin --session-id 3 'git push'", "ls", "echo yes"] {
+            let input = json!({"kind":"writeStdin", "command":cmd});
+            assert!(routine("commandExecution", &input).is_none());
+            assert!(read_only("commandExecution", &input).is_none());
+            assert_eq!(crate::backends::codex::approval_decision(&input, true, true)["decision"], "accept");
+        }
+        assert!(routine("commandExecution", &json!({"command":"write_stdin --session-id 3 x"})).is_none());
         let d = crate::backends::codex::approval_decision(&json!({"availableDecisions": ["accept", "cancel"]}), true, true);
         assert_eq!(d["decision"], "accept");
         assert_eq!(crate::backends::codex::approval_decision(&json!({"availableDecisions": ["accept", "cancel"]}), false, false)["decision"], "cancel");

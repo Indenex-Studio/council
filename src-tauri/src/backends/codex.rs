@@ -296,7 +296,7 @@ pub fn approval_decision(input: &Value, allow: bool, remember: bool) -> Value {
     let offered: Vec<&str> = input["availableDecisions"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()).collect()).unwrap_or_default();
     let has = |d: &str| offered.is_empty() || offered.contains(&d);
     let d = match (allow, remember) {
-        (true, true) if has("acceptForSession") => "acceptForSession",
+        (true, true) if !crate::projects::routine::terminal_input(input) && has("acceptForSession") => "acceptForSession",
         (true, _) => "accept",
         (false, _) if has("decline") => "decline",
         (false, _) => "cancel",

@@ -187,7 +187,7 @@ impl Ctx {
                     let auto = if coordinator {
                         None
                     } else if mode == "reads" || mode == "routine" {
-                        super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| super::routine::stdin_routine(&input).map(|c| ("input to a terminal it already started", c))).or_else(|| {
+                        super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| {
                             (mode == "routine").then(|| super::routine::routine(&tool, &input)).flatten().map(|c| ("a routine command", c))
                         })
                     } else {
@@ -441,6 +441,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     let Some((req, input)) = ctx.approvals.remove(item_id) else {
         bail!("That request isn't open any more");
     };
+    let remember = remember && !super::routine::terminal_input(&input);
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
