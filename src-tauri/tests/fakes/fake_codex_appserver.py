@@ -70,6 +70,12 @@ if mode.startswith("refuse-"):
         sys.stdin.read()
     sys.exit(1)
 
+drain_on_stop = mode in ("session-blocked", "session-ready")
+if drain_on_stop:
+    # Drain buffered requests to EOF, so a fast Stop cannot hide a dispatched turn.
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def note(m, p): send({"jsonrpc": "2.0", "method": m, "params": p})
 TID = "thread-fake-1"
@@ -77,7 +83,11 @@ turn = 0
 
 def read():
     line = sys.stdin.readline()
-    if not line: sys.exit(0)
+    if not line:
+        if drain_on_stop:
+            with Path("requests").open("a") as f:
+                print("drained", file=f)
+        sys.exit(0)
     return json.loads(line)
 
 while True:
@@ -92,6 +102,9 @@ while True:
     elif meth == "thread/resume" and mode == "session-resume-error":
         send({"id": mid, "error": {"message": "invalid transport in mcp_servers.other"}})
     elif meth == "mcpServerStatus/list":
+        if mode == "session-blocked":
+            # Withhold the response forever. Continue recording any unexpected input.
+            continue
         names = {"session-reserved": "firefox", "session-disabled": "other",
                  "session-drift": "new-server"}
         rows = [{"name": names[mode]}] if mode in names else []

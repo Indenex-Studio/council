@@ -586,3 +586,91 @@ async fn t74_effective_feature_disables_require_explicit_false() {
         assert!(!crate::projects::is_running(&st, &t.id).await);
     }
 }
+
+async fn cancel_startup(stop: bool, blocked: bool) {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = discovery(if blocked {
+        "session-blocked"
+    } else {
+        "session-ready"
+    });
+    let spec = projects::worker_spec(&st, &t).await.unwrap();
+    let requests = folder.path().join("requests");
+    let cancel = move || if stop { Cmd::Stop } else { Cmd::Interrupt };
+    let sink: crate::chats::Sink = if blocked {
+        st.sink()
+    } else {
+        // This synchronous event occurs after verification but before dispatch.
+        // Inject a second Send followed by cancellation in that exact window.
+        let st = st.clone();
+        let id = t.id.clone();
+        Arc::new(move |_, v| {
+            if v["kind"] == "status" && v["status"] == "working" {
+                let workers = st.workers.try_lock().unwrap();
+                let tx = workers.get(&id).unwrap();
+                tx.send(Cmd::Send("second".into())).unwrap();
+                tx.send(cancel()).unwrap();
+            }
+        })
+    };
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), spec, Some("first".into()))
+        .await
+        .unwrap();
+    if blocked {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !std::fs::read_to_string(&requests)
+                .unwrap_or_default()
+                .contains("mcpServerStatus/list")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture never received inventory request");
+        projects::command(&st, &t.id, Cmd::Send("second".into()))
+            .await
+            .unwrap();
+        projects::command(&st, &t.id, cancel()).await.unwrap();
+    }
+    let expected = if stop || blocked { "stopped" } else { "idle" };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while st.store.thread(&t.id).unwrap().status != expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancellation waited for inventory timeout");
+    if expected == "idle" {
+        projects::stop(&st, &t.id).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let log = std::fs::read_to_string(requests).unwrap();
+    assert!(log.ends_with("drained\n"), "{log}");
+    assert_eq!(log.matches("mcpServerStatus/list").count(), 1, "{log}");
+    assert_eq!(log.matches("turn/start").count(), 0, "{log}");
+    assert_eq!(log.matches("turn/steer").count(), 0, "{log}");
+}
+
+#[tokio::test]
+async fn t74_stop_during_verification_dispatches_zero_prompts() {
+    cancel_startup(true, true).await;
+}
+#[tokio::test]
+async fn t74_interrupt_during_verification_dispatches_zero_prompts() {
+    cancel_startup(false, true).await;
+}
+#[tokio::test]
+async fn t74_stop_at_dispatch_boundary_sends_zero_prompts() {
+    cancel_startup(true, false).await;
+}
+#[tokio::test]
+async fn t74_interrupt_at_dispatch_boundary_sends_zero_prompts() {
+    cancel_startup(false, false).await;
+}

@@ -344,7 +344,43 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         }
         loop {
             tokio::select! {
+                // A ready verification reply must never outrun a pending cancellation.
+                // Return here between prompts, including those queued before startup.
+                biased;
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Stop) | None => {
+                        ctx.stopping = true;
+                        terminate(pid);
+                        break;
+                    }
+                    Some(Cmd::Send(text)) if codex_worker => ctx.queued.push(text),
+                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Interrupt) => {
+                        let discarded = !ctx.queued.is_empty();
+                        ctx.queued.clear();
+                        if codex_worker && ctx.codex_thread.is_none() {
+                            ctx.stopping = true;
+                            terminate(pid);
+                            break;
+                        }
+                        if codex_worker && discarded && ctx.codex_turn.is_none() {
+                            ctx.set_status("idle", None);
+                        } else {
+                            interrupt(&mut ctx, &mut stdin).await?;
+                        }
+                    }
+                },
                 _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
+                _ = std::future::ready(()), if ctx.codex_thread.is_some() && !ctx.queued.is_empty() => {
+                    // recv can yield for Tokio's cooperative budget with commands pending.
+                    if !rx.is_empty() {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    let text = ctx.queued.remove(0);
+                    send(&mut ctx, &mut stdin, text).await?;
+                }
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -361,22 +397,16 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                                 tokio::select! {
                                     biased;
                                     _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                                    result = codex_line(&mut ctx, &mut stdin, &mut lines, v) => result?,
+                                    result = codex_line(&mut ctx, &mut stdin, &mut lines, &mut rx, v) => result?,
+                                }
+                                if ctx.stopping {
+                                    terminate(pid);
+                                    break;
                                 }
                             }
                         }
                     }
                     _ => break,
-                },
-                cmd = rx.recv() => match cmd {
-                    Some(Cmd::Stop) | None => {
-                        ctx.stopping = true;
-                        terminate(pid);
-                        break;
-                    }
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
-                    Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
         }
@@ -417,10 +447,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
-            (None, _) => {
-                ctx.queued.push(text);
-                return Ok(());
-            }
+            (None, _) => bail!("Codex session has not been verified"),
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
@@ -488,7 +515,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, rx: &mut mpsc::UnboundedReceiver<Cmd>, v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -529,17 +556,30 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                 }
                 let tid = v["result"]["thread"]["id"].as_str().filter(|id| !id.is_empty()).context("No Codex thread to verify")?.to_string();
                 ctx.rpc_next += 1;
-                super::codex_discovery::verify_session(&ctx.spec, &tid, ctx.rpc_next, stdin, lines).await?;
+                // Keep a single outstanding inventory RPC while accepting additional
+                // prompts. Interrupt before verification ends the unverified session.
+                {
+                    let check = super::codex_discovery::verify_session(&ctx.spec, &tid, ctx.rpc_next, stdin, lines);
+                    tokio::pin!(check);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            cmd = rx.recv() => match cmd {
+                                Some(Cmd::Send(text)) => ctx.queued.push(text),
+                                Some(Cmd::Stop | Cmd::Interrupt) | None => {
+                                    ctx.queued.clear();
+                                    ctx.stopping = true;
+                                    return Ok(());
+                                }
+                                Some(Cmd::Answer { .. }) => bail!("Unexpected approval during Codex verification"),
+                            },
+                            result = &mut check => { result?; break; }
+                        }
+                    }
+                }
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
-                ctx.set_status("working", None);
-                if ctx.queued.is_empty() {
-                    ctx.set_status("idle", None);
-                }
-                let queued: Vec<String> = ctx.queued.drain(..).collect();
-                for q in queued {
-                    send(ctx, stdin, q).await?;
-                }
+                ctx.set_status(if ctx.queued.is_empty() { "idle" } else { "working" }, None);
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
