@@ -513,9 +513,18 @@ impl Store {
     }
 
     /// Open approvals left over when a process died can't be answered any more.
-    pub fn close_open_approvals(&self, thread_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
-        Ok(())
+    pub fn close_open_approvals(&self, thread_id: &str) -> Result<Option<Decision>> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        let now = now_ms();
+        let expired = tx.execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
+        let review = match super::unattended::active(&tx, now)? {
+            Some(window) if expired > 0 => super::unattended::hold_for_review(&tx, &window, thread_id, now)?,
+            _ => None,
+        };
+        tx.commit()?;
+        drop(c);
+        review.map(|id| self.decision(&id)).transpose()
     }
 }
 

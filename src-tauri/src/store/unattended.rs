@@ -20,6 +20,30 @@ pub(super) fn active(c: &Connection, now: i64) -> Result<Option<String>> {
     Ok(c.query_row("SELECT id FROM unattended WHERE cancelled IS NULL AND report IS NULL AND starts<=?1 AND ends>?1", [now], |r| r.get(0)).optional()?)
 }
 
+pub(super) fn hold_for_review(
+    c: &Connection,
+    window: &str,
+    id: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    let review = uuid::Uuid::new_v4().to_string();
+    // A dead CLI request cannot be answered. Hold the project with a separate
+    // acknowledgment, never a permission or a message to the dead session.
+    let inserted = c.execute(
+        "INSERT OR IGNORE INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,ts,owner_review)
+         SELECT ?1,project_id,project_id,id,'Council',
+            'Review ' || title || ' after an interrupted approval. Acknowledging releases related work without granting permission or resuming this worker.',
+            ?2,?3,1 FROM threads WHERE id=?4",
+        params![review, r#"["Reviewed"]"#, now, id],
+    )?;
+    c.execute(
+        "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
+                'Approval expired when the session ended. Review before resuming.')",
+        params![window, id],
+    )?;
+    Ok((inserted == 1).then_some(review))
+}
+
 /// Called while marking interrupted sessions stopped, before any resume or report.
 /// Only CLI cards expire. Owner questions survive and remain answerable.
 pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result<()> {
@@ -42,20 +66,7 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
             params![id, end],
         )?;
         if expired > 0 {
-            // A dead CLI request cannot be answered. Hold the project with a separate
-            // acknowledgment, never a permission or a message to the dead session.
-            c.execute(
-                "INSERT OR IGNORE INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,ts,owner_review)
-                 SELECT ?1,project_id,project_id,id,'Council',
-                    'Review ' || title || ' after an interrupted approval. Acknowledging releases related work without granting permission or resuming this worker.',
-                    ?2,?3,1 FROM threads WHERE id=?4",
-                params![uuid::Uuid::new_v4().to_string(), r#"["Reviewed"]"#, now, id],
-            )?;
-            c.execute(
-                "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
-                'Approval expired on restart. Review before resuming.')",
-                params![window, id],
-            )?;
+            hold_for_review(c, &window, id, now)?;
         }
         if expired > 0
             || c.query_row(
@@ -233,9 +244,16 @@ mod tests {
             .record_finding(start, &t.id, "stall:1", "No progress")
             .unwrap());
         assert_ne!(
-            s.add_decision(&p.id, &t.id, "Worker", "Publish?", &["Yes".into(), "No".into()], None)
-                .unwrap()
-                .id,
+            s.add_decision(
+                &p.id,
+                &t.id,
+                "Worker",
+                "Publish?",
+                &["Yes".into(), "No".into()],
+                None
+            )
+            .unwrap()
+            .id,
             d.id
         );
         assert!(!s.finish_window(end - 1).unwrap());

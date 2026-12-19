@@ -75,26 +75,24 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     }
     let active = store.unattended_at(now_ms())?.is_some();
     let decisions = store.open_decisions()?;
-    if !active && !decisions.iter().any(|d| d.owner_review) {
-        return Ok(queue.into_iter().next());
+    // An interrupted approval holds its whole project even after expiry, and
+    // even if the original thread was removed. Keep other projects eligible.
+    let mut candidates = queue.into_iter().filter(|t| {
+        !decisions
+            .iter()
+            .any(|d| d.owner_review && d.project_id == t.project_id)
+    });
+    if !active {
+        return Ok(candidates.next());
     }
     let blocked: Vec<_> = store
         .threads(None)?
         .into_iter()
         .filter(|t| {
-            (active && t.status == "waiting_for_you")
-                || decisions
-                    .iter()
-                    .any(|d| (active || d.owner_review) && d.blocks_worker(&t.id))
+            t.status == "waiting_for_you" || decisions.iter().any(|d| d.blocks_worker(&t.id))
         })
         .collect();
-    Ok(queue.into_iter().find(|t| {
-        if active {
-            eligible(t, &blocked)
-        } else {
-            blocked.iter().all(|b| b.project_id != t.project_id)
-        }
-    }))
+    Ok(candidates.find(|t| eligible(t, &blocked)))
 }
 
 /// The scheduler derives its action from SQLite on every tick, including startup.
@@ -268,15 +266,20 @@ mod tests {
 
     #[test]
     fn restart_skips_a_blocked_project_without_mutating_or_reusing_its_queue() {
-        restart_queue(false);
+        restart_queue_case(false, false);
     }
 
     #[test]
     fn expired_cli_holds_project_until_review_across_restarts() {
-        restart_queue(true);
+        restart_queue_case(true, false);
     }
 
-    fn restart_queue(cli: bool) {
+    #[test]
+    fn cli_exit_before_restart_does_not_lose_or_duplicate_review() {
+        restart_queue_case(true, true);
+    }
+
+    fn restart_queue_case(cli: bool, exit_first: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.db");
         let s = Store::open(&path).unwrap();
@@ -326,6 +329,16 @@ mod tests {
             s.add_decision(&a.id, &blocked, "Worker", "Publish?", &[], None)
                 .unwrap();
         }
+        if exit_first {
+            assert!(
+                s.close_open_approvals(&blocked)
+                    .unwrap()
+                    .unwrap()
+                    .owner_review
+            );
+            assert!(s.close_open_approvals(&blocked).unwrap().is_none());
+            s.set_thread_status(&blocked, "stopped", None).unwrap();
+        }
         let related = task(&a.id, "related");
         let independent = task(&b.id, "independent");
         drop(s);
@@ -345,8 +358,10 @@ mod tests {
             assert_eq!(s.open_decisions().unwrap(), [review.clone()]);
             assert!(!may_prompt(&s, &blocked));
             assert_eq!(next(&s).unwrap().unwrap().id, independent);
-            assert!(s.finish_window(MAX_DATE_MS).unwrap());
-            assert_eq!(next(&s).unwrap().unwrap().id, independent);
+            if !exit_first {
+                assert!(s.finish_window(MAX_DATE_MS).unwrap());
+                assert_eq!(next(&s).unwrap().unwrap().id, independent);
+            }
             s.answer_decision(&review.id, "Reviewed").unwrap();
             assert!(s.answer_decision(&review.id, "Reviewed").is_err());
             drop(s);

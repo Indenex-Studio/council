@@ -396,7 +396,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             }
         }
 
-        let _ = st.store.close_open_approvals(&thread_id);
+        if let Ok(Some(review)) = st.store.close_open_approvals(&thread_id) {
+            sink("decision", json!({"decision": review}));
+        }
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
