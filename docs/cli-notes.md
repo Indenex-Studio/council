@@ -382,8 +382,9 @@ without a recorded `expected_sha` requires another review.
 
 Council reserves each branch in SQLite before starting a local, device or cloud worker.
 The same SQLite write records the branch, base, repository and checkout path. Editing the project
-does not release the original reservation or move it into the new repository. Two repositories
-can own the same branch name independently. Local-only reservations keep their original
+does not release the original reservation or move it into the new repository. Either a shared GitHub repository
+or a shared checkout path blocks a second claim on the same branch. Distinct repositories
+with distinct checkout paths can use the same branch name. Local-only reservations keep their original
 checkout path even when a project later adds a GitHub repository. Reservations last until the thread is removed. Codex launcher
 clones are separate for each repository and base. When upgrading older databases, Council uses
 the saved Claude repository pin where present and otherwise the repository recorded on the project.

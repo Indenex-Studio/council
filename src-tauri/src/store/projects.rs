@@ -256,13 +256,13 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
 // A project can move while an older worker still owns a branch in the original repo.
 // Use the same identity rule when claiming a branch and when verifying delivery.
 const BRANCH_OWNER: &str = "
-    SELECT t.id, t.project_id FROM threads t JOIN projects p ON t.project_id=p.id
-    WHERE t.branch=?1 AND CASE
-        WHEN t.reserved_repo IS NOT NULL THEN t.reserved_repo=?3 COLLATE NOCASE
-            OR (?3 IS NULL AND t.reserved_path=?4)
-        WHEN t.reserved_path IS NOT NULL THEN t.reserved_path=?4
-        ELSE p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?4
-    END";
+    SELECT t.id, t.project_id, t.reserved_repo, t.reserved_path
+    FROM threads t JOIN projects p ON t.project_id=p.id
+    WHERE t.branch=?1 AND (
+        t.reserved_path=?4 OR t.reserved_repo=?3 COLLATE NOCASE
+        OR (t.reserved_repo IS NULL AND t.reserved_path IS NULL
+            AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?4))
+    )";
 
 impl Store {
     // ---- projects ----
@@ -552,7 +552,9 @@ impl Store {
     /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
     pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
         let unique: bool = self.conn().query_row(
-            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2 THEN 1 END)=1
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND (reserved_repo IS NULL OR reserved_repo=?3 COLLATE NOCASE)
+                    AND (reserved_path IS NULL OR reserved_path=?4) THEN 1 END)=1
                 AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 COLLATE NOCASE AND repo_path IS ?4)
                 FROM ({BRANCH_OWNER})"),
             params![branch, project.id, project.github_repo, project.repo_path, id], |r| r.get(0),
@@ -821,6 +823,40 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn checkout_and_github_reservations_each_exclude_competing_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("checkout.db");
+        let store = Store::open(&db).unwrap();
+        let editor = Store::open(&db).unwrap();
+        let mut first = input("First");
+        first.repo_path = Some("/work".into());
+        let a = store.create_project(&first).unwrap();
+        let mut second = input("Second");
+        second.short = "bb".into();
+        second.repo_path = first.repo_path.clone();
+        second.github_repo = Some("other/repo".into());
+        let b = editor.create_project(&second).unwrap();
+        let owner = store.create_thread(&a.id, "A", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let other = editor.create_thread(&b.id, "B", "task", "codex", "b", None, "edit_in_worktree", "user").unwrap();
+        store.reserve_branch(&owner.id, &a, "topic", "main").unwrap();
+        assert!(editor.reserve_branch(&other.id, &b, "topic", "main").is_err());
+        first.repo_path = Some("/moved".into());
+        let moved = editor.update_project(&a.id, &first).unwrap();
+        assert!(store.check_branch_owner(&moved, &owner.id, "topic").is_err());
+        assert!(editor.reserve_branch(&other.id, &b, "topic", "main").is_err());
+
+        // Moving B to a distinct checkout releases the collision, even when A's
+        // mutable project settings now point there too.
+        second.repo_path = Some("/moved".into());
+        let distinct = editor.update_project(&b.id, &second).unwrap();
+        editor.reserve_branch(&other.id, &distinct, "topic", "main").unwrap();
+        store.check_branch_owner(&distinct, &other.id, "topic").unwrap();
+        first.repo_path = Some("/work".into());
+        let restored = editor.update_project(&a.id, &first).unwrap();
+        store.check_branch_owner(&restored, &owner.id, "topic").unwrap();
     }
 
     #[test]
