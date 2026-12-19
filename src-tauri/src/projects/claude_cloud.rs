@@ -56,7 +56,10 @@ fn pinned<'a>(p: &Project, t: &'a Thread) -> Result<&'a str> {
         repo == saved && sha(base),
         "Project differs from Claude's launch repository"
     );
-    ensure!(t.status != "starting", "Claude cloud launch still in progress");
+    ensure!(
+        t.status != "starting",
+        "Claude cloud launch still in progress"
+    );
     session(t)?;
     Ok(base)
 }
@@ -145,7 +148,15 @@ pub async fn create(
         account,
         cwd: &cwd,
     }
-    .launch(&task, |id| st.store.save_cloud_receipt(&t.id, id))
+    .launch(
+        &task,
+        |id| {
+            let text = format!("Unconfirmed Claude recovery link: https://claude.ai/code/{id}. Check manually if launch fails.");
+            st.store.add_item(&t.id, "system", "Council", &text, None, None, None)?;
+            Ok(())
+        },
+        |id| st.store.save_cloud_receipt(&t.id, id),
+    )
     .await
 }
 

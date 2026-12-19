@@ -18,12 +18,44 @@ pub fn valid_id(id: &str) -> bool {
         })
 }
 
-fn receipt(output: &str) -> Option<String> {
-    let mut lines = output
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("View:")?.trim().strip_prefix(URL));
-    let id = lines.next()?;
-    (valid_id(id) && lines.next().is_none()).then(|| id.to_owned())
+/// Record recovery links as complete lines arrive, but promote no ID until
+/// the terminal has been drained. Chunk boundaries carry no protocol meaning.
+#[derive(Default)]
+struct Receipts {
+    partial: Vec<u8>,
+    first: Option<String>,
+    views: usize,
+}
+
+impl Receipts {
+    fn push(&mut self, chunk: &[u8], remember: &impl Fn(&str) -> Result<()>) -> Result<()> {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.partial.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.partial);
+            if let Some(value) = line.trim().strip_prefix("View:") {
+                self.views += 1;
+                if let Some(id) = value.trim().strip_prefix(URL).filter(|id| valid_id(id)) {
+                    remember(id).with_context(|| format!("Cannot save recovery link {URL}{id}"))?;
+                    self.first.get_or_insert_with(|| id.to_owned());
+                }
+            }
+            self.partial.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<String> {
+        let tail = String::from_utf8_lossy(&self.partial);
+        let tail = tail.trim();
+        ensure!(
+            self.views <= 1 && (tail.is_empty() || !(tail.starts_with("View:") || "View:".starts_with(tail))),
+            "Ambiguous Claude receipts. Check the recovery links manually. No session was selected."
+        );
+        self.first.context("Claude launch unconfirmed. Check permissions, sign-in and claude.ai/code before creating another worker.")
+    }
 }
 
 pub struct Client<'a> {
@@ -113,7 +145,12 @@ impl Client<'_> {
         Ok(())
     }
     // Creation requires a terminal. Read only, never answer onboarding, permission or trust prompts.
-    pub async fn launch(&self, brief: &str, persist: impl Fn(&str) -> Result<()>) -> Result<String> {
+    pub async fn launch(
+        &self,
+        brief: &str,
+        remember: impl Fn(&str) -> Result<()>,
+        persist: impl Fn(&str) -> Result<()>,
+    ) -> Result<String> {
         self.check().await?;
         let (mut master, mut slave) = (-1, -1);
         let size = libc::winsize {
@@ -159,35 +196,47 @@ impl Client<'_> {
             .stderr(terminal)
             .spawn()?;
         let result = timeout(Duration::from_secs(60), async {
-            let mut bytes = Vec::new();
+            let mut receipts = Receipts::default();
+            let mut total = 0;
             let mut buf = [0; 4096];
+            let mut last_read = tokio::time::Instant::now();
+            let mut detached = false;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        total += n;
+                        ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
+                        receipts.push(&buf[..n], &remember)?;
+                        last_read = tokio::time::Instant::now();
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break, // Linux PTY slave closed
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    Err(_) => break,
-                }
-                ensure!(bytes.len() < 256 * 1024, "Unexpected Claude terminal output");
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some((lines, _)) = text.rsplit_once('\n') {
-                    if let Some(id) = receipt(lines) {
-                        persist(&id).with_context(|| format!("Save failed for {URL}{id}. Check it manually before retrying"))?;
-                        // The CLI may stay attached after creation. Give an immediate refusal
-                        // a chance to exit before detaching the local terminal.
-                        sleep(Duration::from_millis(100)).await;
-                        if child.try_wait()?.is_some_and(|status| !status.success()) {
-                            bail!("Claude reported a launch error. Check {URL}{id} before retrying.");
+                        // Some versions stay attached. Continue reading during the
+                        // settling interval and drain queued bytes after detaching.
+                        if receipts.first.is_some()
+                            && !detached
+                            && last_read.elapsed() >= Duration::from_millis(500)
+                            && child.try_wait()?.is_none()
+                        {
+                            child.kill().await?;
+                            detached = true;
                         }
-                        return Ok(id);
+                        sleep(Duration::from_millis(20)).await;
                     }
+                    Err(e) => return Err(e.into()),
                 }
             }
-            bail!("Claude launch unconfirmed. Check version, permissions, sign-in and claude.ai/code before creating another worker.")
-        }).await;
+            let id = receipts.finish()?;
+            persist(&id).with_context(|| {
+                format!("Save failed for {URL}{id}. Check it manually before retrying")
+            })?;
+            if !detached && !child.wait().await?.success() {
+                bail!("Claude reported a launch error. Check {URL}{id} before retrying.");
+            }
+            Ok(id)
+        })
+        .await;
         let _ = child.kill().await;
         result.context("Claude launch timed out. Check claude.ai/code for a session or a pending trust prompt. No automatic retry.")?
     }
@@ -197,6 +246,25 @@ impl Client<'_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn duplicate_receipts_are_ambiguous_at_every_split() {
+        for second in ["session_12345678", "cse_abcdefgh"] {
+            let out = format!("View: {URL}session_12345678\r\nView: {URL}{second}\r\n");
+            for split in 0..=out.len() {
+                let mut parser = Receipts::default();
+                let links = std::cell::RefCell::new(Vec::new());
+                let remember = |id: &str| {
+                    links.borrow_mut().push(id.to_owned());
+                    Ok(())
+                };
+                parser.push(&out.as_bytes()[..split], &remember).unwrap();
+                parser.push(&out.as_bytes()[split..], &remember).unwrap();
+                assert!(parser.finish().is_err(), "split {split}");
+                assert_eq!(links.into_inner(), ["session_12345678", second]);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn fake_cli_cloud_only() {
@@ -237,11 +305,17 @@ else:
         };
         for mode in ["old", "login", "denied"] {
             std::fs::write(d.path().join("mode"), mode).unwrap();
-            assert!(client.launch("Council task", |_| Ok(())).await.is_err());
+            assert!(client
+                .launch("Council task", |_| Ok(()), |_| Ok(()))
+                .await
+                .is_err());
             assert_eq!(d.path().join("called").exists(), mode == "denied");
         }
         std::fs::write(d.path().join("mode"), "ok").unwrap();
-        let id = client.launch("Council task", |_| Ok(())).await.unwrap();
+        let id = client
+            .launch("Council task", |_| Ok(()), |_| Ok(()))
+            .await
+            .unwrap();
         assert_eq!(id, "session_12345678");
         client.send(&id, "--local").await.unwrap();
         assert!(client.send("--cloud", "oops").await.is_err());
@@ -250,7 +324,11 @@ else:
             "View: https://claude.ai/code/session_12345678/../x",
             "session_12345678",
         ] {
-            assert!(receipt(bad).is_none());
+            let mut parser = Receipts::default();
+            parser
+                .push(format!("{bad}\n").as_bytes(), &|_| Ok(()))
+                .unwrap();
+            assert!(parser.finish().is_err());
         }
     }
 }

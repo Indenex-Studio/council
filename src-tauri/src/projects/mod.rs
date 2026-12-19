@@ -1350,6 +1350,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflicting_web_links_are_recovery_only_even_after_restart() {
+        let (d, st, sink, proj) = web_fixture();
+        std::fs::write(d.path().join("split"), "").unwrap();
+        let mut req = new(&proj, &st, BackendKind::Claude, "conflict");
+        req.cloud = true;
+        let err = start_thread(st.clone(), sink.clone(), req).await.unwrap_err();
+        assert!(err.to_string().contains("Ambiguous"), "{err}");
+        let t = st.store.threads(Some(&proj.id)).unwrap().remove(0);
+        assert_eq!(t.status, "failed");
+        assert!(t.session_id.is_none());
+        let items = st.store.items(&t.id, None).unwrap();
+        let first = std::fs::read_to_string(d.path().join("launches")).unwrap();
+        for id in [first.trim(), "cse_conflict123"] {
+            assert!(items.iter().any(|i| i.text.contains(&format!("https://claude.ai/code/{id}"))));
+        }
+        st.store.set_thread_status(&t.id, "starting", None).unwrap();
+        assert!(st.store.mark_threads_interrupted().unwrap().is_empty());
+        assert!(resume(st.clone(), sink.clone(), &t.id, None).await.is_err());
+        assert!(send(st.clone(), sink, &t.id, "follow up", "Coordinator").await.is_err());
+        assert!(current_head(&st, &t).await.is_err());
+        assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap(), first);
+    }
+
+    #[tokio::test]
     async fn interrupted_cloud_initialization_never_creates_a_session() {
         let (d, st, sink, project) = web_fixture();
         for kind in [BackendKind::Claude, BackendKind::Codex] {

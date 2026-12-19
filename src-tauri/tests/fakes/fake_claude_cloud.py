@@ -46,6 +46,10 @@ elif '--cloud' in a:
             if (root/'release').exists(): break
             time.sleep(0.01)
         else: sys.exit('test did not release launch')
-    print('View: https://claude.ai/code/'+sid)
+    print('View: https://claude.ai/code/'+sid, flush=True)
+    if (root/'split').exists():
+        import time
+        time.sleep(0.06)
+        print('View: https://claude.ai/code/cse_conflict123', flush=True)
     if (root/'fail-after-receipt').exists(): sys.exit(1)
 else: sys.exit('unexpected command')
