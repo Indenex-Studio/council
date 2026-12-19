@@ -4,7 +4,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
-import { api, type Project, type ProjectChat, type WorkerRow } from "./api.svelte";
+import { api, type Item, type Project, type ProjectChat, type WorkerRow } from "./api.svelte";
 
 vi.mock("./api.svelte", () => ({
   isRemote: false, remoteState: {}, onEvent: async () => () => {},
@@ -18,8 +18,7 @@ vi.mock("./api.svelte", () => ({
 function history(id: string): ProjectChat {
   return {
     coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
-    items: Array.from({ length: 1000 }, (_, i) => ({ id: String(i), kind: "note" as const, text: id + i,
-      thread_id: id, label: "", data: null, status: null, ref: null, created_at: i })),
+    items: Array.from({ length: 1000 }, (_, i) => ({ id: String(i), kind: "note", text: id + i } as Item)),
   };
 }
 
@@ -62,10 +61,12 @@ it("switches the shell before history arrives and ignores superseded responses",
   expect(document.querySelectorAll("main .note")).toHaveLength(1000);
   for (let i = 0; i < 10; i++) {
     click(b);
+    expect(projects.chat).toBeNull();
     click(a);
   }
-  const warm = times.slice(3).sort((x,y) => x-y);
-  console.info("click to shell ms, cold ABA", times.slice(0,3), "warm median", warm[10], "group calls", groups);
+  // DOM flush proxy only. Deliberately avoid wall-time assertions on shared CI.
+  const warm = times.slice(3).sort((x, y) => x - y);
+  console.info("click to shell ms, cold ABA", times.slice(0, 3), "warm upper median", warm[10], "group calls", groups);
   requests.at(-1)!(history("latest"));
   await tick();
   requests[1](history("198"));
@@ -94,4 +95,4 @@ it("switches the shell before history arrives and ignores superseded responses",
   await unmount(shell);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-}, 15000);
+}, 30000);

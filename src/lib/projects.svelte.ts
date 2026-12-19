@@ -174,6 +174,7 @@ class ProjectStore {
   }
 
   private threadRequest = 0;
+  private headerRequest = 0;
   async openThread(id: string | null) {
     const request = ++this.threadRequest;
     this.live = "";
@@ -181,7 +182,9 @@ class ProjectStore {
     if (!id) return;
     try {
       const view = await api.threadGet(id);
-      if (request === this.threadRequest) this.view = view;
+      if (request !== this.threadRequest) return;
+      this.view = view;
+      this.live = this.streams.get(id) ?? "";
     } catch (e) {
       if (request === this.threadRequest) this.error = String(e);
     }
@@ -218,19 +221,21 @@ class ProjectStore {
         if (i >= 0) v.items[i] = e.item;
         break;
       }
-      case "status":
+      case "status": {
+        const request = ++this.headerRequest;
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
         // Running state may have changed (process ended): reload the header data.
         void api.threadGet(v.thread.id).then((nv) => {
-          if (this.view === v && v.thread.status === e.status) {
+          if (this.view === v && request === this.headerRequest) {
             this.view.running = nv.running;
             this.view.dirty = nv.dirty;
             this.view.thread = nv.thread;
           }
         });
         break;
+      }
       case "delta":
         this.live += e.text;
         break;
