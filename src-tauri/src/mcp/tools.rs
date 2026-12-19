@@ -591,12 +591,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let expected = args["expected_sha"].as_str().context("expected_sha is required")?;
-            let commit = projects::current_head(st, &t).await?;
-            council_permissions::publication::verify_review(Some(expected), &commit)?;
-            let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "expected_sha": expected, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let (it, commit) = record_after_lookup(st, g, &caller, &t, expected, passed, summary,
+                projects::current_head(st, &t)).await?;
+            let by = &it.label;
             emit(&sink, &t.id, "item", json!({"item": it}));
-            crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
+            crate::knowledge::review_recorded(st, &t, by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &commit[..commit.len().min(8)]))
         }
@@ -888,6 +887,30 @@ fn decision_write<T>(st: &AppState, g: &Grant, write: impl FnOnce() -> Result<T>
     routine::with_current(st, &g.thread_id, &g.policy, || st.grants.with_active(g, write))
 }
 
+/// Do not hold session or policy locks over Git/gh. Only a successful guarded
+/// insert may produce timeline, knowledge or coordinator notifications.
+async fn record_after_lookup(
+    st: &AppState, g: &Grant, reviewer: &Thread, target: &Thread,
+    expected: &str, passed: bool, summary: &str,
+    lookup: impl std::future::Future<Output = Result<String>>,
+) -> Result<(crate::store::Item, String)> {
+    let revision = st.store.project(&g.project_id)?.updated_at;
+    let commit = lookup.await?;
+    let item = decision_write(st, g, || {
+        if reviewer.id != g.thread_id || reviewer.project_id != g.project_id || target.project_id != g.project_id
+            || !matches!((g.owner, reviewer.kind.as_str()), (Owner::Reviewer, "reviewer") | (Owner::Worker, "worker")) {
+            bail!("This session cannot review the worker");
+        }
+        council_permissions::publication::verify_review(Some(expected), &commit)?;
+        let by = if g.owner == Owner::Reviewer { "Reviewer".to_string() }
+            else { format!("Thread {}: {}", reviewer.number, reviewer.title) };
+        let data = json!({"passed": passed, "commit": commit, "expected_sha": expected,
+            "by_thread": reviewer.id, "by_backend": reviewer.backend, "branch": target.branch});
+        st.store.insert_review(reviewer, target, revision, &by, summary, &data, passed)
+    })?;
+    Ok((item, commit))
+}
+
 /// Acquire the waiter map before creating the card. An outstanding read or lock
 /// wait must never give a retired session a chance to update its replacement.
 async fn wait_decision(st: &Arc<AppState>, g: &Grant, question: &str,
@@ -983,6 +1006,78 @@ mod github_tool_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("no question asked");
+    }
+
+    #[tokio::test]
+    async fn delayed_review_cannot_outlive_session_policy_or_target() {
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        for change in ["revoke", "replace", "expiry", "policy", "grant", "stop", "branch", "sha", "pass", "fail"] {
+            let start = crate::store::now_ms();
+            routine::STAMP_TIME.scope(std::cell::Cell::new(start), async {
+                let dir = tempfile::tempdir().unwrap();
+                let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(dir.path());
+                let p = st.store.create_project(&ProjectInput {
+                    name: "Fixture".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default()
+                }).unwrap();
+                let r = st.store.create_thread_kind(&p.id, "Reviewer", "-", "claude", "a", None, "read_only", "user", "reviewer").unwrap();
+                st.store.set_thread_worktree(&r.id, "/fixture", None, None).unwrap();
+                let r = st.store.thread(&r.id).unwrap();
+                let t = st.store.create_thread(&p.id, "Work", "-", "codex", "b", None, "edit_in_worktree", "user").unwrap();
+                st.store.set_thread_cloud(&t.id, None, "topic", "main").unwrap();
+                st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+                let t = st.store.thread(&t.id).unwrap();
+                let expiry = start + 600_000;
+                routine::save(&st, vec![], vec![routine::Grant {
+                    scope: routine::scope(&r).unwrap(), tool: "github_issue_list".into(),
+                    operation: council_permissions::Operation::Github, target: "X/H".into(),
+                    persistent: false, expires_ms: Some(expiry), revoked: false, argv: vec![],
+                }]).unwrap();
+                let g = Grant { session: "first".into(), thread_id: r.id.clone(), owner: Owner::Reviewer,
+                    policy: routine::stamp(&st, &r).unwrap(), project_id: p.id.clone() };
+                let token = st.grants.issue(g.clone());
+                let (started, waiting) = tokio::sync::oneshot::channel();
+                let (release, resume) = tokio::sync::oneshot::channel();
+                let lookup = async {
+                    let result = projects::current_head(&st, &t).await;
+                    started.send(()).unwrap();
+                    resume.await.unwrap();
+                    result
+                };
+                let expected = if change == "sha" { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+                    else { "0123456789012345678901234567890123456789" };
+                let review = record_after_lookup(&st, &g, &r, &t, expected, change != "fail", "Checked", lookup);
+                let retire = async {
+                    waiting.await.unwrap();
+                    assert!(st.grants.active(&g) && routine::current(&st, &r.id, &g.policy));
+                    match change {
+                        "revoke" => st.grants.revoke_thread(&r.id),
+                        "replace" => {
+                            let new = st.grants.issue(Grant { session: "second".into(), ..g.clone() });
+                            assert!(st.grants.get(&token).is_none() && st.grants.get(&new).is_some());
+                        }
+                        "expiry" => routine::STAMP_TIME.with(|clock| clock.set(expiry)),
+                        "policy" => st.settings.write().unwrap().reviewer_rules.push_str("changed"),
+                        "grant" => routine::invalidate(&st, Some(&p.id)).unwrap(),
+                        "stop" => st.store.set_thread_status(&r.id, "stopped", None).unwrap(),
+                        "branch" => st.store.set_thread_cloud(&t.id, None, "other", "main").unwrap(),
+                        _ => {}
+                    }
+                    release.send(()).unwrap();
+                };
+                let (result, _) = tokio::join!(review, retire);
+                assert!(std::fs::read_to_string(log).unwrap().contains("repos/X/H/branches/topic"));
+                let rows = st.store.items(&t.id, None).unwrap();
+                if matches!(change, "pass" | "fail") {
+                    let (item, sha) = result.unwrap();
+                    assert_eq!(rows, [item]);
+                    assert_eq!(sha, expected);
+                    assert_eq!(rows[0].status.as_deref(), Some(if change == "pass" { "passed" } else { "failed" }));
+                    assert_eq!(rows[0].data.as_ref().unwrap()["expected_sha"], expected);
+                } else {
+                    assert!(result.is_err() && rows.is_empty(), "{change}: {rows:?}");
+                }
+            }).await;
+        }
     }
 
     #[tokio::test]

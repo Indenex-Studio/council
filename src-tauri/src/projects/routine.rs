@@ -51,6 +51,12 @@ fn policy(st: &AppState, project: &str) -> Result<String> {
     ))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // Advance just the current test's policy clock across an outstanding lookup.
+    pub(crate) static STAMP_TIME: std::cell::Cell<i64>;
+}
+
 // A CLI launch, its MCP token and a running fixture all use the same snapshot.
 // Include the row index so revoke + regrant cannot revive the old session.
 pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
@@ -63,6 +69,8 @@ pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
         return Ok("legacy".into());
     }
     let now = now_ms();
+    #[cfg(test)]
+    let now = STAMP_TIME.try_with(|clock| clock.get()).unwrap_or(now);
     let scope = scope(t);
     let active: Vec<_> = rows
         .iter()

@@ -40,7 +40,11 @@ pub struct Grants(Mutex<HashMap<String, Grant>>);
 impl Grants {
     pub fn issue(&self, g: Grant) -> String {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), g);
+        // Rotation and guarded writes share this lock. A new session for the
+        // same thread must not leave an earlier in-flight token authoritative.
+        let mut tokens = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        tokens.retain(|_, old| old.thread_id != g.thread_id);
+        tokens.insert(token.clone(), g);
         token
     }
     pub fn active(&self, session: &Grant) -> bool {

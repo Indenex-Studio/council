@@ -472,6 +472,28 @@ impl Store {
         self.item(&id)
     }
 
+    /// Test the reviewer and reviewed branch in the same statement as the
+    /// insert, so a stop, rebind or project switch cannot slip between them.
+    pub(crate) fn insert_review(&self, reviewer: &Thread, target: &Thread, revision: i64,
+        label: &str, summary: &str, data: &serde_json::Value, passed: bool) -> Result<Item> {
+        self.conn().query_row(
+            &format!("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at)
+                SELECT ?1, t.id, 'review', ?2, ?3, ?4, ?5, ?6
+                FROM threads t JOIN projects p ON p.id=t.project_id JOIN threads r ON r.project_id=p.id
+                WHERE p.id=?7 AND p.updated_at=?8 AND t.id=?9 AND t.kind='worker'
+                  AND t.branch=?10 AND t.base IS ?11 AND t.cloud=?12 AND t.worktree_path IS ?13
+                  AND r.id=?14 AND r.id<>t.id AND r.kind=?15 AND r.profile='read_only'
+                  AND r.account_id IS ?16 AND r.worktree_path IS ?17 AND r.backend=?18
+                  AND r.status IN ('starting','working','idle','waiting_for_you')
+                RETURNING {ITEM_COLS}"),
+            params![uuid::Uuid::new_v4().to_string(), label, summary, data.to_string(),
+                if passed { "passed" } else { "failed" }, now_ms(), target.project_id, revision,
+                target.id, target.branch, target.base, target.cloud, target.worktree_path,
+                reviewer.id, reviewer.kind, reviewer.account_id, reviewer.worktree_path, reviewer.backend],
+            item_row,
+        ).optional()?.context("Reviewer or review target changed during lookup. Review again.")
+    }
+
     pub fn item(&self, id: &str) -> Result<Item> {
         self.conn()
             .query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id = ?1"), params![id], item_row)
