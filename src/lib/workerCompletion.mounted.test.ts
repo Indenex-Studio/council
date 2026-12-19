@@ -50,7 +50,7 @@ function open(running: boolean, items: Item[] = []) {
   component = mount(ThreadView, { target, props: { id: identity.thread_id } });
   flushSync();
   expect(get).toHaveBeenCalledExactlyOnceWith(identity.thread_id, PAGE);
-  return { get, probe, registry, deliver: () => page.resolve(snapshot) };
+  return { get, probe, registry, snapshot, deliver: () => page.resolve(snapshot) };
 }
 
 afterEach(async () => {
@@ -58,6 +58,35 @@ afterEach(async () => {
   forgetHistory(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("keeps live worker progress and the draft when a delayed older page commits", async () => {
+  const { get, snapshot, deliver } = open(true);
+  snapshot.has_older = true;
+  deliver();
+  await settle();
+  const older = deferred<Snapshot>();
+  get.mockReturnValueOnce(older.promise);
+  const field = target.querySelector("textarea")!;
+  field.value = "keep typing";
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  [...target.querySelectorAll("button")].find(b => b.textContent === "Load older messages")!.click();
+  expect(get).toHaveBeenLastCalledWith(identity.thread_id, 2 * PAGE);
+  emit({ ...identity, kind: "activity", text: "latest command" });
+  emit({ ...identity, kind: "plan", plan: [{ text: "latest step", status: "in_progress" }] });
+  const check = () => {
+    expect(target.querySelector(".working")?.textContent).toContain("latest command");
+    expect(target.querySelector(".plan")?.textContent).toContain("latest step");
+    expect(target.querySelector("textarea")?.value).toBe("keep typing");
+  };
+  await settle();
+  check();
+  older.resolve({ ...snapshot, has_older: false, thread: { ...snapshot.thread, last_activity: "old command",
+    plan: [{ text: "old step", status: "pending" }] } });
+  await vi.advanceTimersByTimeAsync(350);
+  check();
+  expect(target.textContent).not.toContain("Load older messages");
+  expect(get.mock.calls).toEqual([["worker", PAGE], ["worker", 0], ["worker", PAGE * 2]]);
 });
 
 it.each(["event first", "snapshot first"])("renders one keyed assistant row when the completion races opening (%s)", async order => {
