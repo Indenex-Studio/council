@@ -457,8 +457,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 workspace::check_branch(&branch)?;
                 let repo = Path::new(repo);
                 if let Some(b) = &n.start_from {
-                    let commit = workspace::fetch_branch(repo, b)?;
-                    git::add_worktree_at(repo, &dir, &branch, &commit)?;
+                    workspace::add_worktree(repo, &dir, &branch, b)?;
                 } else {
                     git::add_worktree(repo, &dir, &branch, base)?;
                 }
@@ -1176,6 +1175,34 @@ mod tests {
                 assert!(!st.paths.projects().join(&project.id).join("scratch").exists());
                 assert!(!cloud::launcher_dir(&st, &project.id).exists());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_local_git_marker_cannot_mutate_the_parent_checkout() {
+        let (home, st, sink, events, project) = setup(true);
+        let parent = home.path();
+        let nested = Path::new(project.repo_path.as_deref().unwrap());
+        git::git(parent, &["init", "-q", "-b", "main"]).unwrap();
+        git::git(parent, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "parent"]).unwrap();
+        git::git(parent, &["branch", "topic"]).unwrap();
+        git::git(parent, &["remote", "add", "origin", parent.to_str().unwrap()]).unwrap();
+        std::fs::rename(nested.join(".git"), parent.join("saved-metadata")).unwrap();
+        assert_eq!(git::repo_root(nested).unwrap(), parent);
+        let refs = git::git(parent, &["show-ref"]).unwrap();
+        let trees = git::git(parent, &["worktree", "list", "--porcelain"]).unwrap();
+        for continuation in [None, Some("topic")] {
+            let mut request = new(&project, &st, BackendKind::Claude, "Nested");
+            request.start_from = continuation.map(String::from);
+            let error = start_thread(st.clone(), sink.clone(), request).await.err().expect("nested checkout accepted");
+            assert!(format!("{error:#}").contains("invalid Git root"), "{error:#}");
+            assert_eq!(git::git(parent, &["show-ref"]).unwrap(), refs);
+            assert_eq!(git::git(parent, &["worktree", "list", "--porcelain"]).unwrap(), trees);
+            assert!(!parent.join(".git/FETCH_HEAD").exists());
+            assert!(!st.paths.projects().join(&project.id).join("worktrees").exists());
+            assert!(st.store.threads(Some(&project.id)).unwrap().is_empty());
+            assert!(events.lock().unwrap().is_empty());
         }
     }
 

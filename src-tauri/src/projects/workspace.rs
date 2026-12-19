@@ -164,7 +164,7 @@ impl Checkout {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git").current_dir(dir).args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
@@ -182,11 +182,11 @@ fn metadata_at(dir: &Path, expected: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// Git normally discovers a checkout above its cwd. Require the configured directory itself
 /// to be its root, and use the same open directory for validation and subsequent commands.
-fn device_repo(repo: &Path) -> Result<(File, PathBuf)> {
-    ensure!(repo.is_absolute(), "device repository must be absolute");
+fn verified_repo(repo: &Path) -> Result<(File, PathBuf)> {
+    ensure!(repo.is_absolute(), "worker repository must be absolute");
     let root = repo.canonicalize()?;
     let (dir, path) = pinned(&root)?;
-    ensure!(path.canonicalize()? == root, "device repository changed");
+    ensure!(path.canonicalize()? == root, "worker repository changed");
     metadata_at(&path, &root)?;
     Ok((dir, path))
 }
@@ -245,7 +245,7 @@ impl OriginBranch {
         let previous = git(repo, &["show-ref", "--verify", "--hash", &self.tracking]).unwrap_or_default();
         // Fetch objects only. No destination, configured ref mapping, FETCH_HEAD,
         // automatic tags or pruning may publish an unverified result.
-        git(repo, &["fetch", "-q", "--no-write-fetch-head", "--no-tags", "--no-prune",
+        git(repo, &["--git-dir=.git", "fetch", "-q", "--no-write-fetch-head", "--no-tags", "--no-prune",
             "--no-recurse-submodules", "--refmap=", "origin", &self.commit])
             .map_err(|_| anyhow::anyhow!("Cannot fetch the advertised commit for {}", self.source))?;
         ensure!(git(repo, &["cat-file", "-t", &self.commit])? == "commit", "Origin did not supply a commit");
@@ -253,13 +253,9 @@ impl OriginBranch {
             "Origin or {} changed during fetch", self.source);
         // Empty previous means the ref must still be absent. Never follow a
         // symbolic tracking ref into a local branch or overwrite a racing fetch.
-        git(repo, &["update-ref", "--no-deref", &self.tracking, &self.commit, &previous])?;
+        git(repo, &["--git-dir=.git", "update-ref", "--no-deref", &self.tracking, &self.commit, &previous])?;
         Ok(self.commit)
     }
-}
-
-pub(super) fn fetch_branch(repo: &Path, base: &str) -> Result<String> {
-    OriginBranch::lookup(repo, base)?.fetch(repo)
 }
 
 pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
@@ -267,19 +263,31 @@ pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) ->
 }
 
 fn add_from_origin(repo: &Path, dir: &Path, branch: &str, lookup: impl FnOnce(&Path) -> Result<OriginBranch>) -> Result<()> {
-    let dest = dir.to_str().context("invalid device worktree path")?;
-    ensure!(dir.is_absolute(), "device worktree must be absolute");
-    let (_guard, root) = device_repo(repo)?;
+    add_from_commit(repo, dir, branch, |root| lookup(root)?.fetch(root))
+}
+
+/// Local and device starts share the same pinned root throughout base lookup,
+/// optional fetch and creation. Explicit .git on writes prevents parent discovery
+/// even if the checkout loses its marker after the initial validation.
+pub(super) fn add_from_commit(
+    repo: &Path, dir: &Path, branch: &str, resolve: impl FnOnce(&Path) -> Result<String>,
+) -> Result<()> {
+    let dest = dir.to_str().context("invalid worktree path")?;
+    ensure!(dir.is_absolute(), "worktree must be absolute");
+    let (_guard, root) = verified_repo(repo)?;
     check_branch(branch)?;
-    let start = lookup(&root)?.fetch(&root)?;
+    ensure!(!dir.try_exists()?, "{} already exists", dir.display());
+    ensure!(git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err(),
+        "Branch {branch} already exists; pick another title or remove the old branch yourself");
+    let start = resolve(&root)?;
     metadata_at(&root, &repo.canonicalize()?)?;
-    git(&root, &["worktree", "add", "-q", "-b", branch, dest, &start])?;
+    git(&root, &["--git-dir=.git", "worktree", "add", "-q", "-b", branch, dest, &start])?;
     Ok(())
 }
 
 pub(crate) fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<()> {
-    let (_guard, root) = device_repo(repo)?;
-    let mut args = vec!["worktree", "remove"];
+    let (_guard, root) = verified_repo(repo)?;
+    let mut args = vec!["--git-dir=.git", "worktree", "remove"];
     if force { args.push("--force"); }
     args.push(dir.to_str().context("invalid device worktree path")?);
     git(&root, &args)?;
@@ -414,7 +422,7 @@ pub(super) mod tests {
             }
             let before = git(&repo, &["show-ref"])?;
             assert!(add_worktree(&repo, &dest, "worker", "topic").is_err());
-            assert!(fetch_branch(&repo, "topic").is_err());
+            assert!(OriginBranch::lookup(&repo, "topic").is_err());
             assert_eq!(git(&repo, &["show-ref"])?, before);
             assert!(!dest.exists() && !repo.join(".git/FETCH_HEAD").exists());
             assert!(git(&repo, &["cat-file", "-t", &decoy]).is_err());
@@ -436,10 +444,10 @@ pub(super) mod tests {
         assert_eq!(git(&repo, &["show-ref", "--verify", "--hash", TRACKING])?, real);
 
         // A concurrent tracking update after verification cannot redirect a local continuation.
-        let pinned = fetch_branch(&repo, "topic")?;
+        let pinned = OriginBranch::lookup(&repo, "topic")?.fetch(&repo)?;
         git(&repo, &["update-ref", TRACKING, "HEAD"])?;
         let continued = home.path().join("continued");
-        crate::projects::git::add_worktree_at(&repo, &continued, "continued", &pinned)?;
+        add_from_commit(&repo, &continued, "continued", |_| Ok(pinned))?;
         assert_eq!(git(&continued, &["rev-parse", "HEAD"])?, real);
         Ok(())
     }
