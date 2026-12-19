@@ -220,7 +220,7 @@ pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
 
 // A version 18 database may already have lost the startup timestamp.
 // Legacy device workers predate launch pins and had established sessions.
-pub(super) fn established(thread: &Thread) -> bool {
+pub(in crate::projects) fn established(thread: &Thread) -> bool {
     thread.status != "queued" && (thread.started_at.is_some()
         || (thread.start_sha.is_none() && thread.dispatch_attempted
             && thread.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
