@@ -8,7 +8,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
-  import { joinText } from "../lib/voice.svelte";
+  import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, visualUrl, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
@@ -24,6 +24,7 @@
   const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller,
     untrack(() => JSON.stringify([project.coordinator_account_id, project.reviewer_account_id])));
   const draft = draftFor("ProjectChat:" + timeline.id);
+  const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
   let showIndex = $state(false);
   const items = $derived(timeline.view?.items ?? []);
@@ -367,8 +368,8 @@
         {#if draft.adding}<span class="small muted">Adding…</span>{/if}
       </div>
     {/if}
-    <textarea rows="3" bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (draft.text = joinText(draft.text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
+    <textarea rows="3" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 

@@ -4,6 +4,8 @@ import { mount, tick, unmount } from "svelte";
 import { api, type ChatView, type Project, type ProjectChat } from "./api.svelte";
 import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
+import { dictation, installShortcut } from "./voice.svelte";
+import { draftFor } from "./timeline.svelte";
 import { mockInvoke } from "./devmock";
 import Ask from "../views/Ask.svelte";
 import ProjectChatView from "../views/ProjectChat.svelte";
@@ -28,6 +30,53 @@ HTMLElement.prototype.scrollTo = vi.fn();
 afterEach(() => {
   forgetHistory(null);
   vi.restoreAllMocks();
+});
+
+it.each(["button", "shortcut"])("routes deferred Ask dictation to its original draft and ignores deletion (%s)", async mode => {
+  vi.spyOn(api, "chatGet").mockImplementation(async id => ({
+    chat: { id, kind: "ask", project_id: null, title: id }, messages: [], seats: [],
+  } as unknown as ChatView));
+  const start = vi.spyOn(dictation, "start").mockResolvedValue(undefined);
+  if (mode === "shortcut") installShortcut();
+  await chat.open("A");
+  document.body.append(target);
+  const component = mount(Ask, { target });
+  const record = () => {
+    if (mode === "button") target.querySelector<HTMLButtonElement>(".mic")!.click();
+    else {
+      target.querySelector("textarea")!.focus();
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", ctrlKey: true, shiftKey: true }));
+    }
+    return start.mock.calls.at(-1)![1];
+  };
+  try {
+    await tick();
+    const a = draftFor("ask:A");
+    const b = draftFor("ask:B");
+    a.text = "original";
+    b.text = "private B";
+    const finish = record();
+    await chat.open("B");
+    await tick();
+    a.text = "edited";
+    finish("spoken A");
+    await tick();
+    expect(target.querySelector("textarea")!.value).toBe("private B");
+    expect(a.text).toBe("edited spoken A");
+    const deleted = record();
+    await chat.open("A");
+    await tick();
+    forgetHistory({ kind: "chat", id: "B" });
+    const replacement = draftFor("ask:B");
+    deleted("deleted recording");
+    expect(replacement.text).toBe("");
+    expect(b.text).toBe("private B");
+    expect(target.querySelector("textarea")!.value).toBe("edited spoken A");
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally {
+    await unmount(component);
+    target.remove();
+  }
 });
 
 it("rejects a round after A-B-A before any relink notification reaches the client", async () => {

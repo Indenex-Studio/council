@@ -9,7 +9,7 @@
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
-  import { joinText } from "../lib/voice.svelte";
+  import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
@@ -28,6 +28,7 @@
     JSON.stringify([owner?.project_id, owner?.account_id, owner?.session_id]),
     untrack(() => app.view.kind === "thread" ? app.view.projectId : owner?.project_id));
   const draft = draftFor("ThreadView:" + timeline.id);
+  const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
   let changes = $state<FileChange[] | null>(null);
   let changesErr = $state<string | null>(null);
@@ -352,8 +353,8 @@
 
     {#each timeline.verified ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
-      <textarea rows="2" bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (draft.text = joinText(draft.text, x))} /><button class="primary" onclick={send} disabled={!draft.text.trim() || t.status === "done"}>Send</button></div>
+      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

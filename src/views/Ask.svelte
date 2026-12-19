@@ -4,7 +4,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
-  import { joinText } from "../lib/voice.svelte";
+  import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { api, type Message } from "../lib/api.svelte";
@@ -20,6 +20,7 @@
   const chosen = $derived(app.accounts.filter((a) => isOn(a.id)).map((a) => a.id));
 
   const draft = $derived(draftFor("ask:" + (chat.view?.chat.id ?? "new")));
+  const onDictation = $derived(draft.capture(joinText));
   let sending = $state(false);
   let scroller: HTMLElement | undefined = $state();
 
@@ -138,10 +139,10 @@
           </label>
         {/each}
       </div>
-      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
+      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
-        <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
+        <MicButton onText={onDictation} />
         <button class="primary" onclick={send} disabled={(!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || sending}>Send</button>
       </div>
     </div>

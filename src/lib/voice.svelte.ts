@@ -192,6 +192,18 @@ export function joinText(cur: string, add: string): string {
 
 export const dictation = new Dictation();
 
+// A textarea can stay mounted while its conversation changes. Remember the
+// original draft for a shortcut recording, preserving normal cursor insertion
+// while the same field still owns it.
+const targets = new WeakMap<HTMLElement, Sink>();
+export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
+  targets.set(field, sink);
+  return {
+    update(next: Sink) { targets.set(field, next); },
+    destroy() { targets.delete(field); },
+  };
+}
+
 /** Ctrl+Shift+Space: dictate into the focused text box (press again to stop, Esc to cancel). */
 export function installShortcut() {
   window.addEventListener("keydown", (e) => {
@@ -208,7 +220,12 @@ export function installShortcut() {
       return;
     }
     if (!field) return;
+    const owner = targets.get(field);
     void dictation.start("shortcut", (text) => {
+      if (owner && (!field.isConnected || targets.get(field) !== owner)) {
+        owner(text);
+        return;
+      }
       const start = field.selectionStart ?? field.value.length;
       const before = field.value.slice(0, start);
       const add = (before && !/\s$/.test(before) ? " " : "") + text;
