@@ -1179,6 +1179,194 @@ mod tests {
         assert_eq!(route(&input)["model"], "a");
     }
 
+    // Replay only. The bundled catalog is evidence of IDs and supported
+    // effort values, never of entitlement, launch options or execution.
+    mod council_workload {
+        use super::*;
+
+        const ASTRA: &str = "gpt-6.3-astra";
+        const SOL: &str = "gpt-6.2-sol";
+        const TERRA: &str = "gpt-6.1-terra";
+        const LUNA: &str = "gpt-6-luna";
+
+        fn installed() -> Value {
+            let rows: Vec<_> = [ASTRA, SOL, TERRA, LUNA]
+                .iter()
+                .map(|id| {
+                    json!({
+                        "id":id, "provider":"codex", "available":null, "account_available":null,
+                        "efforts":[], "speeds":[], "capabilities":[]
+                    })
+                })
+                .collect();
+            json!({"provider":"codex","models":rows,"usage":[],"history":[]})
+        }
+
+        // A separate hypothetical account with selectable standard-speed
+        // routes. These are task-fit assumptions and effort subsets.
+        fn hypothetical(profile: &str) -> Value {
+            let rows: Vec<_> = [
+                (
+                    ASTRA,
+                    json!(["medium", "high", "xhigh"]),
+                    json!(["complex_engineering", "review", "vision"]),
+                ),
+                (SOL, json!(["medium"]), json!(["coding", "vision"])),
+                (TERRA, json!(["medium"]), json!(["visual_qa", "vision"])),
+                (LUNA, json!(["low"]), json!(["transformation"])),
+            ]
+            .into_iter()
+            .map(|(id, efforts, capabilities)| {
+                json!({
+                    "id":id, "provider":"codex", "available":true, "account_available":true,
+                    "subscription_included":true, "efforts":efforts, "speeds":["standard"],
+                    "capabilities":capabilities
+                })
+            })
+            .collect();
+            json!({"profile":profile,"provider":"codex","models":rows,"usage":[],"history":[]})
+        }
+
+        fn blocked_route(input: &Value) -> Value {
+            let out = route(input);
+            assert_eq!(out["status"], "blocked", "{out}");
+            assert!(out.get("confirmed_model").is_none());
+            for field in ["provider", "model", "effort", "speed"] {
+                assert_eq!(out.get(field), Some(&Value::Null), "{out}");
+            }
+            out
+        }
+
+        #[test]
+        fn assignments_and_remaining_stages() {
+            eprintln!("Baseline: five concurrent Codex cloud defaults, no overrides, model and quotas unknown.");
+            for (stage, kind, risk, expected, effort) in [
+                ("191_wiring", "complex_engineering", "high", ASTRA, "high"),
+                ("192_policy", "coding", "medium", SOL, "medium"),
+                ("193_planner", "coding", "medium", SOL, "medium"),
+                ("194_bench_replay_only", "tests", "low", SOL, "medium"),
+                ("195_svelte", "coding", "medium", SOL, "medium"),
+                (
+                    "191_integration",
+                    "complex_engineering",
+                    "critical",
+                    ASTRA,
+                    "xhigh",
+                ),
+                ("adapter_validation", "tests", "high", ASTRA, "high"),
+                ("final_review", "review", "critical", ASTRA, "xhigh"),
+                ("ui_interaction", "visual_qa", "medium", TERRA, "medium"),
+            ] {
+                // Identical task facts and preferences in all three snapshots.
+                let request = |mut input: Value| {
+                    input["stage"] = json!(stage);
+                    input["task_kind"] = json!(kind);
+                    input["risk"] = json!(risk);
+                    input["blocking"] = json!(risk == "critical");
+                    input["preferred"] = match kind {
+                        "coding" | "tests" => json!([SOL, ASTRA]),
+                        "visual_qa" => json!([TERRA, ASTRA]),
+                        _ => json!([ASTRA]),
+                    };
+                    if stage == "final_review" {
+                        input["author_provider"] = json!("codex");
+                    }
+                    input
+                };
+                let actual = blocked_route(&request(installed()));
+                assert_eq!(actual["reason"], "unverified or unavailable on account");
+                eprintln!(
+                    "{stage} installed: {} ({})",
+                    actual["status"], actual["reason"]
+                );
+                for profile in ["balanced", "conservation"] {
+                    let input = request(hypothetical(profile));
+                    let out = route(&input);
+                    assert_eq!(out["status"], "selected", "{stage} {out}");
+                    assert_eq!(out["model"], expected, "{stage} {out}");
+                    assert_eq!(out["effort"], effort);
+                    assert_eq!(out["speed"], "standard");
+                    let candidate = rows(&out["trace"]["candidates"])
+                        .iter()
+                        .find(|r| r["decision"] == "selected")
+                        .unwrap();
+                    assert_eq!(candidate["short"], "unknown");
+                    assert_eq!(candidate["weekly"], "unknown");
+                    assert_eq!(candidate["same_author"], stage == "final_review");
+                    assert!(out.get("confirmed_model").is_none());
+                    eprintln!(
+                        "{stage} hypothetical {profile}: {} {} {}",
+                        out["model"], out["effort"], out["speed"]
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn pins_and_exclusions() {
+            for profile in ["balanced", "conservation"] {
+                let mut pinned = hypothetical(profile);
+                pinned["task_kind"] = json!("coding");
+                pinned["scopes"] = json!({"project":{"pinned":true,"model":SOL,"effort":"medium"}});
+                pinned["preferred"] = json!([ASTRA]);
+                let chosen = route(&pinned);
+                assert_eq!(chosen["model"], SOL);
+                assert_eq!(chosen["trace"]["selection"], "pinned");
+
+                // Even with every other capability enabled, a catalog entry
+                // with unknown account access cannot satisfy a pin.
+                let mut unknown = pinned.clone();
+                unknown["models"][1]["account_available"] = Value::Null;
+                blocked_route(&unknown);
+                let row = unknown["models"][1].as_object_mut().unwrap();
+                row.remove("available");
+                row.remove("account_available");
+                blocked_route(&unknown);
+                let mut paid = pinned.clone();
+                paid["models"][1]["requires_credits"] = json!(true);
+                assert_eq!(blocked_route(&paid)["reason"], "outside subscription");
+                let mut critical = pinned.clone();
+                critical["risk"] = json!("critical");
+                assert_eq!(blocked_route(&critical)["reason"], "below quality floor");
+                pinned["denied"] = json!([SOL]);
+                assert_eq!(blocked_route(&pinned)["reason"], "excluded by scope");
+                pinned["scopes"] = Value::Null;
+                pinned["preferred"] = json!([SOL]);
+                pinned["fallbacks"] = json!([ASTRA]);
+                assert_eq!(route(&pinned)["model"], ASTRA);
+
+                let mut review = hypothetical(profile);
+                review["stage"] = json!("final_review");
+                review["risk"] = json!("critical");
+                review["author_provider"] = json!("codex");
+                review["cross_provider_review"] = json!("require");
+                blocked_route(&review);
+
+                // Separate sensitivity check, never part of the observed workload.
+                let mut low = hypothetical(profile);
+                low["task_kind"] = json!("complex_engineering");
+                low["risk"] = json!("critical");
+                low["now_ms"] = json!(NOW);
+                low["usage"] = json!([usage("codex", 10.0, 60.0, HOUR)]);
+                let out = route(&low);
+                if profile == "balanced" {
+                    assert_eq!(out["model"], ASTRA);
+                } else {
+                    assert_eq!(
+                        out["trace"]["candidates"][0]["rejected"],
+                        "short allowance exhausted or reserved"
+                    );
+                    assert_eq!(out["status"], "blocked");
+                }
+                eprintln!(
+                    "hypothetical {profile}: Sol pin honored, unknown, paid, critical or denied pin blocked, \
+                     unpinned fallback Astra, strict cross-provider review blocked, synthetic 10% remaining {}",
+                    out["status"]
+                );
+            }
+        }
+    }
+
     #[test]
     fn restrictions_accumulate_and_pins_survive_more_specific_preferences() {
         let input = json!({
