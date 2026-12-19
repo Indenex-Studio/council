@@ -200,6 +200,48 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
 }
 
 #[test]
+fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
+    for change in [
+        "INSERT INTO readers VALUES('unrelated','reader')",
+        "UPDATE captures SET acknowledged=-1",
+        "UPDATE captures SET manifest=x'00'",
+        "UPDATE cloud_bases SET oid='changed'",
+        "UPDATE files SET author='other'",
+        "UPDATE blocks SET bytes=x'000000'",
+    ] {
+        let host = tempfile::tempdir()?;
+        let c = begin(host.path(),"p","w")?;
+        let mut db = private::open(host.path())?;
+        let mut other = private::open(host.path())?;
+        other.busy_timeout(std::time::Duration::ZERO)?;
+        let sha = format!("{:x}",Sha256::digest(b"abc"));
+        let raw = serde_json::to_vec(&json!({"base":"a".repeat(40),"head":"b".repeat(40),
+            "files":[{"name":"changes.patch","size":3,"sha256":sha},
+                     {"name":"review.bundle","size":3,"sha256":sha}]}))?;
+        let m = parse(&raw)?;
+        db.execute("INSERT INTO cloud_bases VALUES('p','w',?)",[&m.base])?;
+        db.execute("UPDATE captures SET manifest=?",[&raw])?;
+        for f in &m.files { private::put(&mut db,&c.source,f,0,"YWJj")?; }
+        let mut committed = false;
+        let outcome = c.acknowledge(&mut db,&raw,&m,|patch,bundle| {
+            assert_eq!((patch,bundle),(&b"abc"[..],&b"abc"[..]));
+            let tx = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            assert!(tx.execute(change,[])? > 0);
+            tx.commit()?;
+            committed = true;
+            Ok(())
+        });
+        assert!(committed,"writer blocked during verification");
+        let allowed = change.starts_with("INSERT");
+        assert_eq!(outcome.is_ok(),allowed,"{change}");
+        assert_eq!(c.acknowledged()?,allowed);
+        let receipt: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM isolated_reviews)",[],|r|r.get(0))?;
+        assert_eq!(receipt,allowed);
+    }
+    Ok(())
+}
+
+#[test]
 fn wrong_digest_stale_ticket_and_missing_seal_never_acknowledge() -> Result<()> {
     let host = tempfile::tempdir()?;
     let c = begin(host.path(),"p","w")?;

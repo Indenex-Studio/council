@@ -218,7 +218,8 @@ Repeat with the first chunk increased by the count until the end marker appears.
         while let Some(frame) = lines.next() {
             if frame == end {
                 ensure!(lines.next().is_none(), "trailing output");
-                let exact = self.acknowledge(&mut db,&m)?;
+                let exact = self.acknowledge(&mut db,&raw,&m,|patch,bundle|
+                    review::verify(&self.data,&self.source,&m.base,&m.head,patch,bundle))?;
                 let kind = if exact { "Git objects verified" } else { "file receipt only" };
                 return Ok(Some(format!("Private capture verified and saved ({kind}, {} files, ticket {}).",
                     m.files.len(),self.ticket)));
@@ -228,40 +229,54 @@ Repeat with the first chunk increased by the count until the end marker appears.
         Ok(None)
     }
 
-    fn acknowledge(&self, db: &mut Connection, m: &Manifest) -> Result<bool> {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut patch = Vec::new();
-        let mut bundle = Vec::new();
-        for f in &m.files {
-            let id = self.id(f)?;
-            ensure!(!private::list(&tx,&self.source,Some(&id),0)?[0].is_null(), "file incomplete");
-            let mut stmt = tx.prepare("SELECT pos,bytes,digest FROM blocks WHERE file=? ORDER BY pos")?;
-            let mut rows = stmt.query([id])?;
-            let mut hash = Sha256::new();
-            let mut pos = 0u64;
-            while let Some(row) = rows.next()? {
-                let bytes = row.get_ref(1)?.as_blob()?;
-                ensure!(row.get::<_,u64>(0)? == pos && row.get::<_,String>(2)? == format!("{:x}",Sha256::digest(bytes)), "damaged block");
-                pos += bytes.len() as u64;
-                ensure!(pos <= f.size, "oversized stored file");
-                match f.name.as_str() {
-                    "changes.patch" => patch.extend_from_slice(bytes),
-                    "review.bundle" => bundle.extend_from_slice(bytes),
-                    _ => {}
-                }
-                hash.update(bytes);
+    fn acknowledge(&self, db: &mut Connection, raw: &[u8], m: &Manifest,
+                   verify: impl FnOnce(&[u8], &[u8]) -> Result<()>) -> Result<bool> {
+        let g = &self.source;
+        let pinned = review::base(db,g)?;
+        ensure!(pinned.as_ref().map_or(true, |oid| oid == &m.base), "changed base");
+        let exact = m.base != m.head && pinned.is_some();
+        let mut verifier = Some(verify);
+        let version = |conn: &Connection| conn.query_row("PRAGMA data_version",[],|r|r.get::<_,i64>(0));
+        // This connection makes no writes until the seal. Another connection's
+        // commit invalidates the byte scan, even if metadata stayed unchanged.
+        for _ in 0..3 {
+            let before = version(db)?;
+            let mut patch = Vec::new();
+            let mut bundle = Vec::new();
+            for f in &m.files {
+                let copy = match f.name.as_str() {
+                    "changes.patch" => Some(&mut patch),
+                    "review.bundle" => Some(&mut bundle),
+                    _ => None,
+                };
+                private::verify_blocks(db,&self.id(f)?,f,copy)?;
             }
-            ensure!(pos == f.size && format!("{:x}",hash.finalize()) == f.sha256, "incomplete snapshot");
+            if exact {
+                // No SQLite statement or transaction spans the Git subprocesses.
+                // A rescan authenticates the same bytes against the sealed hashes.
+                if let Some(run) = verifier.take() { run(&patch,&bundle)?; }
+            }
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if version(&tx)? != before { continue }
+            ensure!(review::base(&tx,g)? == pinned, "base changed during verification");
+            for f in &m.files {
+                let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM files
+                    WHERE id=? AND project=? AND author=? AND name=? AND size=? AND sha=? AND received=size AND complete=1)",
+                    params![self.id(f)?,g.project_id,g.thread_id,f.name,f.size,f.sha256],|r|r.get(0))?;
+                ensure!(valid, "capture file changed or incomplete");
+            }
+            ensure!(tx.execute("UPDATE captures SET acknowledged=1
+                WHERE ticket=?1 AND project=?2 AND author=?3 AND manifest=?4 AND acknowledged=0
+                AND rowid=(SELECT max(rowid) FROM captures WHERE project=?2 AND author=?3)",
+                params![self.ticket,g.project_id,g.thread_id,raw])? == 1, "stale ticket");
+            if exact {
+                let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
+                tx.execute("INSERT INTO isolated_reviews VALUES(?,?,?,?,?,?)",
+                    params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
+            }
+            tx.commit()?;
+            return Ok(exact);
         }
-        let exact = m.base != m.head && review::base(&tx,&self.source)?.is_some();
-        if exact {
-            let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
-            review::verify(&self.data,&self.source,&m.base,&m.head,&patch,&bundle)?;
-            tx.execute("INSERT INTO isolated_reviews VALUES(?,?,?,?,?,?)",
-                params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
-        }
-        ensure!(tx.execute("UPDATE captures SET acknowledged=1 WHERE ticket=? AND acknowledged=0", [&self.ticket])? == 1, "stale ticket");
-        tx.commit()?;
-        Ok(exact)
+        anyhow::bail!("artifact store changed repeatedly, retry capture")
     }
 }

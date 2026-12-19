@@ -6,12 +6,13 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
-use std::io::{Read, Write};
+use std::io::Write;
+use super::review_limits::Budget;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub(crate) fn pin(data: &Path, project: &str, author: &str, launcher: &Path) -> Result<()> {
-    let base = crate::projects::git::git(launcher, &["rev-parse","--verify","HEAD^{commit}"])?;
+    let base = String::from_utf8(git(launcher, &["rev-parse","--verify","HEAD^{commit}"],Stdio::null())?)?;
     private::open(data)?.execute("INSERT OR IGNORE INTO cloud_bases VALUES(?,?,?)",
         params![project,author,base.trim()])?;
     Ok(())
@@ -65,22 +66,24 @@ pub(super) fn base(db: &Connection, source: &Grant) -> Result<Option<String>> {
 }
 
 fn git(dir: &Path, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
-    let mut child = Command::new("git").current_dir(dir).env_clear()
+    bounded_git(&Budget::new(),dir,args,input)
+}
+
+fn bounded_git(budget: &Budget, dir: &Path, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
+    budget.run(Command::new("git").current_dir(dir).env_clear()
         .env("PATH",std::env::var_os("PATH").context("missing PATH")?)
         .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
         .env("GIT_ALLOW_PROTOCOL","").env("GIT_NO_LAZY_FETCH","1")
         .env("GIT_TERMINAL_PROMPT","0").env("GIT_NO_REPLACE_OBJECTS","1")
-        .args(["-c","core.hooksPath=/dev/null","-c","pack.threads=1"])
-        .args(args).stdin(input).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let mut out = Vec::new();
-    child.stdout.take().unwrap().take(4*1024*1024+1).read_to_end(&mut out)?;
-    ensure!(child.wait()?.success() && out.len() <= 4*1024*1024, "Git rejected the review snapshot ({})",args[0]);
-    Ok(out)
+        .args(["-c","core.hooksPath=/dev/null","-c","pack.threads=1","-c","pack.packSizeLimit=0"])
+        .args(args).stdin(input)).with_context(||format!("review Git command failed: {}",args[0]))
 }
 
 pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, patch: &[u8], bundle: &[u8]) -> Result<()> {
     ensure!(trusted.len() == 40 && head.len() == 40 && trusted != head
         && trusted.bytes().chain(head.bytes()).all(|c| c.is_ascii_hexdigit()), "invalid review revision");
+    let budget = Budget::new();
+    ensure!(bundle.len() <= 4*1024*1024, "excessive bundle");
     let split = bundle.windows(2).position(|w| w == b"\n\n").context("missing bundle header")?;
     let mut lines = bundle[..split].split(|&b| b == b'\n');
     ensure!(lines.next() == Some(b"# v2 git bundle".as_slice())
@@ -88,12 +91,11 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
         && lines.next() == Some(format!("{head} HEAD").as_bytes()) && lines.next().is_none(),
         "bundle must contain one HEAD and the pinned prerequisite");
     let pack = &bundle[split+2..];
-    ensure!(pack.starts_with(b"PACK") && pack.len() >= 12
-        && u32::from_be_bytes(pack[8..12].try_into()?) <= 50000, "invalid or excessive pack");
+    budget.pack(pack)?;
     let root = private::directory(data,"worker-artifacts")?;
     let temp = tempfile::Builder::new().prefix("verify-").tempdir_in(root)?;
     let dir = temp.path();
-    let run = |args: &[&str]| git(dir,args,Stdio::null());
+    let run = |args: &[&str]| bounded_git(&budget,dir,args,Stdio::null());
     run(&["init","--bare","--quiet","--template="])?;
     // Give the importer only the declared prerequisite and its tree. The
     // launcher may already contain a later checkout, even the submitted HEAD.
@@ -103,17 +105,17 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     let shallow = dir.join("shallow");
     std::fs::write(&shallow,format!("{trusted}\n"))?;
     let prefix = dir.join("objects/pack/pack");
-    git(&launcher,&["--shallow-file",shallow.to_str().context("invalid shallow path")?,
+    bounded_git(&budget,&launcher,&["--shallow-file",shallow.to_str().context("invalid shallow path")?,
         "pack-objects","--revs","--no-use-bitmap-index","--no-reuse-delta","--no-include-tag",
         prefix.to_str().context("invalid pack path")?],std::fs::File::open(&shallow)?.into())?;
     run(&["cat-file","-e",&format!("{trusted}^{{commit}}")])?;
     let input = dir.join("incoming");
     std::fs::File::create(&input)?.write_all(pack)?;
-    let imported = git(dir,&["index-pack","--strict","--fix-thin","--stdin"],std::fs::File::open(input)?.into())?;
+    let imported = bounded_git(&budget,dir,&["index-pack","--strict","--fix-thin","--stdin"],std::fs::File::open(input)?.into())?;
     let oid = std::str::from_utf8(&imported)?.split_whitespace().last().context("no imported pack")?;
     ensure!(oid.len()==40 && oid.bytes().all(|b| b.is_ascii_hexdigit()), "invalid pack index");
     let idx = dir.join("objects/pack").join(format!("pack-{oid}.idx"));
-    let index = git(dir,&["show-index"],std::fs::File::open(idx)?.into())?;
+    let index = bounded_git(&budget,dir,&["show-index"],std::fs::File::open(idx)?.into())?;
     ensure!(std::str::from_utf8(&index)?.lines().any(|l| l.split_whitespace().nth(1) == Some(head)),
         "claimed HEAD missing from bundle");
     ensure!(run(&["cat-file","-t",head])?.as_slice() == b"commit\n", "HEAD is not a commit");
@@ -122,7 +124,7 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     let diff = run(&["diff","--no-ext-diff","--no-textconv","--binary","--full-index","--no-color",
         "--no-renames","--no-relative","--src-prefix=a/","--dst-prefix=b/",trusted,head,"--"])?;
     ensure!(diff == patch, "patch differs from verified Git objects");
-    Ok(())
+    budget.check()
 }
 
 /// Only the latest capture can be reviewed. Both files must still be readable
