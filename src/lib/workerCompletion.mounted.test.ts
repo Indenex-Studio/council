@@ -85,6 +85,13 @@ it("shows lost Codex progress on open and only drafts a recovery prompt", async 
   const textarea = target.querySelector("textarea")!;
   textarea.value = "";
   textarea.dispatchEvent(new Event("input"));
+  emit({ ...identity, kind: "cloud_monitor", session_id: "example-task", monitor: {
+    state: "completed", since: 5, last_event: 8, last_activity: 7, activity: "Assistant message",
+    last_check: 5, last_busy: 6, transport_error: 4, disconnected: false, warned: false,
+  } });
+  await settle();
+  expect(target.textContent).toContain("Busy confirmed");
+  expect(target.textContent).not.toContain("No passive reconnect");
 });
 
 it("keeps live worker progress and the draft when a delayed older page commits", async () => {

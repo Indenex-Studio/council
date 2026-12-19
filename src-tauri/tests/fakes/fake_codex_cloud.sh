@@ -10,6 +10,7 @@ first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 case "$msg" in
   busy-once*) if [ ! -f accepted ]; then touch accepted; echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;
   always-busy*) echo "Error: remote thread already has an active turn" >&2; exit 1;;
+  mismatch*) id="wrong-task";;
   transport*) echo "secret-detail: no active turn" >&2; exit 1;;
 esac
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'

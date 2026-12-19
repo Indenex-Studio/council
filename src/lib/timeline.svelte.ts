@@ -166,7 +166,7 @@ export function observeThreads(cb: Observer) {
         });
         else if (prior.phase?.paused !== paused) streams.set(e.thread_id, { ...prior, phase: { paused } });
       }
-      if (e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
+      if (e.kind === "cloud_monitor" || e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
       else historyCache.item(e);
       for (const notify of observers) notify(e, prior);
     }).catch(() => { listening = false; });

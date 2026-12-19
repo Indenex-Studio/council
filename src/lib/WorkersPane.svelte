@@ -62,7 +62,7 @@
           <span>{workerStatus(t)?.label}</span>
           {#if t.started_at && t.status !== "done"}<span>· {elapsed(t.started_at, chat.now)}</span>{/if}
         </div>
-        {#if t.last_activity}<div class="small muted ell act">{t.last_activity}</div>{/if}
+        {#if t.last_activity && !t.cloud_monitor?.disconnected && !t.cloud_monitor?.warned}<div class="small muted ell act">{t.last_activity}</div>{/if}
         {#if t.branch}<div class="small mono ell br">{t.branch}</div>{/if}
       </button>
     {/each}

@@ -2,7 +2,7 @@ import type { ChatView, ProjectChat, ThreadView, ThreadEvent } from "./api.svelt
 
 export type History = ChatView | ProjectChat | ThreadView;
 type Seat = ThreadView["thread"];
-export type Progress = Partial<Pick<Seat, "plan" | "last_activity" | "status" | "error" | "generation" | "session_id">>;
+export type Progress = Partial<Pick<Seat, "cloud_monitor" | "plan" | "last_activity" | "status" | "error" | "generation" | "session_id">>;
 
 export function seatFor(v: ProjectChat | ThreadView, id: string) {
   const t = "thread" in v ? v.thread : v.coordinator?.id === id ? v.coordinator : v.reviewer;
@@ -10,6 +10,7 @@ export function seatFor(v: ProjectChat | ThreadView, id: string) {
 }
 
 export function progressPatch(e: ThreadEvent): Progress | undefined {
+  if (e.kind === "cloud_monitor") return { cloud_monitor: e.monitor, session_id: e.session_id };
   if (e.kind === "activity") return { last_activity: e.text };
   if (e.kind === "plan") return { plan: e.plan };
   if (e.kind === "status") {
@@ -31,7 +32,7 @@ export function matchesRun(t: Seat, e: ThreadEvent) {
 export function restartPatch(t: Seat, e: ThreadEvent): Progress | undefined {
   if (e.kind !== "status" || e.project_id !== t.project_id || !e.account_id || e.account_id !== t.account_id ||
       e.generation === undefined || e.generation <= (t.generation ?? -1)) return;
-  return { generation: e.generation, session_id: null, last_activity: null, plan: null };
+  return { generation: e.generation, session_id: t.cloud ? t.session_id : null, last_activity: null, plan: null };
 }
 
 export function withProgress<T extends ProjectChat | ThreadView>(view: T, id: string, patch: Progress): T {

@@ -377,7 +377,7 @@ export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you"
 export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 
 export interface CloudMonitor {
-  state: "connecting" | "live" | "busy" | "unknown" | "stale" | "completed" | "failed" | "unsupported";
+  state: "connecting" | "live" | "busy" | "unknown" | "stale" | "completed" | "failed" | "unsupported" | "unavailable";
   since: number;
   last_event: number | null;
   last_activity: number | null;

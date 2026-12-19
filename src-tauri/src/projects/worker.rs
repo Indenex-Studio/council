@@ -758,7 +758,7 @@ pub struct CloudLaunch {
     pub model: Option<String>,
 }
 
-/// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
+/// Retry delay only for an explicitly rejected follow-up.
 fn cloud_retry() -> std::time::Duration {
     let ms = if cfg!(test) { 40 } else { 120_000 };
     std::time::Duration::from_millis(ms)
@@ -842,6 +842,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
     if ctx.queued.is_empty() {
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
         if monitor.state == "completed" {
+            publish(&ctx, &monitor)?;
             ctx.set_status("idle", None);
         } else {
             ctx.set_status("working", None);
@@ -1019,7 +1020,8 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor) -> Result<CloudTurn> {
-    let supported = supports_cloud(launch, ctx.codex_thread.is_some()).await;
+    let resume = ctx.codex_thread.is_some();
+    let supported = supports_cloud(launch, resume).await;
     monitor.last_check = Some(now_ms());
     if !supported {
         monitor.state = "unsupported".into();
@@ -1029,7 +1031,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     publish(ctx, monitor)?;
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    let mut child = match plan.spawn_piped().await {
+        Ok(child) => child,
+        Err(_) => {
+            monitor.state = "unavailable".into();
+            publish(ctx, monitor)?;
+            bail!("Could not launch Codex in the cloud launcher folder. No message sent.");
+        }
+    };
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -1147,7 +1156,11 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
+    // EOF may arrive before a stuck launcher exits. Bound local cleanup.
+    if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
+        terminate(pid);
+        let _ = child.start_kill();
+    }
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();
@@ -1155,7 +1168,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if done {
         return Ok(CloudTurn::Done);
     }
-    if !started && !failed && (busy || rejected_busy(&err)) {
+    if resume && !started && !failed && (busy || rejected_busy(&err)) {
         return Ok(CloudTurn::Busy);
     }
     if failed && !stream_error(&err) {

@@ -1421,8 +1421,9 @@ mod tests {
         monitor.since -= 46 * 60_000;
         st.store.save_cloud_monitor(&th.id, snapshot().generation, &monitor).unwrap();
         st.store.set_thread_status(&th.id, "working", None).unwrap();
-        assert!(st.store.mark_threads_interrupted().unwrap().contains(&th.id));
-        resume(st.clone(), sink.clone(), &th.id, None).await.unwrap();
+        *st.interrupted.lock().unwrap() = st.store.mark_threads_interrupted().unwrap();
+        st.settings.write().unwrap().resume_after_restart = true;
+        resume_interrupted(&st).await;
         until(|| texts().iter().any(|s| s.contains("46 minutes"))).await;
         stop_and_wait(&st, &th.id).await;
         worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, launch.clone(), None).await.unwrap();
@@ -1453,9 +1454,23 @@ mod tests {
         assert_eq!(calls().matches("always-busy").count(), 4);
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
-        stop(&st, &th.id).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
+        stop_and_wait(&st, &th.id).await;
+        assert_eq!(snapshot().status, "stopped");
+
+        // The CLI cannot silently switch a worker to a different remote task.
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, launch.clone(), Some("mismatch".into())).await.unwrap();
+        until(|| snapshot().status == "failed").await;
+        stop_and_wait(&st, &th.id).await;
+        assert_eq!(snapshot().session_id.as_deref(), Some("cloud-thread-1"));
+        assert!(!texts().join(" ").contains("Cloud says: mismatch"));
+
+        // A CLI without the required flags cannot receive a prompt.
+        let mut unsupported = launch;
+        unsupported.program = "/bin/true".into();
+        let before = calls();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), snapshot().generation, unsupported, Some("never send".into())).await.unwrap();
+        until(|| snapshot().cloud_monitor.unwrap().state == "unsupported").await;
+        assert_eq!(calls(), before);
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
     }
 

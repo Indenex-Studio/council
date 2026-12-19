@@ -198,6 +198,7 @@
       </div>
       {#if cloud}
         <div class="small muted">
+          {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
           Last Codex event {observed(cloud.last_event)} · Last progress {observed(cloud.last_activity)}
           {#if cloud.activity} ({cloud.activity}){/if}
           {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
@@ -205,8 +206,7 @@
           · Local CLI help checked {observed(cloud.last_check)}
           {#if cloud.disconnected || cloud.state === "stale" || (t.status === "stopped" && cloud.state !== "completed")}
             <div class="warn-text">
-              Status unknown. No passive reconnect or replay. Check chatgpt.com/codex
-              {#if t.session_id} for task <span class="mono">{t.session_id}</span>{/if}.
+              Status unknown. No passive reconnect or replay. Check this task at chatgpt.com/codex.
               {#if t.session_id && t.status !== "done"}
                 <button class="ghost link" disabled={!!draft.text || draft.posting} onclick={() => draft.text = "Please summarize the previous turn, including checks, pushed branch and last commit. Do not make further changes."}>Draft summary request</button>
                 Sending starts a new turn.
