@@ -233,7 +233,20 @@ class ProjectStore {
   private runningRequest = 0;
   private activityRevision = 0;
   private planRevision = 0;
+  private threadVisit = 0;
+
+  mountThread(id: string) {
+    void this.openThread(id);
+    const visit = this.threadVisit;
+    return () => {
+      // A late teardown must not close a newer visit, even to the same ID.
+      if (visit === this.threadVisit) void this.openThread(null);
+    };
+  }
   async openThread(id: string | null) {
+    ++this.threadVisit;
+    ++this.headerRequest;
+    ++this.runningRequest;
     this.opening = null;
     this.itemPositions.clear();
     this.live = "";
@@ -279,7 +292,7 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm") {
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm", retries = 2) {
     const request = ++this.headerRequest;
     const running = scope === "worktree" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
@@ -306,10 +319,11 @@ class ProjectStore {
         if (scope !== "confirm" || !newerText) reconcile(current.id);
         this.live = streamText(current.id) ?? "";
         // The delta might precede or follow the backend's idle snapshot.
-        // Coalesce bursts and confirm with a header only, unless superseded.
-        if (newerText) window.setTimeout(() => {
+        // Bound Git metadata reads per status. If still ambiguous after
+        // two confirmations, keep the live reply until the next event.
+        if (newerText && retries > 0) window.setTimeout(() => {
           if (this.view === view && request === this.headerRequest && running === this.runningRequest)
-            void this.refreshHeader(view, "confirm");
+            void this.refreshHeader(view, "confirm", retries - 1);
         }, 150);
       }
       if (!newerText) this.applyRunning(view, running, fresh.running);

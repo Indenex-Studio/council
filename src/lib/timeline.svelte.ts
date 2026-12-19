@@ -64,7 +64,8 @@ export function pauseStream(id: string) {
   if (!current || current.phase?.paused) return;
   const start = current.phase?.start ?? 0;
   const phase = { start: 0, paused: true };
-  if (start && start < current.text.length)
+  if (start && start === current.text.length) streams.delete(id);
+  else if (start)
     streams.set(id, { ...current, text: current.text.slice(start), turn: Symbol(), phase });
   else streams.set(id, { ...current, phase });
 }
