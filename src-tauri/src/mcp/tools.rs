@@ -185,7 +185,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "request_visual_signoff",
-            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Publication requires at least one final image in the approved set. Waits for the answer. Workers may only ask about their own work (leave id out).",
+            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Scratch workers can request concept approval only. Publication requires at least one final image in the approved set. Waits for the answer. Workers may only ask about their own work (leave id out).",
             json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_media; default: the worker's images not yet approved"}}),
             &["question"],
         ));
@@ -552,17 +552,27 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
-            let mut images: Vec<String> = args["images"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            if images.is_empty() {
-                images = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new").map(|v| v.id).collect();
+            let scratch = !t.cloud && t.branch.is_none();
+            let images: Vec<String> = if let Some(ids) = args.get("images") {
+                serde_json::from_value(ids.clone()).context("Expected an array of visual IDs")?
+            } else {
+                let mut images: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new" && (!scratch || v.kind == "concept")).map(|v| v.id).collect();
                 images.reverse();
-            }
+                images
+            };
             if images.is_empty() {
                 bail!("No images to sign off: share them with share_media first");
             }
-            let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
             let (_, label) = author(st, g);
             let question = review_question(s(args, "question")?)?;
+            if scratch {
+                let dir = projects::scratch_dir(st, &g.project_id, &t.id);
+                let workspace = dir.to_str().context("Invalid scratch workspace")?;
+                return wait_decision(st, g, question, || st.store.request_concept(
+                    &g.project_id, &g.thread_id, &label, question, &images, &t.id, workspace
+                )).await;
+            }
+            let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
             wait_decision(st, g, question, || st.store.request_signoff(&g.project_id, &g.thread_id, &label, question, &images, &t.id, &head)).await
         }
         "record_review" => {

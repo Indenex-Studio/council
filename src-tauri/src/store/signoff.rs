@@ -1,4 +1,4 @@
-//! A visual decision covers only the requested worker, commit and image IDs.
+//! Visual decisions bind worker and images to a commit or a scratch concept milestone.
 //! An old request cannot grant approval to the branch that happens to be current.
 use super::{now_ms, Decision, Item, Store, Thread};
 use anyhow::{ensure, Context, Result};
@@ -21,6 +21,16 @@ pub(super) fn check_request(
             && sha.bytes().any(|b| b != b'0'),
         "Visual approval requires a known full commit SHA"
     );
+    check_images(c, project, worker, images, false)
+}
+
+fn check_images(
+    c: &Connection,
+    project: &str,
+    worker: &str,
+    images: &[String],
+    concept_only: bool,
+) -> Result<()> {
     ensure!(
         !images.is_empty() && images.iter().collect::<HashSet<_>>().len() == images.len(),
         "Choose distinct images for visual approval"
@@ -28,11 +38,35 @@ pub(super) fn check_request(
     for id in images {
         ensure!(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM visuals v JOIN threads t ON t.id=v.thread_id
-                WHERE v.id=?1 AND t.id=?2 AND t.kind='worker' AND t.project_id=?3 AND v.project_id=?3)",
-            params![id,worker,project], |r| r.get::<_,bool>(0))?,
-            "Image {id} must belong to this worker");
+                WHERE v.id=?1 AND t.id=?2 AND t.kind='worker' AND t.project_id=?3 AND v.project_id=?3
+                AND (?4=0 OR v.kind='concept'))",
+            params![id,worker,project,concept_only], |r| r.get::<_,bool>(0))?,
+            "Image {id} must belong to this worker and match the requested milestone");
     }
     Ok(())
+}
+
+/// Never interpret a missing SHA on an old or unverifiable Git request as a
+/// concept approval. Only a recorded scratch workspace opts in to this path.
+fn check_concept(
+    c: &Connection,
+    project: &str,
+    worker: &str,
+    images: &[String],
+    workspace: &str,
+) -> Result<()> {
+    ensure!(
+        !workspace.is_empty()
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
+         WHERE t.id=?1 AND p.id=?2 AND t.worktree_path=?3 AND t.cloud=0
+         AND t.branch IS NULL AND t.base IS NULL AND p.repo_path IS NULL)",
+                params![worker, project, workspace],
+                |r| r.get::<_, bool>(0)
+            )?,
+        "Concept-only approval requires the original non-Git scratch worker"
+    );
+    check_images(c, project, worker, images, true)
 }
 
 fn latest(c: &Connection, worker: &str) -> Result<Option<String>> {
@@ -55,14 +89,63 @@ impl Store {
         worker: &str,
         head: &str,
     ) -> Result<Decision> {
+        self.insert_signoff(
+            project,
+            requester,
+            label,
+            question,
+            images,
+            worker,
+            Some(head),
+            None,
+        )
+    }
+
+    pub(crate) fn request_concept(
+        &self,
+        project: &str,
+        requester: &str,
+        label: &str,
+        question: &str,
+        images: &[String],
+        worker: &str,
+        workspace: &str,
+    ) -> Result<Decision> {
+        self.insert_signoff(
+            project,
+            requester,
+            label,
+            question,
+            images,
+            worker,
+            None,
+            Some(workspace),
+        )
+    }
+
+    fn insert_signoff(
+        &self,
+        project: &str,
+        requester: &str,
+        label: &str,
+        question: &str,
+        images: &[String],
+        worker: &str,
+        head: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<Decision> {
         let c = self.conn();
-        check_request(&c, project, worker, images, head)?;
+        match (head, workspace) {
+            (Some(sha), None) => check_request(&c, project, worker, images, sha)?,
+            (None, Some(path)) => check_concept(&c, project, worker, images, path)?,
+            _ => anyhow::bail!("Invalid sign-off scope"),
+        }
         let id = uuid::Uuid::new_v4().to_string();
         c.execute(
-            "INSERT INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,recommended,ts,images,signoff_for,signoff_sha)
-             VALUES(?1,?2,?2,?3,?4,?5,?6,0,?7,?8,?9,?10)",
+            "INSERT INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,recommended,ts,images,signoff_for,signoff_sha,concept_workspace)
+             VALUES(?1,?2,?2,?3,?4,?5,?6,0,?7,?8,?9,?10,?11)",
             params![id,project,requester,label,question,json!(["Approve","Request changes"]).to_string(),
-                now_ms(),serde_json::to_string(images)?,worker,head],
+                now_ms(),serde_json::to_string(images)?,worker,head,workspace],
         )?;
         drop(c);
         self.decision(&id)
@@ -79,10 +162,22 @@ impl Store {
         let worker = d.signoff_for.as_deref().context("Not a visual sign-off")?;
         let c = self.conn();
         let tx = c.unchecked_transaction()?;
-        let valid = d.signoff_sha.as_deref().is_some_and(|sha| {
-            Some(sha) == current
-                && check_request(&tx, &d.project_id, worker, &d.images, sha).is_ok()
-        }) && latest(&tx, worker)?.as_deref() == Some(id);
+        let workspace: Option<String> = tx.query_row(
+            "SELECT concept_workspace FROM decisions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let valid = match (d.signoff_sha.as_deref(), workspace.as_deref()) {
+            (Some(sha), None) => {
+                Some(sha) == current
+                    && check_request(&tx, &d.project_id, worker, &d.images, sha).is_ok()
+            }
+            (None, Some(path)) => {
+                current.is_none()
+                    && check_concept(&tx, &d.project_id, worker, &d.images, path).is_ok()
+            }
+            _ => false,
+        } && latest(&tx, worker)?.as_deref() == Some(id);
         let effective = if valid { answer } else { EXPIRED };
         ensure!(
             tx.execute(
@@ -101,7 +196,9 @@ impl Store {
                     params![status, feedback, image],
                 )?;
             }
-            let text = if approved {
+            let text = if approved && d.concept_only {
+                "You approved the concept images for this worker only. Publication is not authorized.".to_string()
+            } else if approved {
                 "You approved the visuals.".to_string()
             } else {
                 format!("You requested changes. {answer}")
@@ -110,7 +207,7 @@ impl Store {
                 tx.query_row("SELECT branch FROM threads WHERE id=?1", [worker], |r| {
                     r.get(0)
                 })?;
-            let data = json!({"branch":branch,"approved":approved,"commit":d.signoff_sha,"images":d.images,"decision":id});
+            let data = json!({"concept_only":d.concept_only,"branch":branch,"approved":approved,"commit":d.signoff_sha,"images":d.images,"decision":id});
             let item = uuid::Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at)
@@ -141,7 +238,8 @@ impl Store {
             anyhow::bail!("The user asked for changes to the visuals: {answer}");
         }
         ensure!(
-            d.answer.as_deref() == Some("Approve")
+            !d.concept_only
+                && d.answer.as_deref() == Some("Approve")
                 && d.project_id == t.project_id
                 && d.signoff_sha.as_deref() == Some(head),
             "The current commit needs a fresh visual approval"
@@ -232,6 +330,84 @@ mod tests {
             &t.id,
             sha,
         )
+    }
+
+    #[test]
+    fn scratch_approval_is_only_for_the_selected_concepts_and_worker() {
+        let s = Store::in_memory().unwrap();
+        let (t, other) = fixture(&s);
+        let path = "/fixture/scratch/worker";
+        s.set_thread_worktree(&t.id, path, None, None).unwrap();
+        for (id, owner) in [("idea", &t), ("unused", &t), ("another", &other)] {
+            s.add_visual(NewVisual {
+                id,
+                project_id: &t.project_id,
+                thread_id: Some(&owner.id),
+                kind: "concept",
+                caption: id,
+                file: id,
+                mime: "image/png",
+                by_label: "Worker",
+                by_backend: "claude",
+            })
+            .unwrap();
+        }
+        let ask = |ids: &[&str]| {
+            s.request_concept(
+                &t.project_id,
+                &other.id,
+                "Coordinator",
+                "Approve?",
+                &ids.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                &t.id,
+                path,
+            )
+        };
+        for ids in [
+            vec![],
+            vec!["another"],
+            vec!["idea", "first"],
+            vec!["idea", "idea"],
+        ] {
+            assert!(ask(&ids).is_err());
+        }
+        let d = ask(&["idea"]).unwrap();
+        assert!(d.concept_only && d.signoff_sha.is_none());
+        assert!(s.answer_decision(&d.id, "Approve").is_err());
+        let (_, item) = s.resolve_signoff(&d.id, "Approve", None).unwrap();
+        let data = item.unwrap().data.unwrap();
+        assert_eq!(data["images"], json!(["idea"]));
+        assert!(data["commit"].is_null() && data["concept_only"] == true);
+        assert_eq!(s.visual("idea").unwrap().status, "approved");
+        assert_eq!(s.visual("unused").unwrap().status, "new");
+        assert!(s.require_visual_approval(&t, A).is_err());
+        let d = ask(&["unused"]).unwrap();
+        s.set_thread_worktree(&t.id, "/other", None, None).unwrap();
+        assert!(s
+            .resolve_signoff(&d.id, "Approve", None)
+            .unwrap()
+            .1
+            .is_none());
+        s.set_thread_worktree(&t.id, path, None, None).unwrap();
+        let d = ask(&["unused"]).unwrap();
+        s.delete_visual("unused").unwrap();
+        assert!(s
+            .resolve_signoff(&d.id, "Approve", None)
+            .unwrap()
+            .1
+            .is_none());
+        let d = ask(&["idea"]).unwrap();
+        s.set_thread_worktree(&t.id, path, Some("topic"), Some("main"))
+            .unwrap();
+        assert!(s
+            .resolve_signoff(&d.id, "Approve", None)
+            .unwrap()
+            .1
+            .is_none());
+        assert!(ask(&["idea"]).is_err());
+        assert!(s
+            .require_visual_approval(&s.thread(&t.id).unwrap(), A)
+            .is_err());
     }
 
     #[test]

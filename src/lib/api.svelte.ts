@@ -429,6 +429,7 @@ export interface Decision {
   images: string[];
   signoff_for: string | null;
   signoff_sha: string | null;
+  concept_only: boolean;
 }
 
 export interface Visual {

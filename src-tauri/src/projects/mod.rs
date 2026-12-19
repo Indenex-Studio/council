@@ -223,7 +223,11 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         )),
         _ => s.push_str("- Work only inside the current folder.\n"),
     }
+    let scratch = thread.branch.is_none() && project.repo_path.is_none() && !thread.cloud;
     match profile {
+        PermissionProfile::EditAndPush | PermissionProfile::EditInWorktree if scratch => {
+            s.push_str("- This is a scratch workspace. Keep the work here and do not publish it.\n");
+        }
         PermissionProfile::EditAndPush => {
             let who = if thread.backend == "codex" { "Built by Codex" } else { "Built by Claude" };
             s.push_str(&format!("- You may push this branch and open a pull request for it with `gh pr create`. The PR body's first line is \"{who}\"; add the label `lane: {}`", thread.backend));
@@ -240,7 +244,12 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n");
+        if scratch {
+            s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
+        } else {
+            s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+        }
     }
     s.push_str("- To read GitHub (pull requests, CI checks, Actions runs and their logs, releases, issues), use Council's github_* tools instead of `gh` or curl: they work without network access or approval.\n");
     s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
@@ -438,6 +447,10 @@ pub struct NewThread {
     pub start_from: Option<String>,
 }
 
+pub(crate) fn scratch_dir(st: &AppState, project: &str, thread: &str) -> PathBuf {
+    st.paths.data.join("projects").join(project).join("scratch").join(thread)
+}
+
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     start_with_claim(st, sink, n, None).await
@@ -512,7 +525,7 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
-                let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
+                let dir = scratch_dir(&st, &project.id, &thread.id);
                 crate::paths::private_dir(&dir)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
             }
@@ -1203,6 +1216,49 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn local_scratch_worker_can_request_a_concept_without_a_commit() {
+        let (_dir, st, sink, _, p) = setup(false);
+        st.settings.write().unwrap().notifications = false;
+        let t = st.store.create_thread(&p.id, "Art", "-", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let dir = scratch_dir(&st, &p.id, &t.id);
+        st.store.set_thread_worktree(&t.id, dir.to_str().unwrap(), None, None).unwrap();
+        st.store.set_thread_visual(&t.id, true).unwrap();
+        st.store.set_thread_status(&t.id, "working", None).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        let instructions = brief(&p, &t, PermissionProfile::EditInWorktree, "");
+        assert!(instructions.contains("only concept images") && !instructions.contains("Your PR"));
+        for kind in ["concept", "progress", "final"] {
+            st.store.add_visual(crate::store::NewVisual {
+                id: kind, project_id: &p.id, thread_id: Some(&t.id), kind,
+                caption: kind, file: kind, mime: "image/png", by_label: "Worker", by_backend: "claude",
+            }).unwrap();
+        }
+        let g = crate::mcp::Grant {
+            owner: crate::mcp::Owner::Worker, session: "scratch".into(), thread_id: t.id.clone(),
+            project_id: p.id, policy: routine::stamp(&st, &t).unwrap(),
+        };
+        st.grants.issue(g.clone());
+        for images in [json!(["progress"]), json!(["final"]), json!([1]), json!([])] {
+            let args = json!({"question":"Approve?", "images":images});
+            assert!(crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args).await.is_err());
+        }
+        assert!(st.store.open_decisions().unwrap().is_empty());
+        let args = json!({"question":"Approve this concept?"});
+        let request = crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+        let answer = async {
+            let card = st.store.open_decisions().unwrap().pop().unwrap();
+            assert!(card.concept_only && card.signoff_sha.is_none());
+            assert_eq!(card.images, ["concept"]);
+            coordinator::answer_decision(st.clone(), sink, &card.id, "Approve").await.unwrap();
+        };
+        let (reply, _) = tokio::join!(biased; request, answer);
+        assert_eq!(reply.unwrap(), "The user answered: Approve");
+        assert_eq!(st.store.visual("concept").unwrap().status, "approved");
+        assert_eq!(st.store.visual("final").unwrap().status, "new");
+        assert!(review_gate(&st, &t).await.is_err());
     }
 
     #[tokio::test]
