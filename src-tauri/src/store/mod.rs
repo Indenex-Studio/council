@@ -8,6 +8,7 @@ mod signoff;
 mod devices;
 mod followups;
 mod heartbeat;
+mod answers;
 mod knowledge;
 mod parked;
 mod topics;

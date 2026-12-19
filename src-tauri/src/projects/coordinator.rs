@@ -167,8 +167,6 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
-    // Keep the answer on the timeline without waking a still-held worker.
-    if item_kind == "note" && st.store.pending_owner(thread_id)? { return Ok(()); }
     if super::is_running(st, thread_id).await {
         super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
     } else {
@@ -319,6 +317,13 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
 /// The supervisor: reacts to every thread status change.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    if ch.old == "waiting_for_you" && ch.new == "working" {
+        start_queued(st, sink).await;
+    }
+    if ch.new == "idle" && st.store.answer_batch(&t.id).is_ok_and(|batch| !batch.is_empty()) {
+        let _ = super::command(st, &t.id, super::worker::Cmd::PendingAnswers).await;
+        return;
+    }
     let was_running = status::RUNNING.contains(&ch.old.as_str());
     let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
@@ -479,18 +484,39 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     // An expired approval must never reach a waiter or a resumed session as "Approve".
     let answer = d.answer.as_deref().context("Missing decision result")?;
     sink("decision", json!({"decision": d}));
-    if d.owner_review {
-        start_queued(&st, &sink).await;
-        return Ok(());
+    if !d.owner_review {
+        let waiter = st.decision_waiters.lock().await.remove(id);
+        let received = waiter.is_some_and(|tx| tx.send(answer.to_string()).is_ok());
+        if let Some(item) = st.store.route_answer(&d.thread_id, id, received)? {
+            emit_item(&sink, &item);
+        }
+        crate::knowledge::decision_answered(&st, &d);
     }
-    crate::knowledge::decision_answered(&st, &d);
-    if let Some(tx) = st.decision_waiters.lock().await.remove(id) {
-        let _ = tx.send(answer.to_string());
-        return Ok(());
+    start_queued(&st, &sink).await;
+    // Recheck both parties: a sign-off can release answers for its target
+    // as well as the original asker. Each batch belongs only to its recipient.
+    for recipient in std::iter::once(&d.thread_id).chain(d.signoff_for.iter().filter(|id| *id != &d.thread_id)) {
+        wake_answers(&st, &sink, recipient, true).await?;
     }
-    // Nobody is waiting any more (timed out or restarted): send it as a message.
-    let msg = format!("[Council] The user answered your earlier question \"{}\": {answer}", d.question.chars().take(200).collect::<String>());
-    deliver(&st, &sink, &d.thread_id, "note", "Council", &msg, &msg, None).await
+    Ok(())
+}
+
+pub async fn wake_answers(st: &Arc<AppState>, sink: &Sink, id: &str, allow_start: bool) -> Result<()> {
+    if st.store.answer_batch(id)?.is_empty() { return Ok(()); }
+    if !super::is_running(st, id).await {
+        if !allow_start { return Ok(()); }
+        let t = st.store.thread(id)?;
+        if matches!(t.status.as_str(), "done" | "queued" | "usage_limit") { return Ok(()); }
+        if t.cloud {
+            super::start_cloud(st.clone(), sink.clone(), &t, None).await?;
+        } else {
+            let spec = super::worker_spec(st, &t).await?;
+            super::worker::spawn(st.clone(), sink.clone(), t.id, spec, None).await?;
+        }
+    }
+    // The single worker loop reads SQLite only when ready. Duplicate wake
+    // signals are harmless, including a race with the startup idle event.
+    super::command(st, id, super::worker::Cmd::PendingAnswers).await
 }
 
 #[cfg(test)]

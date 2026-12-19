@@ -53,7 +53,8 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
     let sink = st.sink();
     for id in ids {
         let Ok(t) = st.store.thread(&id) else { continue };
-        if t.kind != "worker" || st.store.pending_owner(&id).unwrap_or(true) {
+        if t.kind != "worker" || st.store.pending_owner(&id).unwrap_or(true)
+            || !st.store.answer_batch(&id).is_ok_and(|batch| batch.is_empty()) {
             continue;
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());

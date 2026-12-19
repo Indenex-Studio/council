@@ -102,7 +102,7 @@ impl Store {
         for id in ids {
             tx.execute(
                 "UPDATE thread_items SET status='delivered' WHERE thread_id=?1 AND id=?2
-                AND kind='note' AND status='pending' AND substr(ref,1,10)='heartbeat:'",
+                AND kind='note' AND status='pending' AND (substr(ref,1,10)='heartbeat:' OR ref LIKE 'answer:%')",
                 params![coord, id],
             )?;
         }

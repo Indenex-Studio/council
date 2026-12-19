@@ -24,6 +24,7 @@ pub enum Cmd {
     Send(String),
     /// Poll durable coordinator notes from the single consumer when idle.
     Heartbeat,
+    PendingAnswers,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     Interrupt,
@@ -403,7 +404,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         terminate(pid);
                         break;
                     }
-                    Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin).await?,
+                    Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
+                    Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
                     Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
@@ -456,13 +458,18 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
-async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, answers: bool) -> Result<()> {
     if ctx.status != "idle" || !ctx.heartbeat.idle() || ctx.codex_turn.is_some() || (ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none()) {
         return Ok(());
     }
-    let mut batch = ctx.st.store.heartbeat_batch(&ctx.thread_id, crate::store::now_ms())?;
+    let mut batch = if answers {
+        ctx.st.store.answer_batch(&ctx.thread_id)?
+    } else {
+        ctx.st.store.heartbeat_batch(&ctx.thread_id, crate::store::now_ms())?
+    };
     // A delegation may have been revoked between discovery and retry.
     batch.retain(|note| {
+        if answers { return true; }
         let Some(reason) = note.data.as_ref().and_then(|d| d["reason"].as_str()) else { return false };
         let Some(request) = reason.strip_prefix("delegate:") else { return true };
         let Ok(card) = ctx.st.store.item(request) else { return false };
@@ -470,7 +477,7 @@ async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -
         super::unattended::active(&ctx.st) && super::unattended::delegated_command(&ctx.st.store, &t, &card).is_some()
     });
     if batch.is_empty() { return Ok(()); }
-    let text = batch.iter().map(|i| format!("[Note {}] {}", i.id, i.text)).collect::<Vec<_>>().join("\n");
+    let text = super::dispatch::note_text(&batch);
     send(ctx, stdin, text).await?;
     let ids = batch.into_iter().map(|i| i.id).collect();
     ctx.heartbeat = match ctx.kind {
@@ -761,6 +768,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         ctx.set_status("idle", None);
     }
     loop {
+        let mut answers = Vec::new();
         let msg = if !ctx.queued.is_empty() {
             ctx.queued.remove(0)
         } else if detached {
@@ -776,6 +784,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
                     continue;
                 }
+                Some(Cmd::PendingAnswers) => {
+                    answers = st.store.answer_batch(&thread_id)?;
+                    if answers.is_empty() { continue; }
+                    super::dispatch::note_text(&answers)
+                }
                 Some(Cmd::Heartbeat | Cmd::Answer { .. }) => continue,
             }
         };
@@ -783,6 +796,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         ctx.set_status("working", None);
         match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
             CloudTurn::Done => {
+                if !answers.is_empty() {
+                    ctx.receipt(answers.into_iter().map(|i| i.id).collect());
+                }
                 detached = false;
                 quiet_since = None;
                 warned = false;
@@ -792,7 +808,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                if !is_check_in {
+                if !answers.is_empty() {
+                    // Re-read the pending IDs on retry instead of queuing raw text.
+                    ctx.set_status("idle", None);
+                } else if !is_check_in {
                     ctx.queued.insert(0, msg);
                 }
                 cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
@@ -950,7 +969,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Heartbeat | Cmd::Answer { .. }) => {}
+                Some(Cmd::Heartbeat | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
             }
         }
     }

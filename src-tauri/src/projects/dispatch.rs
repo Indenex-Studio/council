@@ -3,8 +3,17 @@ use serde_json::Value;
 
 /// Only the active turn may drive status transitions or clear interrupt state.
 pub(super) fn active_completion(active: Option<&str>, event: &Value) -> bool {
-    event["method"] != "turn/completed" ||
-        active.is_some_and(|id| !id.is_empty() && event["params"]["turn"]["id"].as_str() == Some(id))
+    event["method"] != "turn/completed"
+        || active
+            .is_some_and(|id| !id.is_empty() && event["params"]["turn"]["id"].as_str() == Some(id))
+}
+
+pub(super) fn note_text(batch: &[crate::store::Item]) -> String {
+    batch
+        .iter()
+        .map(|i| format!("[Note {}] {}", i.id, i.text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Default)]
@@ -75,17 +84,79 @@ mod tests {
         json!({"method":"turn/completed","params":{"turn":{"id":id,"status":status}}})
     }
     #[test]
+    fn retry_after_restart_sends_both_answers_in_one_matching_turn() {
+        use crate::store::{ProjectInput, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.db");
+        let store = Store::open(&path).unwrap();
+        let p = store
+            .create_project(&ProjectInput {
+                name: "Demo".into(),
+                short: "dm".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t = store
+            .create_thread(
+                &p.id,
+                "Worker",
+                "Work",
+                "codex",
+                "a",
+                None,
+                "read_only",
+                "user",
+            )
+            .unwrap();
+        let questions = ["One?", "Two?"].map(|q| {
+            store
+                .add_decision(&p.id, &t.id, "Worker", q, &[], None)
+                .unwrap()
+        });
+        for (q, answer) in questions.iter().zip(["first", "second"]) {
+            store.answer_decision(&q.id, answer).unwrap();
+            store.route_answer(&t.id, &q.id, false).unwrap();
+        }
+        let notes = store.answer_batch(&t.id).unwrap();
+        let mut d = Dispatch::Starting(4, notes.iter().map(|n| n.id.clone()).collect());
+        assert!(d.rejected(&json!({"id":4,"error":{}})));
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        store.mark_threads_interrupted().unwrap();
+        let batch = store.answer_batch(&t.id).unwrap();
+        assert_eq!(batch, notes);
+        let text = note_text(&batch);
+        for (q, answer) in questions.iter().zip(["first", "second"]) {
+            assert_eq!(text.matches(&q.id).count(), 1);
+            assert_eq!(text.matches(answer).count(), 1);
+        }
+        let mut retry = Dispatch::Starting(5, batch.iter().map(|n| n.id.clone()).collect());
+        assert!(!retry.rejected(&json!({"id":5,"result":{"turn":{"id":"mine"}}})));
+        assert!(retry
+            .codex_done(&done("other", "completed"), false)
+            .is_none());
+        assert_eq!(store.answer_batch(&t.id).unwrap(), notes);
+        let ids = retry.codex_done(&done("mine", "completed"), false).unwrap();
+        store.acknowledge_heartbeat(&t.id, &ids).unwrap();
+        assert!(store.answer_batch(&t.id).unwrap().is_empty());
+    }
+
+    #[test]
     fn unrelated_completion_preserves_turn_and_interrupt() {
         let active = Some("active");
         let mut d = Dispatch::Running("active".into(), vec!["note".into()]);
-        for event in [done("other","completed"),done("other","failed"),json!({"method":"turn/completed"})] {
+        for event in [
+            done("other", "completed"),
+            done("other", "failed"),
+            json!({"method":"turn/completed"}),
+        ] {
             assert!(!active_completion(active, &event));
         }
-        let event = done("active","completed");
+        let event = done("active", "completed");
         assert!(active_completion(active, &event));
-        assert!(d.codex_done(&event,true).is_none());
+        assert!(d.codex_done(&event, true).is_none());
         assert!(d.idle());
-        assert!(!active_completion(None,&event));
+        assert!(!active_completion(None, &event));
     }
 
     #[test]

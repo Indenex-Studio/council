@@ -51,6 +51,8 @@ pub(super) fn hold_for_review(
 pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result<()> {
     // Window state only determines report attribution. Never use it to decide
     // whether a question has been answered or a CLI request is safe to resume.
+    // A previous process cannot still have a live decision waiter.
+    c.execute("UPDATE thread_items SET status='pending' WHERE kind='note' AND status='routing' AND ref LIKE 'answer:%'", [])?;
     let window = active(c, now)?;
     let mut blocked = std::collections::HashSet::new();
     // Failed or stopped workers may still have orphaned requests. Sweep

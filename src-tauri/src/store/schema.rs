@@ -268,6 +268,19 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX heartbeat_pending ON thread_items(thread_id,status) WHERE kind='note';
      CREATE UNIQUE INDEX heartbeat_key ON thread_items(thread_id,ref)
         WHERE kind='note' AND substr(ref,1,10)='heartbeat:';",
+    // 20: commit the effective answer and its recipient together. A live
+    // MCP waiter gets first refusal before a CLI turn can claim the note.
+    r#"
+    CREATE TRIGGER queue_decision_answer AFTER UPDATE OF answer ON decisions
+    WHEN OLD.answer IS NULL AND NEW.answer IS NOT NULL AND NEW.owner_review=0
+    BEGIN
+        INSERT INTO thread_items(id,thread_id,kind,label,text,status,ref,created_at)
+        SELECT 'answer:'||NEW.id,t.id,'note','Council',
+          '[Council] The user answered your earlier question "'||substr(NEW.question,1,200)||'": '||NEW.answer,
+          'routing','answer:'||NEW.id,CAST(strftime('%s','now') AS INTEGER)*1000
+        FROM threads t WHERE t.id=NEW.thread_id AND t.project_id=NEW.project_id;
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

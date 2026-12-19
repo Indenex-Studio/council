@@ -15,9 +15,18 @@ use std::time::Duration;
 
 pub fn start(st: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut restarting = st.settings().resume_after_restart;
         let mut last = std::time::Instant::now();
         loop {
             let sink = st.sink();
+            if let Ok(ids) = st.store.answer_recipients() {
+                for id in ids {
+                    if let Err(e) = coordinator::wake_answers(&st, &sink, &id, restarting).await {
+                        eprintln!("Council could not deliver decision answers: {e:#}");
+                    }
+                }
+            }
+            restarting = false;
             if let Err(e) = super::unattended::monitor(&st, &sink).await {
                 eprintln!("Council unattended monitor: {e:#}");
             }

@@ -231,13 +231,13 @@ mod tests {
     fn deleted_target_expires_without_approval_or_project_hold() {
         let s = Store::in_memory().unwrap();
         let (worker, requester) = fixture(&s);
-        let d = ask(&s,&worker,&requester,A,&["first"]).unwrap();
+        let d = ask(&s, &worker, &requester, A, &["first"]).unwrap();
         assert!(s.pending_owner(&requester.id).unwrap());
         s.delete_thread(&worker.id).unwrap();
-        let (resolved,item) = s.resolve_signoff(&d.id,"Approve",None).unwrap();
-        assert_eq!(resolved.answer.as_deref(),Some(EXPIRED));
+        let (resolved, item) = s.resolve_signoff(&d.id, "Approve", None).unwrap();
+        assert_eq!(resolved.answer.as_deref(), Some(EXPIRED));
         assert!(item.is_none());
-        assert!(s.require_visual_approval(&worker,A).is_err());
+        assert!(s.require_visual_approval(&worker, A).is_err());
         assert!(!s.pending_owner(&requester.id).unwrap());
         assert!(s.open_decisions().unwrap().is_empty());
     }
@@ -332,7 +332,11 @@ mod tests {
             .1
             .is_none());
         assert!(s.require_visual_approval(&t, A).is_err());
-        assert!(s.items(&t.id, None).unwrap().is_empty());
+        let notes = s.items(&t.id, None).unwrap();
+        assert_eq!(notes.len(), 4);
+        assert!(notes
+            .iter()
+            .all(|i| i.kind == "note" && i.text.ends_with(EXPIRED)));
         assert!(s.open_decisions().unwrap().is_empty());
     }
 }
