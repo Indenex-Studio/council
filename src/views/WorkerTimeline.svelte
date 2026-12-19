@@ -18,6 +18,7 @@
   import DecisionCard from "../lib/DecisionCard.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
+  import WorkerModel from "../lib/WorkerModel.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -46,6 +47,7 @@
   }
   let switchTo = $state("");
   let switchModel = $state("");
+  let switchBlocked = $state(false);
   const items = $derived(timeline.view?.items ?? []);
   const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
@@ -146,7 +148,7 @@
     }
   }
   async function doSwitch() {
-    if (!switchTo) return;
+    if (!switchTo || switchBlocked) return;
     const ok = await timeline.mutate(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
     if (ok !== undefined) switching = false;
   }
@@ -232,10 +234,10 @@
           <span class="small">Stop and continue on</span>
           <select bind:value={switchTo} aria-label="Account">
             <option value="">choose…</option>
-            {#each app.accounts.filter((a) => a.id !== t.account_id && app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+            {#each app.accounts.filter((a) => app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}{a.id === t.account_id ? " (current)" : ""}</option>{/each}
           </select>
-          <input type="text" placeholder="model (optional)" bind:value={switchModel} class="model" aria-label="Model" />
-          <button class="primary" disabled={!timeline.canAct || !switchTo} onclick={doSwitch}>Switch</button>
+          <WorkerModel projectId={t.project_id} threadId={id} accountId={switchTo} bind:model={switchModel} bind:blocked={switchBlocked} />
+          <button class="primary" disabled={!timeline.canAct || !switchTo || switchBlocked} onclick={doSwitch}>Switch</button>
           <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
         </div>
       {/if}
@@ -374,7 +376,7 @@
   .meta { flex-wrap: wrap; gap: 4px; }
   .actions { gap: 4px; flex-wrap: wrap; }
   .switch { flex-wrap: wrap; padding: 8px 10px; }
-  .switch select, .model { width: auto; }
+  .switch select { width: auto; }
   .link { padding: 0 2px; color: var(--accent); }
   .plan { list-style: none; margin: 4px 0; padding: 6px 10px; background: var(--hover); border-radius: 6px; }
   .plan li { display: flex; gap: 6px; }

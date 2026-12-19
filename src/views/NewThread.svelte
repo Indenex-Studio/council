@@ -6,6 +6,7 @@
   import { projects, profileLabel } from "../lib/projects.svelte";
   import { api, type Profile, type Project } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
+  import WorkerModel from "../lib/WorkerModel.svelte";
 
   let { project, issue = null }: { project: Project; issue?: number | null } = $props();
 
@@ -35,6 +36,8 @@
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
   let starting = $state(false);
+  let effort = $state("");
+  let blocked = $state(false);
 
   const profiles: { id: Profile; help: string }[] = [
     { id: "read_only", help: "Read files and run read-only commands." },
@@ -43,10 +46,11 @@
   ];
 
   async function start() {
+    if (blocked) return;
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, ...(effort && { effort }), issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -107,12 +111,12 @@
     <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>Concept art first, progress images as it goes, and your visual sign-off before its PR <span class="small muted block">For models, textures, animation, UI art and levels.</span></span></label>
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
-    <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>
-    <input id="tm" type="text" class="narrow" bind:value={model} placeholder="e.g. opus" />
+    <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
+    <WorkerModel projectId={project.id} {accountId} cloud={canCloud && cloud} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={starting || blocked || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

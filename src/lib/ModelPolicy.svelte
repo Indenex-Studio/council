@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { available, profiles, type Model, type Policy, type Provider } from "./orchestration";
+  import { automatic, available, profiles, type Model, type Policy, type Provider } from "./orchestration";
 
   let { policy: p, models, provider, change }: {
     policy: Policy;
@@ -96,7 +96,7 @@
         }}>
           <option value="" disabled>Add a model…</option>
           {#each ids as id}
-            <option value={id} disabled={items.includes(id) || (key !== "denied" && (!supported(id) || p.denied?.includes(id)))}>{id}</option>
+            <option value={id} disabled={items.includes(id) || (key !== "denied" && (!choices.some(m => m.id === id && automatic(m)) || p.denied?.includes(id)))}>{id}</option>
           {/each}
         </select>
       </label>

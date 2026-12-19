@@ -30,6 +30,19 @@ export interface Model {
   available: boolean;
   efforts: string[];
   speeds: string[];
+  // Optional eligibility evidence supplied by the T192 registry.
+  verified?: boolean;
+  account_available?: boolean;
+  subscription_included?: boolean;
+  billing?: string;
+  paid?: boolean;
+  requires_credits?: boolean;
+  extra_usage?: boolean;
+  requires_extra_usage?: boolean;
+  fable?: boolean;
+  legacy?: boolean;
+  current?: boolean;
+  auto?: boolean;
 }
 
 export interface Usage {
@@ -131,7 +144,14 @@ export async function previewRouting(scope: Scope, backend: Provider, policy?: P
 // evidence for the relevant account, even when two accounts share a provider.
 export function available(model: Model) {
   return model.available === true && /^[a-z0-9][a-z0-9._\[\]:-]{0,159}$/i.test(model.id) &&
-    !/fable|^auto$/i.test(model.id) && model.speeds.includes("standard");
+    !/fable|^auto$/i.test(model.id) && model.speeds.includes("standard") &&
+    [model.verified, model.account_available, model.subscription_included].every(v => v === undefined || v === true) &&
+    [model.paid, model.requires_credits, model.extra_usage, model.requires_extra_usage, model.fable].every(v => v === undefined || v === false) &&
+    (model.billing === undefined || model.billing === "subscription");
+}
+
+export function automatic(model: Model) {
+  return available(model) && !model.legacy && model.current !== false && model.auto !== false;
 }
 
 export function policyProblem(p: Policy, models: Model[]): string {
@@ -140,8 +160,11 @@ export function policyProblem(p: Policy, models: Model[]): string {
   if (p.pinned && !p.model) return "Choose a model to pin.";
   const requested = [...(p.preferred ?? []), ...(p.fallbacks ?? [])];
   if (new Set(requested).size !== requested.length) return "A model can appear only once in the routing order.";
-  if (p.model) requested.push(p.model);
   const choices = models.filter(available);
+  for (const id of requested) {
+    if (!choices.some(m => m.id === id && automatic(m))) return id + " is unavailable for automatic routing.";
+  }
+  if (p.model) requested.push(p.model);
   for (const id of requested) {
     if (p.denied?.includes(id)) return id + " is denied. Remove the conflict before saving.";
     if (!choices.some(m => m.id === id)) return id + " is unavailable. Choose a supported model or remove it.";
@@ -160,7 +183,7 @@ export function decisionProblem(d: Decision, p: Policy, models: Model[]): string
   if (d.model && p.denied?.includes(d.model)) return "The preview selected a denied model.";
   if (d.speed && d.speed !== "standard") return "The preview selected an unsupported speed.";
   if (p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
-  if (d.model && !models.some(m => available(m) && m.provider === d.provider && m.id === d.model &&
+  if (d.model && !models.some(m => (p.model ? available(m) : automatic(m)) && m.provider === d.provider && m.id === d.model &&
     (!d.effort || m.efforts.includes(d.effort)))) return "The selection is unverified for this account or effort.";
   return "";
 }
