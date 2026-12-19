@@ -9,6 +9,8 @@ import { draftFor } from "./timeline.svelte";
 import { mockInvoke } from "./devmock";
 import ArtifactPreview from "./ArtifactPreview.svelte";
 import { app } from "./state.svelte";
+import Sidebar from "./Sidebar.svelte";
+import { projects } from "./projects.svelte";
 import ProjectGroup from "../views/ProjectGroup.svelte";
 import Thread from "../views/ThreadView.svelte";
 import Ask from "../views/Ask.svelte";
@@ -403,4 +405,30 @@ it.each(["new2", null])("preserves verified Stop across coordinator switch and r
     await tick();
     expect(target.querySelector(".seats button")).toBeNull();
   } finally { await unmount(component); }
+});
+
+it.each([false, true])("removes a deleted project group from the mounted sidebar without hijacking navigation (switched %s)", async switched => {
+  const projectId = "active";
+  const id = await mockInvoke<string>("project_group_start", { projectId });
+  projects.list = [{ id: projectId, name: "Active" } as Project];
+  await projects.loadGroupChats(projectId);
+  app.view = { kind: "project", id: projectId, section: "group", chat: id };
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const sidebar = mount(Sidebar, { target });
+  const group = mount(ProjectGroup, { target, props: { chatId: id } });
+  try {
+    await vi.waitFor(() => expect(action("Delete").disabled).toBe(false));
+    expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeTruthy();
+    action("Delete").click();
+    if (switched) app.view = { kind: "artifacts" };
+    await vi.waitFor(() => expect(projects.groupChats[projectId]).toEqual([]));
+    expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeNull();
+    expect(app.view).toEqual(switched ? { kind: "artifacts" } : { kind: "project", id: projectId, section: "chat" });
+    expect(chat.view).toBeNull();
+  } finally {
+    await unmount(group);
+    await unmount(sidebar);
+    projects.list = [];
+    projects.groupChats = {};
+  }
 });

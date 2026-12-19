@@ -1,6 +1,7 @@
 <script lang="ts">
   // A project's group chat: the same timeline and controls as an Ask group chat.
   import { untrack } from "svelte";
+  import { onForget } from "../lib/historyCache";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import GroupChat from "./GroupChat.svelte";
@@ -10,7 +11,13 @@
   $effect(() => {
     const id = chatId;
     const project = projectId;
-    if (project) untrack(() => void chat.open(id, project));
+    if (!project) return;
+    untrack(() => void chat.open(id, project));
+    return onForget(removal => {
+      const route = app.view;
+      if (route.kind !== "project" || route.id !== project || route.section !== "group" || route.chat !== id) return;
+      if (removal?.kind === "chat" && removal.id === id) app.view = { kind: "project", id: project, section: "chat" };
+    });
   });
 </script>
 
