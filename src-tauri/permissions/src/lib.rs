@@ -483,3 +483,37 @@ pub fn approval(
         _ => false,
     }
 }
+
+/// The complete issue-write target shown to the owner before a coordinator spawn.
+#[derive(PartialEq, Eq)]
+pub struct Claim {
+    project: String,
+    repo: String,
+    issue: i64,
+    backend: String,
+    cloud: bool,
+    title: String,
+}
+
+impl Claim {
+    pub fn new(
+        project: &str,
+        repo: &str,
+        issue: i64,
+        backend: &str,
+        cloud: bool,
+        title: &str,
+    ) -> Self {
+        Self {
+            project: project.into(),
+            repo: repo.into(),
+            issue,
+            backend: backend.into(),
+            cloud,
+            title: title.into(),
+        }
+    }
+    pub fn authorized(&self, creator: &str, approval: Option<&Self>) -> bool {
+        creator == "user" || (creator == "coordinator" && approval == Some(self))
+    }
+}

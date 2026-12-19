@@ -435,3 +435,24 @@ fn unsupported_devices_and_read_only_cannot_use_server_or_commands() {
         }
     }
 }
+
+#[test]
+fn indirect_claims_require_exact_owner_confirmation_on_both_paths() {
+    for cloud in [true, false] {
+        let claim = Claim::new("p", "org/game", 3, "codex", cloud, "test");
+        assert!(claim.authorized("user", None));
+        assert!(!claim.authorized("coordinator", None));
+        assert!(claim.authorized("coordinator", Some(&claim)));
+        assert!(!claim.authorized("unknown", Some(&claim)));
+        for changed in [
+            Claim::new("p", "org/game", 4, "codex", cloud, "test"),
+            Claim::new("p", "org/game", 3, "codex", !cloud, "test"),
+            Claim::new("p", "org/other", 3, "codex", cloud, "test"),
+            Claim::new("p", "org/game", 3, "claude", cloud, "test"),
+            Claim::new("other", "org/game", 3, "codex", cloud, "test"),
+            Claim::new("p", "org/game", 3, "codex", cloud, "different"),
+        ] {
+            assert!(!changed.authorized("coordinator", Some(&claim)))
+        }
+    }
+}

@@ -318,10 +318,26 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 bail!("Only the owner can assign that worker profile");
             }
             let issue = args["issue"].as_i64();
-            let t = projects::start_thread(
+            let cloud = backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default);
+            let title = s(args, "title")?;
+            if cloud && routine::scoped(st, &project.id) { bail!("Scoped projects require a local worker"); }
+            let claim = match (issue, project.github_repo.as_deref()) {
+                (Some(number), Some(repo)) if st.settings().github_enabled => {
+                    if number <= 0 { bail!("Issue numbers are positive") }
+                    let mode = if cloud { "cloud" } else { "local" };
+                    let question = format!("Start a {mode} {backend} worker and claim {repo}#{number}? This adds claimed and lane: {backend} labels, assigns you and posts a CLAIM comment with its branch and title {title:?}.");
+                    if question.chars().count() > 2000 || !ask_allow(st, g, &question).await? {
+                        bail!("The owner did not approve this issue claim");
+                    }
+                    Some(council_permissions::Claim::new(&project.id, repo, number, backend, cloud, title))
+                }
+                _ => None,
+            };
+            let t = projects::start_with_claim(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: title.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                claim,
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -862,6 +878,29 @@ mod github_tool_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("no question asked");
+    }
+
+    #[tokio::test]
+    async fn denied_indirect_claim_never_launches_or_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::Settings::default();
+        settings.github_enabled = true;
+        settings.github_confirm_writes = false;
+        settings.notifications = false;
+        settings.gh_path = dir.path().join("no-gh").display().to_string();
+        let st = Arc::new(AppState::new(crate::paths::Paths::under(dir.path()), crate::store::Store::in_memory().unwrap(), settings));
+        st.store.add_account(crate::backends::BackendKind::Codex, "Fake", None).unwrap();
+        let p = st.store.create_project(&ProjectInput { name: "Fixture".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default() }).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let g = Grant { policy: routine::stamp(&st, &c).unwrap(), session: "claim".into(), owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+        st.grants.issue(g.clone());
+        for cloud in [false, true] {
+            let h = tokio::spawn(answer_next(st.clone(), p.id.clone(), "Deny"));
+            let error = call(&st, &g, "spawn_worker", &json!({"title":"Issue","task":"check","issue":123,"backend":"codex","cloud":cloud})).await.unwrap_err();
+            assert!(error.to_string().contains("did not approve"), "{error}");
+            h.await.unwrap();
+            assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]

@@ -437,6 +437,10 @@ pub struct NewThread {
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
+    start_with_claim(st, sink, n, None).await
+}
+
+pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, claim: Option<council_permissions::Claim>) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     if routine::scoped(&st, &project.id) {
         let settings = st.settings();
@@ -463,7 +467,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     }
     let thread = st.store.thread(&thread.id)?;
     if n.cloud {
-        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
+        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by, claim).await;
     }
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
@@ -523,19 +527,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         None => "in a scratch folder (this project has no git repo)".into(),
     };
     note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
-    // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
-    if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, backend, next) = (st.clone(), sink.clone(), thread.id.clone(), account.kind.as_str().to_string(), thread.title.clone());
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, &backend, &branch, &next).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub (labels claimed and lane: {backend}, assigned to you, CLAIM comment)."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
+    claim_issue(&st, &sink, &project, &thread, claim);
     let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
@@ -553,7 +545,24 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
 }
 
 /// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
-async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
+/// Both local and cloud launches pass through this single write gate. The
+/// coordinator cannot manufacture owner authority through its tool arguments.
+fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, approval: Option<council_permissions::Claim>) {
+    let (Some(issue), Some(repo), Some(branch)) = (t.issue, project.github_repo.clone(), t.branch.clone()) else {return};
+    let target = council_permissions::Claim::new(&project.id, &repo, issue, &t.backend, t.cloud, &t.title);
+    if !st.settings().github_enabled || !target.authorized(&t.created_by, approval.as_ref()) {return}
+    let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
+    tokio::spawn(async move {
+        if !st.settings().github_enabled || !st.store.project(&t.project_id).is_ok_and(|p|p.github_repo.as_ref()==Some(&repo)) {return}
+        let msg = match crate::github::claim(&st, &repo, issue, &t.backend, &branch, &t.title).await {
+            Ok(()) => format!("Claimed issue #{issue} on GitHub."),
+            Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
+        };
+        note(&st, &sink, &t.id, &msg);
+    });
+}
+
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, claim: Option<council_permissions::Claim>) -> Result<Thread> {
     let fail = |e: anyhow::Error| -> Result<Thread> {
         let _ = st.store.delete_thread(&thread.id);
         Err(e)
@@ -574,19 +583,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
-    if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
-        if st.settings().github_enabled {
-            let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
-            let branch = branch.clone();
-            tokio::spawn(async move {
-                let msg = match crate::github::claim(&st2, &repo, issue, "codex", &branch, &next).await {
-                    Ok(()) => format!("Claimed issue #{issue} on GitHub."),
-                    Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
-                };
-                note(&st2, &sink2, &tid, &msg);
-            });
-        }
-    }
+    claim_issue(&st, &sink, project, &thread, claim);
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
