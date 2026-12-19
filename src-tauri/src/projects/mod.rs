@@ -455,11 +455,13 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
                 workspace::check_branch(&branch)?;
-                let start = match &n.start_from {
-                    Some(b) => workspace::fetch_branch(Path::new(repo), b)?,
-                    None => base.clone(),
-                };
-                git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
+                let repo = Path::new(repo);
+                if let Some(b) = &n.start_from {
+                    let commit = workspace::fetch_branch(repo, b)?;
+                    git::add_worktree_at(repo, &dir, &branch, &commit)?;
+                } else {
+                    git::add_worktree(repo, &dir, &branch, base)?;
+                }
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {

@@ -92,8 +92,13 @@ pub(super) fn branch_commit(repo: &Path, base: &str) -> Result<String> {
 
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    valid_branch(repo, branch)?;
     let commit = branch_commit(repo, base)?;
+    add_worktree_at(repo, dir, branch, &commit)
+}
+
+/// Use the pinned OID directly. Another fetch may have moved the tracking ref.
+pub(super) fn add_worktree_at(repo: &Path, dir: &Path, branch: &str, commit: &str) -> Result<()> {
+    valid_branch(repo, branch)?;
     if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
         bail!("Branch {branch} already exists; pick another title or remove the old branch yourself");
     }
@@ -103,7 +108,7 @@ pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    git(repo, &["worktree", "add", &dir.to_string_lossy(), "-b", branch, &commit])?;
+    git(repo, &["worktree", "add", &dir.to_string_lossy(), "-b", branch, commit])?;
     Ok(())
 }
 

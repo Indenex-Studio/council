@@ -205,29 +205,73 @@ pub(crate) fn check_branch(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Restrict even a valid name to the matching branch and remote-tracking ref.
-/// Ignore configured refspecs and automatic tag following for this fetch.
-pub(crate) fn fetch_branch(repo: &Path, base: &str) -> Result<String> {
-    check_branch(base)?;
-    let remote = format!("refs/remotes/origin/{base}");
-    let refspec = format!("refs/heads/{base}:{remote}");
-    // Keep the offline fallback to a previously fetched remote-tracking branch.
-    let _ = git(repo, &["fetch", "-q", "--no-tags", "--refmap=", "origin", &refspec]);
-    Ok(remote)
+// A fetch source can match a tag even if spelled refs/heads/name. Only the
+// exact advertised head is authoritative. Never fall back to cached refs.
+struct OriginBranch {
+    source: String,
+    tracking: String,
+    origin: String,
+    commit: String,
+}
+
+fn origin_url(repo: &Path) -> Result<String> {
+    let origin = git(repo, &["remote", "get-url", "--all", "origin"])?;
+    ensure!(!origin.is_empty() && !origin.contains(['\r', '\n']), "expected one fetch URL for origin");
+    Ok(origin)
+}
+
+fn advertised_commit(repo: &Path, source: &str) -> Result<String> {
+    // ls-remote patterns can also match a suffix. Reject extra rows, even
+    // duplicates, and compare the complete ref name before using the OID.
+    let row = git(repo, &["ls-remote", "--exit-code", "--heads", "--refs", "origin", source])
+        .map_err(|_| anyhow::anyhow!("Cannot verify {source} on origin"))?;
+    let (oid, name) = row.split_once('\t').context("Malformed branch advertisement")?;
+    ensure!(name == source && matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected exactly one advertised {source} on origin");
+    Ok(oid.to_owned())
+}
+
+impl OriginBranch {
+    fn lookup(repo: &Path, base: &str) -> Result<Self> {
+        check_branch(base)?;
+        let source = format!("refs/heads/{base}");
+        let origin = origin_url(repo)?;
+        let commit = advertised_commit(repo, &source)?;
+        Ok(Self { source, tracking: format!("refs/remotes/origin/{base}"), origin, commit })
+    }
+
+    fn fetch(self, repo: &Path) -> Result<String> {
+        ensure!(origin_url(repo)? == self.origin, "Origin changed before fetch");
+        let previous = git(repo, &["show-ref", "--verify", "--hash", &self.tracking]).unwrap_or_default();
+        // Fetch objects only. No destination, configured ref mapping, FETCH_HEAD,
+        // automatic tags or pruning may publish an unverified result.
+        git(repo, &["fetch", "-q", "--no-write-fetch-head", "--no-tags", "--no-prune",
+            "--no-recurse-submodules", "--refmap=", "origin", &self.commit])
+            .map_err(|_| anyhow::anyhow!("Cannot fetch the advertised commit for {}", self.source))?;
+        ensure!(git(repo, &["cat-file", "-t", &self.commit])? == "commit", "Origin did not supply a commit");
+        ensure!(advertised_commit(repo, &self.source)? == self.commit && origin_url(repo)? == self.origin,
+            "Origin or {} changed during fetch", self.source);
+        // Empty previous means the ref must still be absent. Never follow a
+        // symbolic tracking ref into a local branch or overwrite a racing fetch.
+        git(repo, &["update-ref", "--no-deref", &self.tracking, &self.commit, &previous])?;
+        Ok(self.commit)
+    }
+}
+
+pub(super) fn fetch_branch(repo: &Path, base: &str) -> Result<String> {
+    OriginBranch::lookup(repo, base)?.fetch(repo)
 }
 
 pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
+    add_from_origin(repo, dir, branch, |root| OriginBranch::lookup(root, base))
+}
+
+fn add_from_origin(repo: &Path, dir: &Path, branch: &str, lookup: impl FnOnce(&Path) -> Result<OriginBranch>) -> Result<()> {
     let dest = dir.to_str().context("invalid device worktree path")?;
     ensure!(dir.is_absolute(), "device worktree must be absolute");
     let (_guard, root) = device_repo(repo)?;
     check_branch(branch)?;
-    let remote = fetch_branch(&root, base)?;
-    let local = format!("refs/heads/{base}");
-    // Even a fully qualified revision can resolve through a tag. Require an exact
-    // tracking ref or its exact offline local fallback, then pin the object ID.
-    let start = git(&root, &["show-ref", "--verify", "--hash", &remote])
-        .or_else(|_| git(&root, &["show-ref", "--verify", "--hash", &local]))
-        .with_context(|| format!("No tracking or local branch for {base:?} on the device"))?;
+    let start = lookup(&root)?.fetch(&root)?;
     metadata_at(&root, &repo.canonicalize()?)?;
     git(&root, &["worktree", "add", "-q", "-b", branch, dest, &start])?;
     Ok(())
@@ -336,38 +380,121 @@ pub(super) mod tests {
         Ok(())
     }
 
+    const SOURCE: &str = "refs/heads/topic";
+    const TRACKING: &str = "refs/remotes/origin/topic";
+
+    fn bare_origin(repo: &Path, home: &Path) -> Result<PathBuf> {
+        let origin = home.join("origin.git");
+        let path = origin.to_str().unwrap();
+        git(repo, &["clone", "-q", "--bare", ".", path])?;
+        git(repo, &["remote", "add", "origin", path])?;
+        Ok(origin)
+    }
+
+    // Create a commit that initially exists only on the bare origin.
+    fn remote_commit(origin: &Path) -> Result<String> {
+        git(origin, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "remote topic"])
+    }
+
     #[test]
-    fn device_worktrees_ignore_tags_spelling_full_branch_refs() -> Result<()> {
+    fn remote_decoy_alone_cannot_replace_cached_or_local_branches() -> Result<()> {
         let (home, repo, _) = fixture()?;
-        // An empty local origin makes the fallback deterministic and keeps fetch offline.
-        let origin = home.path().join("origin.git");
-        git(&repo, &["init", "-q", "--bare", origin.to_str().unwrap()])?;
-        git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()])?;
-        let decoy = git(&repo, &["rev-parse", "HEAD"])?;
-        for reference in ["refs/remotes/origin/topic", "refs/heads/topic"] {
-            git(&repo, &["tag", reference, &decoy])?;
+        let origin = bare_origin(&repo, home.path())?;
+        let decoy = remote_commit(&origin)?;
+        git(&origin, &["update-ref", "refs/tags/refs/heads/topic", &decoy])?;
+        for reference in [SOURCE, TRACKING] {
+            git(&repo, &["tag", reference, "HEAD"])?;
         }
-        let missing = home.path().join("missing");
-        assert!(add_worktree(&repo, &missing, "must-not-exist", "topic").is_err());
-        assert!(!missing.exists());
-        assert!(git(&repo, &["show-ref", "--verify", "refs/heads/must-not-exist"]).is_err());
+        let dest = home.path().join("missing");
+        for cached in [false, true] {
+            if cached {
+                git(&repo, &["update-ref", SOURCE, "HEAD"])?;
+                git(&repo, &["update-ref", TRACKING, "HEAD"])?;
+            }
+            let before = git(&repo, &["show-ref"])?;
+            assert!(add_worktree(&repo, &dest, "worker", "topic").is_err());
+            assert!(fetch_branch(&repo, "topic").is_err());
+            assert_eq!(git(&repo, &["show-ref"])?, before);
+            assert!(!dest.exists() && !repo.join(".git/FETCH_HEAD").exists());
+            assert!(git(&repo, &["cat-file", "-t", &decoy]).is_err());
+        }
+        Ok(())
+    }
 
-        let advance = |message: &str| -> Result<String> {
-            git(&repo, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                "commit", "--allow-empty", "-qm", message])?;
-            git(&repo, &["rev-parse", "HEAD"])
-        };
-        let local = advance("local fallback")?;
-        git(&repo, &["update-ref", "refs/heads/topic", &local])?;
-        let fallback = home.path().join("fallback");
-        add_worktree(&repo, &fallback, "offline", "topic")?;
-        assert_eq!(git(&fallback, &["rev-parse", "HEAD"])?, local);
+    #[test]
+    fn real_remote_branch_wins_over_remote_and_local_decoys() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        let origin = bare_origin(&repo, home.path())?;
+        let real = remote_commit(&origin)?;
+        git(&origin, &["update-ref", "refs/tags/refs/heads/topic", "HEAD"])?;
+        git(&origin, &["update-ref", SOURCE, &real])?;
+        git(&repo, &["tag", TRACKING, "HEAD"])?;
+        let dest = home.path().join("verified");
+        add_worktree(&repo, &dest, "worker", "topic")?;
+        assert_eq!(git(&dest, &["rev-parse", "HEAD"])?, real);
+        assert_eq!(git(&repo, &["show-ref", "--verify", "--hash", TRACKING])?, real);
 
-        let tracking = advance("cached tracking branch")?;
-        git(&repo, &["update-ref", "refs/remotes/origin/topic", &tracking])?;
-        let preferred = home.path().join("preferred");
-        add_worktree(&repo, &preferred, "preferred", "topic")?;
-        assert_eq!(git(&preferred, &["rev-parse", "HEAD"])?, tracking);
+        // A concurrent tracking update after verification cannot redirect a local continuation.
+        let pinned = fetch_branch(&repo, "topic")?;
+        git(&repo, &["update-ref", TRACKING, "HEAD"])?;
+        let continued = home.path().join("continued");
+        crate::projects::git::add_worktree_at(&repo, &continued, "continued", &pinned)?;
+        assert_eq!(git(&continued, &["rev-parse", "HEAD"])?, real);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_remote_head_between_lookup_and_fetch_cannot_publish() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        let origin = bare_origin(&repo, home.path())?;
+        let advertised = remote_commit(&origin)?;
+        git(&origin, &["update-ref", SOURCE, &advertised])?;
+        git(&origin, &["update-ref", "refs/heads/keep", &advertised])?;
+        git(&repo, &["update-ref", TRACKING, "HEAD"])?;
+        let before = git(&repo, &["show-ref"])?;
+        let dest = home.path().join("changed");
+        let result = add_from_origin(&repo, &dest, "worker", |root| {
+            let pin = OriginBranch::lookup(root, "topic")?;
+            assert_eq!(pin.commit, advertised);
+            // Keep the original OID fetchable, so only rechecking the advertisement catches this.
+            git(&origin, &["update-ref", SOURCE, "HEAD"])?;
+            Ok(pin)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed during fetch"));
+        assert_eq!(git(&repo, &["show-ref"])?, before);
+        assert!(!dest.exists() && !repo.join(".git/FETCH_HEAD").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_origin_between_lookup_and_fetch_is_rejected_even_for_the_same_commit() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        let origin = bare_origin(&repo, home.path())?;
+        git(&origin, &["update-ref", SOURCE, "HEAD"])?;
+        let other = home.path().join("other.git");
+        git(&origin, &["clone", "-q", "--bare", ".", other.to_str().unwrap()])?;
+        let dest = home.path().join("switched");
+        let result = add_from_origin(&repo, &dest, "worker", |root| {
+            let pin = OriginBranch::lookup(root, "topic")?;
+            git(&repo, &["remote", "set-url", "origin", other.to_str().unwrap()])?;
+            Ok(pin)
+        });
+        assert!(result.unwrap_err().to_string().contains("Origin changed before fetch"));
+        assert!(!dest.exists());
+        assert!(git(&repo, &["show-ref", "--verify", TRACKING]).is_err());
+    }
+
+    #[test]
+    fn ambiguous_remote_advertisement_is_rejected() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        let origin = bare_origin(&repo, home.path())?;
+        git(&origin, &["update-ref", SOURCE, "HEAD"])?;
+        git(&origin, &["update-ref", "refs/heads/extra/refs/heads/topic", "HEAD"])?;
+        let dest = home.path().join("ambiguous");
+        assert!(add_worktree(&repo, &dest, "worker", "topic").is_err());
+        assert!(!dest.exists());
+        assert!(git(&repo, &["show-ref", "--verify", TRACKING]).is_err());
         Ok(())
     }
 
