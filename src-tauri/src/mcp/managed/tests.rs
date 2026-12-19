@@ -1649,106 +1649,217 @@ async fn t74_claude_stdout_eof_aborts_partial_write_with_live_launcher() {
     }
 }
 
-async fn claude_results(prompts: usize, complete: bool) {
+async fn claude_results(variant: &str) {
     use crate::projects::{self, worker::Cmd};
     use std::time::Duration;
-    let variant = if complete { "all" } else { "first" };
-    let (folder, st, t) = claude_fixture(&format!("claude-results-{variant}-{prompts}"));
+    let (folder, st, t) = claude_fixture(&format!("claude-results-{variant}"));
     let dir = folder.path();
+    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
+    std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    std::fs::write(&scratch, "fixture").unwrap();
     let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
     *st.status_tx.lock().unwrap() = Some(tx);
-    let barrier = Arc::new(tokio::sync::Notify::new());
+    let startup = variant == "startup";
     let sink: crate::chats::Sink = {
-        let barrier = barrier.clone();
+        let st = st.clone();
+        let id = t.id.clone();
         Arc::new(move |_, v| {
-            // The fake sends this frame immediately after the first result.
-            if v["kind"] == "delta" && v["text"] == "first result processed" {
-                barrier.notify_one();
+            // Register the follow-ups before the launch task even starts.
+            if v["kind"] == "status" && v["status"] == "starting" {
+                let workers = st.workers.try_lock().unwrap();
+                let tx = workers.get(&id).unwrap();
+                if startup {
+                    tx.send(Cmd::Send("initial".into())).unwrap();
+                } else {
+                    for i in 1..=2 {
+                        tx.send(Cmd::Send(format!("follow-up {i}"))).unwrap();
+                    }
+                }
             }
         })
     };
-    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("initial".into()))
-        .await
-        .unwrap();
-    let scratch = dir.join(projects::WORKER_TMP).join("in-use");
-    std::fs::write(&scratch, "fixture").unwrap();
-    let mut expected = String::from("initial\n");
-    for index in 1..prompts {
-        let text = format!("follow-up {index}");
-        expected.push_str(&format!("{text}\n"));
-        projects::command(&st, &t.id, Cmd::Send(text))
-            .await
-            .unwrap();
-    }
-    tokio::time::timeout(Duration::from_secs(3), barrier.notified())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dir.join("dispatch")).unwrap(),
-        expected
-    );
-    assert_eq!(st.store.thread(&t.id).unwrap().status, "working");
-    assert!(scratch.exists());
-    while let Ok(change) = changes.try_recv() {
-        assert!(
-            matches!(change.new.as_str(), "starting" | "working"),
-            "{change:?}"
-        );
-    }
-
-    std::fs::write(dir.join("release"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        if complete {
-            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+    projects::worker::spawn(
+        st.clone(),
+        sink,
+        t.id.clone(),
+        (!startup).then(|| "initial".into()),
+    )
+    .await
+    .unwrap();
+    let approval = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(item) = st
+                .store
+                .items(&t.id, None)
+                .unwrap()
+                .into_iter()
+                .find(|i| i.kind == "approval")
+            {
+                break item;
             }
-            projects::stop(&st, &t.id).await.unwrap();
-        }
-        while projects::is_running(&st, &t.id).await {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("Claude follow-ups did not settle");
-    let mut idle = 0;
-    while let Ok(change) = changes.try_recv() {
-        idle += usize::from(change.new == "idle");
+    .unwrap();
+    projects::answer(&st, &t.id, &approval.id, false, false)
+        .await
+        .unwrap();
+    wait_for_file(&dir.join("barrier"), "denied").await;
+    let log = dir.join("dispatch");
+    let mut expected = String::from("initial\n");
+    let count = match variant {
+        "all" => 3,
+        "first" | "limit" => 2,
+        _ => 1,
+    };
+    for index in 1..=count {
+        if index > 1 {
+            expected.push_str(&format!("follow-up {}\n", index - 1));
+            wait_for_file(&log, &expected).await;
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), expected);
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "working");
+        assert!(scratch.exists());
+        while let Ok(change) = changes.try_recv() {
+            assert!(
+                matches!(
+                    change.new.as_str(),
+                    "starting" | "working" | "waiting_for_you"
+                ),
+                "{change:?}"
+            );
+        }
+        match variant {
+            "interrupt" => projects::interrupt(&st, &t.id).await.unwrap(),
+            "stop" => projects::stop(&st, &t.id).await.unwrap(),
+            _ => std::fs::write(dir.join(format!("release-{index}")), "").unwrap(),
+        }
     }
-    assert_eq!(idle, usize::from(complete));
+    let idle = matches!(variant, "startup" | "all" | "interrupt");
+    let limited = matches!(variant, "burst" | "limit");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if idle {
+            while scratch.exists() || st.store.thread(&t.id).unwrap().status != "idle" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } else {
+            while projects::is_running(&st, &t.id).await || (variant == "stop" && scratch.exists())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .expect("Claude follow-ups did not settle");
+    let status = if idle {
+        "idle"
+    } else if limited {
+        "usage_limit"
+    } else if variant == "stop" {
+        "stopped"
+    } else {
+        "failed"
+    };
+    assert_eq!(st.store.thread(&t.id).unwrap().status, status);
+    assert_eq!(changes.try_recv().unwrap().new, status);
+    assert!(changes.try_recv().is_err());
+    assert_eq!(scratch.exists(), limited || variant == "first");
+    if idle {
+        projects::stop(&st, &t.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(log).unwrap(), expected);
+    if !idle && variant != "stop" {
+        let tail = if limited { "tail" } else { "after-eof" };
+        assert_eq!(std::fs::read_to_string(dir.join(tail)).unwrap(), "");
+    }
     let items = st.store.items(&t.id, None).unwrap();
     let warnings: Vec<_> = items
         .iter()
-        .filter(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"))
+        .filter(|i| i.text.contains("queued message"))
         .collect();
-    if complete {
+    if matches!(variant, "all" | "startup") {
         assert!(warnings.is_empty());
-        assert!(!scratch.exists());
     } else {
-        assert!(scratch.exists());
-        let thread = st.store.thread(&t.id).unwrap();
-        assert_eq!(thread.status, "failed");
         assert_eq!(warnings.len(), 1);
-        let warning = thread.error.unwrap();
-        assert_eq!(warnings[0].text, warning);
-        let count = if prompts == 2 {
-            "One in-flight request"
+        let msg = &warnings[0].text;
+        let count = if count == 2 {
+            "One queued message was not sent"
         } else {
-            "2 in-flight requests"
+            "2 queued messages were not sent"
         };
-        assert!(warning.contains(count), "{warning}");
-        assert!(!warning.contains("queued message"));
-        assert!(warning.contains("did not replay"));
-        assert_eq!(std::fs::read_to_string(dir.join("after-eof")).unwrap(), "");
+        assert!(msg.contains(count), "{msg}");
+        if variant != "interrupt" {
+            assert!(msg.contains("did not replay"), "{msg}");
+        }
+    }
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i.text.contains("Delivery is uncertain"))
+            .count(),
+        usize::from(matches!(variant, "first" | "stop"))
+    );
+    if limited {
+        assert!(crate::chats::limits(&st).iter().any(|l| l.limited));
     }
 }
 
 #[tokio::test]
 async fn t74_claude_first_result_does_not_finish_outstanding_followups_on_eof() {
-    claude_results(3, false).await;
-    claude_results(2, false).await;
+    claude_results("first").await;
 }
 
 #[tokio::test]
 async fn t74_claude_final_result_publishes_one_idle_and_cleans_scratch() {
-    claude_results(3, true).await;
+    claude_results("all").await;
+}
+
+#[tokio::test]
+async fn t74_claude_terminal_limit_supersedes_deferred_idle_and_seals_queue() {
+    claude_results("burst").await;
+    claude_results("limit").await;
+}
+
+#[tokio::test]
+async fn t74_claude_startup_followup_prevents_initial_idle() {
+    claude_results("startup").await;
+}
+
+#[tokio::test]
+async fn t74_claude_control_frames_bypass_queued_prompts() {
+    claude_results("interrupt").await;
+    claude_results("stop").await;
+}
+
+#[tokio::test]
+async fn t74_claude_empty_startup_publishes_one_idle_without_dispatch() {
+    use crate::projects;
+    use std::time::Duration;
+    let (folder, st, t) = claude_fixture("claude-results-startup");
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(t.status, "starting"); // No duplicate transition for this fixture.
+        assert_eq!(changes.recv().await.unwrap().new, "idle");
+        projects::stop(&st, &t.id).await.unwrap();
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(changes.try_recv().unwrap().new, "stopped");
+    assert!(changes.try_recv().is_err());
+    assert!(!folder.path().join("dispatch").exists());
 }

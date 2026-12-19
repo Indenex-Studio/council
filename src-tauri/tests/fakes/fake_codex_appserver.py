@@ -191,24 +191,58 @@ def claude_result():
           "result": "fixture complete", "permission_denials": []})
 
 if mode.startswith("claude-results-"):
-    import time
-    count = int(mode.split("-")[-1])
-    for _ in range(count):
-        prompt = read()
-        assert prompt["type"] == "user"
+    import signal, time
+    signal.alarm(12)
+    variant = mode.removeprefix("claude-results-")
+
+    def prompt():
+        frame = read()
+        assert frame["type"] == "user"
         with Path("dispatch").open("a") as log:
-            print(prompt["message"]["content"], file=log)
-    claude_result()
-    send({"type": "stream_event", "event": {"type": "content_block_delta",
-          "delta": {"type": "text_delta", "text": "first result processed"}}})
-    while not Path("release").exists():
-        time.sleep(.005)
-    if mode.startswith("claude-results-all"):
-        for _ in range(count - 1):
+            print(frame["message"]["content"], file=log)
+
+    def release(index):
+        while not Path(f"release-{index}").exists():
+            time.sleep(.002)
+
+    limit = {"type": "result", "subtype": "success", "is_error": True,
+             "api_error_status": 429, "result": "Usage limit", "permission_denials": []}
+
+    prompt()
+    # A control exchange is a FIFO barrier. Even with follow-ups already
+    # queued the next input must be a denial, never another user frame.
+    send({"type": "control_request", "request_id": "gate", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch x"}}})
+    reply = read()
+    assert reply["response"]["request_id"] == "gate"
+    assert reply["response"]["response"]["behavior"] == "deny"
+    Path("barrier").write_text("denied")
+    if variant == "interrupt":
+        assert read()["request"]["subtype"] == "interrupt"
+        send({"type": "result", "subtype": "error_during_execution",
+              "is_error": True, "result": "interrupted", "permission_denials": []})
+    else:
+        release(1)
+        if variant == "burst":
+            # Both frames available in the same pipe read, before dispatch.
+            success = {"type": "result", "subtype": "success", "is_error": False}
+            os.write(1, (json.dumps(success) + "\n" + json.dumps(limit) + "\n").encode())
+        else:
             claude_result()
-        sys.stdin.read()
-        sys.exit(0)
-    close_output()
+        if variant in ("all", "first", "limit"):
+            prompt()
+            release(2)
+            if variant == "first":
+                close_output()
+            if variant == "limit":
+                send(limit)
+            else:
+                claude_result()
+                prompt()
+                release(3)
+                claude_result()
+    Path("tail").write_text(sys.stdin.read())
+    sys.exit(0)
 
 if mode == "claude-eof":
     # Use the same isolated pipe fixture with Claude's stream-json protocol.

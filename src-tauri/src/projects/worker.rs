@@ -74,7 +74,6 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 /// All local and device launches register before even the first CLI probe.
 /// Report discovery errors to the caller while the task owns cleanup.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Option<String>) -> Result<()> {
-    let has_first = first.is_some();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let signals = Signals::default();
     if let Some(m) = first {
@@ -107,7 +106,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
             Err(e) => Err(e),
             Ok(spec) => {
                 let _ = ready.take().unwrap().send(Ok(()));
-                run(st.clone(), sink.clone(), thread_id.clone(), spec, &mut rx, has_first, signals).await
+                run(st.clone(), sink.clone(), thread_id.clone(), spec, &mut rx, signals).await
             }
         };
         // Retain the receiver through discovery, account validation and
@@ -214,9 +213,9 @@ struct Ctx {
     steer_replies: HashMap<u64, SteerReply>,
     completion: Option<&'static str>,
     writing_prompt: bool,
-    // Claude stream-json allows multiple writes before a result. Only a
-    // terminal result retires a fully written user message.
-    claude_in_flight: usize,
+    // Claude can coalesce overlapping prompts into one uncorrelated result.
+    // Keep one active turn. Control frames never enter the prompt queue.
+    claude_busy: bool,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -265,16 +264,17 @@ impl Ctx {
 
     fn ready_to_send(&self) -> bool {
         if self.unsent() == 0 { return false; }
-        // Claude streams user input directly. Only Codex needs a verified
-        // thread and must wait for turn IDs and interrupt acknowledgements.
-        self.kind == BackendKind::Claude || (self.codex_thread.is_some()
+        if self.kind == BackendKind::Claude {
+            return !self.claude_busy && !self.interrupting && self.status != "usage_limit";
+        }
+        self.codex_thread.is_some()
             && self.codex_start.is_none() && self.steer.is_none()
-            && (self.retry.is_none() || self.codex_turn.is_none()) && !self.interrupting)
+            && (self.retry.is_none() || self.codex_turn.is_none()) && !self.interrupting
     }
 
     fn in_flight(&self, partial: bool) -> usize {
         match self.kind {
-            BackendKind::Claude => self.claude_in_flight + usize::from(partial),
+            BackendKind::Claude => usize::from(self.claude_busy || partial),
             BackendKind::Codex => usize::from(partial || self.codex_start.is_some()
                 || self.codex_turn.is_some() || self.steer.is_some()),
         }
@@ -323,7 +323,11 @@ impl Ctx {
 
     fn apply(&mut self, e: BackendEvent) {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
-            if matches!(e, BackendEvent::TurnDone { .. })
+            if self.kind == BackendKind::Claude && (s == "usage_limit" || self.status == "usage_limit") {
+                // A limit can arrive behind a success whose idle is still deferred.
+                self.completion = None;
+                self.set_status("usage_limit", None);
+            } else if matches!(e, BackendEvent::TurnDone { .. })
                 && matches!(s, "idle" | "failed") {
                 self.completion = Some(s);
             } else if !(self.status == "waiting_for_you" && s == "working") {
@@ -430,7 +434,7 @@ impl Ctx {
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
                 if self.kind == BackendKind::Claude {
-                    self.claude_in_flight = self.claude_in_flight.saturating_sub(1);
+                    self.claude_busy = false;
                 }
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
@@ -468,7 +472,7 @@ async fn write_line(stdin: &mut GroupInput<'_>, line: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, has_first: bool, signals: Signals) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, rx: &mut mpsc::UnboundedReceiver<Cmd>, signals: Signals) -> Result<()> {
     let Signals { startup, stop } = signals;
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -500,7 +504,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             steer_replies: HashMap::new(),
             completion: None,
             writing_prompt: false,
-            claude_in_flight: 0,
+            claude_busy: false,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -562,9 +566,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
 
             let mut lines = BufReader::new(stdout).lines();
             let mut closing = false;
-            if account.kind == BackendKind::Claude && !has_first {
-                // Claude prints nothing until it gets a message: it is ready and waiting.
-                ctx.set_status("idle", None);
+            if account.kind == BackendKind::Claude {
+                // Both the initial prompt and follow-ups accepted during startup
+                // are in rx. Only publish readiness if there is no work.
+                ctx.completion = Some("idle");
             }
             loop {
                 ctx.expire_steer();
@@ -592,9 +597,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             }
                             ctx.steer = None;
                             ctx.retry = None;
-                            if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
-                                if discarded { ctx.completion = Some("idle"); }
-                            } else if !codex_worker || !ctx.interrupting {
+                            if ctx.in_flight(false) == 0 {
+                                if discarded && ctx.status != "usage_limit" { ctx.completion = Some("idle"); }
+                            } else if !ctx.interrupting {
                                 interrupt(&mut ctx, &mut stdin).await?;
                             }
                         }
@@ -610,6 +615,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             match account.kind {
                                 BackendKind::Claude => {
                                     for e in claude::parse_line(&l) { ctx.apply(e); }
+                                    if ctx.status == "usage_limit" && !ctx.claude_busy {
+                                        break;
+                                    }
                                 }
                                 BackendKind::Codex => {
                                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
@@ -676,7 +684,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         // inside initialize and verify_session. Preserve the original cause.
         let unsent = ctx.unsent() + seal_queue(rx).await + usize::from(no_bytes);
         let uncertain = ctx.in_flight(ctx.writing_prompt && !no_bytes);
-        let report = ctx.writing_prompt || ctx.claude_in_flight > 0
+        let report = ctx.writing_prompt || ctx.claude_busy
             || (!ctx.stopping && (unsent > 0 || uncertain > 0));
         let warning = if report { delivery_warning(unsent, uncertain) } else { String::new() };
         let outcome = cleanup.context("Reaping worker process group").and(session);
@@ -698,6 +706,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             if ctx.codex_thread.is_none() {
                 bail!("Codex exited before session verification.{warning}");
             }
+        }
+        if !codex_worker && !ctx.stopping && ctx.status == "usage_limit" {
+            if report {
+                ctx.add("error", "Council", &format!("Claude reached its usage limit.{warning}"), None, None, None);
+            }
+            return Ok(());
         }
         if !ctx.stopping && report {
             let backend = if codex_worker { "Codex" } else { "Claude" };
@@ -756,7 +770,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, text: String) -> Result
         BackendKind::Claude => {
             ctx.completion = None;
             write_line(stdin, &claude::user_message_line(&text)).await?;
-            ctx.claude_in_flight += 1;
+            ctx.claude_busy = true;
         }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => bail!("Codex session has not been verified"),
@@ -1075,7 +1089,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         steer_replies: HashMap::new(),
         completion: None,
         writing_prompt: false,
-        claude_in_flight: 0,
+        claude_busy: false,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
