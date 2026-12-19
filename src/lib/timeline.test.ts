@@ -1055,3 +1055,88 @@ it("coalesces offscreen bursts, suppresses stale sidebar rows and discards late 
     expect(chat.recent[0].id).toBe("current");
   } finally { vi.useRealTimers(); }
 });
+
+it.each(["ask", "group"] as const)("keeps the full %s jump anchored with bounded refreshes during a 100-event burst", async kind => {
+  vi.useFakeTimers();
+  const scroller = document.createElement("div");
+  const marker = document.createElement("div");
+  marker.dataset.item = "m100";
+  scroller.append(marker);
+  document.body.append(scroller);
+  try {
+    await chat.init();
+    const id = "expanded-" + kind;
+    const view = groupView(id);
+    view.chat.kind = kind;
+    const row = (n: number) => ({ id: "m" + n, chat_id: id, status: "done", text: "row " + n,
+      created_at: n, exchange: Math.floor(n / 2), speaker: n % 2 ? "seat" : "user" } as typeof view.messages[number]);
+    const history = Array.from({ length: 1200 }, (_, n) => row(n));
+    const full = { ...view, messages: history, has_older: false };
+    const hold = deferred<void>();
+    const payloads: number[] = [];
+    const get = vi.mocked(api.chatGet).mockImplementation(async (_, limit, _known, after, refresh) => {
+      if (!after) return limit ? { ...view, messages: history.slice(-limit) } : full;
+      const first = payloads.length === 0;
+      const messages = first ? [row(1200)] : [{ ...row(1), text: "updated" }, row(1201)];
+      payloads.push(messages.length);
+      if (first) await hold.promise;
+      return { ...full, messages };
+    });
+    await chat.open(id);
+    await chat.older(scroller, true);
+    expect(chat.view?.messages).toHaveLength(1200);
+    marker.getBoundingClientRect = () => new DOMRect(0, chat.view?.messages[1].text === "updated" ? 85 : 15, 100, 100);
+    const emit = listeners.get("chat-event")!;
+    for (let i = 0; i < 100; i++) emit({ kind: "changed", chat_id: id });
+    emit({ kind: "finished", chat_id: id, message_id: "m1" });
+    expect(payloads).toEqual([1]);
+    hold.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get.mock.calls.map(call => call[1])).toEqual([PAGE, undefined, PAGE, PAGE]);
+    expect(get.mock.calls.slice(2).map(call => call.slice(3))).toEqual([["m1199", []], ["m1200", ["m1"]]]);
+    expect(payloads).toEqual([1, 2]);
+    expect(chat.view?.messages).toHaveLength(1202);
+    expect(chat.view?.messages[1].text).toBe("updated");
+    expect(chat.view?.messages[100]).toBe(history[100]);
+    expect(chat.view?.messages.at(-1)?.id).toBe("m1201");
+    expect(chat.view?.has_older).toBe(false);
+    expect(scroller.scrollTop).toBe(70);
+    expect(historyCache.get<typeof full>("chat", id)?.messages).toHaveLength(PAGE);
+  } finally {
+    scroller.remove();
+    await chat.open(null);
+    vi.useRealTimers();
+  }
+});
+
+it("catches up in order across multiple forward pages and drops a late page after navigation", async () => {
+  const view = groupView("catchup");
+  const rows = Array.from({ length: 243 }, (_, n) => ({
+    id: String(n), chat_id: view.chat.id, text: String(n), status: "done",
+  } as typeof view.messages[number]));
+  let end = 100;
+  const sizes: number[] = [];
+  const last = deferred<typeof view>();
+  const get = vi.mocked(api.chatGet).mockImplementation(async (id, limit, _, after) => {
+    if (id !== view.chat.id) return groupView(id);
+    if (after === "242") return last.promise;
+    if (!after) return { ...view, has_older: !!limit, messages: rows.slice(limit ? end - limit : 0, end) };
+    const start = Number(after) + 1;
+    const messages = rows.slice(start, Math.min(end, start + limit!));
+    sizes.push(messages.length);
+    return { ...view, messages, has_newer: start + messages.length < end };
+  });
+  await chat.open(view.chat.id);
+  await chat.older(undefined, true);
+  end = rows.length;
+  await chat.reload();
+  await vi.waitFor(() => expect(chat.loading).toBe(false));
+  expect(sizes).toEqual([40, 40, 40, 23]);
+  expect(chat.view?.messages).toEqual(rows);
+  const delayed = chat.reload();
+  await chat.open("away");
+  last.resolve({ ...view, messages: rows.slice(0, 1), has_newer: true });
+  await delayed;
+  expect(chat.view?.chat.id).toBe("away");
+  expect(get).toHaveBeenCalledTimes(8);
+});

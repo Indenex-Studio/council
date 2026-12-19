@@ -256,6 +256,35 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// An expanded view already has the rows through `after`. Page forward
+    /// without rescanning history, and patch earlier retries by primary key.
+    pub fn message_changes(&self, chat_id: &str, after: &str, refresh: &[String], limit: u32) -> Result<(Vec<Message>, bool)> {
+        let c = self.conn();
+        let cursor: i64 = c.query_row("SELECT rowid FROM messages WHERE chat_id=?1 AND id=?2",
+            params![chat_id, after], |r| r.get(0)).context("Invalid chat cursor")?;
+        let n = limit.clamp(1, 120) as usize;
+        let mut query = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3"))?;
+        let mut added = query.query_map(params![chat_id, cursor, (n + 1) as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = added.len() > n;
+        added.truncate(n);
+
+        // A new retry can begin on a previously completed row. The partial
+        // running index keeps this independent of the total history size.
+        let mut running = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND status='running' AND rowid<=?2 ORDER BY rowid DESC LIMIT ?3"))?;
+        let mut changed = running.query_map(params![chat_id, cursor, n as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        changed.reverse();
+        let mut lookup = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND id=?2 AND rowid<=?3"))?;
+        for id in refresh.iter().take(n) {
+            if !changed.iter().any(|m| &m.id == id) {
+                if let Some(m) = lookup.query_row(params![chat_id, id, cursor], msg_row).optional()? {
+                    changed.push(m);
+                }
+            }
+        }
+        changed.append(&mut added);
+        Ok((changed, more))
+    }
+
     /// Walk the chat index backwards, stopping between exchanges for side-by-side Ask.
     pub fn recent_messages(&self, chat_id: &str, limit: u32, ask: bool) -> Result<(Vec<Message>, bool)> {
         let c = self.conn();
@@ -377,6 +406,31 @@ mod tests {
         assert!(!s.has_running_message(&id).unwrap());
         s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "summary", label: "", text: "", status: "running", exchange: 0 }).unwrap();
         assert!(s.has_running_message(&id).unwrap());
+    }
+
+    #[test]
+    fn expanded_changes_page_forward_and_refresh_only_this_chats_retries() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_chat("group", "A").unwrap();
+        let b = s.create_chat("group", "B").unwrap();
+        let add = |id: &str| s.add_message(NewMessage { chat_id: id, seat_id: None, speaker: "seat", label: "", text: "row", status: "done", exchange: 0 }).unwrap().id;
+        let old = add(&a.id);
+        let cursor = add(&a.id);
+        let foreign = add(&b.id);
+        let later: Vec<_> = (0..5).map(|_| add(&a.id)).collect();
+        s.restart_message(&old).unwrap();
+        let (first, more) = s.message_changes(&a.id, &cursor, &[], 3).unwrap();
+        assert!(more);
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0].status, "running");
+        assert_eq!(first[3].id, later[2]);
+        s.finish_message(&old, "final", "done", None, None).unwrap();
+        let (last, more) = s.message_changes(&a.id, &later[2], &[old, foreign.clone()], 3).unwrap();
+        assert!(!more);
+        assert_eq!(last.len(), 3);
+        assert_eq!(last[0].text, "final");
+        assert_eq!(last[2].id, later[4]);
+        assert!(s.message_changes(&a.id, &foreign, &[], 3).is_err());
     }
 
     #[test]

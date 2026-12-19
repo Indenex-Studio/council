@@ -45,7 +45,10 @@ class ChatStore {
   verificationFailed = $state(false);
   private visit = 0;
   private request = 0;
-  private limit: number | undefined = PAGE;
+  private limit = PAGE;
+  // Only the mounted full history owns this index. Never cache it or keep
+  // the scroller alive after its component unmounts.
+  private expanded?: { positions: Map<string, number>; scroller?: WeakRef<HTMLElement> };
   private followup = false;
   private finished = new Set<string>();
   // A queued Remote event can arrive after the removal notification. Chat
@@ -158,6 +161,7 @@ class ChatStore {
     this.request++;
     this.target = id;
     this.limit = PAGE;
+    this.expanded = undefined;
     this.expansion = undefined;
     this.finished.clear();
     this.error = null;
@@ -202,7 +206,7 @@ class ChatStore {
   }
 
   async older(scroller?: HTMLElement, all = false) {
-    if (!this.target || this.limit === undefined) return;
+    if (!this.target || this.expanded) return;
     scroller?.dispatchEvent(new Event("unpin"));
     // Keep the displayed window committed until the expanded read succeeds.
     this.expansion = { limit: all ? undefined : this.limit + PAGE, scroller };
@@ -218,38 +222,69 @@ class ChatStore {
     this.followup = false;
     // Only a read started after completion can deliver the final text to
     // artifact callbacks. Keep later completions for the trailing request.
-    const finished = [...this.finished];
-    this.streamsDuringRead.clear();
     const expansion = this.expansion;
+    const expanded = this.expanded;
+    const prior = expanded && this.view;
+    const after = prior?.messages.at(-1)?.id;
+    const finished = [...this.finished].slice(0, after ? PAGE : undefined);
+    this.streamsDuringRead.clear();
     const limit = expansion ? expansion.limit : this.limit;
     this.loading = true;
     try {
-      const response = cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
+      const response = after ? await api.chatGet(id, PAGE, undefined, after, finished)
+        : cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
       if (response.chat.id === id) this.observeProject(id, response.chat.project_id ?? null, response.chat.association_generation);
       if (response.chat.id !== id || (response.chat.project_id ?? null) !== this.expectedProject || response.messages.some(m => m.chat_id !== id) ||
           (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
-      const v = response.unchanged && cached
+      let v = response.unchanged && cached
         ? { ...response, messages: cached.messages, has_older: cached.has_older, unchanged: false }
         : response;
+      const received = v.messages;
+      let restore = limit ? anchor(expansion?.scroller) : undefined;
+      if (expanded && prior && after) {
+        if (prior.chat.association_generation !== v.chat.association_generation || response.unchanged) {
+          throw new Error("Mismatched chat association");
+        }
+        const messages = received.length ? prior.messages.slice() : prior.messages;
+        let patched = false;
+        for (const row of received) {
+          const index = expanded.positions.get(row.id);
+          if (index === undefined) {
+            expanded.positions.set(row.id, messages.length);
+            messages.push(row);
+          } else {
+            messages[index] = row;
+            patched = true;
+          }
+        }
+        if (patched) restore = anchor(expanded.scroller?.deref());
+        v = { ...v, messages, revision: "", has_older: false };
+        this.followup ||= !!response.has_newer || this.finished.size > finished.length;
+      } else if (limit === undefined || expanded) {
+        this.expanded = {
+          positions: new Map(received.map((m, i) => [m.id, i])),
+          scroller: expansion?.scroller ? new WeakRef(expansion.scroller) : expanded?.scroller,
+        };
+      }
       if (!this.followup) {
-        if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, scope, limit);
-        else if (!historyCache.get("chat", id, scope)) {
+        if (!this.expanded && limit && limit <= MAX_WINDOW) historyCache.put(id, v, scope, limit);
+        else {
           historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE }, scope);
         }
       }
-      const restore = anchor(expansion?.scroller);
-      this.limit = limit;
+      this.limit = limit ?? PAGE;
       this.expansion = undefined;
       this.view = v;
       this.contextReady = true;
-      for (const m of v.messages) {
+      for (const m of received) {
         const owner = this.streamOwners.get(m.id);
         if (owner) owner.project = this.expectedProject;
         if (m.status !== "running" && !this.streamsDuringRead.has(m.id) && !this.retries.has(m.id)) this.clearStream(m.id);
       }
       for (const message of finished) {
         if (request !== this.request) return;
+        if (response.has_newer && !expanded?.positions.has(message)) continue;
         this.finished.delete(message);
         this.onFinished?.(message);
       }
@@ -263,6 +298,7 @@ class ChatStore {
         this.error = String(e);
         if (/no chat with id|mismatched chat|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
           this.followup = false;
+          this.expanded = undefined;
           historyCache.drop("chat", id);
           this.view = null;
           this.contextReady = false;

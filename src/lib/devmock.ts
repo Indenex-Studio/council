@@ -226,12 +226,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("no chat with id " + args.id);
         if (cmd === "chat_info") return { ...chat };
         const all = messages.filter(m => m.chat_id === chat.id);
+        const cursor = args.after ? all.findIndex(m => m.id === args.after) : -1;
+        if (args.after && cursor < 0) throw Error("Invalid chat cursor");
+        const n = Math.min(120, Math.max(1, Number(args.limit ?? 40)));
+        const refresh = new Set((args.refresh as string[] | undefined)?.slice(0, n));
+        const prior = all.slice(0, cursor + 1);
+        for (const m of prior.filter(m => m.status === "running").slice(-n)) refresh.add(m.id);
         let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
         while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
         return {
           chat: { ...chat }, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
-          messages: all.filter((m, i) => i >= start || m.status === "running").map(m => ({ ...m })),
-          has_older: start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
+          messages: (cursor < 0 ? all.filter((m, i) => i >= start || m.status === "running")
+            : [...prior.filter(m => refresh.has(m.id)), ...all.slice(cursor + 1, cursor + 1 + n)]).map(m => ({ ...m })),
+          has_newer: cursor >= 0 && cursor + 1 + n < all.length,
+          has_older: cursor < 0 && start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
           latest_summary: [...all].reverse().find(m => m.speaker === "summary" && m.status === "done" && m.text.trim())?.text ?? null,
         };
       }
