@@ -451,3 +451,26 @@ it("invalidates deleted project and group history even when folder cleanup faile
   expect(historyCache.get("project", projectId)).toBeUndefined();
   expect(historyCache.get("chat", id, projectId)).toBeUndefined();
 });
+
+it("retries a failed Git lookup and enables Remove only after fresh metadata arrives", async () => {
+  const view = { thread: { id: "W", project_id: "P", status: "stopped", backend: "claude" },
+    items: [], decisions: [], running: false, dirty: false } as unknown as ThreadView;
+  const git = deferred<ThreadView>();
+  let lookups = 0;
+  vi.spyOn(api, "threadGet").mockImplementation(async (_, limit) => {
+    if (limit !== 0) return view;
+    if (++lookups === 1) throw Error("Git unavailable");
+    return git.promise;
+  });
+  const component = mount(Thread, { target, props: { id: "W" } });
+  try {
+    await vi.waitFor(() => expect(target.textContent).toContain("Git unavailable"));
+    expect(action("Remove").disabled).toBe(true);
+    action("Retry").click();
+    await vi.waitFor(() => expect(lookups).toBe(2));
+    expect(action("Remove").disabled).toBe(true);
+    git.resolve(view);
+    await vi.waitFor(() => expect(action("Remove").disabled).toBe(false));
+    expect(target.textContent).not.toContain("Git unavailable");
+  } finally { await unmount(component); }
+});
