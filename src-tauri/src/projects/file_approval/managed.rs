@@ -8,7 +8,7 @@ use std::fs::{File, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{FileExt, MetadataExt, PermissionsExt},
+    fs::{MetadataExt, PermissionsExt},
     io::{AsRawFd, FromRawFd},
 };
 use std::path::Path;
@@ -154,34 +154,17 @@ fn check(file: &File, expected: &Identity) -> Result<u32> {
     Ok(m.mode() & 0o777)
 }
 
-// The original is opened read-only and held until publication returns. A
-// read lease cannot be acquired with an existing writable descriptor or
-// writable shared mapping. New writable opens must break the lease first.
-// Keep it on this private file description until drop, including unlink.
-fn exclude_writers(original: &File) -> bool {
-    // Linux asm-generic fcntl.h (x86_64 and aarch64). Use the ignored
-    // SIGURG for lease breaks instead of delivering SIGIO to the desktop.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        const F_SETSIG: i32 = 10;
-        let fd = original.as_raw_fd();
-        // SAFETY: all commands use scalar arguments and a live descriptor.
-        unsafe {
-            libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
-                && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0
-        }
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = original;
-        false
-    }
-}
+/// Once a staging name is visible, it can refer to a different file at
+/// any instant. Never delete by name, including after a failed transfer.
+#[derive(Debug)]
+pub(crate) struct StagingFailure;
 
-fn lease_intact(original: &File) -> bool {
-    // F_GETLEASE reports the target state during a pending break.
-    unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GETLEASE) == libc::F_RDLCK }
+impl std::fmt::Display for StagingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Publication failed. Automatic cleanup was unsafe. Check the target and any .council-patch-* entry at the checkout root before retrying.")
+    }
 }
+impl std::error::Error for StagingFailure {}
 
 struct Parent {
     relative: CString,
@@ -194,12 +177,15 @@ pub(crate) struct Prepared {
     name: CString,
     bytes: String,
     mode: u32,
-    original: Option<(File, Identity, String)>,
+    is_create: bool,
 }
 
 impl VerifiedOperation {
     pub(crate) fn supported(&self) -> bool {
+        // Linux has no unlink-if-same-inode operation. An exchange would
+        // leave a visible original that cannot safely be discarded.
         self.eligible()
+            && self.changes[0].action == Action::Create
             && (self.changes[0].path.parent() == Some(&self.root) || landlock::available())
     }
 
@@ -307,8 +293,8 @@ impl VerifiedOperation {
         };
         let target = parent.as_ref().map_or(&dir, |p| &p.pinned);
         let name = CString::new(change.path.file_name().context("missing name")?.as_bytes())?;
-        let (bytes, mode, original) = match change.action {
-            Action::Create => (change.diff.clone(), 0o600, None),
+        let (bytes, mode) = match change.action {
+            Action::Create => (change.diff.clone(), 0o600),
             Action::Edit => {
                 let file = leaf(target, &name)?;
                 let expected = &ids[index + 1];
@@ -317,11 +303,7 @@ impl VerifiedOperation {
                 (&file).take(LIMIT as u64 + 1).read_to_string(&mut base)?;
                 ensure!(base.len() <= LIMIT, "oversize");
                 check(&file, expected)?;
-                (
-                    apply(&base, &change.diff).context("patch mismatch")?,
-                    mode,
-                    Some((file, expected.clone(), base)),
-                )
+                (apply(&base, &change.diff).context("patch mismatch")?, mode)
             }
         };
         Ok(Prepared {
@@ -330,7 +312,7 @@ impl VerifiedOperation {
             name,
             bytes,
             mode,
-            original,
+            is_create: change.action == Action::Create,
         })
     }
 }
@@ -368,11 +350,10 @@ impl Prepared {
         Ok(())
     }
 
-    // Cross-directory rename takes the filesystem rename lock. The Landlock
-    // check runs inside this operation, including on rollback. Never link or
-    // unlink via a movable nested directory.
-    fn transfer(&self, stage: &CStr, flags: u32) -> Result<()> {
-        let rename = || {
+    // The only operation consuming a staging name is the non-replacing
+    // publication itself, under the cross-directory rename lock.
+    fn transfer(&self, stage: &CStr) -> Result<()> {
+        landlock::run(&self.dir, || {
             self.current_parent()?;
             // SAFETY: both names are single components, both fds held live.
             let rc = unsafe {
@@ -381,141 +362,68 @@ impl Prepared {
                     stage.as_ptr(),
                     self.target().as_raw_fd(),
                     self.name.as_ptr(),
-                    flags,
+                    libc::RENAME_NOREPLACE,
                 )
             };
             ensure!(rc == 0, "publication refused");
             Ok(())
-        };
-        if self.parent.is_some() {
-            landlock::run(&self.dir, rename)
-        } else {
-            rename()
-        }
+        })
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
-        self.publish_at_exchange(|| {})
-    }
-
-    fn publish_at_exchange(self, before_exchange: impl FnOnce()) -> Result<()> {
-        self.publish_with_hooks(before_exchange, || {})
-    }
-
-    fn publish_with_hooks(
-        self,
-        before_exchange: impl FnOnce(),
-        after_validation: impl FnOnce(),
-    ) -> Result<()> {
-        let dir = &self.dir;
-        let bytes = &self.bytes;
-        let mode = self.mode;
+    fn anonymous(&self) -> Result<File> {
+        ensure!(
+            self.is_create,
+            "Managed edits are disabled because safe cleanup is unavailable."
+        );
+        self.current_parent()?;
         // SAFETY: O_TMPFILE creates an unnamed regular file in this filesystem.
         let mut temp = fd(unsafe {
             libc::openat(
-                dir.as_raw_fd(),
+                self.dir.as_raw_fd(),
                 c".".as_ptr(),
                 libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
                 0o600u32,
             )
         })?;
-        temp.write_all(bytes.as_bytes())?;
-        temp.set_permissions(Permissions::from_mode(mode))?;
-        if self.original.is_none() && self.parent.is_none() {
+        temp.write_all(self.bytes.as_bytes())?;
+        temp.set_permissions(Permissions::from_mode(self.mode))?;
+        Ok(temp)
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
+        let temp = self.anonymous()?;
+        if self.parent.is_none() {
             return self.link(&temp, &self.name);
         }
-        self.current_parent()?;
-        if let Some((original, expected, _)) = &self.original {
-            check(original, expected)?;
-            check(&leaf(self.target(), &self.name)?, expected)?;
-            // Refuse unavailable lease support and existing writers before
-            // changing any visible name. A fresh lease is mandatory at cleanup.
-            ensure!(
-                exclude_writers(original) && lease_intact(original),
-                "cannot exclude writers"
-            );
-            ensure!(
-                unsafe { libc::fcntl(original.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) } == 0,
-                "cannot release preflight lease"
-            );
-        }
+        self.publish_staged(&temp, |stage| self.transfer(stage))
+    }
+
+    fn publish_staged(
+        &self,
+        temp: &File,
+        transfer: impl FnOnce(&CStr) -> Result<()>,
+    ) -> Result<()> {
+        let expected = temp.metadata()?;
+        let same = |parent: &File, name: &CStr| {
+            leaf(parent, name)
+                .and_then(|file| Ok(file.metadata()?))
+                .is_ok_and(|actual| {
+                    actual.dev() == expected.dev()
+                        && actual.ino() == expected.ino()
+                        && actual.nlink() == 1
+                })
+        };
         let stage = CString::new(format!(".council-patch-{}", uuid::Uuid::new_v4()))?;
-        self.link(&temp, &stage)?;
-        let dir = self.dir.as_raw_fd();
-        let same = |parent: &File, name: &CStr, f: &File| -> bool {
-            let Ok(a) = leaf(parent, name).and_then(|x| Ok(x.metadata()?)) else {
-                return false;
-            };
-            let Ok(b) = f.metadata() else { return false };
-            (a.dev(), a.ino()) == (b.dev(), b.ino())
-        };
-        let remove = |f: &File| {
-            if same(&self.dir, &stage, f) {
-                unsafe {
-                    libc::unlinkat(dir, stage.as_ptr(), 0);
-                }
-            }
-        };
-        before_exchange();
-        let Some((original, _, base)) = &self.original else {
-            if !same(&self.dir, &stage, &temp)
-                || self.transfer(&stage, libc::RENAME_NOREPLACE).is_err()
-            {
-                remove(&temp);
-                anyhow::bail!("create failed");
-            }
-            self.current_parent()?;
-            ensure!(
-                same(self.target(), &self.name, &temp),
-                "concurrent replacement"
-            );
-            return Ok(());
-        };
-        if self.transfer(&stage, libc::RENAME_EXCHANGE).is_err() {
-            remove(&temp);
-            anyhow::bail!("exchange failed");
-        }
-        // An exchange changes ctime. Compare both still-open inodes and their
-        // exact bytes before discarding the displaced entry. Never follow a link.
-        let unchanged = |file: &File, text: &str| {
-            let Ok(m) = file.metadata() else { return false };
-            if m.len() != text.len() as u64 || m.nlink() != 1 || m.mode() & 0o7777 != mode {
-                return false;
-            }
-            let mut bytes = vec![0; text.len()];
-            file.read_exact_at(&mut bytes, 0).is_ok() && bytes == text.as_bytes()
-        };
-        let old_here = same(&self.dir, &stage, original);
-        let new_here = same(self.target(), &self.name, &temp);
-        let valid = old_here && new_here && unchanged(original, base) && unchanged(&temp, bytes);
-        after_validation();
-        // A writer can still hold the displaced inode even when both reads
-        // matched. Acquire exclusion, then repeat validation under the lease.
-        if !valid
-            || !exclude_writers(original)
-            || !unchanged(original, base)
-            || !same(&self.dir, &stage, original)
-            || !same(self.target(), &self.name, &temp)
-            || !unchanged(&temp, bytes)
-            || !lease_intact(original)
+        self.link(temp, &stage)?;
+        // No cleanup guard or retry after this point. A failed rename can
+        // leave our inode, an unrelated replacement, or no name at all.
+        if !same(&self.dir, &stage)
+            || transfer(&stage).is_err()
+            || self.current_parent().is_err()
+            || !same(self.target(), &self.name)
         {
-            if old_here || new_here {
-                // Both inodes have been visible. A writer may also have opened
-                // the replacement. Preserve both names on rollback or failure.
-                let _ = self.transfer(&stage, libc::RENAME_EXCHANGE);
-            }
-            anyhow::bail!("concurrent replacement");
+            return Err(StagingFailure.into());
         }
-        self.current_parent()?;
-        ensure!(
-            same(&self.dir, &stage, original) && lease_intact(original),
-            "original retained"
-        );
-        // SAFETY: one private staging name at the pinned checkout root.
-        ensure!(
-            unsafe { libc::unlinkat(dir, stage.as_ptr(), 0) } == 0,
-            "original retained"
-        );
         Ok(())
     }
 }
@@ -536,84 +444,101 @@ mod tests {
     }
 
     #[test]
-    fn managed_preserves_open_writer_after_exchange_and_validation() {
-        for write_during_cleanup in [true, false] {
+    fn managed_edit_denial_preserves_open_writer_and_unrelated_entry() {
+        use std::os::unix::fs::FileExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let target = root.join("notes.md");
+        let unrelated = root.join(".council-patch-unrelated");
+        fs::write(&target, "old\n").unwrap();
+        fs::write(&unrelated, "untouched").unwrap();
+        let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
+        assert!(!edit.supported());
+        assert!(edit.prepare().is_err());
+        assert!(edit.policy_request().is_none());
+        let preview = edit.read_patch().unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&target).unwrap();
+        assert!(preview
+            .publish()
+            .unwrap_err()
+            .to_string()
+            .contains("safe cleanup"));
+        writer.write_all_at(b"concurrent\n", 0).unwrap();
+        assert_eq!(
+            writer.metadata().unwrap().ino(),
+            fs::metadata(&target).unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "concurrent\n");
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn managed_failed_transfer_preserves_stage_and_reports_cleanup() {
+        // Run the real staging code. Inject a failed syscall and race its
+        // return, precisely where the former cleanup would unlink by name.
+        for attack in ["none", "replace", "symlink", "moved"] {
             let d = tempfile::tempdir().unwrap();
             let root = d.path();
-            let target = root.join("notes.md");
-            fs::write(&target, "old\n").unwrap();
-            let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
-            let ready = edit.prepare().unwrap();
-            let writer = std::cell::OnceCell::new();
-            let result = ready.publish_with_hooks(
-                || {
-                    writer
-                        .set(fs::OpenOptions::new().write(true).open(&target).unwrap())
-                        .unwrap();
-                },
-                || {
-                    assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
-                    if write_during_cleanup {
-                        writer
-                            .get()
-                            .unwrap()
-                            .write_all_at(b"concurrent\n", 0)
-                            .unwrap();
-                    }
-                },
-            );
-            assert!(result.is_err());
-            let writer = writer.into_inner().unwrap();
-            if !write_during_cleanup {
-                writer.write_all_at(b"concurrent\n", 0).unwrap();
+            fs::create_dir(root.join("docs")).unwrap();
+            let patch = op(root, "docs/new.md", "reviewed\n", "add")
+                .read_patch()
+                .unwrap();
+            let temp = patch.anonymous().unwrap();
+            let unrelated = root.join("unrelated");
+            let moved = root.join("moved");
+            fs::write(&unrelated, "preserve me").unwrap();
+            let prior = fs::metadata(&unrelated).unwrap().ino();
+            let mut stage = None;
+            let err = patch
+                .publish_staged(&temp, |name| {
+                    let path = root.join(name.to_str().unwrap());
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().ino(),
+                        temp.metadata().unwrap().ino()
+                    );
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            if attack != "none" {
+                                fs::rename(&path, &moved).unwrap();
+                            }
+                            if attack == "replace" {
+                                fs::rename(&unrelated, &path).unwrap();
+                            } else if attack == "symlink" {
+                                symlink(&unrelated, &path).unwrap();
+                            }
+                        })
+                        .join()
+                        .unwrap()
+                    });
+                    stage = Some(path);
+                    Err(std::io::Error::from_raw_os_error(libc::EACCES).into())
+                })
+                .unwrap_err();
+            assert!(err.is::<StagingFailure>());
+            assert!(err.to_string().contains("Automatic cleanup was unsafe"));
+            let stage = stage.unwrap();
+            let retained = if attack == "none" { &stage } else { &moved };
+            assert_eq!(fs::read_to_string(retained).unwrap(), "reviewed\n");
+            let survivor = if attack == "replace" {
+                &stage
+            } else {
+                &unrelated
+            };
+            assert_eq!(fs::metadata(survivor).unwrap().ino(), prior);
+            assert_eq!(fs::read_to_string(survivor).unwrap(), "preserve me");
+            if attack == "symlink" {
+                assert!(stage.is_symlink());
             }
-            assert_eq!(
-                writer.metadata().unwrap().ino(),
-                fs::metadata(&target).unwrap().ino()
-            );
-            assert_eq!(fs::read_to_string(&target).unwrap(), "concurrent\n");
+            if attack == "moved" {
+                assert!(!stage.exists());
+            }
+            assert!(!root.join("docs/new.md").exists());
         }
     }
 
     #[test]
-    fn managed_refuses_busy_preimage_and_preserves_replacement_on_rollback() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path();
-        let target = root.join("notes.md");
-        fs::write(&target, "old\n").unwrap();
-        let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
-        let busy = fs::OpenOptions::new().write(true).open(&target).unwrap();
-        assert!(edit
-            .prepare()
-            .unwrap()
-            .publish_at_exchange(|| panic!("busy original exchanged"))
-            .is_err());
-        drop(busy);
-        let result = edit.prepare().unwrap().publish_with_hooks(
-            || {},
-            || {
-                fs::write(&target, "concurrent replacement\n").unwrap();
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
-        let retained = fs::read_dir(root)
-            .unwrap()
-            .flatten()
-            .find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".council-patch-")
-            })
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(retained.path()).unwrap(),
-            "concurrent replacement\n"
-        );
-    }
-
-    #[test]
-    fn managed_source_roundtrip_and_replay() {
+    fn managed_source_create_and_replay() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         let create = op(root, "main.rs", "fn old() {}\n", "add");
@@ -625,13 +550,12 @@ mod tests {
             "@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n",
             "update",
         );
-        let stale = edit.prepare().unwrap();
-        edit.prepare().unwrap().publish().unwrap();
-        assert!(stale.publish().is_err());
+        assert!(edit.prepare().is_err());
         assert_eq!(
             fs::read_to_string(root.join("main.rs")).unwrap(),
-            "fn new() {}\n"
+            "fn old() {}\n"
         );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
     #[test]
@@ -734,22 +658,17 @@ mod tests {
             create.prepare().unwrap().publish().unwrap();
             assert!(create.prepare().unwrap().publish().is_err());
             let edit = op(&root, name, "@@ -1 +1 @@\n-1\n+2\n", "update");
-            let stale = edit.prepare().unwrap();
-            edit.prepare().unwrap().publish().unwrap();
-            assert!(stale.publish().is_err());
-            assert_eq!(fs::read_to_string(target).unwrap(), "2\n");
+            assert!(edit.prepare().is_err());
+            assert_eq!(fs::read_to_string(target).unwrap(), "1\n");
         }
         let outside = d.path().join("outside");
-        let edit = op(
-            &root,
-            "docs/api/intro.md",
-            "@@ -1 +1 @@\n-2\n+3\n",
-            "update",
-        );
-        let ready = edit.prepare().unwrap();
+        let ready = op(&root, "docs/api/new.md", "new\n", "add")
+            .prepare()
+            .unwrap();
         let pinned = ready.target().try_clone().unwrap();
-        assert!(ready
-            .publish_at_exchange(|| {
+        let temp = ready.anonymous().unwrap();
+        let err = ready
+            .publish_staged(&temp, |stage| {
                 std::thread::scope(|s| {
                     s.spawn(|| {
                         fs::rename(root.join("docs"), &outside).unwrap();
@@ -759,8 +678,11 @@ mod tests {
                     .join()
                     .unwrap()
                 });
+                ready.transfer(stage)
             })
-            .is_err());
+            .unwrap_err();
+        assert!(err.is::<StagingFailure>());
+        assert!(!outside.join("api/new.md").exists());
         // Exercise the kernel boundary independently of all userspace checks:
         // even with a valid stale parent fd the final syscall must be denied.
         let checkout = File::open(&root).unwrap();
@@ -794,7 +716,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(outside.join("api/intro.md")).unwrap(),
-            "2\n"
+            "1\n"
         );
         assert!(!outside.join("api/create.md").exists());
     }
@@ -811,11 +733,11 @@ mod tests {
             "@@ -1,2 +1,3 @@\n # Title\n-first\n+second\n+last\n",
             "update",
         );
-        edit.prepare().unwrap().publish().unwrap();
+        assert!(edit.read_patch().unwrap().publish().is_err());
         assert!(edit.prepare().is_err());
         assert_eq!(
             fs::read_to_string(d.path().join("notes.md")).unwrap(),
-            "# Title\nsecond\nlast\n"
+            "# Title\nfirst\n"
         );
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
@@ -853,7 +775,7 @@ mod tests {
                 } else {
                     "new\n"
                 };
-                let ready = op(&root, "notes.md", patch, kind).prepare().unwrap();
+                let ready = op(&root, "notes.md", patch, kind).read_patch().unwrap();
                 std::thread::scope(|s| {
                     s.spawn(|| {
                         if kind == "update" {
@@ -871,69 +793,6 @@ mod tests {
                 });
                 assert_eq!(fs::read_to_string(outside).unwrap(), "unchanged\n");
             }
-        }
-    }
-
-    #[test]
-    fn managed_substitution_at_exchange_preserves_racing_entries() {
-        for attack in ["symlink", "hardlink", "modify", "stage"] {
-            let d = tempfile::tempdir().unwrap();
-            let root = d.path().join("work");
-            fs::create_dir(&root).unwrap();
-            let outside = d.path().join("outside");
-            fs::write(&outside, "unchanged\n").unwrap();
-            let target = root.join("notes.md");
-            fs::write(&target, "old\n").unwrap();
-            let ready = op(
-                &root,
-                "notes.md",
-                "--- original\n+++ modified\n@@ -1 +1 @@\n-old\n+new\n",
-                "update",
-            )
-            .prepare()
-            .unwrap();
-            let result = ready.publish_at_exchange(|| {
-                std::thread::scope(|scope| {
-                    scope
-                        .spawn(|| {
-                            if attack == "modify" {
-                                fs::write(&target, "racing change\n").unwrap();
-                            } else if attack == "stage" {
-                                let temp = fs::read_dir(&root)
-                                    .unwrap()
-                                    .flatten()
-                                    .find(|e| {
-                                        e.file_name()
-                                            .to_string_lossy()
-                                            .starts_with(".council-patch-")
-                                    })
-                                    .unwrap()
-                                    .path();
-                                fs::remove_file(&temp).unwrap();
-                                symlink(&outside, &temp).unwrap();
-                            } else {
-                                fs::rename(&target, root.join("prior")).unwrap();
-                                if attack == "symlink" {
-                                    symlink(&outside, &target).unwrap();
-                                } else {
-                                    fs::hard_link(&outside, &target).unwrap();
-                                }
-                            }
-                        })
-                        .join()
-                        .unwrap();
-                })
-            });
-            assert!(result.is_err());
-            assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged\n");
-            assert_eq!(
-                fs::read_to_string(&target).unwrap(),
-                match attack {
-                    "modify" => "racing change\n",
-                    "stage" => "old\n",
-                    _ => "unchanged\n",
-                }
-            );
         }
     }
 

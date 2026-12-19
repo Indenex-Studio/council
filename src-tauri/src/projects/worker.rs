@@ -862,10 +862,20 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &m
     }
     // Recheck policy, grant and filesystem after the provider has closed
     // the exact proposal. The terminal event will be processed normally next.
-    if file && allow && publish_review(ctx, item_id, delegated, lease).is_err() {
-        ctx.expire(item_id);
-        ctx.resume_after_expiry("Council declined the Codex write and could not safely publish the patch");
-        bail!("Codex was declined. Council could not confirm safe publication. Inspect the checkout before requesting another change.");
+    if file && allow {
+        if let Err(err) = publish_review(ctx, item_id, delegated, lease) {
+            ctx.expire(item_id);
+            if let Some(retained) = err.downcast_ref::<super::file_approval::StagingFailure>() {
+                // Only this fixed message is safe for history and MCP. Never
+                // expose a filesystem path, patch or raw OS diagnostic.
+                let message = retained.to_string();
+                ctx.add("error", "Council", &message, None, None, None);
+                ctx.resume_after_expiry(&message);
+                bail!("{message}");
+            }
+            ctx.resume_after_expiry("Council declined the Codex write and could not safely publish the patch");
+            bail!("Codex was declined. Council could not confirm safe publication. Inspect the checkout before requesting another change.");
+        }
     }
     ctx.consume(item_id);
     if ctx.kind == BackendKind::Claude && !allow {

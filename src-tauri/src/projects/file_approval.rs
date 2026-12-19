@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 mod managed;
 pub(crate) mod policy;
-pub(super) use managed::Prepared;
+pub(super) use managed::{Prepared, StagingFailure};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Identity(u64, u64, i64, i64);

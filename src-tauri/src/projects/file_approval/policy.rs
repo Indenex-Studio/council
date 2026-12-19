@@ -103,7 +103,7 @@ impl Session {
                 );
                 let policy = st.file_policy.as_ref().context("missing policy")?;
                 let mut outcome = None;
-                policy.with_current(
+                let checked = policy.with_current(
                     st,
                     &t,
                     stamp,
@@ -130,8 +130,17 @@ impl Session {
                         ensure!(matches!(outcome, Some(Ok(()))), "publication refused");
                         Ok(())
                     }),
-                )?;
-                outcome.context("no authorization")?
+                );
+                // Preserve a publication failure even if the policy wrapper
+                // replaces its callback error with a generic denial.
+                match outcome {
+                    Some(Err(err)) => Err(err),
+                    Some(Ok(())) => checked,
+                    None => {
+                        checked?;
+                        anyhow::bail!("no authorization")
+                    }
+                }
             }
             _ => anyhow::bail!("scoped policy required"),
         }

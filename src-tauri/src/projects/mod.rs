@@ -2095,11 +2095,13 @@ mod tests {
                 command(&st, &th.id, Cmd::Send("file-approval-fixture managed-edit".into())).await.unwrap();
                 wait_status(&st, &th.id, &["waiting_for_you"]).await;
                 let edit = open_approval(&st, &th.id);
-                assert!(approve_fixture(&st, &token, &th, &edit).await);
-                wait_status(&st, &th.id, &["idle"]).await;
+                assert_eq!(edit.data.as_ref().unwrap()["fileChange"]["managed"], false);
                 assert!(!approve_fixture(&st, &token, &th, &edit).await);
-                assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Revised\nBody\n");
-                assert!(policy.seen.lock().unwrap().iter().any(|s| s == "Edit"));
+                assert!(answer(&st, &th.id, &edit.id, true, false).await.is_err());
+                answer(&st, &th.id, &edit.id, false, false).await.unwrap();
+                wait_status(&st, &th.id, &["idle"]).await;
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "Expected contents\n");
+                assert!(!policy.seen.lock().unwrap().iter().any(|s| s == "Edit"));
             } else {
                 if mode == "revoke-at-publication" {
                     wait_status(&st, &th.id, &["idle"]).await;
@@ -2112,7 +2114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_mcp_file_approval_creates_edits_once_and_declines_native_writes() {
+    async fn managed_mcp_file_approval_creates_once_and_refuses_edits_without_safe_cleanup() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);
         let token = fixture_coordinator(&st, &proj);
@@ -2121,18 +2123,25 @@ mod tests {
         let file = root.join("test.md");
         assert!(!file.exists());
         assert_eq!(first.data.as_ref().unwrap()["fileChange"]["managed"], true);
-        for (i, expected) in ["Expected contents\n", "# Revised\nBody\n"].into_iter().enumerate() {
+        for i in 0..2 {
             if i == 1 {
                 command(&st, &th.id, Cmd::Send("file-approval-fixture managed-edit".into())).await.unwrap();
                 wait_status(&st, &th.id, &["waiting_for_you"]).await;
             }
             let card = open_approval(&st, &th.id);
-            assert_eq!(card.data.as_ref().unwrap()["fileChange"]["managed"], true);
-            assert!(approve_fixture(&st, &token, &th, &card).await);
+            let evidence = &card.data.as_ref().unwrap()["fileChange"];
+            assert_eq!(evidence["verified"], true);
+            assert_eq!(evidence["managed"], i == 0);
+            assert_eq!(approve_fixture(&st, &token, &th, &card).await, i == 0);
+            if i == 1 {
+                assert!(evidence["changes"][0]["diff"].as_str().unwrap().contains("# Revised"));
+                assert!(answer(&st, &th.id, &card.id, true, false).await.is_err());
+                answer(&st, &th.id, &card.id, false, false).await.unwrap();
+            }
             wait_status(&st, &th.id, &["idle"]).await;
             assert!(!approve_fixture(&st, &token, &th, &card).await);
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
-            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("approved"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "Expected contents\n");
+            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some(if i == 0 { "approved" } else { "denied" }));
         }
         stop_and_wait(&st, &th.id).await;
         let history = st.store.items(&th.id, None).unwrap();
