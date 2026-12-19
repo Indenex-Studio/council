@@ -19,8 +19,10 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   let previousEnd = 0;
   let newest: HTMLElement | undefined;
   let pinnedFinal: HTMLElement | undefined;
+  let pinnedOffset = 0;
   const knownItems = new Set<string>();
-  const liveSeats = new Set<string>();
+  // Last laid-out content coordinates, independent of any pending scroll.
+  const liveSeats = new Map<string, { row: HTMLElement; start: number; bottom: number }>();
   let anchor: HTMLElement | undefined;
   let offset = 0;
   let hasMine = false;
@@ -29,6 +31,17 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   const max = () => Math.max(0, s.scrollHeight - s.clientHeight);
 
   function remember() {
+    // A scroll event can arrive after the DOM swap but before layout. Hit-test
+    // the old live rows at the new scroll position, before resolving their IDs.
+    if (dirty) {
+      for (const { row, start, bottom } of liveSeats.values()) {
+        if (start <= s.scrollTop + 12.5 && bottom > s.scrollTop + 6) {
+          anchor = row;
+          offset = start - s.scrollTop;
+          return;
+        }
+      }
+    }
     // Rows are ordered vertically. Find the first visible one without measuring history.
     const rows = s.children;
     let lo = 0, hi = rows.length;
@@ -76,6 +89,12 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
 
   function layout() {
     if (!s.isConnected) return;
+    const end = max();
+    // ResizeObserver may beat the scroll event. Consume the user's movement
+    // while the previous live rows and their geometry are still available.
+    const clamped = end < previousEnd && expected >= end && s.scrollTop >= end - 1;
+    if (!focus && !clamped && Math.abs(s.scrollTop - expected) > 0.5) scroll();
+    previousEnd = end;
     if (dirty) {
       dirty = false;
       const rows = Array.from(s.querySelectorAll<HTMLElement>(":scope > [data-item], :scope > .live"));
@@ -103,7 +122,10 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       if (previous?.matches(".live") && !s.contains(previous)) {
         const final = replacement(previous);
         const seat = newest?.dataset.seat;
-        if (following && !typing && final && seat && seat !== previous.dataset.seat && liveSeats.has(seat)) {
+        const followed = liveSeats.get(previous.dataset.seat ?? "");
+        if (following && !typing && final && followed && seat && seat !== previous.dataset.seat && liveSeats.has(seat)) {
+          // A short reply may still be near the bottom, far from the 12px inset.
+          pinnedOffset = followed.start - expected;
           pinnedFinal = final;
         } else if (newest !== final) {
           pinnedFinal = undefined;
@@ -115,13 +137,19 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       liveSeats.clear();
       for (const row of rows) {
         if (row.dataset.item) knownItems.add(row.dataset.item);
-        else if (row.dataset.seat) liveSeats.add(row.dataset.seat);
+        else if (row.dataset.seat) liveSeats.set(row.dataset.seat, { row, start: 0, bottom: 0 });
       }
     }
-    const end = max();
-    // ResizeObserver can run before the queued scroll event in this frame.
-    if (!focus && end >= previousEnd && Math.abs(s.scrollTop - expected) > 0.5) scroll();
-    previousEnd = end;
+    // Only the active seats need pre-swap geometry. Read it after layout and
+    // before writing scrollTop, never in response to individual text mutations.
+    if (liveSeats.size) {
+      const origin = s.getBoundingClientRect().top - s.scrollTop;
+      for (const live of liveSeats.values()) {
+        const rect = live.row.getBoundingClientRect();
+        live.start = rect.top - origin;
+        live.bottom = rect.bottom - origin;
+      }
+    }
     let target = s.scrollTop;
     if (focus) {
       const el = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(focus)}"]`);
@@ -145,7 +173,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       target = newest.matches(".live") ? target + top(newest) - 12 : end;
     } else if (following && newest && !typing) {
       // Catch up only as far as the start of this reply, even on a large first delta.
-      target += pinnedFinal?.isConnected ? top(pinnedFinal) - 12 : Math.max(0, top(newest) - 12);
+      target += pinnedFinal?.isConnected ? top(pinnedFinal) - pinnedOffset : Math.max(0, top(newest) - 12);
     } else if (anchor?.isConnected) {
       target += top(anchor) - offset;
     }

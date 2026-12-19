@@ -258,6 +258,7 @@ async def measure(browser, width):
                 for (const reading of ["c1","r1"]) {
                     if (reading === short) continue;
                     for (const pending of [true,false]) cases.push({short,layout,first,reading,pending});
+                    if (!short) cases.push({short,layout,first,reading,pending:true,shrink:true});
                 }
             }
         }
@@ -298,6 +299,7 @@ async def measure(browser, width):
             let drift = 0;
             const finish = id => {
                 const item = {...replies[id], created_at:100+snapshot.items.length};
+                if (scenario.shrink) item.text = item.text.slice(0, -80);
                 snapshot.items.push(item);
                 emit({kind:"item", thread_id:id, item});
             };
@@ -325,7 +327,7 @@ async def measure(browser, width):
               "short reviewer", next(row for row in batch if row["short"]=="r1" and row["reading"]=="auto"),
               flush=True)
     assert abs(surfaces["ask"]["nested"]) <= 1
-    assert len(seats) == 44
+    assert len(seats) == 52
     for sample in seats:
         assert sample["drift"] <= 1 and abs(sample["typingDrift"]) <= 1 and sample["focus"]
     for surface in surfaces.values():
