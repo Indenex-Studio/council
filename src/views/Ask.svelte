@@ -72,14 +72,14 @@
     }
   }
   async function startGroup() {
-    if (!v) return;
+    if (!v || !chat.contextReady) return;
     await chat.run(() => api.groupStart(v.chat.id));
     await chat.reload();
   }
   async function remove() {
-    if (!v || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
+    if (!v || !chat.contextReady || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
-    const ok = await chat.run(() => api.chatDelete(id));
+    const ok = await chat.run(() => api.chatDelete(id, null));
     if (ok !== undefined) {
       await chat.loadRecent();
     }
@@ -93,9 +93,9 @@
     <div class="top row">
       <h1 class="grow title">{v ? v.chat.title : "Ask"}</h1>
       {#if v}
-        {#if canGroup}<button onclick={startGroup} disabled={anyRunning} title={anyRunning ? "Wait for the answers to finish" : "Let the models see and answer each other"}>Start group chat</button>{/if}
+        {#if canGroup}<button onclick={startGroup} disabled={anyRunning || !chat.contextReady} title={anyRunning ? "Wait for the answers to finish" : "Let the models see and answer each other"}>Start group chat</button>{/if}
         <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
-        <button class="ghost danger" onclick={remove} disabled={anyRunning}>Delete</button>
+        <button class="ghost danger" onclick={remove} disabled={anyRunning || !chat.contextReady}>Delete</button>
       {/if}
     </div>
 
@@ -115,7 +115,7 @@
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
-              <div data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} /></div>
+              <div data-item={m.id}><Reply {m} ready={chat.contextReady} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} /></div>
             {/each}
           </div>
         {/each}
@@ -142,7 +142,7 @@
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
         <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
-        <button class="primary" onclick={send} disabled={!draft.text.trim() || chosen.length === 0 || sending}>Send</button>
+        <button class="primary" onclick={send} disabled={(!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || sending}>Send</button>
       </div>
     </div>
     {/if}

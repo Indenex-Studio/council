@@ -283,7 +283,7 @@ class ChatStore {
   }
 
   async send(prompt: string, accountIds: string[]) {
-    if (this.loading && !this.view) return false;
+    if (this.target && !this.contextReady) return false;
     const visit = this.visit;
     const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
     const r = await this.run(() => api.askSend(chatId, prompt, accountIds));

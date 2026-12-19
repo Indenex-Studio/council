@@ -165,7 +165,18 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     };
   }
   const r = ((): unknown => {
-    if (["group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
+    if (cmd === "chat_delete" || cmd === "reply_stop") {
+      const id = cmd === "chat_delete" ? args.id : messages.find(m => m.id === args.messageId)?.chat_id;
+      const chat = chats.find(c => c.id === id);
+      if (!chat || chat.project_id !== args.expectedProject) throw new Error("Chat project changed");
+    }
+    const entry = args.entry as KnowledgeEntry | undefined;
+    const source = cmd === "knowledge_save" ? entry?.source_kind : cmd === "parked_add" ? args.sourceKind : null;
+    if (source === "chat") {
+      const chat = chats.find(c => c.id === (entry?.source_id ?? args.sourceId));
+      if (!chat || chat.kind !== "group" || chat.project_id !== (entry?.project_id ?? args.projectId)) throw new Error("Group project changed");
+    }
+    if (["group_stop", "group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
       const chat = chats.find(c => c.id === args.chatId);
       if (!chat || chat.kind !== "group" || chat.project_id !== args.expectedProject) throw new Error("Group project changed");
       if (cmd === "chat_set_project") {
@@ -384,7 +395,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
       case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
-      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
+      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {
         const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group")!;
         const m = addMsg({ chat_id: String(args.chatId), seat_id: s.id, speaker: "summary", label: s.label, status: "running" });
