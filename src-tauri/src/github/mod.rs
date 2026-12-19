@@ -619,6 +619,44 @@ pub(crate) mod fake_gh_tests {
     }
 
     #[tokio::test]
+    async fn board_switch_at_each_issue_write_boundary() {
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(dir.path());
+        let mut project = st.store.create_project(&crate::store::ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), board: Some("X/1".into()), github_repo: Some("X/H".into()), ..Default::default()
+        }).unwrap();
+        for boundary in ["issue|create", "api|graphql", "project|item-add"] {
+            std::fs::write(&log, "").unwrap();
+            // Simulate concurrent settings changes at the first check after each awaited CLI call.
+            let check = || {
+                if std::fs::read_to_string(&log)?.contains(boundary) {
+                    let mut update = crate::projects::project_input(&project);
+                    update.board = Some("X/2".into());
+                    st.store.update_project(&project.id, &update)?;
+                    // Even switching back cannot resurrect the original revision.
+                    st.store.update_project(&project.id, &crate::projects::project_input(&project))?;
+                }
+                Ok(())
+            };
+            let error = board::create_project_issue(&st, &project, "Test", "", Some("Todo"), check).await.unwrap_err();
+            assert!(error.to_string().contains("issues/9000"), "{error:#}");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(calls.contains(boundary), "{calls}");
+            assert_eq!(calls.contains("project|item-add"), boundary == "project|item-add");
+            assert!(!calls.contains("project|item-edit"));
+            project = st.store.project(&project.id).unwrap();
+        }
+        std::fs::write(&log, "").unwrap();
+        let mut update = crate::projects::project_input(&project);
+        update.board = None;
+        let unlinked = st.store.update_project(&project.id, &update).unwrap();
+        let url = board::create_project_issue(&st, &unlinked, "Test", "", Some("Todo"), || Ok(())).await.unwrap();
+        assert!(url.ends_with("/9000"));
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("project|"));
+    }
+
+    #[tokio::test]
     async fn claim_release_board() {
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let t = tempfile::tempdir().unwrap();

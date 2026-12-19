@@ -186,6 +186,46 @@ pub fn cached(st: &AppState, key: &BoardKey) -> Result<Option<Board>> {
         .filter(|b| b.owner == owner && b.number == number))
 }
 
+/// The caller captures this project before any confirmation or GitHub call.
+/// Never pick up a newly configured board after an issue has been created.
+pub async fn create_project_issue(
+    st: &AppState, project: &crate::store::Project, title: &str, body: &str, status: Option<&str>,
+    authorize: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let repo = project.github_repo.as_deref().context("Set the project's GitHub repo first (Project → Settings)")?;
+    let board = project.board.as_ref().map(|board| BoardKey {
+        project: project.id.clone(), board: board.clone(), revision: project.updated_at,
+    });
+    let check = || -> Result<()> {
+        authorize()?;
+        let now = st.store.project(&project.id)?;
+        if now.updated_at != project.updated_at || now.board != project.board || now.github_repo != project.github_repo {
+            bail!("Project repository or board settings changed. Reload the project.");
+        }
+        Ok(())
+    };
+    check()?;
+    let url = super::create_issue(st, repo, title, body).await?;
+    if let Some(key) = board {
+        let place = async {
+            check()?;
+            let b = match cached(st, &key)? {
+                Some(b) if crate::store::now_ms() - b.fetched_at < 120_000 => b,
+                _ => fetch(st, &key).await?,
+            };
+            check()?;
+            let item = add(st, &b, &url).await?;
+            if let Some(column) = status.filter(|s| !s.is_empty()) {
+                check()?;
+                set_status(st, &b, &item, column).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        place.await.with_context(|| format!("Created {url}. Board update incomplete. Check the issue before retrying."))?;
+    }
+    Ok(url)
+}
+
 /// Move a card to a Status column.
 pub async fn set_status(st: &AppState, board: &Board, item_id: &str, column: &str) -> Result<()> {
     enabled(st)?;

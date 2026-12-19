@@ -855,20 +855,8 @@ pub async fn github_issue_update(st: State<'_, Shared>, project_id: String, numb
 
 #[tauri::command]
 pub async fn github_issue_create(st: State<'_, Shared>, project_id: String, title: String, body: String, status: Option<String>) -> R<String> {
-    let repo = project_repo(&st, &project_id)?;
-    let url = github::create_issue(&st, &repo, &title, &body).await.map_err(err)?;
-    if st.store.project(&project_id).map_err(err)?.board.is_some() {
-        let key = github::board::key(&st, &project_id).map_err(err)?;
-        let b = match github::board::cached(&st, &key).map_err(err)? {
-            Some(b) => b,
-            None => github::board::fetch(&st, &key).await.map_err(err)?,
-        };
-        let item = github::board::add(&st, &b, &url).await.map_err(err)?;
-        if let Some(s) = status.filter(|s| !s.is_empty()) {
-            github::board::set_status(&st, &b, &item, &s).await.map_err(err)?;
-        }
-    }
-    Ok(url)
+    let project = st.store.project(&project_id).map_err(err)?;
+    github::board::create_project_issue(&st, &project, &title, &body, status.as_deref(), || Ok(())).await.map_err(err)
 }
 
 /// The board: from the cache unless `refresh` (or there is none yet).

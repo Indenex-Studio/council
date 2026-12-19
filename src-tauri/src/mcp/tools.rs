@@ -676,31 +676,22 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Done: {}", ch.describe(n)))
         }
         "github_issue_create" => {
-            let repo = repo_of(st, g)?;
+            let project = st.store.project(&g.project_id)?;
+            let repo = project.github_repo.as_deref().context("No project repository")?;
             let title = s(args, "title")?;
             let status = args["status"].as_str().filter(|x| !x.is_empty());
-            let project = st.store.project(&g.project_id)?;
-            let board = project.board.map(|board| crate::store::BoardKey { project: project.id, board, revision: project.updated_at });
-            let destination = board.as_ref().map(|k| format!(" and add to board {} ({})", k.board, status.unwrap_or("default status"))).unwrap_or_default();
+            let destination = project.board.as_ref().map(|b| format!(" and add to board {b} ({})", status.unwrap_or("default status"))).unwrap_or_default();
             let what = format!("Create issue “{title}” in {repo}{destination}");
             if !confirm(st, g, &what).await? {
                 return Ok("The user declined; no issue was created.".into());
             }
-            if let Some(key) = &board { key.current(&st.store.conn())?; }
-            if repo_of(st, g)? != repo { bail!("Project repository changed"); }
-            let url = crate::github::create_issue(st, &repo, title, args["body"].as_str().unwrap_or("")).await?;
-            let mut on_board = String::new();
-            if let Some(key) = board {
-                let b = board_of(st, &key, false).await?;
-                let item = crate::github::board::add(st, &b, &url).await?;
-                on_board = " and added it to the board".into();
-                if let Some(sname) = status {
-                    key.current(&st.store.conn())?;
-                    crate::github::board::set_status(st, &b, &item, sname).await?;
-                    on_board = format!(" and put it in {sname} on the board");
+            let url = crate::github::board::create_project_issue(st, &project, title, args["body"].as_str().unwrap_or(""), status, || {
+                if !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy) {
+                    bail!("Session expired during issue creation");
                 }
-            }
-            Ok(format!("Created {url}{on_board}"))
+                Ok(())
+            }).await?;
+            Ok(format!("Created {url}"))
         }
         "board_list" => {
             let key = board_key.context("No board")?;
