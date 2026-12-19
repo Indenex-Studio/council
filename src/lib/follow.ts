@@ -60,7 +60,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     const previous = newest;
     if (dirty) {
       dirty = false;
-      newest = Array.from(s.querySelectorAll<HTMLElement>("[data-item], .live")).at(-1);
+      newest = Array.from(s.querySelectorAll<HTMLElement>(":scope > [data-item], :scope > .live")).at(-1);
       hasMine = !!s.querySelector(mine);
     }
     const end = max();

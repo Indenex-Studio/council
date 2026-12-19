@@ -11,11 +11,13 @@ def measure(browser, width):
         if (window.__TAURI_INTERNALS__) throw Error("devmock only");
         const loaded = path => import(performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === path).name);
         const {app} = await loaded('/src/lib/state.svelte.ts');
+        const {projects} = await loaded("/src/lib/projects.svelte.ts");
         const {fire} = await loaded("/src/lib/devmock.ts");
         const emit = e => fire("thread-event", e);
         const {api} = await loaded('/src/lib/api.svelte.ts');
         const snapshot = await api.projectChat("p1");
         snapshot.decisions = [];
+        snapshot.coordinator.status = "working";
         snapshot.has_older = true;
         snapshot.items = Array.from({length: 24}, (_, i) =>
             ({...snapshot.items[i % 2 ? 2 : 0], id: "row" + i, created_at:i}));
@@ -24,7 +26,7 @@ def measure(browser, width):
         const worker = await api.threadGet("t1");
         worker.items = snapshot.items.slice(0,20).map(i => ({...i, thread_id:"t1"}));
         api.threadGet = async () => structuredClone(worker);
-        window.fixture = {emit, api, snapshot, app, chat};
+        window.fixture = {projects, emit, api, snapshot, app, chat};
         app.view = {kind: "project", id: "p1", section: "chat"};
     }""")
     page.wait_for_selector('[data-item="row23"]')
@@ -51,6 +53,7 @@ def measure(browser, width):
         const anchor = () => [...scroll.querySelectorAll(".assistant .md")].at(-1)
             .getBoundingClientRect().top - scroll.getBoundingClientRect().top;
         const start = anchor();
+        const screenY = start + scroll.getBoundingClientRect().top;
         input.focus();
         input.value = "draft";
         input.dispatchEvent(new Event("input"));
@@ -61,14 +64,18 @@ def measure(browser, width):
             await frame();
             movement = Math.max(movement, ...geometry().map((x,i) => Math.abs(x-rect[i])));
             lost ||= document.activeElement !== input || input.selectionStart !== 2 || input.value !== "draft";
-            drift = Math.max(drift, Math.abs(anchor()-start));
+            drift = Math.max(drift, Math.abs(anchor()-start),
+                Math.abs(anchor()+scroll.getBoundingClientRect().top-screenY));
         };
         for (const text of ["~~~js\n", "x".repeat(600), "\n~~~\n", "more\n\n".repeat(25)]) {
             event({kind:"delta", text});
             await sample();
         }
         const item = {...snapshot.items.at(-1), id:"finished", created_at:30, text:"MARKER\n\n" + "Streaming paragraph.\n\n".repeat(60) + "~~~js\n" + "x".repeat(600) + "\n~~~\n" + "more\n\n".repeat(25)};
+        fixture.projects.workers = [];
+        await sample();
         snapshot.items.push(item);
+        snapshot.coordinator.status = "idle";
         let release;
         api.projectChat = () => new Promise(resolve => release = () => resolve(structuredClone(snapshot)));
         event({kind:"item", item});
@@ -115,20 +122,23 @@ def measure(browser, width):
         const project = {kind:"project", id:"p1", section:"chat"};
         const leave = async () => { app.view = {kind:"ask"}; await frame(); };
         const visit = async () => { app.view = project; await frame(); };
+        const relativeY = () => $('[data-item="row22"]').getBoundingClientRect().top -
+            $(".chat .scroll").getBoundingClientRect().top;
+        const beforeVisit = relativeY();
         await leave();
         let old;
         api.projectChat = () => new Promise(resolve => old = resolve);
         await visit();
         const warm = !!$('[data-item="finished"]');
-        const cachedY = warm ? $(".chat .scroll").scrollTop : null;
+        const cachedY = warm ? relativeY() : null;
         await leave();
         api.projectChat = async () => structuredClone(snapshot);
         await visit();
         old({...snapshot, items:[]});
         await frame();
-        const restored = !!$('[data-item="finished"]') && (!older || (warm && Math.abs(cachedY-jumped)<=1));
+        const restored = !!$('[data-item="finished"]') && (!older || (warm && Math.abs(cachedY-beforeVisit)<=1));
         return {start, movement, lost, drift, pending, final, reading, reflow, latest,
-            navigation, clipped, restored, jumped: jumped < before};
+            navigation, clipped, restored, cachedY, beforeVisit, jumped: jumped < before};
     }""")
     print(width, result, flush=True)
     surfaces = page.evaluate(r"""async () => {
@@ -163,6 +173,7 @@ def measure(browser, width):
             const pos = () => (worker ? Array.from(s.querySelectorAll(".assistant")).at(-1) : s.querySelector(selector))
                 .getBoundingClientRect().top - s.getBoundingClientRect().top;
             const start = pos();
+            const screenY = s.getBoundingClientRect().top + start;
             composer.focus();
             composer.value = "typing";
             composer.dispatchEvent(new Event("input"));
@@ -176,7 +187,7 @@ def measure(browser, width):
             else chat.view = {...chat.view, messages:chat.view.messages.map(m =>
                 m.id==="a" ? {...m, status:"done", text:text+"extra"} : m)};
             await frame();
-            results[kind] = {start, drift:pos()-start, movement:composer.getBoundingClientRect().top-y,
+            results[kind] = {start, drift:pos()+s.getBoundingClientRect().top-screenY, movement:composer.getBoundingClientRect().top-y,
                 focus:document.activeElement===composer && composer.selectionStart===1};
         }
         return results;

@@ -226,8 +226,8 @@
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
-      {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
-      {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
+      <button class="ghost" disabled={!busy(c?.coordinator?.status)} onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>
+      <button class="ghost" disabled={!c?.coordinator_running} onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>
     </span>
     <span class="seat row">
       <span class="muted">Second seat</span>
@@ -237,7 +237,7 @@
       </select>
       {#if project.reviewer_account_id}
         <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
+        <button class="ghost" disabled={!c?.reviewer_running} onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>
       {/if}
     </span>
   </div>
@@ -359,8 +359,10 @@
   .menu button { text-align: left; padding: 6px 10px; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
-  .seat { gap: 6px; }
-  .seat select { width: auto; padding: 3px 6px; }
+  /* Keep the same line breaks when Interrupt and Stop become available. */
+  .seat button:disabled { visibility: hidden; }
+  .seat { gap: 6px; min-width: 0; }
+  .seat select { min-width: 0; width: auto; padding: 3px 6px; }
   .seat button { padding: 2px 8px; }
   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
   .empty { padding: 30px 10px; text-align: center; }
