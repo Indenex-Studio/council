@@ -13,6 +13,8 @@ if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/nu
 fi
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
+echo '{"type":"item.started","item":{"id":"edit1","type":"file_change","changes":[{"path":"/private/cloud-file","diff":"cloud-patch-marker"}]}}'
+echo '{"type":"item.completed","item":{"id":"edit1","type":"fileChange","status":"completed","changes":[{"path":"/private/cloud-file","diff":"cloud-patch-marker"}]}}'
 case "$msg" in *drop-me*)
   echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2; exit 1;;
 esac

@@ -332,11 +332,13 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
             }
         }
         "fileChange" | "file_change" => {
-            let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).collect();
+            // Both exec and app-server events are unverified. Only a scoped
+            // approval card can disclose file details.
             if completed {
-                vec![BackendEvent::ToolResult { id, output: item["status"].as_str().unwrap_or("").into(), is_error: item["status"] == "failed" || item["status"] == "declined" }]
+                let is_error = item["status"] == "failed" || item["status"] == "declined";
+                vec![BackendEvent::ToolResult { id, output: if is_error { "Failed" } else { "Finished" }.into(), is_error }]
             } else {
-                vec![BackendEvent::ToolCall { id, kind: ToolKind::Edit, title: format!("Edit {}", paths.join(", ")), input: item.clone() }]
+                vec![BackendEvent::ToolCall { id, kind: ToolKind::Edit, title: "File change".into(), input: Value::Null }]
             }
         }
         "mcpToolCall" | "mcp_tool_call" if !completed => {
@@ -368,6 +370,10 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
 /// `codex exec --json` line.
 pub fn parse_exec_line(line: &str) -> Vec<BackendEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    parse_exec_event(&v)
+}
+
+pub(crate) fn parse_exec_event(v: &Value) -> Vec<BackendEvent> {
     match v["type"].as_str().unwrap_or("") {
         "thread.started" => vec![BackendEvent::Started { session_id: v["thread_id"].as_str().unwrap_or("").into(), model: None }],
         "item.started" => item_events(&v["item"], false),
@@ -397,14 +403,6 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
             model: p["thread"]["model"].as_str().map(String::from),
         }],
         "item/agentMessage/delta" => vec![BackendEvent::TextDelta { text: p["delta"].as_str().unwrap_or("").into() }],
-        // A pending patch has not passed the worker's scope checks. Only its
-        // verified approval card may expose the paths and contents.
-        "item/started" if matches!(p["item"]["type"].as_str(), Some("fileChange" | "file_change")) => {
-            vec![BackendEvent::ToolCall {
-                id: p["item"]["id"].as_str().unwrap_or_default().into(),
-                kind: ToolKind::Edit, title: "File change".into(), input: Value::Null,
-            }]
-        }
         "item/started" => item_events(&p["item"], false),
         "item/completed" => item_events(&p["item"], true),
         "turn/plan/updated" => vec![BackendEvent::Plan {

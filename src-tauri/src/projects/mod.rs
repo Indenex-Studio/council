@@ -1162,10 +1162,17 @@ mod tests {
         let _ = stop(&st, &c.id).await;
     }
 
+    fn persisted_events(st: &AppState, thread_id: &str) -> String {
+        st.store.conn().query_row(
+            "SELECT group_concat(raw, char(10)) FROM events WHERE owner_kind='thread' AND owner_id=?1",
+            [thread_id], |r| r.get(0),
+        ).unwrap()
+    }
+
     #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
-        let (t, st, sink, _ev, proj) = setup(false);
+        let (t, st, sink, events, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
@@ -1206,6 +1213,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
+        let raw = persisted_events(&st, &th.id);
+        assert!(raw.contains("thread.started") && raw.contains("turn.completed"));
+        let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
+        assert!(timeline.contains("File change"));
+        for output in [raw, timeline, json!(*events.lock().unwrap()).to_string()] {
+            assert!(!output.contains("/private/cloud-file") && !output.contains("cloud-patch-marker"));
+        }
     }
 
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {

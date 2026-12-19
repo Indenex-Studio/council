@@ -915,8 +915,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    ctx.raw.push(l.clone());
-                    for e in codex::parse_exec_line(&l) {
+                    let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                    if !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
+                    for e in codex::parse_exec_event(&v) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
