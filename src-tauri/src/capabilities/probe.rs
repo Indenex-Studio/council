@@ -16,6 +16,8 @@ pub struct Status {
 
 const LIMIT: usize = 2 << 20;
 enum Transport {
+    #[cfg(test)]
+    Script(std::collections::VecDeque<(&'static str, Value)>),
     Pipe(
         tokio::process::Child,
         BufReader<tokio::process::ChildStdout>,
@@ -93,6 +95,13 @@ impl Transport {
             msg["id"] = json!(id);
         }
         let reply: Value = match self {
+            #[cfg(test)]
+            Self::Script(queue) => {
+                let (expected, mut response) = queue.pop_front().context("unexpected request")?;
+                assert_eq!(method, expected);
+                response["id"] = json!(id);
+                response
+            }
             Self::Pipe(child, reader) => {
                 child
                     .stdin
@@ -278,9 +287,23 @@ async fn checked_list(
 /// stdio, hand both buffered streams through unchanged after that point.
 /// Loopback HTTP retains the negotiated session for subsequent requests.
 pub(super) async fn relay(m: McpServer, expected: String) -> Result<()> {
-    let mut io = Transport::open(&m)?;
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
+    relay_io(
+        Transport::open(&m)?,
+        &m.name,
+        &expected,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+async fn relay_io(
+    mut io: Transport,
+    server: &str,
+    expected: &str,
+    mut input: impl tokio::io::AsyncBufRead + Unpin,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<()> {
     let mut ready = false;
     let mut next = 2u32;
     loop {
@@ -303,7 +326,7 @@ pub(super) async fn relay(m: McpServer, expected: String) -> Result<()> {
             "tools/list" if !ready => {
                 let list = tokio::time::timeout(
                     Duration::from_secs(10),
-                    checked_list(&mut io, &m.name, &expected, params, rpc_id),
+                    checked_list(&mut io, server, expected, params, rpc_id),
                 )
                 .await??;
                 ready = true;
@@ -501,6 +524,57 @@ mod tests {
         assert_eq!(firefox.calls, 1);
         assert_eq!(list["tools"].as_array().unwrap().len(), 2);
         assert!(!list.to_string().contains("private tabs"));
+    }
+
+    #[tokio::test]
+    async fn relay_continues_on_the_same_session_after_a_tool_error() -> Result<()> {
+        let error = json!({"code":-32602,"message":"missing scene","data":{"index":2}});
+        let io = Transport::Script(
+            [
+                ("initialize", json!({"jsonrpc":"2.0","result":{}})),
+                (
+                    "tools/list",
+                    json!({"result":{"tools":[{"name":"get_scene_info"}]}}),
+                ),
+                (
+                    "tools/call",
+                    json!({"result":{"content":[{"text":"private probe"}]}}),
+                ),
+                ("tools/call", json!({"jsonrpc":"2.0","error":error})),
+                (
+                    "tools/call",
+                    json!({"jsonrpc":"2.0","result":{"content":[]}}),
+                ),
+            ]
+            .into(),
+        );
+        let input = [
+            json!({"id":0,"method":"initialize"}),
+            json!({"id":1,"method":"tools/list"}),
+            json!({"id":"a","method":"tools/call"}),
+            json!({"id":"b","method":"tools/call"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let mut output = vec![];
+        relay_io(
+            io,
+            "blender",
+            "get_scene_info",
+            input.as_bytes(),
+            &mut output,
+        )
+        .await?;
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[2], json!({"jsonrpc":"2.0","id":"a","error":error}));
+        assert_eq!(
+            replies[3],
+            json!({"jsonrpc":"2.0","id":"b","result":{"content":[]}})
+        );
+        Ok(())
     }
 
     #[test]

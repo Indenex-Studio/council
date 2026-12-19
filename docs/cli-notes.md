@@ -80,8 +80,10 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
       turn; `turn/interrupt {threadId, turnId}` ends it (`turn/completed` with status `interrupted`).
     * The user's own MCP servers: `-c mcp_servers.<name>.enabled=false` works for servers from config
       (verified with `mcpServerStatus/list`: 0 tools), but `codex app-server` refuses to start for a
-      plugin-provided one (`cua_repl`: "invalid transport in `mcp_servers.cua_repl`"). Council switches off
-      every enabled server from `codex mcp list --json` and drops any the app-server refuses, retrying.
+      plugin-provided one (`cua_repl`: "invalid transport in `mcp_servers.cua_repl`"). Council discovers
+      enabled servers with `codex mcp list --json` on each launch using the worker account and cwd.
+      Discovery failures and rejected restrictions stop startup. Council checks that disabled
+      servers expose no tools before sending work.
       Workers also get `--disable` for `apps`, `plugins`, `remote_plugin`, `browser_use`,
       `browser_use_external`, `computer_use`, `image_generation`, `pets`, `in_app_browser`, `tool_suggest`,
       `hooks`, `skill_mcp_dependency_install`, `multi_agent`, `goals` (shell and editing stay on).
@@ -91,7 +93,9 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
     `~/.claude-new`. So Council keeps its own list (Settings → Shared tools, imported from
     `codex mcp list --json`) and passes it to every worker: Claude via `--mcp-config` (with
     `--strict-mcp-config` unless the project allows account connectors) plus allow rules `mcp__<name>`;
-    Codex via `-c mcp_servers.<name>.…` for servers its own config lacks. Verified: a `~/.claude-new` worker
+    Codex via `-c mcp_servers.<name>.…` for servers its own config lacks. Required connectors
+    that collide with a native name use a separate checked wrapper name. Council disables the
+    native server and checks the wrapper in the CLI inventory. Verified: a `~/.claude-new` worker
     connected to all five imported servers (335 tools).
 
 13. **MCP from both CLIs, verified for real (milestone 6).** A Claude coordinator given
