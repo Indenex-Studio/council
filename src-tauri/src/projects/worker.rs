@@ -152,6 +152,9 @@ impl Ctx {
         self.pending_expiry.insert(key.to_owned());
         if let Some(it) = self.st.store.expire_approval(&self.thread_id, key)? {
             emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        } else if self.st.store.item(key).is_ok_and(|it| it.status.as_deref() == Some("open")) {
+            // A storage trigger can ignore a write without returning a SQL error.
+            bail!("The approval card could not be closed");
         }
         self.pending_expiry.remove(key);
         Ok(())
@@ -741,7 +744,12 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 let Some(turn) = p["turn"]["id"].as_str().filter(|id| !id.trim().is_empty()) else { return Ok(()) };
                 if has_id || Some(thread) != ctx.codex_thread.as_deref() || ctx.retired_turns.contains(turn) { return Ok(()); }
                 if m == "turn/completed" {
-                    if Some(turn) != ctx.codex_turn.as_deref() { return Ok(()); }
+                    if Some(turn) != ctx.codex_turn.as_deref() {
+                        // A completion can arrive before the first observed start.
+                        // It has no effect on the current turn, but is terminal for its own ID.
+                        ctx.retired_turns.insert(turn.to_owned());
+                        return Ok(());
+                    }
                 } else {
                     if ctx.codex_turn.as_deref().is_some_and(|current| current != turn) {
                         ctx.retire_turn();

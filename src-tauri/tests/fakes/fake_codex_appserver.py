@@ -91,7 +91,8 @@ while True:
             send(request)
             if "out-of-order" in text:
                 assert read().get("method") == "turn/steer"
-                for old in ["completed-old", "superseded-old"]:
+                note("turn/completed", {"threadId": TID, "turn": {"id": "completed-first", "status": "completed", "items": []}})
+                for old in ["completed-old", "superseded-old", "completed-first"]:
                     note("turn/started", {"threadId": TID, "turn": {"id": old}})
                     note("turn/completed", {"threadId": TID, "turn": {"id": old, "status": "failed", "items": []}})
                 note("item/completed", {"item": {"type": "agentMessage", "id": "ordered", "text": "Delayed starts sent"}})

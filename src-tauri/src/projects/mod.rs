@@ -1442,9 +1442,13 @@ mod tests {
     async fn codex_file_approval_delivery_consumes_request_even_when_history_fails() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);
-        for block_expiry in [false, true] {
+        for failure in ["history", "abort", "ignore"] {
+            let block_expiry = failure != "history";
             let (th, card) = queued_file_request(&st, &sink, &proj, "db-failure").await;
-            st.store.conn().execute_batch(if block_expiry {
+            st.store.conn().execute_batch(if failure == "ignore" {
+                "CREATE TEMP TRIGGER fail_history BEFORE UPDATE ON thread_items
+                 WHEN OLD.kind='approval' BEGIN SELECT RAISE(IGNORE); END;"
+            } else if block_expiry {
                 "CREATE TEMP TRIGGER fail_history BEFORE UPDATE ON thread_items
                  WHEN OLD.kind='approval' BEGIN SELECT RAISE(ABORT, 'private-database-error'); END;"
             } else {
