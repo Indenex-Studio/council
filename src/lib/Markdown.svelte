@@ -2,9 +2,50 @@
   import { renderMarkdown } from "./markdown";
   let { text }: { text: string } = $props();
   const html = $derived(renderMarkdown(text));
+  let root: HTMLDivElement | undefined = $state();
+
+  // A Copy button on each code block (added after each render).
+  $effect(() => {
+    void html;
+    if (!root) return;
+    for (const pre of root.querySelectorAll("pre")) {
+      if (pre.parentElement?.classList.contains("codewrap")) continue;
+      const wrap = document.createElement("div");
+      wrap.className = "codewrap";
+      pre.replaceWith(wrap);
+      wrap.appendChild(pre);
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "ghost tiny codecopy";
+      b.textContent = "Copy";
+      b.title = "Copy this block";
+      wrap.appendChild(b);
+    }
+  });
+
+  async function copyText(t: string) {
+    try {
+      await navigator.clipboard.writeText(t);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = t;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+  }
 
   // Links must never navigate the app window. Copy the address instead.
   function onClick(e: MouseEvent) {
+    const btn = (e.target as HTMLElement).closest("button.codecopy");
+    if (btn) {
+      const code = btn.parentElement?.querySelector("pre")?.textContent ?? "";
+      void copyText(code.replace(/\n$/, ""));
+      btn.textContent = "Copied";
+      setTimeout(() => (btn.textContent = "Copy"), 1200);
+      return;
+    }
     const a = (e.target as HTMLElement).closest("a");
     if (!a) return;
     e.preventDefault();
@@ -17,7 +58,7 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="md" onclick={onClick}>{@html html}</div>
+<div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
 
 <style>
   /* Messages: the user's text size, roomy lines, and structure that stands out so long answers read
@@ -28,6 +69,9 @@
   .md :global(strong) { font-weight: 650; color: var(--text); }
   .md :global(pre) { background: var(--code-bg); border-radius: 8px; padding: 10px 12px; overflow: auto; font-size: 0.85em; line-height: 1.5; margin: 0 0 0.85em; }
   .md :global(code) { font-size: 0.88em; }
+  .md :global(.codewrap) { position: relative; }
+  .md :global(.codecopy) { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 1px 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; opacity: 0.85; }
+  .md :global(.codewrap:hover .codecopy) { opacity: 1; }
   .md :global(pre code) { background: none; padding: 0; font-size: 1em; }
   .md :global(ul), .md :global(ol) { padding-left: 1.35em; margin: 0 0 0.85em; }
   .md :global(li) { margin: 0.3em 0; }
