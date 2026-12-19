@@ -334,3 +334,31 @@ it("renders both active and offscreen seat updates before and after delayed reva
     await unmount(component);
   }
 });
+
+it("never exposes a cold stale WebFetch grant and delegates live validation to the worker", async () => {
+  const request = { id: "web", thread_id: "W", kind: "approval", status: "open", label: "WebFetch",
+    text: "fetch", data: { input: { url: "https://www.example.org/help" } } };
+  const view = {
+    thread: { id: "W", project_id: "P", status: "waiting_for_you", backend: "claude", generation: 7 },
+    items: [request], decisions: [], running: true,
+  } as unknown as ThreadView;
+  const first = deferred<ThreadView>(), second = deferred<ThreadView>();
+  let reads = 0;
+  vi.spyOn(api, "threadGet").mockImplementation(async (_, limit) => limit === 0 ? view : ++reads === 1 ? first.promise : second.promise);
+  const persist = vi.spyOn(api, "settingsSet").mockImplementation(async settings => settings);
+  const allow = vi.spyOn(api, "threadAllowSite").mockResolvedValue(undefined);
+  const component = mount(Thread, { target, props: { id: "W" } });
+  try {
+    await tick();
+    events.get("thread-event")!({ thread_id: "W", generation: 7, kind: "item_updated", item: { ...request, status: "expired" } });
+    first.resolve(view);
+    await vi.waitFor(() => expect(reads).toBe(2));
+    expect(target.textContent).not.toContain("Always allow");
+    expect(allow).not.toHaveBeenCalled();
+    second.resolve({ ...view, items: [{ ...view.items[0], id: "new" }] });
+    await vi.waitFor(() => expect(target.textContent).toContain("Always allow example.org"));
+    action("Always allow example.org").click();
+    expect(allow).toHaveBeenCalledExactlyOnceWith("W", "new", 7, "example.org");
+    expect(persist).not.toHaveBeenCalled();
+  } finally { await unmount(component); }
+});

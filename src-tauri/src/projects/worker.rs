@@ -24,6 +24,7 @@ pub enum Cmd {
     Send(String),
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
+    AllowSite { item_id: String, generation: i64, site: String, result: tokio::sync::oneshot::Sender<Result<()>> },
     Interrupt,
     Stop,
 }
@@ -270,6 +271,10 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
+                if !self.approvals.is_empty() {
+                    self.approvals.clear();
+                    let _ = self.st.store.close_open_approvals(&self.thread_id);
+                }
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
@@ -394,7 +399,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
                         break;
                     }
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Answer { item_id, allow, remember }) => {
+                        if ctx.approvals.contains_key(&item_id) {
+                            answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?;
+                        }
+                    }
+                    Some(Cmd::AllowSite { item_id, generation, site, result }) => {
+                        let _ = result.send(allow_site(&mut ctx, &mut stdin, &item_id, generation, &site).await);
+                    }
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
@@ -465,6 +477,49 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
     }
     if ctx.status != "waiting_for_you" {
         ctx.set_status("working", None);
+    }
+    Ok(())
+}
+
+// Only the process loop owns the outstanding CLI requests. A stored "open"
+// item alone is insufficient to authorize a persistent website permission.
+fn validate_site(thread: &Thread, generation: i64, item: &Item, live: Option<&(Value, Value)>, site: &str) -> Result<()> {
+    let (request, input) = live.context("The website request is no longer pending")?;
+    if thread.generation != generation || thread.kind != "worker" || thread.backend != "claude" ||
+        thread.status != "waiting_for_you" || item.thread_id != thread.id || item.kind != "approval" ||
+        item.status.as_deref() != Some("open") || item.label != "WebFetch" || request.as_str().is_none() ||
+        item.ref_.as_deref() != request.as_str() || item.data.as_ref().and_then(|d| d.get("input")) != Some(input) {
+        bail!("The website request changed or is no longer open");
+    }
+    let url = tauri::Url::parse(input["url"].as_str().context("Missing website URL")?)?;
+    let host = url.host_str().context("Missing website host")?;
+    if !matches!(url.scheme(), "http" | "https") || !crate::settings::valid_site(site) ||
+        site != host.strip_prefix("www.").unwrap_or(host) {
+        bail!("The website does not match the live request");
+    }
+    Ok(())
+}
+
+async fn allow_site(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &str, generation: i64, site: &str) -> Result<()> {
+    if ctx.generation != generation || ctx.interrupting || ctx.stopping || ctx.status != "waiting_for_you" {
+        bail!("That request is no longer open");
+    }
+    let thread = ctx.st.store.thread(&ctx.thread_id)?;
+    let item = ctx.st.store.item(id)?;
+    validate_site(&thread, generation, &item, ctx.approvals.get(id), site)?;
+    // Consume the matching live request and successfully send its answer first.
+    answer(ctx, stdin, id, true, false).await?;
+    if ctx.st.store.item(id)?.status.as_deref() != Some("approved") ||
+        ctx.st.store.thread(&ctx.thread_id)?.generation != generation {
+        bail!("The approval could not be confirmed");
+    }
+    let mut settings = ctx.st.settings.write().unwrap_or_else(|p| p.into_inner());
+    if !settings.allowed_sites.iter().any(|s| s == site) {
+        let mut next = settings.clone();
+        next.allowed_sites.push(site.to_owned());
+        next.validate()?;
+        next.save(&ctx.st.paths.settings_file())?;
+        *settings = next;
     }
     Ok(())
 }
@@ -725,7 +780,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                     ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
                     continue;
                 }
-                Some(Cmd::Answer { .. }) => continue,
+                Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -899,7 +954,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Answer { .. }) => {}
+                Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => {}
             }
         }
     }
@@ -923,4 +978,27 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
     Ok(CloudTurn::Failed(tail))
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    #[test]
+    fn website_permission_requires_the_matching_live_open_request() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let project = store.create_project(&crate::store::ProjectInput { name: "Test".into(), short: "ts".into(), ..Default::default() }).unwrap();
+        let mut t = store.create_thread(&project.id, "Web", "read", "claude", "a", None, "read_only", "user").unwrap();
+        t.status = "waiting_for_you".into();
+        let live = (json!("req"), json!({"url": "https://www.example.org/docs"}));
+        let mut item = store.add_item(&t.id, "approval", "WebFetch", "fetch", Some(&json!({"input": live.1})), Some("open"), Some("req")).unwrap();
+        validate_site(&t, 0, &item, Some(&live), "example.org").unwrap();
+        assert!(validate_site(&t, 0, &item, None, "example.org").is_err());
+        assert!(validate_site(&t, 1, &item, Some(&live), "example.org").is_err());
+        assert!(validate_site(&t, 0, &item, Some(&live), "other.org").is_err());
+        let replaced = (json!("next"), live.1.clone());
+        assert!(validate_site(&t, 0, &item, Some(&replaced), "example.org").is_err());
+        item.status = Some("expired".into());
+        assert!(validate_site(&t, 0, &item, Some(&live), "example.org").is_err());
+    }
 }

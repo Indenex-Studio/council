@@ -167,11 +167,8 @@
   }
   async function alwaysAllow(i: Item) {
     const host = webHost(i);
-    if (!host) return;
-    const s = await api.settingsGet();
-    if (!timeline.canAct) return;
-    if (!s.allowed_sites.includes(host)) await api.settingsSet({ ...s, allowed_sites: [...s.allowed_sites, host] });
-    if (timeline.canAct) await api.threadAnswer(id, i.id, true);
+    if (!host || !t || t.generation === undefined || !timeline.canApprove(i)) return;
+    await api.threadAllowSite(id, i.id, t.generation, host);
   }
 </script>
 
@@ -287,11 +284,11 @@
               <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
               <div><b>{i.text}</b></div>
               {#if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
-              {#if i.status === "open"}
+              {#if timeline.canApprove(i)}
                 <div class="row">
                   <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true))}>Approve</button>
                   <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
-                  {#if webHost(i)}<button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
+                  {#if webHost(i) && t.backend === "claude" && t.generation !== undefined}<button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => alwaysAllow(i))} title="Add it to Settings → Allowed websites, so no worker asks for it again">Always allow {webHost(i)}</button>{/if}
                   <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, false))}>Deny</button>
                 </div>
               {/if}

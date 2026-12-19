@@ -215,7 +215,7 @@ it("cannot resurrect an old approval or stream after a newer event during revali
   await Promise.resolve();
   expect(t.live.P).toBeUndefined();
   expect(t.view?.items.map(i => i.text)).toEqual(["first", "final"]);
-  expect(t.verified).toBe(false);
+  expect(t.verified).toBe(true);
   stop();
   const revisit = new Timeline<ProjectChat>("P", false, () => undefined);
   expect(revisit.view?.items.at(-1)?.text).toBe("final");
@@ -814,4 +814,32 @@ it("finishes a cold read despite sustained unrelated item and status traffic", a
     expect(t.verified).toBe(true);
     expect(t.view?.coordinator?.id).toBe("A-c");
   } finally { vi.useRealTimers(); }
+});
+
+it.each([false, true])("coalesces matching traffic without starving verification (warm %s)", async warm => {
+  vi.useFakeTimers();
+  const initial = snapshot("A", "start");
+  if (warm) historyCache.put("A", initial);
+  const pending = deferred<ProjectChat>();
+  const get = vi.mocked(api.projectChat).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(initial);
+  const t = new Timeline<ProjectChat>("A", false, () => undefined);
+  const stop = t.start();
+  try {
+    for (let n = 0; n < 10; n++) {
+      listeners.get("decision")!({ decision: { project_id: "A" } });
+      t.event({ kind: "item", thread_id: "A", item: { ...initial.items[0], id: String(n), text: "new " + n, created_at: n + 2 } });
+      await vi.advanceTimersByTimeAsync(150);
+    }
+    expect(get).toHaveBeenCalledTimes(1);
+    pending.resolve({ ...initial, decisions: [{ id: "old" }] as ProjectChat["decisions"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.canAct).toBe(true);
+    expect(t.view?.items.at(-1)?.text).toBe("new 9");
+    expect(t.view?.decisions).toEqual([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(get).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    vi.useRealTimers();
+  }
 });

@@ -781,6 +781,8 @@ export const api = {
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   threadGet: (id: string, limit?: number, known?: string) => invoke<ThreadView>("thread_get", { id, limit, known }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
+  threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
+    invoke<void>("thread_allow_site", { id, itemId, generation, site }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),

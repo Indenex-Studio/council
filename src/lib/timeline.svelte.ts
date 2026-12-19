@@ -1,6 +1,6 @@
 import { tick } from "svelte";
 import { projects } from "./projects.svelte";
-import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
+import { api, onEvent, type Decision, type Item, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
 import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, matchesRun, seatFor, progressPatch, restartPatch, type Progress } from "./historyCache";
 export { PAGE };
@@ -108,6 +108,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private request = 0;
   private gitRequest = 0;
   private progress?: Map<string, Pending>;
+  private changes = new Map<string, { event: ThreadEvent; item: Item; append: boolean }>();
+  private followup = false;
+  private decisionVersion = 0;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
   private expansion?: { previous: number | undefined; restore: boolean };
@@ -117,6 +120,11 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   get canAct() {
     return this.active && this.verified && !!this.view;
+  }
+
+  canApprove(item: Item) {
+    return this.canAct && item.kind === "approval" && item.status === "open" &&
+      !!this.view?.items.includes(item) && seatFor(this.view, item.thread_id)?.status === "waiting_for_you";
   }
 
   // All timeline mutations converge here, including keyboard and menu actions.
@@ -171,8 +179,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     });
     const decisions = onEvent<{ decision: Decision }>("decision", e => {
       if (this.worker ? e.decision.thread_id === this.id : e.decision.project_id === this.id) {
-        this.verified = false;
-        this.request++;
+        this.decisionVersion++;
+        if (this.view) this.view = { ...this.view, decisions: [] };
         this.schedule();
       }
     });
@@ -189,6 +197,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   private schedule() {
     if (this.timer || !this.active) return;
+    if (this.loading) {
+      this.followup = true;
+      return;
+    }
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.refresh();
@@ -209,6 +221,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const newer = seat && (e.generation ?? -1) > (seat.generation ?? -1);
     if (seat && !newer && !matchesRun(seat, e)) return;
 
+    if (newer) {
+      this.verified = false;
+      this.schedule();
+    }
+    if (this.loading && (e.kind === "item" || e.kind === "item_updated")) {
+      const append = e.kind === "item" || !!this.changes.get(e.item.id)?.append;
+      this.changes.set(e.item.id, { event: e, item: e.item, append });
+    }
     // Never replace a cold read on speculation. Retain only the latest fields
     // per runner until the response establishes membership and generation.
     if (this.progress && e.kind !== "delta") {
@@ -243,13 +263,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       return;
     }
     if (ended(e)) delete this.live[id];
-    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval" && !this.worker) {
+    if ((e.kind === "item" || e.kind === "item_updated") && ["approval", "denied"].includes(e.item.kind)) {
       this.verified = false;
+      this.schedule();
     }
-    if (this.loading && (v || this.worker)) this.request++;
     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
-      if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
+      if (snapshot && this.limit === PAGE) this.view = this.verified ? { ...snapshot, decisions: v.decisions } : this.preview(snapshot);
     }
     // Keep the first visible row when new items arrive while reading older history.
     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
@@ -291,6 +311,11 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   async refresh() {
     if (!this.active) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.followup = false;
+    this.changes.clear();
+    const decisions = this.decisionVersion;
     const request = ++this.request;
     // Rust persists progress before emitting it. Only events received after this
     // read began need to override its snapshot, including on a cold mount.
@@ -314,9 +339,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       let v = response.unchanged && cached
         ? { ...response, items: cached.items, has_older: cached.has_older, unchanged: false }
         : response;
+      let safe = true;
+      if (decisions !== this.decisionVersion) v = { ...v, decisions: [] };
       for (const seat of seats) {
         const pending = seat && progress.get(seat.id);
         if (!seat || !pending) continue;
+        if ((pending.generation ?? -1) > (seat.generation ?? -1)) safe = false;
         if (pending.account !== undefined && pending.account !== seat.account_id) {
           if ((pending.generation ?? -1) > (seat.generation ?? -1)) this.schedule();
           continue;
@@ -330,10 +358,32 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       for (const [id, pending] of progress) {
         if (pending.status?.project_id === this.id && pending.status.thread_kind && !seatFor(v, id)) this.schedule();
       }
+      // Replay matching commits once, without repeatedly cancelling the IPC.
+      // Approval controls require a read started after the last transition.
+      if (this.changes.size) {
+        const rows = new Map(v.items.map(i => [i.id, i]));
+        const shared = new Set(v.items.map(i => i.data?.chat).filter(Boolean));
+        for (const { event, item, append } of this.changes.values()) {
+          const seat = seatFor(v, item.thread_id);
+          if (!seat || !matchesRun(seat, event)) continue;
+          this.schedule();
+          if (item.kind === "approval" || item.kind === "denied") safe = false;
+          if (!rows.has(item.id) && (!append || (!this.worker && item.data?.chat && shared.has(item.data.chat)))) continue;
+          rows.set(item.id, item);
+          if (item.data?.chat) shared.add(item.data.chat);
+        }
+        const items = [...rows.values()];
+        if ("coordinator" in v) {
+          const id = v.coordinator?.id;
+          items.sort((a, b) => a.created_at - b.created_at || Number(a.thread_id !== id) - Number(b.thread_id !== id));
+        }
+        v = { ...v, items, revision: "" };
+      }
+      this.changes.clear();
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
       this.syncLive(v);
-      this.verified = true;
+      this.verified = safe;
       this.cached = undefined;
       if (this.limit && this.limit <= MAX_WINDOW) historyCache.put(this.id, v, this.scope, this.limit);
       else {
@@ -342,7 +392,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
           historyCache.put(this.id, { ...v, revision: "", items: v.items.slice(-PAGE), has_older: v.has_older || v.items.length > PAGE }, this.scope);
         }
       }
-      this.view = { ...v, ...this.git } as T;
+      this.view = safe ? { ...v, ...this.git } as T : this.preview(v as T);
       if (this.worker && !this.gitRequest) void this.metadata();
       if (restore) {
         await tick();
@@ -369,6 +419,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (this.active && request === this.request) {
         this.progress = undefined;
         this.loading = false;
+        this.changes.clear();
+        if (this.followup) this.schedule();
       }
     }
   }

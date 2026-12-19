@@ -168,6 +168,7 @@ pub fn run() {
             commands::thread_get,
             commands::thread_send,
             commands::thread_answer,
+            commands::thread_allow_site,
             commands::thread_interrupt,
             commands::thread_stop,
             commands::thread_resume,
