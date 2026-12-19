@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { projectDraft } from "../lib/projectDrafts.svelte";
   import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
@@ -18,7 +20,7 @@
   import { parkMessage, saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
-  let text = $state("");
+  const draft = untrack(() => projectDraft(project.id));
   let showIndex = $state(false);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
   const lastReply = $derived.by(() => {
@@ -47,22 +49,20 @@
     }
   }
   // Images pasted, dropped or attached, saved and waiting to go with the next message.
-  let pending = $state<{ id: string; url: string }[]>([]);
-  let adding = $state(0);
   let picker: HTMLInputElement | undefined = $state();
   let dragging = $state(false);
   const readUrl = (f: Blob) => new Promise<string>((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
   async function addImages(files: Blob[]) {
     for (const f of files.filter((f) => f.type.startsWith("image/"))) {
-      adding++;
+      draft.adding++;
       try {
         const url = await readUrl(f);
         const id = await api.chatImageAdd(url);
-        pending = [...pending, { id, url }];
+        draft.pending.push({ id, url });
       } catch (e) {
         projects.error = String(e);
       } finally {
-        adding--;
+        draft.adding--;
       }
     }
   }
@@ -130,15 +130,9 @@
     });
   }
   async function send() {
-    if ((!text.trim() && !pending.length) || adding) return;
-    const t = text;
-    const imgs = pending.map((p) => p.id);
-    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
-    if (ok !== undefined) {
-      text = "";
-      pending = [];
-      await projects.openChat(project.id);
-    }
+    const id = project.id;
+    const sent = await projects.run(() => draft.send((text, images) => api.projectChatSend(id, text, images)));
+    if (sent) await projects.openChat(id);
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -332,14 +326,14 @@
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
   <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
-    {#if pending.length || adding}
+    {#if draft.pending.length || draft.adding}
       <div class="pending">
-        {#each pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (pending = pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
-        {#if adding}<span class="small muted">Adding…</span>{/if}
+        {#each draft.pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (draft.pending = draft.pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
+        {#if draft.adding}<span class="small muted">Adding…</span>{/if}
       </div>
     {/if}
-    <textarea rows="3" bind:value={text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!text.trim() && !pending.length) || !!adding || !project.coordinator_account_id}>Send</button></div>
+    <textarea rows="3" bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (draft.text = joinText(draft.text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || draft.sending || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 
