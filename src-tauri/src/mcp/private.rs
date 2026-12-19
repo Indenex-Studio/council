@@ -94,7 +94,14 @@ pub(super) fn identity(project: &str, author: &str, info: &FileInfo) -> Result<S
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(project, author, info))?)))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static VERIFIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn verify_block(bytes: &[u8], digest: &str, pos: u64, size: u64) -> Result<()> {
+    #[cfg(test)]
+    VERIFIED_BYTES.with(|count|count.set(count.get()+bytes.len()));
     ensure!(bytes.len() <= BLOCK && pos <= size && bytes.len() as u64 <= size-pos
         && (!bytes.is_empty() || (pos == 0 && size == 0))
         && digest == format!("{:x}",Sha256::digest(bytes)), "damaged artifact block");
@@ -121,6 +128,28 @@ pub(super) fn verify_blocks(db: &Connection, id: &str, info: &FileInfo, mut copy
     }
     ensure!(seen && pos == info.size && format!("{:x}",hash.finalize()) == info.sha256,
         "stored artifact does not match its SHA-256 or size");
+    Ok(())
+}
+
+/// A cloud chunk has no receipt of its own. Check exactly one indexed block
+/// for a replay. Only Capture::acknowledge may seal the whole manifest.
+pub(super) fn stage_cloud(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, encoded: &str) -> Result<()> {
+    ensure!(g.owner == Owner::Worker && info.size <= 4*1024*1024, "invalid cloud source");
+    let id = identity(&g.project_id,&g.thread_id,info)?;
+    let stored = db.query_row("SELECT b.bytes,b.digest FROM files f
+        LEFT JOIN blocks b ON b.file=f.id AND b.pos=?2
+        WHERE f.id=?1 AND f.complete=1",params![id,offset],
+        |r| Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)));
+    match stored {
+        Ok((bytes,digest)) => {
+            verify_block(&bytes,&digest,offset,info.size)?;
+            ensure!(bytes == STANDARD.decode(encoded)?, "replayed cloud block differs");
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            put(db,g,info,offset,encoded)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 

@@ -20,7 +20,7 @@ pub(super) fn ingest(db: &mut rusqlite::Connection, source: &Grant, files: &[pri
     ensure!(STANDARD.decode(*bytes)?.len() as u64 == expected, "truncated frame");
     let info = files.iter().find(|f| f.name == *name && f.size == size && f.sha256 == *sha)
         .context("frame does not match manifest")?;
-    private::put(db, source, info, pos, bytes)?;
+    private::stage_cloud(db, source, info, pos, bytes)?;
     Ok(())
 }
 

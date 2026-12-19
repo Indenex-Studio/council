@@ -212,7 +212,7 @@ Repeat with the first chunk increased by the count until the end marker appears.
         ensure!(db.execute("UPDATE captures SET manifest=?1 WHERE ticket=?2 AND acknowledged=0 AND (manifest IS NULL OR manifest=?1)",
             params![raw,self.ticket])? == 1, "snapshot changed");
         for f in m.files.iter().filter(|f| f.size == 0) {
-            private::put(&mut db,&self.source,f,0,"")?;
+            private::stage_cloud(&mut db,&self.source,f,0,"")?;
         }
         let end = format!("{prefix}end {:x} {MARK}",Sha256::digest(&raw));
         while let Some(frame) = lines.next() {
@@ -241,6 +241,12 @@ Repeat with the first chunk increased by the count until the end marker appears.
         // commit invalidates the byte scan, even if metadata stayed unchanged.
         for _ in 0..3 {
             let before = version(db)?;
+            // A premature seal must not repeatedly scan a large completed prefix.
+            for f in &m.files {
+                let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND complete=1)",
+                    [self.id(f)?],|r|r.get(0))?;
+                ensure!(ready, "incomplete capture");
+            }
             let mut patch = Vec::new();
             let mut bundle = Vec::new();
             for f in &m.files {

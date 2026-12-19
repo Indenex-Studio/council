@@ -238,6 +238,46 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
 }
 
 #[test]
+fn replay_of_four_mib_checks_one_block_per_chunk_and_one_full_seal() -> Result<()> {
+    let host = tempfile::tempdir()?;
+    let c = begin(host.path(),"p","w")?;
+    let mut db = private::open(host.path())?;
+    let bytes = vec![93u8;4*1024*1024];
+    let sha = format!("{:x}",Sha256::digest(&bytes));
+    let raw = serde_json::to_vec(&json!({"base":"a".repeat(40),"head":"b".repeat(40),
+        "files":[{"name":"changes.patch","size":bytes.len(),"sha256":sha}]}))?;
+    let m = parse(&raw)?;
+    let id = c.id(&m.files[0])?;
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO files VALUES(?,'p','w','changes.patch',?,?,?,1,0)",
+        params![id,bytes.len() as u64,sha,bytes.len() as u64])?;
+    for (i,b) in bytes.chunks(3072).enumerate() {
+        tx.execute("INSERT INTO blocks VALUES(?,?,?,?)",
+            params![id,(i*3072) as u64,b,format!("{:x}",Sha256::digest(b))])?;
+    }
+    tx.commit()?;
+    private::VERIFIED_BYTES.with(|n| n.set(0));
+    let marker = cloud_files::MARKER;
+    for (i,b) in bytes.chunks(3072).enumerate() {
+        let frame = format!("{marker} changes.patch {} {sha} {} {} {marker}",
+            bytes.len(),i*3072,STANDARD.encode(b));
+        cloud_files::ingest(&mut db,&c.source,&m.files,&frame)?;
+    }
+    assert_eq!(private::VERIFIED_BYTES.with(|n| n.get()),bytes.len());
+    assert!(!c.acknowledged()?);
+    let seal = event(&format!("{MARK} {} manifest {} {MARK}\n{MARK} {} end {:x} {MARK}",
+        c.ticket,STANDARD.encode(&raw),c.ticket,Sha256::digest(&raw)));
+    db.execute("UPDATE blocks SET bytes=zeroblob(length(bytes)) WHERE pos=0",[])?;
+    assert!(c.event(&seal).is_err());
+    assert!(!c.acknowledged()?);
+    db.execute("UPDATE blocks SET bytes=? WHERE pos=0",params![&bytes[..3072]])?;
+    private::VERIFIED_BYTES.with(|n| n.set(0));
+    assert!(c.event(&seal)?.is_some());
+    assert_eq!(private::VERIFIED_BYTES.with(|n| n.get()),bytes.len());
+    Ok(())
+}
+
+#[test]
 fn receipt_and_download_reject_damaged_digest_and_missing_empty_block() -> Result<()> {
     let root = tempfile::tempdir()?;
     let c = begin(root.path(),"p","w")?;
