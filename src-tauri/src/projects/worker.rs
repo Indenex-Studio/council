@@ -31,19 +31,29 @@ pub enum Cmd {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Commands>>;
 
-/// Discovery and spawn retries wait on this signal without consuming the
-/// ordered command stream. Once running, the worker handles the queued command.
+/// Stop must wake a session even while a pipe write is pending. Interrupt
+/// cancels startup only, then stays ordered with other runtime commands.
+#[derive(Clone, Default)]
+struct Signals {
+    startup: CancellationToken,
+    stop: CancellationToken,
+}
+
 pub struct Commands {
     tx: mpsc::UnboundedSender<Cmd>,
-    startup: CancellationToken,
+    signals: Signals,
 }
 
 impl Commands {
     pub fn send(&self, cmd: Cmd) -> Result<(), mpsc::error::SendError<Cmd>> {
-        let cancel = matches!(cmd, Cmd::Stop | Cmd::Interrupt);
+        let stop = matches!(cmd, Cmd::Stop);
+        let cancel = stop || matches!(cmd, Cmd::Interrupt);
         self.tx.send(cmd)?;
         if cancel {
-            self.startup.cancel();
+            self.signals.startup.cancel();
+        }
+        if stop {
+            self.signals.stop.cancel();
         }
         Ok(())
     }
@@ -66,7 +76,7 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let startup = CancellationToken::new();
+    let signals = Signals::default();
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
     }
@@ -77,7 +87,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
         }
         let thread = st.store.thread(&thread_id)?;
         st.store.set_thread_status(&thread_id, "starting", None)?;
-        w.insert(thread_id.clone(), Commands { tx, startup: startup.clone() });
+        w.insert(thread_id.clone(), Commands { tx, signals: signals.clone() });
         thread
     };
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
@@ -85,10 +95,10 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
     let (ready, launched) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         // Let discovery kill its group and reap the leader before unregistering.
-        let prepared = super::prepare_worker(&st, &thread, &startup).await;
+        let prepared = super::prepare_worker(&st, &thread, &signals.startup).await;
         let mut ready = Some(ready);
         let r = match prepared {
-            _ if startup.is_cancelled() => {
+            _ if signals.startup.is_cancelled() => {
                 let _ = st.store.set_thread_status(&thread_id, "stopped", None);
                 emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
                 super::status_changed(&st, &thread_id, "starting", "stopped");
@@ -97,7 +107,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
             Err(e) => Err(e),
             Ok(spec) => {
                 let _ = ready.take().unwrap().send(Ok(()));
-                run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, startup).await
+                run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, signals).await
             }
         };
         st.grants.revoke_thread(&thread_id);
@@ -165,6 +175,7 @@ struct Ctx {
     steer: Option<PendingSteer>,
     wait_for_completion: bool,
     completion: Option<&'static str>,
+    writing_prompt: bool,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -352,7 +363,8 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
     Ok(())
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, startup: CancellationToken) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, signals: Signals) -> Result<()> {
+    let Signals { startup, stop } = signals;
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     if account != spec.account { bail!("Worker account changed after discovery"); }
@@ -381,6 +393,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             steer: None,
             wait_for_completion: false,
             completion: None,
+            writing_prompt: false,
             queued: vec![],
             spec: spec.clone(),
         };
@@ -515,13 +528,23 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             continue;
                         }
                         let text = ctx.queued.remove(0);
-                        send(&mut ctx, &mut stdin, text).await
-                            .context("Codex message delivery is uncertain. Council did not replay the message. Check the thread before resending.")?;
+                        send(&mut ctx, &mut stdin, text).await?;
                     }
                 }
             }
             Ok(())
-        }).await;
+        });
+        // Dropping the entire session also cancels nested initialization,
+        // verification, approval and prompt writes. Never reuse a partial frame.
+        let session = tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            result = session => Some(result),
+        };
+        let session = session.unwrap_or_else(|| {
+            ctx.stopping = true;
+            Ok(())
+        });
         rx.close();
         // No early return between spawning and teardown, including failed
         // initialization, refused overrides and inventory verification errors.
@@ -529,7 +552,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         if ctx.stopping {
             let _ = child.signal(libc::SIGTERM);
         }
-        if session.is_ok() {
+        if session.is_ok() && !ctx.writing_prompt {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
         }
         let cleanup = child.finish().await;
@@ -537,32 +560,34 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
         let _ = st.store.close_open_approvals(&thread_id);
-        cleanup.context("Reaping worker process group")?;
-        session?;
-
-        if account.kind == BackendKind::Codex && !ctx.stopping {
+        // Account for the sealed queue on every exit, including failures
+        // inside initialize and verify_session. Preserve the original cause.
+        let mut unsent = ctx.queued.len();
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, Cmd::Send(_)) { unsent += 1; }
+        }
+        let uncertain = ctx.writing_prompt || ctx.pending_turn();
+        let report = ctx.writing_prompt || (!ctx.stopping && (unsent > 0 || uncertain));
+        let warning = if report { delivery_warning(unsent, uncertain) } else { String::new() };
+        let outcome = cleanup.context("Reaping worker process group").and(session);
+        if let Err(error) = outcome {
+            bail!("{error:#}{warning}");
+        }
+        if ctx.stopping && ctx.writing_prompt {
+            ctx.add("error", "Council", &format!("Stopped during a message write.{warning}"), None, None, None);
+        }
+        if codex_worker && !ctx.stopping {
             if codex::refused_mcp_override(&err_text).is_some() {
-                bail!("Codex refused MCP isolation. Worker stopped without retrying.");
+                bail!("Codex refused MCP isolation. Worker stopped without retrying.{warning}");
             }
             if !initialized {
-                bail!("Codex exited before initialization. Worker isolation could not be verified.");
+                bail!("Codex exited before initialization. Worker isolation could not be verified.{warning}");
             }
-            // The receiver was closed at EOF. Include commands accepted just
-            // before closure, and never retry a potentially delivered request.
-            let mut unsent = ctx.queued.len();
-            while let Ok(cmd) = rx.try_recv() {
-                if matches!(cmd, Cmd::Send(_)) { unsent += 1; }
+            if ctx.codex_thread.is_none() {
+                bail!("Codex exited before session verification.{warning}");
             }
-            if unsent > 0 || ctx.pending_turn() {
-                let queued = match unsent {
-                    0 => String::new(),
-                    1 => " One queued message was not sent.".into(),
-                    n => format!(" {n} queued messages were not sent."),
-                };
-                let uncertain = if ctx.pending_turn() {
-                    " An in-flight request may have been delivered."
-                } else { "" };
-                bail!("Codex output ended unexpectedly.{queued}{uncertain} Council did not replay any messages. Check the thread before resending.");
+            if report {
+                bail!("Codex output ended unexpectedly.{warning}");
             }
         }
 
@@ -581,7 +606,23 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
     }
 }
 
+fn delivery_warning(unsent: usize, uncertain: bool) -> String {
+    let mut warning = match unsent {
+        0 => String::new(),
+        1 => " One queued message was not sent.".into(),
+        n => format!(" {n} queued messages were not sent."),
+    };
+    if uncertain {
+        warning.push_str(" One in-flight request may have been delivered. Delivery is uncertain.");
+    }
+    warning.push_str(" Council did not replay any messages. Check the thread before resending.");
+    warning
+}
+
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+    // A write may have reached the CLI even if cancellation or an I/O error
+    // prevents write_all from returning. The prompt is no longer unsent.
+    ctx.writing_prompt = true;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
@@ -604,6 +645,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             }
         },
     }
+    ctx.writing_prompt = false;
     if ctx.status != "waiting_for_you" {
         ctx.set_status("working", None);
     }
@@ -863,7 +905,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), Commands { tx, startup: CancellationToken::new() });
+        w.insert(thread_id.clone(), Commands { tx, signals: Signals::default() });
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
@@ -907,6 +949,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         steer: None,
         wait_for_completion: false,
         completion: None,
+        writing_prompt: false,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

@@ -137,6 +137,19 @@ def hold_completion():
     while not Path("finish").exists():
         time.sleep(.005)
 
+def block_input():
+    # Prove a partial write is in the pipe without consuming any of it.
+    import array, fcntl, signal, termios, time
+    signal.alarm(12)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    capacity = fcntl.fcntl(0, fcntl.F_GETPIPE_SZ)
+    unread = array.array("i", [0])
+    while unread[0] < capacity:
+        fcntl.ioctl(0, termios.FIONREAD, unread)
+        time.sleep(.001)
+    Path("full").write_text(f"{os.getpid()} ready")
+    signal.pause()
+
 TID = "thread-fake-1"
 turn = 0
 
@@ -162,6 +175,12 @@ while True:
     if mode.startswith("session-"):
         with Path("requests").open("a") as f:
             print(meth, file=f)
+    if (mode, meth) in (("session-eof-init", "initialize"),
+                        ("session-eof-verify", "mcpServerStatus/list")):
+        import time
+        while not Path("release").exists():
+            time.sleep(.005)
+        os._exit(0)
     if meth == "initialize" and mode == "session-init-error":
         send({"id": mid, "error": {"message": "invalid transport"}})
     elif meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
@@ -182,8 +201,13 @@ while True:
         if mode == "session-invalid":
             result = {}
         send({"jsonrpc": "2.0", "id": mid, "result": result})
+        if mode == "session-block-start":
+            block_input()
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
+    elif mode == "session-block-steer" and meth == "turn/start":
+        send({"id": mid, "result": {"turn": {"id": "busy"}}})
+        block_input()
     elif mode == "session-held-output" and meth == "turn/start":
         fork_descendant(False)
         send({"id": mid, "result": {"turn": {"id": "final"}}})

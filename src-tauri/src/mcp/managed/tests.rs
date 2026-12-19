@@ -1176,3 +1176,126 @@ async fn t74_exited_launcher_drains_final_frames_and_kills_stdout_holder() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_stop_cancels_full_pipe_start_and_steer_without_replay() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    for steer in [false, true] {
+        let (folder, st, t) = discovery(if steer {
+            "session-block-steer"
+        } else {
+            "session-block-start"
+        });
+        let requests = folder.path().join("requests");
+        let first = steer.then(|| "first".to_string());
+        projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), first)
+            .await
+            .unwrap();
+        wait_for_file(
+            &requests,
+            if steer {
+                "turn/start"
+            } else {
+                "mcpServerStatus/list"
+            },
+        )
+        .await;
+        projects::command(&st, &t.id, Cmd::Send("x".repeat(2 << 20)))
+            .await
+            .unwrap();
+        let full = folder.path().join("full");
+        wait_for_file(&full, "ready").await;
+        let pid: i32 = std::fs::read_to_string(full)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        projects::command(&st, &t.id, Cmd::Send("tail".into()))
+            .await
+            .unwrap();
+        projects::stop(&st, &t.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Stop waited for a blocked write");
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
+        // SAFETY: only test whether our positive fixture PID still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let items = st.store.items(&t.id, None).unwrap();
+        let warnings: Vec<_> = items
+            .iter()
+            .filter(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].text.contains("One queued message was not sent"));
+        assert!(warnings[0].text.contains("did not replay"));
+        let log = std::fs::read_to_string(requests).unwrap();
+        assert_eq!(log.lines().filter(|m| *m == "initialize").count(), 1);
+        assert_eq!(log.matches("turn/start").count(), usize::from(steer));
+        assert!(!log.contains("turn/steer"));
+    }
+}
+
+#[tokio::test]
+async fn t74_eof_during_initialization_and_verification_counts_all_unsent() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    for (mode, phase, cause) in [
+        ("session-eof-init", "initialize", "before initialization"),
+        (
+            "session-eof-verify",
+            "mcpServerStatus/list",
+            "closed during isolation check",
+        ),
+    ] {
+        let (folder, st, t) = discovery(mode);
+        let requests = folder.path().join("requests");
+        projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+            .await
+            .unwrap();
+        wait_for_file(&requests, phase).await;
+        for text in ["second", "third"] {
+            projects::command(&st, &t.id, Cmd::Send(text.into()))
+                .await
+                .unwrap();
+        }
+        std::fs::write(folder.path().join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(mode);
+        let thread = st.store.thread(&t.id).unwrap();
+        assert_eq!(thread.status, "failed");
+        let warning = thread.error.unwrap();
+        assert!(warning.contains(cause), "{warning}");
+        assert!(
+            warning.contains("3 queued messages were not sent"),
+            "{warning}"
+        );
+        assert!(!warning.contains("uncertain"));
+        assert!(st
+            .store
+            .items(&t.id, None)
+            .unwrap()
+            .iter()
+            .any(|i| i.kind == "error" && i.text == warning));
+        let log = std::fs::read_to_string(requests).unwrap();
+        assert_eq!(log.lines().filter(|m| *m == "initialize").count(), 1);
+        assert!(!log.contains("turn/"));
+    }
+}
