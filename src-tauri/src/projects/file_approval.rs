@@ -188,7 +188,10 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
                         | ".env"
                         | ".mcp.json"
                         | "agents.md"
+                        | "agents.override.md"
+                        | "coordination.md"
                         | "claude.md"
+                        | "claude.local.md"
                         | ".npmrc"
                         | ".netrc"
                         | ".cargo"
@@ -341,7 +344,7 @@ impl Pending {
                 }
                 Some(key)
             }
-            _ => None
+            _ => None,
         }
     }
 
@@ -429,6 +432,41 @@ mod tests {
         p.turn(Some("worker"), Some("turn"));
         p.observe(&event(changes));
         p
+    }
+
+    #[test]
+    fn authoritative_files_never_become_approval_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        for prefix in ["", "docs/", "src/lib/", "tests/fixtures/deep/"] {
+            fs::create_dir_all(dir.path().join(prefix)).unwrap();
+            for name in [
+                "COORDINATION.md",
+                "AGENTS.override.md",
+                "Agents.OVERRIDE.Md",
+                "coordination.MD",
+                "CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+            ] {
+                let path = format!("{prefix}{name}");
+                for kind in ["add", "update"] {
+                    let mut change = add(&path);
+                    if kind == "update" {
+                        fs::write(dir.path().join(&path), "rules\n").unwrap();
+                        change["kind"]["type"] = json!("update");
+                        change["diff"] = json!("@@ -1 +1 @@\n-rules\n+replacement\n");
+                    }
+                    let changes = json!([change]);
+                    assert!(verify(dir.path(), &changes).is_none(), "{kind} {path}");
+                    let mut p = pending(Some(dir.path()), changes);
+                    assert_eq!(
+                        p.claim(&json!(1), &request()),
+                        json!({"verified":false,"changes":[]})
+                    );
+                    assert!(p.verified(&json!(1), &request()).is_none());
+                }
+            }
+        }
     }
 
     #[test]
