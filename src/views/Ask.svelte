@@ -80,7 +80,7 @@
   async function remove() {
     if (!v || !chat.contextReady || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
-    const ok = await chat.run(() => api.chatDelete(id, null));
+    const ok = await chat.run(() => api.chatDelete(id, null, v!.chat.association_generation));
     if (ok !== undefined) {
       await chat.loadRecent();
     }
@@ -88,7 +88,7 @@
 </script>
 
 {#if v?.chat.kind === "group"}
-  {#key v.chat.id}<GroupChat />{/key}
+  {#key v.chat.id + ":" + v.chat.association_generation}<GroupChat />{/key}
 {:else}
   <div class="ask">
     <div class="top row">

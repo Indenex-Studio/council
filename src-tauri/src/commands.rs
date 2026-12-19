@@ -156,14 +156,14 @@ pub fn chat_rename(st: State<'_, Shared>, id: String, title: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Option<String>) -> R<()> {
+pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.write().await;
-    st.store.check_chat_project(&id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_chat_project(&id, expected_project.as_deref(), expected_generation).map_err(err)?;
     let running = st.store.has_running_message(&id).map_err(err)? || chats::running_groups(&st).await.contains(&id);
     if running {
         return Err("Stop the running replies first".into());
     }
-    st.store.delete_chat(&id).map_err(err)?;
+    st.store.delete_chat(&id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": id}));
     Ok(())
 }
@@ -174,9 +174,9 @@ pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<Str
 }
 
 #[tauri::command]
-pub async fn reply_stop(st: State<'_, Shared>, message_id: String, expected_project: Option<String>) -> R<()> {
+pub async fn reply_stop(st: State<'_, Shared>, message_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_chat_project(&st.store.message(&message_id).map_err(err)?.chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_chat_project(&st.store.message(&message_id).map_err(err)?.chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::stop_reply(&st, &message_id).await.map_err(err)
 }
 
@@ -210,16 +210,16 @@ pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, r
 }
 
 #[tauri::command]
-pub async fn group_stop(st: State<'_, Shared>, chat_id: String, expected_project: Option<String>) -> R<()> {
+pub async fn group_stop(st: State<'_, Shared>, chat_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_stop(&st, &chat_id).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String, expected_project: Option<String>) -> R<()> {
+pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_summarize(st.inner().clone(), chats::tauri_sink(app), chat_id, account_id).await.map_err(err)
 }
 
@@ -1027,9 +1027,9 @@ pub fn project_group_chats(st: State<'_, Shared>, project_id: String) -> R<Vec<c
 }
 
 #[tauri::command]
-pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String, expected_project: Option<String>) -> R<()> {
+pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::project_group_to_coordinator(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
 }
 
@@ -1151,12 +1151,12 @@ pub struct NewKnowledge {
 
 /// A note, decision or design choice the user writes, or a chat message / summary they save.
 #[tauri::command]
-pub async fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::store::Entry> {
+pub async fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge, expected_generation: Option<i64>) -> R<crate::store::Entry> {
     if !["decision", "design", "note", "summary"].contains(&entry.kind.as_str()) {
         return Err("kind must be decision, design, note or summary".into());
     }
     let _link = GROUP_LINK.read().await;
-    st.store.check_chat_source(entry.source_kind.as_deref(), entry.source_id.as_deref(), &entry.project_id).map_err(err)?;
+    st.store.check_chat_source(entry.source_kind.as_deref(), entry.source_id.as_deref(), &entry.project_id, expected_generation).map_err(err)?;
     let by = st.settings().user_name;
     let auto = entry.auto_title || entry.title.trim().is_empty();
     let placeholder;
@@ -1294,16 +1294,16 @@ pub fn remote_revoke(st: State<'_, Shared>, id: String) -> R<()> {
 /// Link a group chat to a project (or unlink it): its seats then get the project's instructions and
 /// files, and read its repo.
 #[tauri::command]
-pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>, expected_project: Option<String>) -> R<()> {
+pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.write().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     if st.engines.lock().await.contains_key(&chat_id) || st.store.has_running_message(&chat_id).map_err(err)? {
         return Err("Wait for the group chat to finish before changing projects.".into());
     }
     if let Some(p) = &project_id {
         st.store.project(p).map_err(err)?;
     }
-    st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)?;
+    st.store.set_chat_project_opt(&chat_id, project_id.as_deref(), expected_project.as_deref(), expected_generation).map_err(err)?;
     let generation = st.store.chat(&chat_id).map_err(err)?.association_generation;
     chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "project_id": project_id, "association_generation": generation}));
     Ok(())
@@ -1410,9 +1410,9 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 
 /// Park something by hand (a card, or "Park this" on a message).
 #[tauri::command]
-pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>) -> R<Option<crate::store::Parked>> {
+pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>, expected_generation: Option<i64>) -> R<Option<crate::store::Parked>> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id).map_err(err)?;
+    st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id, expected_generation).map_err(err)?;
     let by = st.settings().user_name;
     let p = st
         .store
