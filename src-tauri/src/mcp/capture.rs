@@ -5,9 +5,13 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+#[path = "capture_tests.rs"]
+mod tests;
 
 const MARK: &str = "COUNCIL_FILE_V2";
 const SENDER: &str = include_str!("cloud_sender.py");
@@ -67,6 +71,13 @@ pub(crate) fn marked(line: &str) -> bool {
     line.contains(MARK) || line.contains(cloud_files::MARKER)
 }
 
+pub(crate) fn can_close(data: &Path, project: &str, thread: &str, has_session: bool) -> Result<bool> {
+    let latest: Option<bool> = private::open(data)?.query_row(
+        "SELECT acknowledged FROM captures WHERE project=? AND author=? ORDER BY rowid DESC LIMIT 1",
+        params![project,thread], |r| r.get(0)).optional()?;
+    Ok(latest.unwrap_or(!has_session))
+}
+
 impl Capture {
     pub(crate) fn acknowledged(&self) -> Result<bool> {
         Ok(private::open(&self.data)?.query_row(
@@ -85,7 +96,7 @@ impl Capture {
 
     pub(crate) fn prompt(&self, base: &str) -> Result<String> {
         let db = private::open(&self.data)?;
-        let mut start = 0;
+        let mut start = 0u64;
         let mut revision = base.to_string();
         let mut extra = "Append the basenames of all requested private deliverables from ignored .council-tmp/ in stable order. Never include secrets.".to_string();
         if let Some(raw) = self.raw(&db)? {
@@ -141,12 +152,7 @@ Repeat with the first chunk increased by the count until the end marker appears.
                 return Ok(Some(format!("Private capture verified and saved for {}..{} ({} files, ticket {}).",
                     m.base,m.head,m.files.len(),self.ticket)));
             }
-            let fields: Vec<_> = frame.split_ascii_whitespace().collect();
-            ensure!(fields.len() == 7 && fields[0] == cloud_files::MARKER && m.files.iter().any(|f|
-                f.name == fields[1] && f.size.to_string() == fields[2] && f.sha256 == fields[3]), "unexpected frame");
-            let single = json!({"type":"item.completed","item":{"type":"command_execution",
-                "status":"completed","exit_code":0,"aggregated_output":frame}});
-            cloud_files::ingest(&self.data,&self.source.project_id,&self.source.thread_id,&single.to_string())?;
+            cloud_files::ingest(&mut db,&self.source,&m.files,frame)?;
         }
         Ok(None)
     }

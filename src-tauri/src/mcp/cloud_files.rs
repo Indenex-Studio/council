@@ -1,24 +1,13 @@
 //! Inbound only. The trusted source of identity is the running cloud process's
 //! thread, never a project, path or token supplied in the command output.
-use super::{private, Grant, Owner};
+use super::{private, Grant};
 use anyhow::{ensure, Context, Result};
-use serde_json::Value;
-use std::path::Path;
 
 pub(crate) const MARKER: &str = "COUNCIL_FILE_V1";
 pub(crate) const GUIDE: &str = "\n- Never publish private artifacts or paste their contents into chat or Knowledge. Follow Council's private capture instructions before ending the turn.\n";
 
-/// Marker-bearing events are consumed before event persistence, including bad frames.
-/// Do not accept text from assistant messages, tool input or a failed command.
-pub(crate) fn ingest(data: &Path, project: &str, thread: &str, line: &str) -> Result<Option<String>> {
-    let event: Value = serde_json::from_str(line).context("invalid stream event")?;
-    let item = &event["item"];
-    if event["type"] != "item.completed" || !matches!(item["type"].as_str(),Some("commandExecution"|"command_execution")) {
-        return Ok(None);
-    }
-    let output = item["aggregated_output"].as_str().or_else(|| item["aggregatedOutput"].as_str()).unwrap_or("");
-    if !output.contains(MARKER) { return Ok(None) }
-    ensure!(item["status"] == "completed" && item["exit_code"].as_i64().or_else(|| item["exitCode"].as_i64()) == Some(0), "unsuccessful command");
+/// Accept only a chunk from the pinned manifest of a successful sender event.
+pub(super) fn ingest(db: &mut rusqlite::Connection, source: &Grant, files: &[private::FileInfo], output: &str) -> Result<()> {
     ensure!(output.len() <= 4500, "oversized cloud frame");
     let fields: Vec<_> = output.split_ascii_whitespace().collect();
     let [start,name,size,sha,pos,bytes,end] = fields.as_slice() else { anyhow::bail!("incomplete cloud frame") };
@@ -29,19 +18,16 @@ pub(crate) fn ingest(data: &Path, project: &str, thread: &str, line: &str) -> Re
     let expected = (size-pos).min(3072);
     use base64::{engine::general_purpose::STANDARD, Engine};
     ensure!(STANDARD.decode(*bytes)?.len() as u64 == expected, "truncated frame");
-    let info = private::FileInfo { name: name.to_string(), size, sha256: sha.to_string() };
-    let source = Grant { owner: Owner::Worker, project_id: project.into(), thread_id: thread.into() };
-    let result = private::put(&mut private::open(data)?, &source, &info, pos, bytes)?;
-    if result["complete"] == true && pos + expected == size {
-        return Ok(Some(format!("Verified private worker artifact {} ({} bytes, SHA-256 {}, id {})",
-            info.name, size, info.sha256, result["id"])));
-    }
-    Ok(None)
+    let info = files.iter().find(|f| f.name == *name && f.size == size && f.sha256 == *sha)
+        .context("frame does not match manifest")?;
+    private::put(db, source, info, pos, bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::{capture,Owner};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
     use sha2::{Digest,Sha256};
@@ -51,10 +37,17 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let data: Vec<u8> = (0..134232).map(|i| i as u8).collect();
         let sha = format!("{:x}",Sha256::digest(&data));
+        let c = capture::begin(dir.path(),"p","cloud")?;
+        let ticket = c.prompt("main")?.lines().find_map(|s| s.strip_prefix("Council private capture ticket ").map(str::to_owned)).unwrap();
+        let raw = serde_json::to_vec(&json!({"base":"a".repeat(40),"head":"b".repeat(40),
+            "files":[{"name":"changes.patch","size":data.len(),"sha256":sha}]}))?;
         let send = |i: usize, bytes: &[u8], status: &str| {
-            let output = format!("{MARKER} change.patch 134232 {sha} {} {} {MARKER}\n",i*3072,STANDARD.encode(bytes));
+            let mut output = format!("COUNCIL_FILE_V2 {ticket} manifest {} COUNCIL_FILE_V2\n{MARKER} changes.patch 134232 {sha} {} {} {MARKER}\n",STANDARD.encode(&raw),i*3072,STANDARD.encode(bytes));
+            if (i+1)*3072 >= data.len() {
+                output.push_str(&format!("COUNCIL_FILE_V2 {ticket} end {:x} COUNCIL_FILE_V2\n",Sha256::digest(&raw)));
+            }
             let event = json!({"type":"item.completed","item":{"type":"command_execution","exit_code":0,"status":status,"aggregated_output":output}});
-            ingest(dir.path(),"p","cloud",&event.to_string())
+            c.event(&event.to_string())
         };
         assert!(send(0,&data[..3072],"failed").is_err());
         assert!(send(0,&data[..100],"completed").is_err());

@@ -898,9 +898,9 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     Ok(s)
 }
 
-fn require_cloud_receipt(st: &AppState, t: &Thread) -> Result<()> {
+pub(crate) fn require_cloud_receipt(st: &AppState, t: &Thread) -> Result<()> {
     if t.cloud && (status::RUNNING.contains(&t.status.as_str())
-        || crate::mcp::capture::pending(&st.paths.data,&t.project_id,&t.id)?.is_some()) {
+        || !crate::mcp::capture::can_close(&st.paths.data,&t.project_id,&t.id,t.session_id.is_some())?) {
         bail!("Cloud capture is pending. Wait for the verified receipt or Resume to recover before closing this worker.");
     }
     Ok(())

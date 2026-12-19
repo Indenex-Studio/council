@@ -13,7 +13,14 @@ LIMIT = 4 * 1024 * 1024
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], stdin=subprocess.DEVNULL)
+    with subprocess.Popen(["git", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as process:
+        data = process.stdout.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            process.stdout.close()
+            raise ValueError("Git output exceeds capture limit")
+        if process.wait():
+            raise ValueError("Git could not produce the requested snapshot")
+        return data
 
 
 def digest(data):

@@ -703,7 +703,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         }
         let ticket = active.as_ref().context("missing capture")?;
         let request = format!("{}\n{}",msg,ticket.prompt(thread.base.as_deref().unwrap_or("main"))?);
-        let turn = cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket).await?;
+        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket).await {
+            Ok(turn) => turn,
+            Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
+            Err(e) => return Err(e),
+        };
         let acknowledged = ticket.acknowledged()?;
         if !acknowledged && matches!(&turn, CloudTurn::Done | CloudTurn::Dropped | CloudTurn::Failed(_)) {
             if ctx.codex_thread.is_none() {

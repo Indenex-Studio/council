@@ -418,6 +418,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            projects::require_cloud_receipt(st,&t)?;
             projects::stop(st, &t.id).await?;
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
