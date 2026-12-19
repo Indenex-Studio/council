@@ -131,7 +131,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's reviewed commit and open a draft pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -520,21 +520,21 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if let Some(url) = t.pr_url.clone() {
                 let state = crate::github::pr_state(st, &url).await?.state;
                 if state == "OPEN" {
-                    projects::review_gate(st, &t).await?;
-                    if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
+                    let reviewed = projects::review_gate(st, &t).await?;
+                    if !confirm(st, g, &format!("Push reviewed commit {reviewed} on `{}` to its pull request {url}? A reviewer passed it.", t.branch.clone().unwrap_or_default())).await? {
                         bail!("The user declined");
                     }
-                    projects::update_pr(st, &sink, &t.id, &url).await?;
+                    projects::update_pr(st, &sink, &t.id, &url, &reviewed).await?;
                     return Ok(format!("Pushed the reviewed commits to {url}"));
                 }
             }
-            projects::review_gate(st, &t).await?;
+            let reviewed = projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
-            if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+            if !confirm(st, g, &format!("Push branch `{}` at {reviewed} and open a draft pull request \"{}\"? A reviewer passed it.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
                 bail!("The user declined");
             }
-            let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
-            Ok(format!("Opened {url}"))
+            let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false), Some(&reviewed)).await?;
+            Ok(format!("Opened verified draft {url} at {reviewed}"))
         }
         "approve_worker_request" => {
             let t = worker_of(st, g, s(args, "id")?)?;

@@ -904,7 +904,7 @@ pub async fn github_boards(st: State<'_, Shared>, owner: String) -> R<Vec<serde_
 #[tauri::command]
 pub async fn thread_open_pr(st: State<'_, Shared>, id: String, title: String, closes: bool) -> R<String> {
     let sink = st.sink();
-    projects::open_pr(&st, &sink, &id, &title, closes).await.map_err(err)
+    projects::open_pr(&st, &sink, &id, &title, closes, None).await.map_err(err)
 }
 
 #[tauri::command]

@@ -5,6 +5,7 @@
 pub mod board;
 
 use crate::state::AppState;
+use crate::projects::publication;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -274,15 +275,33 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// GitHub has no SHA precondition for creating a PR. Keep it a draft and
+/// verify the branch before creation and the resulting PR before recording it.
+pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    publication::require_head(reviewed, branch_head(st, repo, branch).await?.as_deref())?;
+    let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    let url = out.lines().last().unwrap_or("").trim();
+    verify_publication(st, repo, branch, base, url, reviewed, true).await
+        .with_context(|| format!("Unverified draft {url}. Inspect it before retrying."))?;
+    Ok(url.into())
+}
+
+pub async fn verify_publication(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: &str, draft: bool) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let prefix = format!("https://github.com/{repo}/pull/");
+    if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
+        bail!("Unexpected GitHub pull request URL");
+    }
+    publication::require_head(reviewed, branch_head(st, repo, branch).await?.as_deref())?;
+    let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
+    publication::verify_pr(&v, url, branch, base, reviewed, draft)
 }
 
 /// The latest commit of a branch on GitHub, if it exists.
@@ -299,25 +318,20 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
     }
 }
 
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// All local and device pushes use the immutable reviewed SHA as source.
+pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str, base: &str, reviewed: &str) -> Result<()> {
     enabled(st)?;
-    check_repo(repo)?;
-    push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
-pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
-    enabled(st)?;
+    let refspec = publication::pinned_refspec(worktree, branch, base, reviewed)?;
+    if crate::devices::split(worktree.to_string_lossy().as_ref()).is_some() {
+        crate::projects::git::git(worktree, &["push", "--no-follow-tags", "origin", &refspec])?;
+        return Ok(());
+    }
     let gh_path = gh_program(st)?;
     let helper = format!("!{} auth git-credential", gh_path.display());
     let out = tokio::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
+        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "--no-follow-tags", "origin", &refspec])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .output()
