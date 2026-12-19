@@ -281,7 +281,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "start_sha": t.start_sha, "issue": t.issue, "pr_url": t.pr_url,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
                 })
                 .collect();
