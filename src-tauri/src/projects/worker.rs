@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 pub enum Cmd {
     Send(String),
     RetryMessages,
-    Submit { text: String, reply: tokio::sync::oneshot::Sender<Result<()>> },
+    Submit { text: String, reservation: Option<i64>, reply: tokio::sync::oneshot::Sender<Result<()>> },
     /// Poll durable coordinator notes from the single consumer when idle.
     Heartbeat,
     PendingAnswers,
@@ -521,8 +521,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
-                    Some(Cmd::Submit { text, reply }) => {
-                        submit_message(&mut ctx, &mut stdin, text, reply).await?;
+                    Some(Cmd::Submit { text, reply, reservation }) => {
+                        submit_message(&mut ctx, &mut stdin, text, reply, reservation).await?;
                     }
                     Some(Cmd::RetryMessages) => dispatch_message(&mut ctx, &mut stdin, None).await?,
                     Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
@@ -674,7 +674,7 @@ pub(super) const CLAUDE_LIMIT: &str = "Claude reached its usage limit. Your mess
 // Recheck on the owning loop: a limit or interrupt may have arrived
 // since the coordinator checked the persisted state.
 async fn submit_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
-    text: String, reply: tokio::sync::oneshot::Sender<Result<()>>) -> Result<()> {
+    text: String, reply: tokio::sync::oneshot::Sender<Result<()>>, reservation: Option<i64>) -> Result<()> {
     let available = if ctx.interrupting || ctx.stopping {
         Err(anyhow::anyhow!("Interruption is still in progress. Your message was not sent."))
     } else if ctx.kind == BackendKind::Claude && ctx.status == "usage_limit" {
@@ -683,6 +683,8 @@ async fn submit_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite +
         ctx.st.store.require_dispatch_clear(&ctx.thread_id)
     };
     if let Err(err) = available {
+        // Release before replying so a canceled sender cannot strand a slot.
+        super::release_submission(&ctx.st, &ctx.sink, &ctx.thread_id, reservation)?;
         let _ = reply.send(Err(err));
         return Ok(());
     }
@@ -696,20 +698,31 @@ async fn submit_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite +
 }
 
 #[cfg(test)]
+pub(super) async fn reject_held_submission(st: &Arc<AppState>, sink: &Sink, id: &str, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.status = "idle".into();
+    let Ok(Cmd::Submit { text, reply, reservation }) = rx.try_recv() else { panic!("missing submission") };
+    assert!(reservation.is_some());
+    let mut wire = Vec::new();
+    submit_message(&mut ctx, &mut wire, text, reply, reservation).await.unwrap();
+    assert!(wire.is_empty() && ctx.claude_queue.is_empty() && !ctx.claude_submitted);
+}
+
+#[cfg(test)]
 pub(super) async fn limited_seat(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, behind_turn: bool) {
     let mut ctx = fixture_context(st, sink, id);
     let mut wire = Vec::new();
-    let Some(Cmd::Submit { text, reply }) = rx.recv().await else { panic!("missing message") };
+    let Some(Cmd::Submit { text, reply, reservation }) = rx.recv().await else { panic!("missing message") };
     let limit = BackendEvent::RateLimit { limited: true, used_pct: None, resets_at: None };
     if behind_turn {
         send(&mut ctx, &mut wire, "Earlier turn".into()).await.unwrap();
         wire.clear();
-        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        submit_message(&mut ctx, &mut wire, text, reply, reservation).await.unwrap();
         assert_eq!(ctx.claude_queue.len(), 1);
         ctx.event_status(&limit);
     } else {
         ctx.event_status(&limit);
-        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        submit_message(&mut ctx, &mut wire, text, reply, reservation).await.unwrap();
     }
     assert_eq!(ctx.status, "usage_limit");
     assert!(ctx.claude_queue.is_empty() && wire.is_empty());
@@ -719,9 +732,9 @@ pub(super) async fn limited_seat(st: &Arc<AppState>, sink: &Sink, id: &str, rx: 
 pub(super) async fn seat_reply(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, interrupting: bool) {
     let mut ctx = fixture_context(st, sink, id);
     ctx.interrupting = interrupting;
-    let Some(Cmd::Submit { text, reply }) = rx.recv().await else { panic!("missing seat message") };
+    let Some(Cmd::Submit { text, reply, reservation }) = rx.recv().await else { panic!("missing seat message") };
     let mut wire = Vec::new();
-    submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+    submit_message(&mut ctx, &mut wire, text, reply, reservation).await.unwrap();
     if interrupting {
         assert!(wire.is_empty());
     } else {
@@ -838,8 +851,8 @@ pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, o
     ctx.status = "idle".into();
     let mut wire = Vec::new();
     for _ in 0..2 {
-        let Ok(Cmd::Submit { text, reply }) = rx.try_recv() else { panic!("missing delayed message") };
-        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        let Ok(Cmd::Submit { text, reply, reservation }) = rx.try_recv() else { panic!("missing delayed message") };
+        submit_message(&mut ctx, &mut wire, text, reply, reservation).await.unwrap();
     }
     assert!(wire.is_empty());
     assert_eq!(ctx.status, "idle");

@@ -397,6 +397,41 @@ impl Store {
         self.conn().execute(&format!("UPDATE threads SET {col} = ?1, updated_at = ?2 WHERE id = ?3"), params![v, now_ms(), id])?;
         Ok(())
     }
+    /// A mailbox reservation lives only on this connection. Any subsequent
+    /// status write retires its token, even a second transition to starting.
+    pub(crate) fn reserve_idle_worker(&self, id: &str) -> Result<i64> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS worker_reservations (
+                token INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT UNIQUE NOT NULL);
+             CREATE TEMP TRIGGER IF NOT EXISTS retire_worker_reservation
+             AFTER UPDATE OF status ON main.threads BEGIN
+                DELETE FROM worker_reservations WHERE thread_id=NEW.id;
+             END;"
+        )?;
+        if tx.execute(
+            "UPDATE threads SET status='starting', updated_at=?2
+             WHERE id=?1 AND kind='worker' AND status='idle'",
+            params![id, now_ms()],
+        )? != 1 {
+            bail!("Worker state changed before submission. Try again.");
+        }
+        tx.execute("INSERT INTO worker_reservations(thread_id) VALUES (?1)", [id])?;
+        let token = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(token)
+    }
+
+    pub(crate) fn release_idle_worker(&self, id: &str, token: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='idle', updated_at=?3
+             WHERE id=?1 AND status='starting' AND EXISTS (
+                SELECT 1 FROM worker_reservations WHERE thread_id=?1 AND token=?2)",
+            params![id, token, now_ms()],
+        )? == 1)
+    }
+
     pub fn set_thread_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)

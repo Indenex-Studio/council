@@ -50,6 +50,16 @@ fn report_status(st: &AppState, thread_id: &str, old: &str, new: &str, start_rej
     }
 }
 
+fn release_submission(st: &AppState, sink: &Sink, id: &str, token: Option<i64>) -> Result<()> {
+    if let Some(token) = token {
+        if st.store.release_idle_worker(id, token)? {
+            report_status(st, id, "starting", "idle", true);
+            emit(sink, id, "status", json!({"status":"idle"}));
+        }
+    }
+    Ok(())
+}
+
 /// After a restart: when the user asked for it (Settings → Workers), resume the workers Council cut
 /// off, and tell their coordinators.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
@@ -772,17 +782,21 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         }
         None
     } else {
+        let running = is_running(&st, thread_id).await;
+        let reservation = if running && thread.kind == "worker" && thread.status == "idle" {
+            Some(st.store.reserve_idle_worker(thread_id)?)
+        } else {
+            None
+        };
         let (cmd, receipt) = if thread.backend == "claude" {
             let (reply, written) = tokio::sync::oneshot::channel();
-            (Cmd::Submit { text: labelled, reply }, Some(written))
+            (Cmd::Submit { text: labelled, reply, reservation }, Some(written))
         } else {
             (Cmd::Send(labelled), None)
         };
-        if is_running(&st, thread_id).await {
-            let reserve = thread.kind == "worker" && thread.status == "idle";
-            if reserve { st.store.set_thread_status(thread_id, "starting", None)?; }
+        if running {
             if let Err(err) = command(&st, thread_id, cmd).await {
-                if reserve { st.store.set_thread_status(thread_id, "idle", None)?; }
+                release_submission(&st, &sink, thread_id, reservation)?;
                 return Err(err);
             }
         } else {
@@ -1330,6 +1344,72 @@ mod tests {
                 assert!(rx.try_recv().is_err());
             }).await;
         }
+    }
+
+    #[tokio::test]
+    async fn hold_after_reservation_rejects_without_dispatch_and_advances_independent_queue() {
+        let (_dir, st, sink, _, p) = setup(false);
+        st.settings.write().unwrap().max_workers = 1;
+        let t = st.store.create_thread(&p.id,"Idle","Task","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        let other = st.store.create_project(&crate::store::ProjectInput {
+            name:"Independent".into(), short:"independent".into(), ..Default::default()
+        }).unwrap();
+        let next = st.store.create_thread(&other.id,"Next","Independent task","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_kind_status_queued(&next.id).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(),tx);
+        let (events, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(events);
+        let pending = send(st.clone(),sink.clone(),&t.id,"Keep this draft","Owner");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("premature receipt: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(st.store.thread(&t.id).unwrap().status,"starting");
+        // Only a sibling has an unanswered question. The project gate
+        // closes after the mailbox accepts the command, before consumption.
+        let sibling = st.store.create_thread(&p.id,"Sibling","Review","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_status(&sibling.id,"stopped",None).unwrap();
+        let hold = st.store.add_decision(&p.id,&sibling.id,"Worker","Proceed?",&[],None).unwrap();
+        let (log, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(log, async {
+            coordinator::start_queued(&st,&sink).await;
+            assert!(starts.try_recv().is_err());
+            worker::reject_held_submission(&st,&sink,&t.id,rx).await;
+            assert!(pending.await.unwrap_err().to_string().contains("owner review"));
+            assert_eq!(st.store.thread(&t.id).unwrap().status,"idle");
+            assert!(st.store.items(&t.id,None).unwrap().is_empty());
+            let released = changes.try_recv().unwrap();
+            assert!(released.start_rejected && released.old == "starting" && released.new == "idle");
+            coordinator::on_status(&st,&sink,&released).await;
+            let (id, task, _rx) = starts.try_recv().unwrap();
+            assert_eq!(id,next.id);
+            assert_eq!(task.as_deref(),Some("Independent task"));
+            assert!(starts.try_recv().is_err() && changes.try_recv().is_err());
+            assert_eq!(coordinator::running_workers(&st,None),1);
+            assert!(st.store.project_held(&p.id).unwrap());
+            assert!(st.store.decision(&hold.id).unwrap().answer.is_none());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn stale_submission_cannot_release_newer_work_or_another_reservation() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Idle","Task","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        let first = st.store.reserve_idle_worker(&t.id).unwrap();
+        st.store.set_thread_status(&t.id,"working",None).unwrap();
+        release_submission(&st,&sink,&t.id,Some(first)).unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().status,"working");
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        let second = st.store.reserve_idle_worker(&t.id).unwrap();
+        release_submission(&st,&sink,&t.id,Some(first)).unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().status,"starting");
+        assert!(st.store.release_idle_worker(&t.id,second).unwrap());
+        assert!(!st.store.release_idle_worker(&t.id,second).unwrap());
     }
 
     #[tokio::test]

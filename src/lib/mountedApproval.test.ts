@@ -191,19 +191,25 @@ test.each([
 });
 
 test.each([
+  { held: true, limited: false, edited: true },
+  { held: true, limited: false, edited: false },
   { limited: true, edited: true },
   { limited: true, edited: false },
   { limited: false, edited: true },
   { limited: false, edited: false },
-])("queued Claude worker send preserves unsent edits (limited=$limited, edited=$edited)", async ({ limited, edited }) => {
+])("queued Claude worker send preserves unsent edits (held=$held, limited=$limited, edited=$edited)", async ({ held = false, limited, edited }) => {
   const thread = { id: "worker", project_id: "demo", kind: "worker", backend: "claude",
-    status: "working", task: "Original task", profile: "read_only" } as Thread;
+    status: held ? "idle" : "working", task: "Original task", profile: "read_only" } as Thread;
   vi.spyOn(api, "threadGet").mockImplementation(async () => ({
     thread: { ...thread }, items: [], running: true, delivery_paused: false, delivery: null, dirty: null,
   }));
   let finish!: () => void;
   const send = vi.spyOn(api, "threadSend").mockImplementation(() => new Promise<void>((resolve, reject) => {
-    finish = () => thread.status === "usage_limit" ? reject(new Error("Claude reached its usage limit")) : resolve();
+    finish = () => {
+      if (held) reject(new Error("This thread is waiting for owner review or a decision"));
+      else if (thread.status === "usage_limit") reject(new Error("Claude reached its usage limit"));
+      else resolve();
+    };
   }));
   const component = mount(ThreadView, { target: document.body, props: { id: thread.id } });
   try {
@@ -222,6 +228,11 @@ test.each([
     await tick();
     expect(button.disabled).toBe(true);
     expect(send).toHaveBeenCalledWith(thread.id, "Original");
+    if (held) {
+      thread.status = "starting";
+      await projects.openThread(thread.id);
+      await tick();
+    }
     if (edited) edit("Newer edits");
     thread.status = limited ? "usage_limit" : "idle";
     await projects.openThread(thread.id);
@@ -230,7 +241,8 @@ test.each([
     finish();
     await submission.mock.results[0].value;
     await tick();
-    expect(draft.value).toBe(edited ? "Newer edits" : limited ? "Original" : "");
+    expect(draft.value).toBe(edited ? "Newer edits" : held || limited ? "Original" : "");
+    if (held) expect(projects.error).toContain("owner review");
     if (limited) expect(projects.error).toContain("usage limit");
     expect(send).toHaveBeenCalledOnce();
   } finally {
