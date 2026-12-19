@@ -414,8 +414,16 @@ pub struct ChatView {
 }
 
 pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
-    let coordinator = st.store.seat_thread(project_id, "coordinator")?;
-    let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+    // Capture identities and attachment flags together, before reading history.
+    let (coordinator, reviewer, coordinator_running, reviewer_running) = {
+        let workers = st.workers.lock().await;
+        let coordinator = st.store.seat_thread(project_id, "coordinator")?;
+        let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+        let running = |t: &Thread| workers.contains_key(&t.id);
+        let c = coordinator.as_ref().is_some_and(running);
+        let r = reviewer.as_ref().is_some_and(running);
+        (coordinator, reviewer, c, r)
+    };
     let mut versions = Vec::new();
     for t in [&coordinator, &reviewer].into_iter().flatten() {
         versions.push((&t.kind, &t.id, &t.session_id, st.store.thread_revision(&t.id)?));
@@ -457,8 +465,8 @@ pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, know
         revision,
         unchanged,
         has_older,
-        coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
-        reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
+        coordinator_running,
+        reviewer_running,
         coordinator,
         reviewer,
         items,

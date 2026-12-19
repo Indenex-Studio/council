@@ -852,7 +852,8 @@ pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
 
 async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: projects::worker::Cmd) -> R<()> {
     let workers = st.workers.lock().await;
-    st.store.check_seat(project, kind, id, account, generation).map_err(err)?;
+    let stopping = matches!(&cmd, projects::worker::Cmd::Stop);
+    st.store.check_seat(project, kind, id, account, generation, stopping).map_err(err)?;
     workers.get(id).ok_or("This seat is no longer running")?.send(cmd).map_err(err)
 }
 
