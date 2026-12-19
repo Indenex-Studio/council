@@ -37,7 +37,7 @@ while True:
         turn += 1; tid = f"turn-{turn}"
         text = m["params"]["input"][0]["text"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
-        note("turn/started", {"turn": {"id": tid}})
+        note("turn/started", {"threadId": TID, "turn": {"id": tid}})
         note("item/agentMessage/delta", {"delta": "Working on it. "})
         note("item/started", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi"}})
         note("item/completed", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi", "status": "completed", "aggregatedOutput": "hi\n", "exitCode": 0}})
@@ -54,8 +54,15 @@ while True:
             else:
                 pass
             if s.get("method") == "turn/interrupt": continue
-        note("item/started", {"item": {"type": "commandExecution", "id": "c2", "command": "touch /x"}})
-        send({"jsonrpc": "2.0", "id": 900 + turn, "method": "item/commandExecution/requestApproval", "params": {"command": "touch /x", "reason": "Outside the workspace"}})
+        if "file-approval-fixture" in text:
+            scope = {"threadId": TID, "turnId": tid}
+            changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "diff": "Expected contents\n"}]
+            note("item/started", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "inProgress", "changes": changes}})
+            send({"jsonrpc": "2.0", "id": 900 + turn, "method": "item/fileChange/requestApproval",
+                  "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None}})
+        else:
+            note("item/started", {"item": {"type": "commandExecution", "id": "c2", "command": "touch /x"}})
+            send({"jsonrpc": "2.0", "id": 900 + turn, "method": "item/commandExecution/requestApproval", "params": {"command": "touch /x", "reason": "Outside the workspace"}})
         while True:
             a = read()
             if a.get("id") == 900 + turn and "result" in a: break

@@ -1272,6 +1272,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_checks_live_policy_and_worker_scope() {
+        let (_dir, st, sink, _ev, proj) = setup(true);
+        let mut project: ProjectInput = serde_json::from_value(serde_json::to_value(&proj).unwrap()).unwrap();
+        project.worker_tools.coordinator_approves = true;
+        st.store.update_project(&proj.id, &project).unwrap();
+        let account = st.store.accounts().unwrap().remove(0);
+        st.store.create_thread_kind(&proj.id, "Coordinator", "Project chat", account.kind.as_str(), &account.id, None, "read_only", "user", "coordinator").unwrap();
+        for profile in ["edit_in_worktree", "read_only"] {
+            let mut launch = new(&proj, &st, BackendKind::Codex, "File test");
+            launch.task = "file-approval-fixture".into();
+            launch.profile = profile.into();
+            let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+            wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            let a = open_approval(&st, &th.id);
+            let card = &a.data.as_ref().unwrap()["fileChange"];
+            assert_eq!(card["changes"][0]["diff"], "Expected contents\n");
+            assert_eq!(card["changes"][0]["path"], "docs/test.md");
+            assert!(!a.text.contains("other.txt"));
+            let note = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(note) = st.pending_notes.lock().unwrap().get_mut(&proj.id).and_then(Vec::pop) {
+                        break note;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(note.contains("docs/test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
+            assert_eq!(note.contains(&a.id), profile != "read_only");
+            assert!(answer(&st, &th.id, &a.id, true, true).await.is_err());
+            if profile == "read_only" {
+                assert!(coordinator::approval_routine(&a).is_none());
+                assert!(answer(&st, &th.id, &a.id, true, false).await.is_err());
+                answer(&st, &th.id, &a.id, false, false).await.unwrap();
+            } else {
+                assert!(coordinator::approval_routine(&a).unwrap().contains("docs/test.md"));
+                project.worker_tools.coordinator_approves = false;
+                st.store.update_project(&proj.id, &project).unwrap();
+                assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
+                project.worker_tools.coordinator_approves = true;
+                st.store.update_project(&proj.id, &project).unwrap();
+                answer_request(&st, &th.id, &a.id, true, false, true).await.unwrap();
+            }
+            wait_status(&st, &th.id, &["idle"]).await;
+            let expected = if profile == "read_only" { "approval decline" } else { "approval accept" };
+            assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.kind == "assistant" && i.text.contains(expected)));
+            assert!(answer(&st, &th.id, &a.id, true, false).await.is_err());
+            stop(&st, &th.id).await.unwrap();
+            wait_status(&st, &th.id, &["stopped"]).await;
+        }
+    }
+
+    #[tokio::test]
     async fn codex_worker_steer_interrupt_resume_and_isolation() {
         let (_t, st, sink, _ev, proj) = setup(true);
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
