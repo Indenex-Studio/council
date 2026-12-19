@@ -9,6 +9,9 @@ fn event(output: &str) -> String {
 
 fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new("git").current_dir(repo)
+        .env_clear().env("PATH",std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+        .env("GIT_ALLOW_PROTOCOL","file")
         .args(["-c","user.name=Indenex","-c","user.email=15364122+Indenex@users.noreply.github.com",
                "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null"])
         .args(args).output().unwrap();
@@ -23,6 +26,8 @@ fn historical_blobless_tree_requires_exact_source() -> Result<()> {
     let launcher = host.path().join("launcher");
     std::fs::create_dir(&source)?;
     git(&source,&["init","-q","-b","main"]);
+    // The serving upload-pack reads the source's config, not the clone client's.
+    git(&source,&["config","--local","uploadpack.allowFilter","true"]);
     std::fs::write(source.join("model"),b"only present on historical main")?;
     git(&source,&["add","model"]);
     git(&source,&["commit","-qm","original"]);
@@ -30,7 +35,7 @@ fn historical_blobless_tree_requires_exact_source() -> Result<()> {
     std::fs::write(source.join("model"),b"new tip")?;
     git(&source,&["commit","-qam","advanced"]);
     let url = format!("file://{}",source.display());
-    git(host.path(),&["-c","uploadpack.allowFilter=true","clone","--no-checkout",
+    git(host.path(),&["clone","--no-checkout",
         "--filter=blob:none","--depth=2",&url,launcher.to_str().unwrap()]);
     review::check_origin(&launcher,&url)?;
     assert!(review::check_origin(&launcher,"file:///unrelated").is_err());
