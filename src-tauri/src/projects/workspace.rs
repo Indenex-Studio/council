@@ -145,7 +145,7 @@ pub(super) fn pinned(tmp: &Path) -> Result<(File, PathBuf)> {
     Ok((dir, path))
 }
 
-pub(super) const OWNER: &str = ".council-owner";
+const OWNER: &str = ".council-owner";
 
 fn receipt(dir: &File, owner: &str) -> Result<String> {
     let m = dir.metadata()?;
@@ -207,8 +207,34 @@ pub(super) fn clean(cwd: &Path, checkout: Option<(&Path, &str)>, owner: &str) ->
     }
     let current = tmp.symlink_metadata()?;
     ensure!(current.is_dir() && current.dev() == dir.metadata()?.dev() && current.ino() == dir.metadata()?.ino(), "scratch replaced");
-    ensure!(!path.join(".git").try_exists()?, "scratch contains a repository");
-    super::empty_dir(&path);
+    empty_dir(&path, 0)
+}
+
+/// Inspect each directory before touching any of its entries. A .git file can point to a
+/// linked checkout elsewhere. Bare repositories have no .git entry at all.
+pub(super) fn empty_dir(path: &Path, depth: usize) -> Result<()> {
+    ensure!(depth < 64, "scratch directory nesting too deep");
+    let entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+    let has = |name: &str| entries.iter().any(|e| e.file_name() == name);
+    ensure!(!has(".git") && !(has("HEAD") && has("objects") && has("refs")), "scratch contains a repository");
+    let device = path.metadata()?.dev();
+    for entry in entries {
+        let name = entry.file_name();
+        if name == OWNER || name.to_string_lossy().starts_with("codex-") {
+            continue;
+        }
+        let child = entry.path();
+        if entry.file_type()?.is_dir() {
+            // Keep the descriptor alive while descending. Never follow a substituted symlink
+            // or recursively unlink a subtree we haven't checked.
+            let Ok((dir, pinned_path)) = pinned(&child) else { continue };
+            if dir.metadata()?.dev() == device && empty_dir(&pinned_path, depth + 1).is_ok() {
+                let _ = fs::remove_dir(child);
+            }
+        } else {
+            let _ = fs::remove_file(child);
+        }
+    }
     Ok(())
 }
 
@@ -310,6 +336,33 @@ mod tests {
         git(&cwd, &["rm", "--cached", ".council-tmp/keep"])?;
         assert!(clean().is_err(), "still tracked by HEAD");
         assert_eq!(fs::read_to_string(&file)?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_preserves_nested_checkouts_and_bare_repos() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        let build = cwd.join(WORKER_TMP).join("build");
+        let nested = build.join("deep/repo");
+        fs::create_dir_all(&nested)?;
+        git(&nested, &["init", "-q", "-b", "main"])?;
+        fs::write(nested.join("tracked"), "keep")?;
+        git(&nested, &["add", "tracked"])?;
+        let linked = build.join("linked");
+        git(&repo, &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()])?;
+        fs::write(linked.join("untracked"), "keep")?;
+        let bare = build.join("bare");
+        fs::create_dir(&bare)?;
+        git(&bare, &["init", "--bare", "-q"])?;
+        fs::write(build.join("deep/output.o"), "temporary")?;
+        clean(&cwd, Some((&repo, "test/topic")), "worker")?;
+        assert_eq!(fs::read_to_string(nested.join("tracked"))?, "keep");
+        assert_eq!(git(&nested, &["ls-files"])?, "tracked");
+        assert_eq!(fs::read_to_string(linked.join("untracked"))?, "keep");
+        assert_eq!(git(&linked, &["branch", "--show-current"])?, "linked");
+        assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"])?, "true");
+        assert!(!build.join("deep/output.o").exists());
         Ok(())
     }
 

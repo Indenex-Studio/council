@@ -662,18 +662,6 @@ pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     });
 }
 
-fn empty_dir(d: &Path) {
-    let Ok(entries) = std::fs::read_dir(d) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        // Codex keeps its sandbox's mount targets here while a session runs.
-        if p.file_name().is_some_and(|n| n == workspace::OWNER || n.to_string_lossy().starts_with("codex-")) {
-            continue;
-        }
-        let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-    }
-}
-
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
@@ -1083,7 +1071,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "git doesn't see it");
         std::fs::create_dir_all(tmp.join("sub/deep")).unwrap();
         std::fs::create_dir_all(tmp.join("codex-bwrap-x")).unwrap();
-        empty_dir(&tmp);
+        workspace::empty_dir(&tmp, 0).unwrap();
         assert!(tmp.is_dir(), "the folder stays");
         assert!(!tmp.join("x").exists() && !tmp.join("sub").exists());
         assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
