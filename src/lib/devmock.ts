@@ -1,5 +1,6 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
+import { snapshot } from "./inlineReply";
 import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -18,6 +19,28 @@ const mockBoard = {
 };
 const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
+const projectMessages = new Map<string, Item[]>([["p1", [
+  { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
+  { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
+  { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
+  { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+  { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
+]]]);
+function projectItems(id: string) {
+  if (!projectMessages.has(id)) projectMessages.set(id, []);
+  return projectMessages.get(id)!;
+}
+
+function mockQuote(source: unknown, rows: (Message | Item)[]) {
+  if (source == null) return null;
+  const m = rows.find(row => row.id === source);
+  if (!m || ("kind" in m ? !["user", "assistant"].includes(m.kind)
+    : m.status === "running" || m.speaker === "system" || !m.text.trim())) {
+    throw new Error("Original message unavailable in this conversation");
+  }
+  return snapshot(m);
+}
+
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
   item("i1", "user", "You", "Fix the login bug in src/login.rs"),
@@ -280,17 +303,26 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
-        items: [
-          { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
-          { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
-          { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
-          { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
-          { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-        ],
+        items: [...projectItems(String(args.projectId))],
         decisions: mockDecisions,
       };
       case "chat_image_add": return crypto.randomUUID();
-      case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
+      case "project_chat_send":
+      case "thread_send": {
+        const project = cmd === "project_chat_send";
+        const rows = project ? projectItems(String(args.projectId)) : mockItems.filter(m => m.thread_id === args.id);
+        const reply = mockQuote(args.replyTo, rows);
+        const m = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), {
+          thread_id: project ? "c1" : args.id, data: { reply, images: args.images },
+        });
+        if (project) rows.push(m);
+        else {
+          mockItems.push(m);
+          fire("thread-event", { thread_id: m.thread_id, kind: "item", item: m });
+        }
+        return null;
+      }
+      case "seat_stop": case "seat_interrupt": return null;
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };
@@ -306,7 +338,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
-      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
+      case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
@@ -314,7 +346,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           chats.push(chat);
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
-        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), exchange: ex });
+        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), reply: mockQuote(args.replyTo, messages.filter(m => m.chat_id === chat!.id)), exchange: ex });
         for (const id of args.accountIds as string[]) {
           const a = accounts.find((x) => x.id === id)!;
           let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
@@ -346,7 +378,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         addMsg({ chat_id: chat.id, speaker: "system", text: "Group chat started. Everyone now sees the whole conversation." });
         return null;
       }
-      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
+      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text), reply: mockQuote(args.replyTo, messages.filter(m => m.chat_id === args.chatId)) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
       case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
       case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {

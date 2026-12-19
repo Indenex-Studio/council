@@ -8,7 +8,7 @@
   import { artifacts } from "./artifacts.svelte";
   import { parkMessage, saveMessage } from "./knowledge";
 
-  let { m, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
+  let { m, replyTo, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; replyTo?: (m: Message) => void; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
   let saved = $state(false);
   let parked = $state(false);
   async function park() {
@@ -69,7 +69,7 @@
   }
 </script>
 
-<article class="reply" class:compact class:bad={!running && m.status !== "done"}>
+<article data-item={m.id} class="reply" class:compact class:bad={!running && m.status !== "done"}>
   <header class="row">
     <BackendMark {kind} size={16} />
     <strong class="name">{m.label}</strong>
@@ -103,6 +103,7 @@
     {#if running}
       <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id))}>Stop</button>
     {:else}
+      {#if replyTo && text.trim()}<button class="ghost" onclick={() => replyTo?.(m)}>Reply</button>{/if}
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
       {#if retry}<button class="ghost" onclick={() => chat.run(() => api.replyRetry(m.id))}>Retry</button>{/if}
       {#if projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}

@@ -1,4 +1,5 @@
 // Projects, threads and workers, with live updates from running workers.
+import { untrack } from "svelte";
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
 import { Flash } from "./flash.svelte";
 
@@ -98,9 +99,11 @@ class ProjectStore {
   }
 
   async openChat(projectId: string | null) {
+    if (untrack(() => this.chatProject) !== projectId) this.chat = null;
     this.chatProject = projectId;
     this.chatLive = {};
-    this.chat = projectId ? await api.projectChat(projectId) : null;
+    const next = projectId ? await api.projectChat(projectId) : null;
+    if (this.chatProject === projectId) this.chat = next;
   }
 
   private scheduleChat() {
@@ -118,9 +121,12 @@ class ProjectStore {
     this.files[projectId] = await api.filesList(projectId);
   }
 
+  private threadRequest = 0;
   async openThread(id: string | null) {
     this.live = "";
-    this.view = id ? await api.threadGet(id) : null;
+    const request = ++this.threadRequest;
+    const next = id ? await api.threadGet(id) : null;
+    if (request === this.threadRequest) this.view = next;
   }
 
   private onEvent(e: ThreadEvent) {

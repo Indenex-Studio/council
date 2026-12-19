@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { isSend } from "../lib/enter";
+  import QuotedMessage from "../lib/QuotedMessage.svelte";
+  import { chooseReply, draftFor } from "../lib/replyDraft.svelte";
+  import type { Source } from "../lib/inlineReply";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -18,11 +20,14 @@
   const isOn = (id: string) => (overrides[id] ?? usable(id)) && app.accountHealth(id) !== "signed_out";
   const chosen = $derived(app.accounts.filter((a) => isOn(a.id)).map((a) => a.id));
 
-  let prompt = $state("");
-  let sending = $state(false);
+  const v = $derived(chat.view);
+  const draft = $derived(draftFor("Ask:" + (v?.chat.id ?? "")));
+  let field: HTMLTextAreaElement | undefined = $state();
+  function replyTo(message: Source | null) {
+    chooseReply(draft, message, field);
+  }
   let scroller: HTMLElement | undefined = $state();
 
-  const v = $derived(chat.view);
   const exchanges = $derived.by(() => {
     if (!v) return [];
     const byEx = new Map<number, { user: Message | null; replies: Message[] }>();
@@ -46,24 +51,18 @@
   }
 
   async function send() {
-    if (!prompt.trim() || chosen.length === 0 || sending) return;
-    sending = true;
-    const ok = await chat.send(prompt, chosen);
-    sending = false;
-    if (ok) {
-      prompt = "";
+    if (!chosen.length) return;
+    const origin = draft;
+    const ok = await origin.submit((text, reply) => chat.send(text, chosen, reply));
+    if (ok && origin === draft) {
+      const root = scroller;
       // Your question near the top, its answers growing below it.
       setTimeout(() => {
-        const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
+        if (root !== scroller || origin !== draft) return;
+        const all = scroller?.querySelectorAll<HTMLElement>(".prompt[data-item]");
         const el = all?.[all.length - 1];
         if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
       }, 60);
-    }
-  }
-  function onKey(e: KeyboardEvent) {
-    if (isSend(e)) {
-      e.preventDefault();
-      void send();
     }
   }
   async function startGroup() {
@@ -97,16 +96,16 @@
     <div class="scroll" bind:this={scroller}>
       {#if !v}
         <div class="empty">
-          <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your prompts and its own answers. Then, if you like, start a group chat and let them discuss.</p>
+          <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees your prompts, its own answers and any excerpts you quote. Then, if you like, start a group chat and let them discuss.</p>
         </div>
       {:else}
         {#each exchanges as ex, i (i)}
           {#if ex.user}
-            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><Markdown text={ex.user.text} /></div>
+            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><button class="ghost tiny" onclick={() => replyTo(ex.user!)}>Reply</button><CopyButton text={ex.user.text} /></span><QuotedMessage quote={ex.user.reply} {scroller} /><Markdown text={ex.user.text} /></div>
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
-              <Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
+              <Reply {m} {replyTo} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
             {/each}
           </div>
         {/each}
@@ -128,11 +127,12 @@
           </label>
         {/each}
       </div>
-      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={prompt} onkeydown={onKey} aria-label="Prompt"></textarea>
+      <QuotedMessage quote={draft.reply} {scroller} cancel={() => replyTo(null)} />
+      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:this={field} bind:value={draft.text} onkeydown={(e) => draft.onKey(e, send)} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
-        <MicButton onText={(t) => (prompt = joinText(prompt, t))} />
-        <button class="primary" onclick={send} disabled={!prompt.trim() || chosen.length === 0 || sending}>Send</button>
+        <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
+        <button class="primary" onclick={send} disabled={draft.sending || !draft.text.trim() || chosen.length === 0}>Send</button>
       </div>
     </div>
   </div>
@@ -153,7 +153,7 @@
   .lim { font-size: 11px; color: var(--warn); }
   textarea { resize: vertical; min-height: 64px; }
   .prompt { position: relative; }
-  .pc { position: absolute; top: 2px; right: 2px; }
+  .pc { float: right; margin-left: 6px; }
   .hov { opacity: 0; }
   .prompt:hover .hov, .hov:focus-within { opacity: 1; }
   @media (hover: none) { .hov { opacity: 0.7; } }

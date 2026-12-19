@@ -1,9 +1,14 @@
 <script lang="ts">
+  import { registerTimeline } from "./inlineReply";
   import { app } from "./state.svelte";
   // Goes inside a chat's scroll area (as its last child). Opens the chat at the bottom, and floats
   // ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
 
-  let { scroller, mine = ".user", key = "" }: { scroller: HTMLElement | undefined; mine?: string; key?: string } = $props();
+  let { scroller, mine = ".user", key = "", reveal }: { scroller: HTMLElement | undefined; mine?: string; key?: string; reveal?: () => unknown } = $props();
+  $effect(() => {
+    void key;
+    if (scroller) return registerTimeline(scroller, () => reveal?.());
+  });
   let atBottom = $state(true);
   let hasMine = $state(false);
   let pinUntil = 0;
@@ -59,6 +64,7 @@
     if (!scroller) return;
     const s = scroller;
     const stopPin = () => (pinUntil = 0);
+    s.addEventListener("unpin", stopPin);
     const mo = new MutationObserver(() => {
       if (want) seek();
       else if (Date.now() < pinUntil) bottom();
@@ -71,6 +77,7 @@
     refresh();
     return () => {
       mo.disconnect();
+      s.removeEventListener("unpin", stopPin);
       s.removeEventListener("scroll", refresh);
       s.removeEventListener("wheel", stopPin);
       s.removeEventListener("touchmove", stopPin);

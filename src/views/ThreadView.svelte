@@ -1,6 +1,8 @@
 <script lang="ts">
+  import QuotedMessage from "../lib/QuotedMessage.svelte";
+  import { chooseReply, draftFor } from "../lib/replyDraft.svelte";
+  import type { Source } from "../lib/inlineReply";
   import { follow } from "../lib/follow";
-  import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -20,7 +22,11 @@
   let { id }: { id: string } = $props();
 
   let tab = $state<"timeline" | "changes">("timeline");
-  let text = $state("");
+  const draft = $derived(draftFor("ThreadView:" + id));
+  let field: HTMLTextAreaElement | undefined = $state();
+  function replyTo(message: Source | null) {
+    chooseReply(draft, message, field);
+  }
   let changes = $state<FileChange[] | null>(null);
   let changesErr = $state<string | null>(null);
   let openFiles = $state<Record<string, boolean>>({});
@@ -102,16 +108,13 @@
   });
 
   async function send() {
-    if (!text.trim()) return;
-    const m = text;
-    const ok = await projects.run(() => api.threadSend(id, m));
-    if (ok !== undefined) text = "";
-  }
-  function onKey(e: KeyboardEvent) {
-    if (isSend(e)) {
-      e.preventDefault();
-      void send();
-    }
+    if (v?.thread.status === "done") return;
+    const thread = id;
+    await draft.submit(async (text, reply) =>
+      !!await projects.run(async () => {
+        await api.threadSend(thread, text, reply);
+        return true;
+      }));
   }
   async function remove() {
     if (!t) return;
@@ -245,9 +248,9 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /></span></div><QuotedMessage quote={i.data?.reply} {scroller} /><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
-            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
+            <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -337,8 +340,9 @@
 
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
-      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      <QuotedMessage quote={draft.reply} {scroller} cancel={() => replyTo(null)} />
+      <textarea rows="2" bind:this={field} bind:value={draft.text} onkeydown={(e) => draft.onKey(e, send)} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (draft.text = joinText(draft.text, x))} /><button class="primary" onclick={send} disabled={draft.sending || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

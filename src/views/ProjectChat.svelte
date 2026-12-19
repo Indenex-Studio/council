@@ -1,6 +1,8 @@
 <script lang="ts">
+  import QuotedMessage from "../lib/QuotedMessage.svelte";
+  import { chooseReply, draftFor } from "../lib/replyDraft.svelte";
+  import type { Source } from "../lib/inlineReply";
   import { follow } from "../lib/follow";
-  import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -18,7 +20,11 @@
   import { parkMessage, saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
-  let text = $state("");
+  const draft = $derived(draftFor("ProjectChat:" + project.id));
+  let field: HTMLTextAreaElement | undefined = $state();
+  function replyTo(message: Source | null) {
+    chooseReply(draft, message, field);
+  }
   let showIndex = $state(false);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
   const lastReply = $derived.by(() => {
@@ -47,22 +53,21 @@
     }
   }
   // Images pasted, dropped or attached, saved and waiting to go with the next message.
-  let pending = $state<{ id: string; url: string }[]>([]);
-  let adding = $state(0);
   let picker: HTMLInputElement | undefined = $state();
   let dragging = $state(false);
   const readUrl = (f: Blob) => new Promise<string>((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
   async function addImages(files: Blob[]) {
+    const origin = draft;
     for (const f of files.filter((f) => f.type.startsWith("image/"))) {
-      adding++;
+      origin.adding++;
       try {
         const url = await readUrl(f);
         const id = await api.chatImageAdd(url);
-        pending = [...pending, { id, url }];
+        origin.pending = [...origin.pending, { id, url }];
       } catch (e) {
         projects.error = String(e);
       } finally {
-        adding--;
+        origin.adding--;
       }
     }
   }
@@ -130,21 +135,13 @@
     });
   }
   async function send() {
-    if ((!text.trim() && !pending.length) || adding) return;
-    const t = text;
-    const imgs = pending.map((p) => p.id);
-    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
-    if (ok !== undefined) {
-      text = "";
-      pending = [];
-      await projects.openChat(project.id);
-    }
-  }
-  function onKey(e: KeyboardEvent) {
-    if (isSend(e)) {
-      e.preventDefault();
-      void send();
-    }
+    const pid = project.id;
+    const ok = await draft.submit(async (text, reply, images) =>
+      !!await projects.run(async () => {
+        await api.projectChatSend(pid, text, images, reply);
+        return true;
+      }));
+    if (ok && projects.chatProject === pid) await projects.openChat(pid);
   }
   let savedItems = $state<Record<string, boolean>>({});
   let parkedItems = $state<Record<string, boolean>>({});
@@ -282,11 +279,11 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /></span></div><QuotedMessage quote={i.data?.reply} {scroller} />{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
         <div class="assistant" data-item={i.id}>
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
           {#if i.id === lastReply}
             {@const opts = questionOptions(i.text)}
@@ -332,14 +329,15 @@
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
   <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
-    {#if pending.length || adding}
+    {#if draft.pending.length || draft.adding}
       <div class="pending">
-        {#each pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (pending = pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
-        {#if adding}<span class="small muted">Adding…</span>{/if}
+        {#each draft.pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (draft.pending = draft.pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
+        {#if draft.adding}<span class="small muted">Adding…</span>{/if}
       </div>
     {/if}
-    <textarea rows="3" bind:value={text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!text.trim() && !pending.length) || !!adding || !project.coordinator_account_id}>Send</button></div>
+    <QuotedMessage quote={draft.reply} {scroller} cancel={() => replyTo(null)} />
+    <textarea rows="3" bind:this={field} bind:value={draft.text} onkeydown={(e) => draft.onKey(e, send)} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (draft.text = joinText(draft.text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={draft.sending || (!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 
@@ -368,7 +366,7 @@
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
-  .assistant:hover .save, .save:focus-visible, .save:disabled { opacity: 1; }
+  .assistant:hover .save, .save:focus-within, .save:disabled { opacity: 1; }
   @media (hover: none) { .save { opacity: 0.7; } }
   .live { opacity: 0.85; }
   .note { border-left: 3px solid var(--border); padding: 2px 10px; }

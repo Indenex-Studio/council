@@ -1,0 +1,52 @@
+import { isSend } from "./enter";
+import { snapshot, type Quote, type Source } from "./inlineReply";
+
+// Window-local, like the other composer state. Async work holds the originating
+// draft even if a switch remounts the view before delivery completes.
+class Draft {
+  text = $state("");
+  reply = $state<Quote | null>(null);
+  sending = $state(false);
+  pending = $state<{ id: string; url: string }[]>([]);
+  adding = $state(0);
+  recipient = $state("");
+
+  onKey(e: KeyboardEvent, send: () => Promise<void>) {
+    if (e.key === "Escape" && !e.isComposing && this.reply) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.reply = null;
+    } else if (isSend(e)) {
+      e.preventDefault();
+      void send();
+    }
+  }
+
+  async submit(send: (text: string, replyTo: string | null, images: string[]) => Promise<boolean>) {
+    if (this.sending || this.adding || (!this.text.trim() && !this.pending.length)) return false;
+    const { text, reply } = this;
+    const images = this.pending.map(p => p.id);
+    this.sending = true;
+    try {
+      if (!await send(text, reply?.id ?? null, images)) return false;
+      if (this.text === text) this.text = "";
+      if (this.reply === reply) this.reply = null;
+      this.pending = this.pending.filter(p => !images.includes(p.id));
+      return true;
+    } finally {
+      this.sending = false;
+    }
+  }
+}
+
+const drafts = new Map<string, Draft>();
+export function draftFor(key: string) {
+  let draft = drafts.get(key);
+  if (!draft) drafts.set(key, draft = new Draft());
+  return draft;
+}
+
+export function chooseReply(draft: Draft, message: Source | null, field?: HTMLTextAreaElement) {
+  draft.reply = message && snapshot(message);
+  field?.focus();
+}

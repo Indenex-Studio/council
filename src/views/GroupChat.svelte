@@ -1,6 +1,8 @@
 <script lang="ts">
+  import QuotedMessage from "../lib/QuotedMessage.svelte";
+  import { chooseReply, draftFor } from "../lib/replyDraft.svelte";
+  import type { Source } from "../lib/inlineReply";
   import { follow } from "../lib/follow";
-  import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -17,7 +19,11 @@
   const seats = $derived(v.seats.filter((s) => s.role === "group"));
   const running = $derived((chat.group?.running ?? v.running_group) || v.messages.some((m) => m.status === "running"));
   let rounds = $state(2);
-  let text = $state("");
+  const draft = $derived(draftFor("GroupChat:" + v.chat.id));
+  let field: HTMLTextAreaElement | undefined = $state();
+  function replyTo(message: Source | null) {
+    chooseReply(draft, message, field);
+  }
   let summarizer = $state<string>("");
   let scroller: HTMLElement | undefined = $state();
 
@@ -40,26 +46,20 @@
     return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
   }
 
-  /** Who answers the next message: "" = everyone, else a seat id. */
-  let to = $state("");
   async function post() {
-    if (!text.trim()) return;
-    const t = text;
+    const id = v.chat.id;
+    const idle = !running;
+    const t = draft.text;
     // "@Claude …" (a seat's name, or its first word) is for that model only.
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
-    const only = named?.id ?? (to || null);
-    const ok = await chat.run(() => api.groupPost(v.chat.id, t));
-    if (ok === undefined) return;
-    text = "";
-    // Posting while idle starts a round; while running, the message joins the next turns.
-    if (!running) await chat.run(() => api.groupRun(v.chat.id, 1, only));
-  }
-  function onKey(e: KeyboardEvent) {
-    if (isSend(e)) {
-      e.preventDefault();
-      void post();
-    }
+    const only = named?.id ?? (draft.recipient || null);
+    const ok = await draft.submit(async (text, reply) =>
+      !!await chat.run(async () => {
+        await api.groupPost(id, text, reply);
+        return true;
+      }));
+    if (ok && idle) await chat.run(() => api.groupRun(id, 1, only));
   }
   async function remove() {
     if (!confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
@@ -110,11 +110,11 @@
   <div class="scroll" bind:this={scroller}>
     {#each v.messages as m (m.id)}
       {#if m.speaker === "user"}
-        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div><Markdown text={m.text} /></div>
+        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><button class="ghost tiny" onclick={() => replyTo(m)}>Reply</button><CopyButton text={m.text} /></span></div><QuotedMessage quote={m.reply} {scroller} /><Markdown text={m.text} /></div>
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
-        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
+        <div class="turn" data-item={m.id}><Reply {m} {replyTo} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
     <JumpNav {scroller} key={v.chat.id} mine=".user" />
@@ -155,15 +155,16 @@
         {/if}
       {/if}
     </div>
-    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={text} onkeydown={onKey} aria-label="Message"></textarea>
+    <QuotedMessage quote={draft.reply} {scroller} cancel={() => replyTo(null)} />
+    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:this={field} bind:value={draft.text} onkeydown={(e) => draft.onKey(e, post)} aria-label="Message"></textarea>
     <div class="row">
       <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
-      <MicButton onText={(t) => (text = joinText(text, t))} />
-      <select bind:value={to} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
+      <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
+      <select bind:value={draft.recipient} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
       </select>
-      <button class="primary" onclick={post} disabled={!text.trim()}>Send</button>
+      <button class="primary" onclick={post} disabled={draft.sending || !draft.text.trim()}>Send</button>
     </div>
   </div>
 </div>

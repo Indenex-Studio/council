@@ -46,14 +46,17 @@ class ChatStore {
     }
   }
 
+  private navigation = 0;
   async open(id: string | null) {
     this.error = null;
+    const version = ++this.navigation;
     this.group = null;
     if (!id) {
       this.view = null;
       return;
     }
-    this.view = await api.chatGet(id);
+    const next = await api.chatGet(id);
+    if (version === this.navigation) this.view = next;
   }
 
   async reload() {
@@ -87,10 +90,11 @@ class ChatStore {
     }
   }
 
-  async send(prompt: string, accountIds: string[]) {
+  async send(prompt: string, accountIds: string[], replyTo: string | null = null) {
+    const version = this.navigation;
     const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
-    const r = await this.run(() => api.askSend(chatId, prompt, accountIds));
-    if (r) await this.open(r.chat_id);
+    const r = await this.run(() => api.askSend(chatId, prompt, accountIds, replyTo));
+    if (r && version === this.navigation) await this.run(() => this.open(r.chat_id));
     return !!r;
   }
 }

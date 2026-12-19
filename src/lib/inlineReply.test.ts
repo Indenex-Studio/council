@@ -1,0 +1,148 @@
+// @vitest-environment jsdom
+import { expect, test, vi } from "vitest";
+import { mount, tick, unmount } from "svelte";
+import { jumpToQuote, registerTimeline, snapshot } from "./inlineReply";
+import { chooseReply, draftFor } from "./replyDraft.svelte";
+import { mockInvoke } from "./devmock";
+import type { ChatView, ProjectChat, ThreadView } from "./api.svelte";
+import QuotedMessage from "./QuotedMessage.svelte";
+
+const source = { id: "old", label: "Claude", text: "🐈".repeat(400) };
+
+test("switching conversations and failing a send preserve only the originating draft", async () => {
+  const a = draftFor("ProjectChat:a");
+  const b = draftFor("ProjectChat:b");
+  const field = document.createElement("textarea");
+  document.body.append(field);
+  chooseReply(a, source, field);
+  expect(document.activeElement).toBe(field);
+  field.remove();
+  a.text = "follow up";
+  a.pending = [{ id: "pic", url: "fixture" }];
+  expect(a.reply?.excerpt).toBe("🐈".repeat(320));
+  expect(b.reply).toBeNull();
+  expect(draftFor("ThreadView:a").reply).toBeNull();
+  expect(await a.submit(async () => false)).toBe(false);
+  expect(a.reply?.id).toBe("old");
+  expect(a.text).toBe("follow up");
+  const sent = a.submit(async (text, reply, ids) => {
+    expect([text, reply, ids]).toEqual(["follow up", "old", ["pic"]]);
+    return true;
+  });
+  b.text = "different";
+  chooseReply(b, source);
+  expect(await sent).toBe(true);
+  expect(a.pending).toEqual([]);
+  expect(a.reply).toBeNull();
+  expect(b.text).toBe("different");
+  expect(b.reply?.id).toBe("old");
+  chooseReply(b, null);
+  expect(b.reply).toBeNull();
+});
+
+test("quoted preview reveals paginated history, jumps, cancels and handles missing originals", async () => {
+  const root = document.createElement("div");
+  const old = document.createElement("article");
+  old.dataset.item = source.id;
+  old.scrollIntoView = vi.fn();
+  const cancel = vi.fn();
+  const reveal = vi.fn(async () => { await tick(); root.prepend(old); });
+  const dispose = registerTimeline(root, reveal);
+  const component = mount(QuotedMessage, { target: document.body, props: { quote: snapshot(source), scroller: root, cancel } });
+  const jump = document.querySelector<HTMLButtonElement>('[title="Jump to original message"]')!;
+  jump.click();
+  await vi.waitFor(() => expect(old.scrollIntoView).toHaveBeenCalledOnce());
+  expect(old.classList.contains("flash")).toBe(true);
+  expect(reveal).toHaveBeenCalledOnce();
+  document.querySelector<HTMLButtonElement>('[aria-label="Cancel reply"]')!.click();
+  expect(cancel).toHaveBeenCalledOnce();
+  dispose();
+  old.remove();
+  jump.click();
+  await vi.waitFor(() => expect(jump.textContent).toContain("unavailable"));
+  await unmount(component);
+});
+
+test("a late history response cannot jump in the next conversation", async () => {
+  const root = document.createElement("div");
+  const dispose = registerTimeline(root, async () => { await tick(); });
+  const pending = jumpToQuote(root, source.id);
+  dispose();
+  const el = document.createElement("article");
+  el.dataset.item = source.id;
+  el.scrollIntoView = vi.fn();
+  root.append(el);
+  expect(await pending).toBe(false);
+  expect(el.scrollIntoView).not.toHaveBeenCalled();
+});
+
+test("devmock persists project and worker replies and rejects foreign IDs", async () => {
+  const text = "follow up";
+  await mockInvoke("project_chat_send", { projectId: "p1", text, replyTo: "c3" });
+  const project = await mockInvoke<ProjectChat>("project_chat", { projectId: "p1" });
+  expect(project.items.at(-1)?.data.reply.id).toBe("c3");
+  await expect(mockInvoke("project_chat_send", { projectId: "p2", text, replyTo: "c3" })).rejects.toThrow("unavailable");
+  await mockInvoke("thread_send", { id: "t1", text, replyTo: "i2" });
+  const thread = await mockInvoke<ThreadView>("thread_get", { id: "t1" });
+  expect(thread.items.at(-1)?.data.reply.id).toBe("i2");
+  await expect(mockInvoke("thread_send", { id: "t2", text, replyTo: "i2" })).rejects.toThrow("unavailable");
+});
+
+test("Ask quotes survive reload and conversion to a group without nesting", async () => {
+  const { chat_id: id } = await mockInvoke<{ chat_id: string }>("ask_send", { prompt: "first", accountIds: [] });
+  const read = () => mockInvoke<ChatView>("chat_get", { id });
+  const first = (await read()).messages[0];
+  await mockInvoke("ask_send", { chatId: id, prompt: "second", accountIds: [], replyTo: first.id });
+  const second = (await read()).messages[1];
+  expect(second.reply).toEqual(snapshot(first));
+  await mockInvoke("group_start", { chatId: id });
+  await mockInvoke("group_post", { chatId: id, text: "third", replyTo: second.id });
+  expect((await read()).messages.at(-1)?.reply).toEqual(snapshot(second));
+});
+
+test("ProjectChat focuses, cancels on Escape, retains a failed reply and sends only the ID", async () => {
+  const { default: ProjectChatView } = await import("../views/ProjectChat.svelte");
+  const { api } = await import("./api.svelte");
+  const [project] = await api.projectsList();
+  const target = document.createElement("main");
+  document.body.append(target);
+  const scroll = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollTo = vi.fn();
+  const send = vi.spyOn(api, "projectChatSend").mockRejectedValueOnce(new Error("offline"));
+  const view = mount(ProjectChatView, { target, props: { project } });
+  try {
+    const button = () => [...target.querySelectorAll<HTMLButtonElement>('[data-item="c3"] button')].find(b => b.textContent === "Reply");
+    await vi.waitFor(() => expect(button()).toBeDefined());
+    const field = target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    const key = (key: string) => field.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    const cancel = () => target.querySelector('[aria-label="Cancel reply"]');
+    button()!.click();
+    await tick();
+    expect(document.activeElement).toBe(field);
+    expect(cancel()).toBeTruthy();
+    key("Escape");
+    await tick();
+    expect(cancel()).toBeNull();
+    button()!.click();
+    field.value = "what next?";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    key("Enter");
+    await vi.waitFor(() => expect(target.textContent).toContain("offline"));
+    expect(field.value).toBe("what next?");
+    expect(cancel()).toBeTruthy();
+    key("Enter");
+    await vi.waitFor(() => expect(field.value).toBe(""));
+    expect(send).toHaveBeenLastCalledWith(project.id, "what next?", [], "c3");
+    expect(cancel()).toBeNull();
+    await vi.waitFor(() => {
+      const latest = [...target.querySelectorAll(".user")].at(-1);
+      expect(latest?.textContent).toContain("what next?");
+      expect(latest?.querySelector('[title="Jump to original message"]')?.textContent).toContain("Started two workers");
+    });
+  } finally {
+    await unmount(view);
+    send.mockRestore();
+    HTMLElement.prototype.scrollTo = scroll;
+    target.remove();
+  }
+});
