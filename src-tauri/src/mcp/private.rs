@@ -85,6 +85,30 @@ pub(super) fn identity(project: &str, author: &str, info: &FileInfo) -> Result<S
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(project, author, info))?)))
 }
 
+/// Verify the entire ordered representation, including its block boundaries.
+/// Callers that need the bytes for Git can retain them during this same pass.
+pub(super) fn verify_blocks(db: &Connection, id: &str, info: &FileInfo, mut copy: Option<&mut Vec<u8>>) -> Result<()> {
+    let mut stmt = db.prepare("SELECT pos,bytes,digest FROM blocks WHERE file=? ORDER BY pos")?;
+    let mut rows = stmt.query([id])?;
+    let mut pos = 0u64;
+    let mut hash = Sha256::new();
+    let mut seen = false;
+    while let Some(row) = rows.next()? {
+        let bytes = row.get_ref(1)?.as_blob()?;
+        ensure!(row.get::<_,u64>(0)? == pos && bytes.len() <= BLOCK
+            && (!bytes.is_empty() || (!seen && info.size == 0))
+            && row.get::<_,String>(2)? == format!("{:x}",Sha256::digest(bytes)), "damaged artifact block");
+        seen = true;
+        pos += bytes.len() as u64;
+        ensure!(pos <= info.size, "oversized artifact");
+        hash.update(bytes);
+        if let Some(dest) = copy.as_mut() { dest.extend_from_slice(bytes); }
+    }
+    ensure!(seen && pos == info.size && format!("{:x}",hash.finalize()) == info.sha256,
+        "stored artifact does not match its SHA-256 or size");
+    Ok(())
+}
+
 pub(super) fn put(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, encoded: &str) -> Result<Value> {
     ensure!(g.owner == Owner::Worker && valid_name(&info.name), "invalid publisher or name");
     ensure!(info.size <= LIMIT && info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "invalid size or SHA-256");
@@ -108,7 +132,18 @@ pub(super) fn put(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, 
         ensure!(count <= 4096 && reserved <= 8 * 1024 * 1024 * 1024, "project artifact quota exceeded");
     }
     let (received, complete): (u64,bool) = tx.query_row("SELECT received,complete FROM files WHERE id=?", [&id], |r| Ok((r.get(0)?,r.get(1)?)))?;
-    if complete || offset < received {
+    if complete {
+        // Release the writer reservation before the potentially large replay scan.
+        drop(tx);
+        let read = db.transaction()?;
+        let intact: bool = read.query_row("SELECT EXISTS(SELECT 1 FROM files
+            WHERE id=? AND project=? AND author=? AND name=? AND size=? AND sha=? AND received=size AND complete=1)",
+            params![id,g.project_id,g.thread_id,info.name,info.size,info.sha256], |r|r.get(0))?;
+        ensure!(intact, "stored artifact identity changed");
+        verify_blocks(&read,&id,info,None)?;
+        return Ok(json!({"id":id,"offset":info.size,"complete":true,"verified_sha256":info.sha256}));
+    }
+    if offset < received {
         return Ok(json!({"id":id,"offset":received,"complete":complete}));
     }
     ensure!(received == offset, "resume from byte {received}");
@@ -116,24 +151,16 @@ pub(super) fn put(db: &mut Connection, g: &Grant, info: &FileInfo, offset: u64, 
     tx.execute("INSERT INTO blocks VALUES(?,?,?,?)", params![id, offset, bytes, digest])?;
     let complete = end == info.size;
     if complete {
-        let mut hash = Sha256::new();
-        {
-            let mut stmt = tx.prepare("SELECT bytes FROM blocks WHERE file=? ORDER BY pos")?;
-            let mut rows = stmt.query([&id])?;
-            while let Some(row) = rows.next()? {
-                hash.update(row.get_ref(0)?.as_blob()?);
-            }
-        }
-        if format!("{:x}", hash.finalize()) != info.sha256 {
+        if let Err(error) = verify_blocks(&tx,&id,info,None) {
             tx.execute("DELETE FROM blocks WHERE file=?", [&id])?;
             tx.execute("DELETE FROM files WHERE id=?", [&id])?;
             tx.commit()?;
-            anyhow::bail!("SHA-256 mismatch, restart upload");
+            return Err(error.context("restart incomplete upload"));
         }
     }
     tx.execute("UPDATE files SET received=?,complete=?,updated=? WHERE id=?", params![end,complete,now,id])?;
     tx.commit()?;
-    Ok(json!({"id":id,"offset":end,"complete":complete}))
+    Ok(json!({"id":id,"offset":end,"complete":complete,"verified_sha256":complete.then_some(&info.sha256)}))
 }
 
 pub(super) fn list(db: &Connection, g: &Grant, id: Option<&str>, page: u64) -> Result<Value> {

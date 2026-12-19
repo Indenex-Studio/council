@@ -21,6 +21,8 @@ fn open(data: &Path) -> Result<Connection> {
             key TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
             name TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL,
             touched INTEGER NOT NULL, UNIQUE(project,author,name));
+        CREATE TABLE IF NOT EXISTS awaiting_receipt(
+            snapshot TEXT PRIMARY KEY REFERENCES snapshots(key) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS chunks(
             snapshot TEXT REFERENCES snapshots(key) ON DELETE CASCADE,
             pos INTEGER, bytes BLOB NOT NULL,
@@ -34,7 +36,8 @@ fn stage(db: &mut Connection, g: &Grant, root: &Path, name: &str) -> Result<(Str
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Scope expiry to this project on this device. Only staging records own
     // chunks here. No cleanup path can unlink a user-supplied filename.
-    tx.execute("DELETE FROM snapshots WHERE project=? AND touched<?",
+    tx.execute("DELETE FROM snapshots WHERE project=? AND touched<?
+        AND NOT EXISTS(SELECT 1 FROM awaiting_receipt WHERE snapshot=snapshots.key)",
         params![g.project_id,now-RETENTION_MS])?;
     let retained = tx.query_row("SELECT key,size,sha FROM snapshots WHERE project=? AND author=? AND name=?",
         params![g.project_id,g.thread_id,name],|r| Ok((r.get::<_,String>(0)?, FileInfo {
@@ -93,11 +96,17 @@ pub(super) fn upload(data: &Path, g: &Grant, root: &Path, name: &str,
         let bytes: Vec<u8> = db.query_row("SELECT bytes FROM chunks WHERE snapshot=? AND pos=?",
             params![key,offset], |r| r.get(0)).context("pending upload missing or damaged")?;
         ensure!(bytes.len() == BLOCK.min((info.size-offset) as usize), "damaged snapshot");
+        // From this point a lost reply may mean the host committed the file.
+        // A retry must never expire the only good copy before checking the host.
+        if offset + bytes.len() as u64 == info.size {
+            db.execute("INSERT OR IGNORE INTO awaiting_receipt VALUES(?)",[&key])?;
+        }
         let reply = send(json!({"op":"put","file":info,"offset":offset,"data":STANDARD.encode(bytes)}))?;
         ensure!(reply["id"] == id, "unexpected upload receipt");
         let next = reply["offset"].as_u64().context("missing offset")?;
         if reply["complete"] == true {
-            ensure!(next == info.size, "short upload");
+            ensure!(next == info.size && reply["verified_sha256"] == info.sha256,
+                "missing verified receipt, original retained on this device");
             // A late acknowledgment must not clear a newer upload of the same name.
             db.execute("DELETE FROM snapshots WHERE key=? AND project=? AND author=? AND sha=?",
                 params![key,g.project_id,g.thread_id,info.sha256])?;
@@ -179,9 +188,40 @@ mod tests {
         assert_eq!(staged_count(data)?,(2,2));
         open(data)?.execute("UPDATE snapshots SET touched=0",[])?;
         assert!(upload(data,&owner,data,"missing",|_| unreachable!()).is_err());
+        assert_eq!(staged_count(data)?,(2,2)); // p may have committed, q is out of scope.
+        assert!(upload(data,&other,data,"missing",|_| unreachable!()).is_err());
         assert_eq!(staged_count(data)?,(1,1));
-        assert_eq!(open(data)?.query_row("SELECT project FROM snapshots",[],|r|r.get::<_,String>(0))?,"q");
+        assert_eq!(open(data)?.query_row("SELECT project FROM snapshots",[],|r|r.get::<_,String>(0))?,"p");
         assert_eq!(std::fs::read(path)?,b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn lost_ack_and_host_corruption_preserve_the_last_intact_snapshot() -> Result<()> {
+        let device = tempfile::tempdir()?;
+        let server = tempfile::tempdir()?;
+        let root = device.path();
+        let scratch = root.join(crate::projects::WORKER_TMP);
+        std::fs::create_dir(&scratch)?;
+        let g = Grant { project_id:"p".into(),thread_id:"w".into(),owner:Owner::Worker };
+        let bytes = vec![73u8;134232];
+        std::fs::write(scratch.join("snapshot.bin"),&bytes)?;
+        let lost = upload(root,&g,root,"snapshot.bin",|frame| {
+            let reply = transfer::receive(server.path(),&g,frame)?;
+            if reply["complete"] == true { anyhow::bail!("lost final acknowledgment"); }
+            Ok(reply)
+        });
+        assert!(lost.is_err());
+        std::fs::rename(&scratch,root.join("scratch-gone"))?;
+        let host = private::open(server.path())?;
+        assert_eq!(host.execute("UPDATE blocks SET bytes=zeroblob(length(bytes))",[])?,1);
+        open(root)?.execute("UPDATE snapshots SET touched=0",[])?;
+        let retry = || upload(root,&g,root,"snapshot.bin",|frame| transfer::receive(server.path(),&g,frame));
+        assert!(retry().is_err());
+        assert_eq!(open(root)?.query_row("SELECT bytes FROM chunks",[],|r|r.get::<_,Vec<u8>>(0))?,bytes);
+        host.execute("UPDATE blocks SET bytes=?",[&bytes])?;
+        assert_eq!(retry()?["file"]["size"],134232);
+        assert_eq!(staged_count(root)?,(0,0));
         Ok(())
     }
 }
