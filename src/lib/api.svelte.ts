@@ -117,6 +117,7 @@ export interface WorkerTools {
   coordinator_approves: boolean;
   repo_settings: boolean;
   cloud_default: boolean;
+  claude_cloud_default: boolean;
   codex_cloud_env: string;
   /** Extra repo folders (or .md files) indexed into Knowledge, besides the root, docs/ and wiki/. */
   knowledge_paths: string[];
@@ -361,7 +362,7 @@ export interface ProjectInput {
   board: string | null;
 }
 
-export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
+export type ThreadStatus = "cloud_pending" | "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
 export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 
 export interface Thread {
@@ -740,6 +741,14 @@ export const api = {
   remoteWhoami: async (): Promise<RemoteDevice | null> => {
     const r = await fetch("/api/whoami");
     return r.ok ? ((await r.json()).device as RemoteDevice) : null;
+  },
+  openClaudeCloud: async (session: string) => {
+    if (!/^(session_|cse_)[a-zA-Z0-9_-]{8,128}$/.test(session)) throw new Error("Invalid Claude session");
+    if (isRemote) {
+      window.open(`https://claude.ai/code/${session}`, "_blank", "noopener");
+      return;
+    }
+    return invoke<void>("open_claude_cloud", { session });
   },
   openGithub: async (url: string) => {
     if (isRemote) {

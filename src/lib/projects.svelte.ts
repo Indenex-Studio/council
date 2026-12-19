@@ -195,6 +195,7 @@ class ProjectStore {
 export const projects = new ProjectStore();
 
 export const statusInfo: Record<string, { label: string; dot: string }> = {
+  cloud_pending: { label: "Web session · progress unknown", dot: "unknown" },
   queued: { label: "Queued", dot: "unknown" },
   starting: { label: "Starting", dot: "unknown" },
   working: { label: "Working", dot: "work" },

@@ -164,12 +164,13 @@
 {#if !v || !t}
   <div class="page"><p class="muted">Loading…</p></div>
 {:else}
+  {@const claudeWeb = t.cloud && t.backend === "claude"}
   <div class="thread">
     <header>
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
-        {#if t.cloud}<span class="chip cloud" title="A Codex cloud task: runs on OpenAI's machines, not this computer">☁ Cloud</span>{/if}
+        {#if t.cloud}<span class="chip cloud" >☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
         <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>
@@ -181,13 +182,20 @@
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
       <div class="row actions">
-        {#if busy}
+        {#if claudeWeb}
+          {#if t.session_id}
+            <button onclick={() => projects.run(() => api.openClaudeCloud(t.session_id!))}>Read replies or stop on Claude ↗</button>
+            <button onclick={() => projects.run(() => api.threadResume(id, null))}>Check GitHub delivery</button>
+          {:else}
+            <span class="small muted">No verified session. Check claude.ai/code before starting another worker.</span>
+          {/if}
+        {:else if busy}
           <button onclick={() => projects.run(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if !v.running && t.status !== "done"}
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
-        <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        {#if !t.cloud}<button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
         {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
         {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
@@ -337,8 +345,8 @@
 
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
-      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={(claudeWeb && !t.session_id) || !text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}
