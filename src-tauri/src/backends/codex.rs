@@ -167,7 +167,8 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
             a.push("-".into()); // prompt on stdin
         }
     }
-    let (env_set, env_remove) = account_env(&spec.account);
+    let (mut env_set, env_remove) = account_env(&spec.account);
+    env_set.extend(spec.env_extra.iter().cloned());
     CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone(), preamble: None }
 }
 
@@ -216,7 +217,11 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
 fn with_sites(spec: &LaunchSpec) -> Value {
     let base = if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" };
     let mut fs = serde_json::Map::new();
-    fs.insert(":tmpdir".into(), json!("deny"));
+    // The system temp folder stays off limits, unless TMPDIR is the worker's own folder in its worktree
+    // (":tmpdir" follows TMPDIR, so denying it would block that folder too).
+    if !spec.env_extra.iter().any(|(k, _)| k == "TMPDIR") {
+        fs.insert(":tmpdir".into(), json!("deny"));
+    }
     fs.insert(":slash_tmp".into(), json!("deny"));
     if base == ":workspace" {
         for r in &spec.writable_roots {
@@ -473,6 +478,18 @@ mod tests {
         assert_eq!(t["config"]["sandbox_workspace_write"]["network_access"], false);
         let s2 = spec(BackendKind::Codex, None, Role::Coordinator, PermissionProfile::EditAndPush);
         assert_eq!(thread_start_params(&s2)["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn own_tmpdir_is_not_denied() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::EditInWorktree);
+        s.allowed_sites = vec!["example.com".into()];
+        assert_eq!(thread_start_params(&s)["config"]["permissions"]["council"]["filesystem"][":tmpdir"], "deny");
+        s.env_extra = vec![("TMPDIR".into(), "/w/.council-tmp".into())];
+        let t = thread_start_params(&s);
+        assert!(t["config"]["permissions"]["council"]["filesystem"].get(":tmpdir").is_none());
+        assert_eq!(t["config"]["permissions"]["council"]["filesystem"][":slash_tmp"], "deny");
+        assert!(plan(&s).env_set.iter().any(|(k, v)| k == "TMPDIR" && v == "/w/.council-tmp"));
     }
 
     #[test]

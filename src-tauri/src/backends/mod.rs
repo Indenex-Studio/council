@@ -134,6 +134,8 @@ pub struct LaunchSpec {
     /// May search the web and read any page (Claude WebSearch + WebFetch; Codex `web_search="live"`, which
     /// runs on OpenAI's side, so the sandbox stays without network).
     pub web_research: bool,
+    /// Extra environment for the session (a worker's own temp folder).
+    pub env_extra: Vec<(String, String)>,
 }
 
 impl LaunchSpec {
@@ -165,6 +167,7 @@ impl LaunchSpec {
             read_repo: false,
             remote: None,
             web_research: false,
+            env_extra: vec![],
         }
     }
 }

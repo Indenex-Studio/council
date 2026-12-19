@@ -32,6 +32,9 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if old == new {
         return;
     }
+    if matches!(new, "idle" | "done" | "stopped") {
+        clean_worker_tmp(st, thread_id);
+    }
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
     }
@@ -226,6 +229,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
     if thread.visual {
         s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
     }
+    s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
     s.push_str("- Follow the repository's own rules (COORDINATION.md, AGENTS.md or CLAUDE.md at its root) if it has them.\n");
     s.push_str("- Keep a short checklist of steps with your TODO/plan tool and keep it up to date.\n");
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n");
@@ -245,7 +249,15 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         bail!("The worker's folder {} is gone", cwd.display());
     }
     let profile = profile_of(&thread.profile);
-    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
+    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd.clone());
+    // A worker's scratch files go in its own temp folder inside its worktree (writable in its sandbox,
+    // ignored by git), which Council deletes when the worker finishes. Not for remote workers yet.
+    if thread.kind == "worker" && remote.is_none() {
+        if let Ok(tmp) = worker_tmp(&cwd) {
+            let t = tmp.to_string_lossy().into_owned();
+            spec.env_extra = ["TMPDIR", "TMP", "TEMP"].iter().map(|k| (k.to_string(), t.clone())).collect();
+        }
+    }
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
@@ -639,6 +651,35 @@ pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -
     Ok(())
 }
 
+pub const WORKER_TMP: &str = ".council-tmp";
+
+/// `<worktree>/.council-tmp`, created and kept out of git (the repo's shared info/exclude).
+fn worker_tmp(wt: &Path) -> Result<PathBuf> {
+    let tmp = wt.join(WORKER_TMP);
+    std::fs::create_dir_all(&tmp)?;
+    if let Ok(common) = git::git(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+        let ex = PathBuf::from(common.trim()).join("info").join("exclude");
+        let cur = std::fs::read_to_string(&ex).unwrap_or_default();
+        if !cur.lines().any(|l| l.trim() == "/.council-tmp/") {
+            std::fs::create_dir_all(ex.parent().unwrap())?;
+            std::fs::write(&ex, format!("{cur}{}/.council-tmp/\n", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" }))?;
+        }
+    }
+    Ok(tmp)
+}
+
+/// Empty a worker's temp folder (when it finishes a turn, stops or is done).
+pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
+    let Ok(t) = st.store.thread(thread_id) else { return };
+    let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
+    let tmp = Path::new(&wt).join(WORKER_TMP);
+    if tmp.is_dir() {
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+}
+
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
@@ -1030,6 +1071,21 @@ mod tests {
 
     fn open_approval(st: &AppState, id: &str) -> Item {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
+    }
+
+    #[test]
+    fn worker_tmp_is_ignored_and_emptied() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path();
+        let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
+        g(&["init", "-q", "-b", "main"]);
+        let tmp = worker_tmp(repo).unwrap();
+        worker_tmp(repo).unwrap();
+        std::fs::write(tmp.join("x"), "x").unwrap();
+        let ex = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(ex.matches("/.council-tmp/").count(), 1, "{ex}");
+        let out = std::process::Command::new("git").arg("-C").arg(repo).args(["status", "--porcelain"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "git doesn't see it");
     }
 
     #[test]

@@ -103,6 +103,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     }
 
     let (mut env_set, env_remove) = account_env(&spec.account);
+    env_set.extend(spec.env_extra.iter().cloned());
     if spec.mcp.is_some() {
         // ask_user may wait minutes for the user.
         env_set.push(("MCP_TOOL_TIMEOUT".into(), "900000".into()));
