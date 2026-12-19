@@ -123,7 +123,8 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
         const final = replacement(previous);
         const seat = newest?.dataset.seat;
         const followed = liveSeats.get(previous.dataset.seat ?? "");
-        if (following && !typing && final && followed && seat && seat !== previous.dataset.seat && liveSeats.has(seat)) {
+        if (following && !typing && final && followed && seat && liveSeats.has(seat) &&
+            (newest === final || seat !== previous.dataset.seat)) {
           // A short reply may still be near the bottom, far from the 12px inset.
           pinnedOffset = followed.start - expected;
           pinnedFinal = final;

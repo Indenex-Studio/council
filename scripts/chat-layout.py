@@ -247,6 +247,10 @@ async def measure(browser, width):
         const input = document.querySelector(".chat textarea");
         for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"idle"});
         await settle();
+        // Idle snapshots retire stale live rows. Both synthetic seats are now streaming.
+        snapshot.coordinator.status = snapshot.reviewer.status = "working";
+        for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"working"});
+        await settle();
         const samples = [];
         // A long reply permits an unambiguous manual read 510px into it.
         // Exercise each seat as the short sibling, including a bottom-clamped
