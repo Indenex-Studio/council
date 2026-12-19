@@ -268,6 +268,8 @@ const MIGRATIONS: &[&str] = &[
         OR NEW.reserved_repo IS NOT OLD.reserved_repo OR NEW.reserved_path IS NOT OLD.reserved_path)
     BEGIN SELECT RAISE(ABORT,'Cannot change a reserved worker branch'); END;
     "#,
+    // 17: Existing unpinned visual requests expire without granting approval.
+    "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

@@ -495,12 +495,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if images.is_empty() {
                 bail!("No images to sign off: share them with share_media first");
             }
-            if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id).unwrap_or(true)) {
-                bail!("No image {bad} in this project");
-            }
+            let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
             let (_, label) = author(st, g);
             let question = s(args, "question")?.chars().take(2000).collect::<String>();
-            let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
+            let d = st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)?;
             wait_decision(st, g, d, &question).await
         }
         "record_review" => {

@@ -18,17 +18,86 @@ fn verdict(st: &AppState, t: &Thread, sha: &str, passed: bool) -> Item {
 }
 
 fn signoff(st: &AppState, t: &Thread, sha: &str) {
+    let image = uuid::Uuid::new_v4().to_string();
     st.store
-        .add_item(
+        .add_visual(crate::store::NewVisual {
+            id: &image,
+            project_id: &t.project_id,
+            thread_id: Some(&t.id),
+            kind: "final",
+            caption: "Preview",
+            file: &image,
+            mime: "image/png",
+            by_label: "Worker",
+            by_backend: "claude",
+        })
+        .unwrap();
+    let d = st
+        .store
+        .request_signoff(
+            &t.project_id,
             &t.id,
-            "signoff",
-            "You",
-            "approved",
-            Some(&json!({"approved":true, "branch":t.branch, "commit":sha})),
-            Some("approved"),
-            None,
+            "Worker",
+            "Approve?",
+            &[image],
+            &t.id,
+            sha,
         )
         .unwrap();
+    assert!(st
+        .store
+        .resolve_signoff(&d.id, "Approve", Some(sha))
+        .unwrap()
+        .1
+        .is_some());
+}
+
+#[tokio::test]
+async fn visual_request_does_not_follow_head_while_waiting_for_owner() {
+    let (d, st, sink, t, head) = local_fixture();
+    st.settings.write().unwrap().notifications = false;
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    st.store
+        .add_visual(crate::store::NewVisual {
+            id: "preview",
+            project_id: &t.project_id,
+            thread_id: Some(&t.id),
+            kind: "final",
+            caption: "Preview",
+            file: "preview",
+            mime: "image/png",
+            by_label: "Worker",
+            by_backend: "claude",
+        })
+        .unwrap();
+    let g = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Worker,
+        thread_id: t.id.clone(),
+        project_id: t.project_id.clone(),
+    };
+    let args = json!({"question":"Approve?", "images":["preview"]});
+    let request = crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+    let answer = async {
+        let card = st.store.open_decisions().unwrap().pop().unwrap();
+        assert_eq!(card.signoff_sha.as_ref(), Some(&head));
+        git::git(
+            &d.path().join("worker"),
+            &["commit", "--allow-empty", "-qm", "moved"],
+        )
+        .unwrap();
+        coordinator::answer_decision(st.clone(), sink, &card.id, "Approve")
+            .await
+            .unwrap();
+    };
+    let (reply, _) = tokio::join!(biased; request,answer);
+    assert!(reply.unwrap().contains("Expired visual request"));
+    assert_eq!(st.store.visual("preview").unwrap().status, "new");
+    assert!(!st
+        .store
+        .items(&t.id, None)
+        .unwrap()
+        .iter()
+        .any(|i| i.kind == "signoff"));
 }
 
 fn attach_pr(st: &AppState, t: &Thread) -> Thread {
