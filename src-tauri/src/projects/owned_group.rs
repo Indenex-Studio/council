@@ -2,9 +2,11 @@
 //! Only this guard may reap its leader. Never signal a cached numeric PID.
 use std::{io, process::ExitStatus, time::Duration};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio_util::sync::CancellationToken;
 
 pub(super) struct OwnedGroup {
     child: Child,
+    draining: CancellationToken,
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
@@ -17,6 +19,7 @@ impl OwnedGroup {
             stdout: child.stdout.take(),
             stderr: child.stderr.take(),
             child,
+            draining: CancellationToken::new(),
         }
     }
 
@@ -52,6 +55,30 @@ impl OwnedGroup {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(())
+    }
+
+    pub fn draining(&self) -> bool {
+        self.draining.is_cancelled()
+    }
+
+    // Watch the launcher even inside protocol reads and writes. A descendant
+    // can inherit either end of the stream. Stop the group while its leader
+    // remains unreaped, then consume buffered frames without starting work.
+    pub async fn supervise(
+        &self,
+        session: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        tokio::pin!(session);
+        tokio::select! {
+            biased;
+            exit = self.exited() => exit?,
+            result = &mut session => return result,
+        }
+        self.draining.cancel();
+        self.signal(libc::SIGKILL)?;
+        tokio::time::timeout(Duration::from_millis(500), session)
+            .await
+            .map_err(|_| anyhow::anyhow!("Worker output drain timed out after launcher exit"))?
     }
 
     pub fn signal(&self, signal: libc::c_int) -> io::Result<()> {

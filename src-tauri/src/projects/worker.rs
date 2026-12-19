@@ -421,7 +421,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         });
 
         let mut initialized = account.kind == BackendKind::Claude;
-        let session: Result<()> = async {
+        let session = child.supervise(async {
             if let Some(preamble) = &plan.preamble {
                 tokio::select! {
                     biased;
@@ -449,7 +449,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                     // A ready verification reply must never outrun a pending cancellation.
                     // Return here between prompts, including those queued before startup.
                     biased;
-                    cmd = rx.recv() => match cmd {
+                    cmd = rx.recv(), if !child.draining() => match cmd {
                         Some(Cmd::Stop) | None => {
                             ctx.stopping = true;
                             break;
@@ -506,7 +506,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         ctx.steer = None;
                         ctx.add("error", "Codex", "No steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
                     }
-                    _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
+                    _ = std::future::ready(()), if !child.draining() && ctx.codex_thread.is_some() && ctx.codex_start.is_none()
                         && ctx.steer.is_none() && !ctx.wait_for_completion
                         && !ctx.interrupting && !ctx.queued.is_empty() => {
                         // recv can yield for Tokio's cooperative budget with commands pending.
@@ -521,7 +521,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 }
             }
             Ok(())
-        }.await;
+        }).await;
         rx.close();
         // No early return between spawning and teardown, including failed
         // initialization, refused overrides and inventory verification errors.
@@ -1072,52 +1072,60 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
     let mut failed: Option<String> = None;
-    loop {
-        tokio::select! {
-            line = lines.next_line() => match line {
-                Ok(Some(l)) => {
-                    ctx.raw.push(l.clone());
-                    for e in codex::parse_exec_line(&l) {
-                        match &e {
-                            BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
-                                    ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+    let mut stopped = false;
+    let session = child.supervise(async {
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => {
+                        ctx.raw.push(l.clone());
+                        for e in codex::parse_exec_line(&l) {
+                            match &e {
+                                BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
+                                    if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
+                                        ctx.codex_thread = Some(session_id.clone());
+                                        let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
+                                    }
                                 }
+                                BackendEvent::TurnDone { ok, message, .. } => {
+                                    if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
+                                }
+                                _ => {}
                             }
-                            BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
+                            if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
+                                ctx.apply(e);
                             }
-                            _ => {}
-                        }
-                        if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
-                            ctx.apply(e);
                         }
                     }
+                    _ => break,
+                },
+                c = rx.recv() => match c {
+                    Some(Cmd::Send(m)) => ctx.queued.push(m),
+                    Some(Cmd::Stop) | None => {
+                        stopped = true;
+                        break;
+                    }
+                    Some(Cmd::Interrupt) => {
+                        ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
+                    }
+                    Some(Cmd::Answer { .. }) => {}
                 }
-                _ => break,
-            },
-            c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
-                Some(Cmd::Stop) | None => {
-                    let _ = child.signal(libc::SIGTERM);
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
-                    child.finish().await?;
-                    ctx.flush_raw();
-                    return Ok(CloudTurn::Stopped);
-                }
-                Some(Cmd::Interrupt) => {
-                    ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
-                }
-                Some(Cmd::Answer { .. }) => {}
             }
         }
+        Ok(())
+    }).await;
+    if stopped {
+        let _ = child.signal(libc::SIGTERM);
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
     child.finish().await?;
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();
+    session?;
+    if stopped {
+        return Ok(CloudTurn::Stopped);
+    }
     let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done {
         return Ok(CloudTurn::Done);

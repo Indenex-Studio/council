@@ -149,6 +149,13 @@ def read():
         sys.exit(0)
     return json.loads(line)
 
+if mode == "held-cloud-output":
+    assert sys.argv[1] == "exec"
+    fork_descendant(False)
+    send({"type": "item.completed", "item": {"type": "agent_message", "text": "final fixture output"}})
+    send({"type": "turn.completed"})
+    os._exit(0)
+
 while True:
     m = read()
     meth, mid = m.get("method"), m.get("id")
@@ -177,6 +184,13 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
+    elif mode == "session-held-output" and meth == "turn/start":
+        fork_descendant(False)
+        send({"id": mid, "result": {"turn": {"id": "final"}}})
+        note("item/completed", {"item": {"id": "message", "type": "agentMessage",
+                                         "text": "final fixture output", "phase": "final_answer"}})
+        note("turn/completed", {"threadId": TID, "turn": {"id": "final", "status": "completed"}})
+        os._exit(0)
     elif mode.startswith("session-queue-") and meth in ("turn/start", "turn/steer"):
         import time
         case = mode.removeprefix("session-queue-")

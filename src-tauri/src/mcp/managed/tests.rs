@@ -793,10 +793,7 @@ async fn t74_failed_start_drops_pending_interrupt_before_next_turn() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() {
-    use crate::projects;
-    use std::time::Duration;
+fn in_subreaper() -> bool {
     // Only the isolated test process adopts orphans. Never change the app's
     // subreaper setting or collect an unrelated test's child.
     if std::env::var_os("COUNCIL_TEST_PROBE_SUBREAPER").is_none() {
@@ -806,13 +803,24 @@ async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() 
             .status()
             .unwrap();
         assert!(status.success());
-        return;
+        return false;
     }
     // SAFETY: process-local Linux setting with an integer argument.
     assert_eq!(
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
         0
     );
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() {
+    use crate::projects;
+    use std::time::Duration;
+    if !in_subreaper() {
+        return;
+    }
     for action in ["stop", "interrupt", "timeout"] {
         let (folder, st, t) = discovery(&format!("probe-tree-{action}"));
         let tree = folder.path().join("tree");
@@ -1109,4 +1117,62 @@ async fn t74_completion_then_eof_reports_unsent_and_uncertain_without_replay() {
 async fn t74_idle_scratch_and_supervisor_wait_for_queue_and_steer_reply() {
     queue_boundary("hold-next").await;
     queue_boundary("hold-steer").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_exited_launcher_drains_final_frames_and_kills_stdout_holder() {
+    use crate::projects::{self, worker};
+    use std::time::Duration;
+    if !in_subreaper() {
+        return;
+    }
+    for cloud in [false, true] {
+        let (folder, st, t) = discovery(if cloud {
+            "held-cloud-output"
+        } else {
+            "session-held-output"
+        });
+        let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let first = Some("fixture".into());
+        if cloud {
+            let launch = worker::CloudLaunch {
+                program: fake_codex().into(),
+                account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+                cwd: folder.path().into(),
+                env: None,
+                model: None,
+            };
+            worker::spawn_cloud(st.clone(), st.sink(), t.id.clone(), launch, first)
+                .await
+                .unwrap();
+        } else {
+            worker::spawn(st.clone(), st.sink(), t.id.clone(), first)
+                .await
+                .unwrap();
+        }
+        wait_for_file(&folder.path().join("tree"), "ready").await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while changes.recv().await.unwrap().new != "idle" {}
+            if cloud {
+                // The cloud follower stays available for the next turn.
+                projects::stop(&st, &t.id).await.unwrap();
+            }
+            while projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker waited for descendant EOF");
+        assert_tree_gone(&folder.path().join("tree")).await;
+        assert!(
+            st.store
+                .items(&t.id, None)
+                .unwrap()
+                .iter()
+                .any(|i| i.text == "final fixture output"),
+            "lost final output, cloud={cloud}"
+        );
+    }
 }
