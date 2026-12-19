@@ -116,7 +116,80 @@ fn push_options(endpoint: &str, gh: &Path) -> Result<Vec<String>> {
     ])
 }
 
+// Explicit URL pushes don't update origin/<branch>. Snapshot the exact
+// tracking ref before pushing and only advance it after GitHub confirms.
+// A split fetch/push origin or custom remapping may track a different repo
+// or branch, so reject it before doing anything on the network.
+#[derive(Debug, PartialEq)]
+struct Tracking {
+    reference: String,
+    previous: String,
+}
+
 impl Target {
+    fn tracking(&self, git: &mut impl FnMut(&[&str]) -> Result<String>) -> Result<Tracking> {
+        ensure!(
+            valid_branch(&self.branch) && self.branch != "HEAD" && self.branch != self.base,
+            "Invalid tracking branch"
+        );
+        let fetch = git(&["remote", "get-url", "--all", "origin"])?;
+        destination(&self.repo, &fetch)
+            .context("Cannot track publication for a different fetch origin")?;
+        let reference = format!("refs/remotes/origin/{}", self.branch);
+        let mapping = git(&["config", "--get-all", "remote.origin.fetch"])?;
+        let spec = mapping.trim_end().trim_start_matches('+');
+        ensure!(
+            spec == "refs/heads/*:refs/remotes/origin/*"
+                || spec == format!("refs/heads/{}:{reference}", self.branch),
+            "Cannot verify origin fetch mapping for the worker branch"
+        );
+        let refs = git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            &reference,
+        ])?;
+        let previous = if refs.is_empty() {
+            "0".repeat(40)
+        } else {
+            let fields: Vec<_> = refs.split_whitespace().collect();
+            ensure!(
+                fields.len() == 2 && fields[0] == reference && valid_sha(fields[1]),
+                "Expected a single direct tracking ref"
+            );
+            fields[1].to_owned()
+        };
+        Ok(Tracking {
+            reference,
+            previous,
+        })
+    }
+
+    fn confirm_tracking(
+        &self,
+        before: Tracking,
+        confirmed: Option<&str>,
+        git: &mut impl FnMut(&[&str]) -> Result<String>,
+    ) -> Result<()> {
+        self.check_remote(confirmed)?;
+        let now = self.tracking(git)?;
+        if now.previous == self.sha {
+            return Ok(());
+        }
+        ensure!(
+            now == before,
+            "Published, but tracking changed concurrently. Fetch origin to refresh delivery."
+        );
+        git(&[
+            "update-ref",
+            "--no-deref",
+            &before.reference,
+            &self.sha,
+            &before.previous,
+        ])
+        .context("Published, but tracking update failed. Fetch origin to refresh delivery.")?;
+        Ok(())
+    }
+
     pub fn reviewed(st: &AppState, t: &Thread, sha: String, review: &Value) -> Result<Self> {
         let repo = st
             .store
@@ -236,17 +309,27 @@ impl Target {
             "Publication target changed during confirmation. Check the new review."
         );
         if let Some(wt) = &self.worktree {
-            self.push(Path::new(wt), &gh).await?;
+            let wt = Path::new(wt);
+            let mut run = |args: &[&str]| git::git(wt, args);
+            let before = self.tracking(&mut run)?;
+            self.push(wt, &gh).await?;
+            let confirmed = github::branch_head(st, &self.repo, &self.branch).await?;
+            return self.confirm_tracking(before, confirmed.as_deref(), &mut run);
         }
         self.verify_remote(st).await
     }
 
     pub async fn verify_remote(&self, st: &AppState) -> Result<()> {
-        ensure!(
+        self.check_remote(
             github::branch_head(st, &self.repo, &self.branch)
                 .await?
-                .as_deref()
-                == Some(&self.sha),
+                .as_deref(),
+        )
+    }
+
+    fn check_remote(&self, confirmed: Option<&str>) -> Result<()> {
+        ensure!(
+            valid_sha(&self.sha) && confirmed == Some(&self.sha),
             "GitHub branch differs from the reviewed commit. Review again."
         );
         Ok(())
@@ -341,6 +424,81 @@ mod tests {
         }
         assert!(t
             .validate(&json!({"commit":SHA,"branch":"codex/topic"}))
+            .is_err());
+    }
+
+    #[test]
+    fn tracking_is_scoped_and_only_advances_after_remote_confirmation() {
+        const REF: &str = "refs/remotes/origin/codex/topic";
+        const SPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
+        let t = target();
+        let old = format!("{REF} {OTHER} ");
+        for (fetch, spec, refs, confirmed, ok) in [
+            (URL, SPEC, "", Some(SHA), true),
+            (URL, SPEC, old.as_str(), Some(SHA), true),
+            (URL, SPEC, old.as_str(), None, false),
+            (URL, SPEC, old.as_str(), Some(OTHER), false),
+            (
+                "https://github.com/fork/project",
+                SPEC,
+                "",
+                Some(SHA),
+                false,
+            ),
+            (
+                URL,
+                "+refs/heads/main:refs/remotes/origin/codex/topic",
+                "",
+                Some(SHA),
+                false,
+            ),
+            (
+                URL,
+                SPEC,
+                &format!("{old}refs/remotes/origin/main"),
+                Some(SHA),
+                false,
+            ),
+            (URL, SPEC, &format!("{REF}/child {OTHER}"), Some(SHA), false),
+        ] {
+            let mut updates = 0;
+            let mut fake_git = |args: &[&str]| -> Result<String> {
+                match args {
+                    ["remote", "get-url", "--all", "origin"] => Ok(fetch.into()),
+                    ["config", "--get-all", "remote.origin.fetch"] => Ok(spec.into()),
+                    ["for-each-ref", _, REF] => Ok(refs.into()),
+                    ["update-ref", "--no-deref", REF, SHA, previous] => {
+                        assert_eq!(
+                            *previous,
+                            if refs.is_empty() {
+                                "0".repeat(40)
+                            } else {
+                                OTHER.into()
+                            }
+                        );
+                        updates += 1;
+                        Ok(String::new())
+                    }
+                    _ => panic!("unexpected git call {args:?}"),
+                }
+            };
+            let result = t
+                .tracking(&mut fake_git)
+                .and_then(|before| t.confirm_tracking(before, confirmed, &mut fake_git));
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(updates, usize::from(ok));
+        }
+        let absent = Tracking {
+            reference: REF.into(),
+            previous: "0".repeat(40),
+        };
+        assert!(t
+            .confirm_tracking(absent, Some(SHA), &mut |args| match args[0] {
+                "remote" => Ok(URL.into()),
+                "config" => Ok(SPEC.into()),
+                "for-each-ref" => Ok(old.clone()),
+                _ => panic!("must not overwrite a concurrent fetch"),
+            })
             .is_err());
     }
 
