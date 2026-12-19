@@ -100,6 +100,7 @@ pub struct LaunchSpec {
     pub system_append: Option<String>,
     pub model: Option<String>,
     pub mcp: Option<McpLaunch>,
+    pub required_probes: Vec<(String, String)>,
     /// Session/thread id to resume.
     pub resume: Option<String>,
     /// Session id to create (Claude only; lets us know the id before the first event).
@@ -151,6 +152,7 @@ impl LaunchSpec {
             system_append: None,
             model: None,
             mcp: None,
+            required_probes: vec![],
             resume: None,
             new_session_id: None,
             allowlist: vec![],
@@ -255,6 +257,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "cwd": r.cwd,
+        "worker_mcp": r.servers,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -265,6 +268,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
+    pub servers: Vec<String>,
     /// The working folder there.
     pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).

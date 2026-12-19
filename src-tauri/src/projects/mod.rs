@@ -243,9 +243,14 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
-    let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
     let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
+    let required = if thread.kind == "worker" { crate::capabilities::requirements(&thread.task)? } else { vec![] };
+    let device = remote.as_ref().map(|(dev, _)| dev.as_str()).unwrap_or("");
+    let inventory = if remote.is_some() || !required.is_empty() {
+        crate::capabilities::inspect(st, &project, account.kind, device, Some(required.clone())).await?
+    } else { Default::default() };
+    let program = if remote.is_some() { PathBuf::from(account.kind.as_str()) } else { crate::setup::find_cli(account.kind, &s, &st.paths.home)? };
     if remote.is_none() && !cwd.is_dir() {
         bail!("The worker's folder {} is gone", cwd.display());
     }
@@ -272,7 +277,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         "reviewer" => crate::mcp::Owner::Reviewer,
         _ => crate::mcp::Owner::Worker,
     };
-    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
+    spec.required_probes = inventory.require(&required)?;
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
@@ -289,7 +294,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let files_dir = files::dir(&st.paths.data, &project.id);
     // The user's own tools, as the project allows (workers only; the coordinator works through Council).
     if !seat {
-        spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+        if remote.is_none() { spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect(); }
         spec.account_connectors = project.worker_tools.account_connectors;
         spec.allowed_sites = s.allowed_sites.clone();
     }
@@ -303,7 +308,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = codex_worker_env(st, &program).await;
+            let (known, codex_servers) = if remote.is_some() {
+                (inventory.features, inventory.native)
+            } else { codex_worker_env(st, &program).await };
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -318,10 +325,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             spec.disable_mcp = codex_servers
                 .iter()
                 .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
+                .filter(|n| !inventory.servers.iter().any(|m| &m.name == *n))
                 .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
-            spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
+            spec.mcp_servers.retain(|m| required.contains(&m.name) || !codex_servers.contains(&m.name));
             if seat {
                 spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
                 spec.disable_mcp = codex_servers.clone();
@@ -347,22 +355,24 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
     }
+    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     if let Some((dev, dir)) = remote {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
-        let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
+        let fwd = format!("/tmp/council-fwd-{}.sock", uuid::Uuid::new_v4().simple());
+        spec.cwd = crate::paths::expand_tilde(&dir, &inventory.home);
+        if spec.mcp.is_none() { bail!("Cannot provision the Council MCP helper on {dev}"); }
         if let Some(m) = spec.mcp.as_mut() {
-            m.command = PathBuf::from(if d.council.trim().is_empty() { "council".to_string() } else { d.council.trim().to_string() });
+            m.command = inventory.helper;
             for (k, v) in m.env.iter_mut() {
                 if k == "COUNCIL_SOCKET" {
                     *v = fwd.clone();
                 }
             }
         }
-        // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
-        spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        let servers = inventory.servers.into_iter().map(|m| m.name).collect();
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)
 }
@@ -422,6 +432,14 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             bail!("Model name {m:?} has unexpected characters");
         }
     }
+    let s = st.settings();
+    let target = n.device.clone().unwrap_or_else(|| if n.visual { s.visual_device.clone() } else { s.default_device.clone() });
+    let required = crate::capabilities::requirements(&n.task)?;
+    if n.cloud && !required.is_empty() { bail!("Codex cloud cannot inject device MCP tools. Choose a worker device and cloud=false."); }
+    if !n.cloud && (!target.is_empty() || !required.is_empty()) {
+        if st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
+        crate::capabilities::inspect(&st, &project, account.kind, &target, Some(required.clone())).await?.require(&required)?;
+    }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
     if let Some(i) = n.issue {
         if i <= 0 {
@@ -439,9 +457,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     }
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
-    let s = st.settings();
-    let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
-    let device = Some(device).filter(|d| !d.is_empty());
+    let device = Some(target).filter(|d| !d.is_empty());
     let setup = (|| -> Result<()> {
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
@@ -626,7 +642,14 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
     let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
     let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-    let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
+    let url = if crate::devices::split(&wt.to_string_lossy()).is_some() {
+        crate::github::enabled(st)?;
+        crate::github::check_repo(&repo)?;
+        git::git(&wt, &["push", "origin", &branch])?;
+        crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?
+    } else {
+        crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?
+    };
     st.store.set_thread_pr(thread_id, &url)?;
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
     emit(sink, thread_id, "status", json!({"status": t.status}));
@@ -643,6 +666,7 @@ pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -
     }
     let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
     if crate::devices::split(wt).is_some() {
+        crate::github::enabled(st)?;
         git::git(Path::new(wt), &["push", "origin", branch])?;
     } else {
         crate::github::push_branch(st, Path::new(wt), branch).await?;

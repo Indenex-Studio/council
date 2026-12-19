@@ -25,6 +25,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["process", "io-util", "time", "sync", "rt-multi-thread", "macros", "net"] }
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 dirs = "6"
 toml = "0.9"
 tokio-util = "0.7"

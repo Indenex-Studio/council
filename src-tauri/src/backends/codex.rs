@@ -60,6 +60,8 @@ fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
     let env: toml::map::Map<String, toml::Value> = m.env.iter().map(|(k, v)| (k.clone(), toml::Value::String(v.clone()))).collect();
     vec![
         "-c".into(),
+        "mcp_servers.council.enabled=true".into(),
+        "-c".into(),
         format!("mcp_servers.council.command={}", toml_str(&m.command.to_string_lossy())),
         "-c".into(),
         format!("mcp_servers.council.args={args}"),
@@ -77,7 +79,7 @@ fn mcp_overrides(m: &McpLaunch) -> Vec<String> {
 }
 
 /// `-c` overrides that add one of the user's shared MCP servers to this Codex session.
-fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
+pub(crate) fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
     let n = &m.name;
     let mut v = vec![];
     match (&m.command, &m.url) {

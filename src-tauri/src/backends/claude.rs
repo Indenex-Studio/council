@@ -137,7 +137,7 @@ fn rules(spec: &LaunchSpec) -> (String, Vec<String>, Vec<String>) {
     (format!("{READ_TOOLS},Edit,Write,Bash,TodoWrite"), allowed, denied)
 }
 
-fn mcp_config_json(council: Option<&McpLaunch>, servers: &[crate::settings::McpServer]) -> String {
+pub(crate) fn mcp_config_json(council: Option<&McpLaunch>, servers: &[crate::settings::McpServer]) -> String {
     let mut all = serde_json::Map::new();
     for s in servers {
         let v = match (&s.command, &s.url) {

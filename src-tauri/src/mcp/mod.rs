@@ -113,7 +113,7 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
             "instructions": "Council's tools: run and check workers, ask the user, save artifacts, read project files.",
         }),
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools::list(grant.owner)}),
+        "tools/list" => json!({"tools": tools::effective(st, &grant)}),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));

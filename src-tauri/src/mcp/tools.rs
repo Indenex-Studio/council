@@ -21,11 +21,14 @@ pub fn list(owner: Owner) -> Vec<Value> {
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
     if owner == Owner::Coordinator {
+        t.push(tool("worker_capabilities", "Check a worker device before assignment. Reports eligible Shared tools and harmless probe results, plus Council tools subject to session verification and review gates. Account pairing alone does not count.",
+            json!({"device":{"type":"string","description":"Device name, this, or omit for default"},"visual":{"type":"boolean"},"backend":{"type":"string","enum":["claude","codex"]},"permission_profile":{"type":"string","enum":["read_only","edit_in_worktree","edit_and_push"]}}), &["backend"]));
         t.push(tool(
             "spawn_worker",
             "Start a worker (a Claude Code or Codex session) on one task, in its own git worktree and branch. Give it a self-contained brief. Returns its id. If too many workers are running it is queued.",
             json!({
                 "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
+                "required_mcp": {"type":"array","items":{"type":"string"},"description":"Exact Shared tool server names required for the task from worker_capabilities. Checked before assignment and on restart."},
                 "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done"},
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
@@ -249,13 +252,50 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+pub fn worker_tools(github: bool, writable: bool) -> Vec<Value> {
+    list(Owner::Worker).into_iter().filter(|tool| {
+        let name = tool["name"].as_str().unwrap_or_default();
+        match name {
+            "open_pr" => github && writable,
+            n if n.starts_with("github_") => github,
+            _ => true,
+        }
+    }).collect()
+}
+
+pub fn effective(st: &AppState, g: &Grant) -> Vec<Value> {
+    if g.owner != Owner::Worker { return list(g.owner); }
+    let Ok(t) = st.store.thread(&g.thread_id) else { return vec![] };
+    if t.project_id != g.project_id || t.kind != "worker" { return vec![]; }
+    let github = st.settings().github_enabled && repo_of(st, g).is_ok();
+    worker_tools(github, t.branch.is_some() && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push"))
+}
+
 pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
-    let allowed = list(g.owner).iter().any(|t| t["name"] == name);
+    let allowed = effective(st, g).iter().any(|t| t["name"] == name);
     if !allowed {
         bail!("The tool {name:?} isn't available to this session");
     }
     let sink = st.sink();
     match name {
+        "worker_capabilities" => {
+            let p = st.store.project(&g.project_id)?;
+            let settings = st.settings();
+            let kind = crate::backends::BackendKind::parse(s(args, "backend")?)?;
+            let default = if args["visual"] == true { &settings.visual_device } else { &settings.default_device };
+            let device = match args["device"].as_str().unwrap_or(default) {
+                "this" | "here" => "",
+                d => d,
+            };
+            let inventory = crate::capabilities::inspect(st, &p, kind, device, None).await?;
+            let github = settings.github_enabled && p.github_repo.is_some();
+            let writable = args["permission_profile"] != "read_only" && (!device.is_empty() || p.repo_path.is_some());
+            let tools: Vec<_> = worker_tools(github, writable).into_iter().map(|v| v["name"].clone()).collect();
+            Ok(json!({"device":if device.is_empty() {"this"} else {device}, "backend":kind, "shared":inventory.servers,
+                "council_if_connected":if st.mcp_helper.is_some() {tools} else {vec![]},
+                "github_enabled_for_project":github, "cloud":false,
+                "gates":"Only shared servers with a successful probe can be required. open_pr requires current review, visual approval when applicable and configured confirmation."}).to_string())
+        }
         "spawn_worker" => {
             let backend = args["backend"].as_str().unwrap_or("claude");
             if !["claude", "codex"].contains(&backend) {
@@ -268,7 +308,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: crate::capabilities::task(s(args, "task")?, &args["required_mcp"])?, account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -476,7 +516,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if images.is_empty() {
                 bail!("No images to sign off: share them with share_media first");
             }
-            if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id).unwrap_or(true)) {
+            if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id || (g.owner == Owner::Worker && v.thread_id.as_deref() != Some(&t.id))).unwrap_or(true)) {
                 bail!("No image {bad} in this project");
             }
             let (_, label) = author(st, g);
@@ -521,6 +561,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
                         bail!("The user declined");
                     }
+                    projects::review_gate(st, &t).await?;
                     projects::update_pr(st, &sink, &t.id, &url).await?;
                     return Ok(format!("Pushed the reviewed commits to {url}"));
                 }
@@ -530,6 +571,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
                 bail!("The user declined");
             }
+            projects::review_gate(st, &t).await?;
             let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
             Ok(format!("Opened {url}"))
         }

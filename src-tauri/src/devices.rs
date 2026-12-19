@@ -104,6 +104,10 @@ fn ssh_args(d: &DeviceConfig, forwards: &[(String, PathBuf)]) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30", "-o", "StreamLocalBindUnlink=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=600"].iter().map(OsString::from).collect();
     a.push("-o".into());
     a.push(format!("ControlPath={}", control.display()).into());
+    if !forwards.is_empty() {
+        // A worker's reverse forward must end with this SSH process.
+        a.extend(["-S", "none", "-o", "ExitOnForwardFailure=yes"].map(OsString::from));
+    }
     for (remote, local) in forwards {
         a.push("-R".into());
         a.push(format!("{remote}:{}", local.display()).into());
