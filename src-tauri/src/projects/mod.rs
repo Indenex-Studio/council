@@ -454,7 +454,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             };
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
-            st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
+            st.store.reserve_worktree(&thread.id, &project, &crate::devices::remote_path(dev, &dir), &branch, &base)?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
@@ -474,7 +474,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                     None => base.clone(),
                 };
                 git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
-                st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
+                st.store.reserve_worktree(&thread.id, &project, &dir.to_string_lossy(), &branch, base)?;
             }
             _ => {
                 let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
@@ -604,7 +604,18 @@ pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
         let project = st.store.project(&t.project_id)?;
         return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
     }
+    let repo = st.store.publication_repo(t)?;
     let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
+    if git::git(&wt, &["symbolic-ref", "--short", "HEAD"])?.trim() != t.branch.as_deref().context("Missing branch")? {
+        bail!("Worker checkout is on another branch");
+    }
+    if let Some(repo) = repo {
+        for args in [&["remote", "get-url", "--all", "origin"][..], &["remote", "get-url", "--all", "--push", "origin"][..]] {
+            if !cloud::matches_destination(&git::git(&wt, args)?, &repo) {
+                bail!("Worker checkout belongs to a different repository");
+            }
+        }
+    }
     Ok(git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
@@ -621,15 +632,22 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
 /// Push the worker's branch and open its PR with Council's body and lane label.
 pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, closes: bool) -> Result<String> {
     let t = st.store.thread(thread_id)?;
-    let project = st.store.project(&t.project_id)?;
-    let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
+    review_gate(st, &t).await?;
+    let repo = st.store.publication_repo(&t)?.context("Missing reserved GitHub repository")?;
+    if let Some(url) = &t.pr_url {
+        crate::github::check_pr_url(&repo, url)?;
+        let prior = crate::github::pr_state(st, url).await?;
+        if prior.url != *url || !matches!(prior.state.as_str(), "MERGED" | "CLOSED") {
+            bail!("Verify the existing pull request before opening another");
+        }
+        review_gate(st, &t).await?;
+    }
     if t.cloud {
         let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
-        cloud::remote_head(st, &project, &t).await?.context("The worker's branch isn't on GitHub yet")?;
         let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
         let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
         let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
+        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t).await?;
         st.store.set_thread_pr(thread_id, &url)?;
         note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
         emit(sink, thread_id, "status", json!({"status": t.status}));
@@ -645,16 +663,24 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
     let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
     let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-    let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
+    let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t).await?;
     st.store.set_thread_pr(thread_id, &url)?;
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
     emit(sink, thread_id, "status", json!({"status": t.status}));
     Ok(url)
 }
 
+pub(crate) fn check_worker_pr(st: &AppState, t: &Thread, url: &str) -> Result<()> {
+    let repo = st.store.publication_repo(t)?.context("Missing reserved repository")?;
+    if t.pr_url.as_deref() != Some(url) { bail!("Unexpected worker pull request"); }
+    crate::github::check_pr_url(&repo, url)
+}
+
 /// Push a worker's newly reviewed commits to its open pull request (the caller checked the review gate).
 pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
+    check_worker_pr(st, &t, url)?;
+    review_gate(st, &t).await?;
     if t.cloud {
         // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
         note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
@@ -717,13 +743,21 @@ fn empty_dir(d: &Path) {
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     let head = current_head(st, t).await?;
+    check_review(st, t, &head)
+}
+
+fn check_review(st: &AppState, t: &Thread, head: &str) -> Result<()> {
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
-    if d["passed"] != true {
+    let repo = st.store.publication_repo(t)?;
+    if d["repo"] != json!(repo) || d["branch"] != json!(t.branch) || d["base"] != json!(t.base) {
+        bail!("Review does not identify the reserved repository and branch. Review again.");
+    }
+    if r.status.as_deref() != Some("passed") || d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }
-    if d["commit"].as_str() != Some(head.as_str()) {
+    if d["commit"].as_str() != Some(head) {
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
@@ -738,7 +772,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
         if d["approved"] != true {
             bail!("The user asked for changes to the visuals: {}", s.text);
         }
-        if d["commit"].as_str() != Some(head.as_str()) {
+        if d["commit"].as_str() != Some(head) {
             bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
         }
     }
@@ -1186,6 +1220,40 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn same_branch_and_commit_in_another_repo_cannot_authorize_publication() {
+        let (_tmp, st, sink, _, proj) = setup(false);
+        let mut input = project_input(&proj);
+        input.github_repo = Some("owner/original".into());
+        let p = st.store.update_project(&proj.id, &input).unwrap();
+        let t = st.store.create_thread(&p.id, "Worker", "Task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&t.id, &p, "codex/task", "main").unwrap();
+        st.store.mark_codex_sent(&t.id).unwrap();
+        st.store.set_thread_session(&t.id, Some("receipt")).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        let head = "a".repeat(40);
+        let record = |repo: &str| {
+            st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({
+                "repo": repo, "passed": true, "commit": head, "branch": t.branch, "base": t.base
+            })), Some("passed"), None).unwrap();
+        };
+        record("owner/other");
+        assert!(check_review(&st, &t, &head).is_err());
+        record("owner/original");
+        check_review(&st, &t, &head).unwrap();
+        assert!(crate::github::check_pr_url("owner/original", "https://github.com/owner/other/pull/1").is_err());
+        input.github_repo = Some("owner/other".into());
+        st.store.update_project(&p.id, &input).unwrap();
+        assert!(check_review(&st, &t, &head).is_err());
+        for error in [
+            current_head(&st, &t).await.unwrap_err(),
+            open_pr(&st, &sink, &t.id, "No publication", false).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("original repository"), "{error}");
+        }
+        assert!(st.store.thread(&t.id).unwrap().pr_url.is_none());
     }
 
     #[tokio::test]

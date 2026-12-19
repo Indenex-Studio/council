@@ -498,8 +498,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let commit = projects::current_head(st, &t).await?;
+            let repo = st.store.publication_repo(&t)?;
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "repo": repo, "branch": t.branch, "base": t.base})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
@@ -515,7 +516,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
             // merged or closed one gets a new PR.
             if let Some(url) = t.pr_url.clone() {
-                let state = crate::github::pr_state(st, &url).await?.state;
+                projects::check_worker_pr(st, &t, &url)?;
+                let prior = crate::github::pr_state(st, &url).await?;
+                if prior.url != url { bail!("Unexpected pull request destination"); }
+                let state = prior.state;
                 if state == "OPEN" {
                     projects::review_gate(st, &t).await?;
                     if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {

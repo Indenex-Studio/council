@@ -47,3 +47,24 @@ WHERE t.cloud = 1 AND t.backend = 'codex' AND t.kind = 'worker'
       OR (prior.thread_id IS NULL AND (op.id = p.id OR r.reserved_repo = op.github_repo OR op.repo_path = r.reserved_path))
     )
   );
+
+-- Local worktrees also need an original owner. Never infer it for legacy
+-- branches from a project's current GitHub settings.
+CREATE TABLE IF NOT EXISTS worktree_reservations (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL, reserved_repo TEXT COLLATE NOCASE, reserved_path TEXT,
+    branch TEXT NOT NULL, base TEXT NOT NULL, worktree TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS worktree_binding_immutable BEFORE UPDATE ON worktree_reservations
+BEGIN SELECT RAISE(ABORT, 'Cannot retarget a worktree reservation'); END;
+
+CREATE VIEW IF NOT EXISTS publication_targets AS
+SELECT thread_id, project_id, reserved_repo, branch, base, NULL AS worktree, 1 AS cloud
+FROM valid_codex_reservations WHERE sent=1 AND length(trim(session_id))>0
+UNION ALL
+SELECT r.thread_id, r.project_id, r.reserved_repo, r.branch, r.base, r.worktree, 0
+FROM worktree_reservations r JOIN threads t ON t.id=r.thread_id AND t.project_id=r.project_id
+JOIN projects p ON p.id=r.project_id
+WHERE t.cloud=0 AND t.kind='worker' AND t.branch=r.branch AND t.base=r.base AND t.worktree_path=r.worktree
+  AND r.reserved_repo IS p.github_repo AND r.reserved_path IS p.repo_path
+  AND r.base=coalesce(p.base_branch,'main');

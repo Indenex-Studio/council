@@ -274,15 +274,33 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {
+    check_repo(repo)?;
+    let prefix = format!("https://github.com/{repo}/pull/");
+    if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].bytes().all(|c| c.is_ascii_digit())
+        || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
+        bail!("Unexpected GitHub pull request URL");
+    }
+    Ok(())
+}
+
+pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, worker: &crate::store::Thread) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
-    let lane = lane_label(backend);
+    if st.store.publication_repo(worker)?.as_deref() != Some(repo)
+        || worker.branch.as_deref() != Some(branch) || worker.base.as_deref() != Some(base)
+    {
+        bail!("Publication target changed");
+    }
+    let lane = lane_label(&worker.backend);
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    crate::projects::review_gate(st, worker).await?;
+    if st.store.publication_repo(worker)?.as_deref() != Some(repo) { bail!("Publication target changed"); }
     let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    let url = url.lines().last().unwrap_or("").trim();
+    check_pr_url(repo, url)?;
+    Ok(url.to_owned())
 }
 
 /// The latest commit of a branch on GitHub, if it exists.
@@ -299,14 +317,11 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
     }
 }
 
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, worker: &crate::store::Thread) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    open_pr_for_pushed(st, repo, branch, base, title, body, worker).await
 }
 
 /// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).

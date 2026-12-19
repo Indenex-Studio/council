@@ -419,6 +419,32 @@ impl Store {
         self.set_thread(id, "branch", &branch)?;
         self.set_thread(id, "base", &base)
     }
+    pub(crate) fn reserve_worktree(&self, id: &str, p: &Project, path: &str, branch: &str, base: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE threads SET worktree_path=?1,branch=?2,base=?3,updated_at=?4
+             WHERE id=?5 AND project_id=?6 AND branch IS NULL AND cloud=0 AND kind='worker'",
+            params![path, branch, base, now_ms(), id, p.id],
+        )?;
+        if changed != 1 { bail!("Cannot reassign a worker branch"); }
+        tx.execute(
+            "INSERT INTO worktree_reservations(thread_id,project_id,reserved_repo,reserved_path,branch,base,worktree)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, p.id, p.github_repo, p.repo_path, branch, base, path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn publication_repo(&self, t: &Thread) -> Result<Option<String>> {
+        self.conn().query_row(
+            "SELECT reserved_repo FROM publication_targets WHERE thread_id=?1 AND project_id=?2
+             AND branch=?3 AND base=?4 AND worktree IS ?5 AND cloud=?6",
+            params![t.id, t.project_id, t.branch, t.base, t.worktree_path, t.cloud], |row| row.get(0),
+        ).optional()?.context("Cannot verify this worker's original repository reservation")
+    }
+
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.set_thread(id, "backend", &backend)?;
         self.set_thread(id, "account_id", &account_id)?;

@@ -926,8 +926,13 @@ pub async fn thread_release(st: State<'_, Shared>, id: String, note: String) -> 
 #[tauri::command]
 pub async fn thread_pr_state(st: State<'_, Shared>, id: String) -> R<Option<github::PrState>> {
     let t = st.store.thread(&id).map_err(err)?;
-    match t.pr_url {
-        Some(u) => Ok(Some(github::pr_state(&st, &u).await.map_err(err)?)),
+    match &t.pr_url {
+        Some(u) => {
+            projects::check_worker_pr(&st, &t, u).map_err(err)?;
+            let state = github::pr_state(&st, u).await.map_err(err)?;
+            if state.url != *u { return Err("Unexpected pull request destination".into()); }
+            Ok(Some(state))
+        }
         None => Ok(None),
     }
 }

@@ -187,7 +187,7 @@ pub(super) async fn fixture_git(dir: &Path, args: &[&str]) {
     git.run(args).await.unwrap();
 }
 
-fn matches_destination(urls: &str, repo: &str) -> bool {
+pub(super) fn matches_destination(urls: &str, repo: &str) -> bool {
     let url = urls.strip_suffix('\n').unwrap_or(urls);
     let url = url.to_ascii_lowercase();
     let Some(path) = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -234,9 +234,14 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
 
 /// The branch's latest commit on GitHub (None if it isn't there yet).
 pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> Result<Option<String>> {
-    let repo = project.github_repo.clone().context("No GitHub repo")?;
-    let branch = thread.branch.clone().context("No branch")?;
-    crate::github::branch_head(st, &repo, &branch).await
+    let repo = st.store.publication_repo(thread)?.context("No GitHub repo")?;
+    if !project.github_repo.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&repo)) {
+        bail!("Cloud repository changed");
+    }
+    let branch = thread.branch.as_deref().context("No branch")?;
+    let head = crate::github::branch_head(st, &repo, branch).await?;
+    st.store.publication_repo(thread)?;
+    Ok(head)
 }
 
 pub fn check_cloud_ok(project: &Project) -> Result<()> {
