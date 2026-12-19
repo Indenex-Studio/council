@@ -35,12 +35,12 @@ it("retains seat deltas during navigation and cancels the departing project's ti
     };
     vi.mocked(api.projectChat).mockImplementation(async id => snapshot(id));
     const first = open("A");
-    emit({ kind: "delta", thread_id: "A", text: "One" });
+    emit({ kind: "delta", thread_id: "A", text: "One", turn_id: "same" });
     await first;
     expect(projects.chatLive.A).toBe("One");
     emit({ kind: "status", thread_id: "A", status: "working" });
     await open("B");
-    emit({ kind: "delta", thread_id: "A", text: " two" });
+    emit({ kind: "delta", thread_id: "A", text: " two", turn_id: "same" });
     await projects.openChat("A"); // a send completed in the old component
     await vi.advanceTimersByTimeAsync(160);
     expect(api.projectChat).toHaveBeenCalledTimes(2);
@@ -752,6 +752,46 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       emit({ kind: "status", thread_id: id, status: "working" });
       emit({ kind: "delta", thread_id: id, text: " again" });
       expect(live()).toBe(prefix + " resumed again");
+    } finally {
+      await projects.openThread(null);
+      await projects.openChat(null);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["legacy", "new", "missed start", "repeat", "resume"].map(order => ({ role, order }))))(
+  "keeps only the current $role turn through working snapshots ($order)", async ({ role, order }) => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = role + order;
+    const worker = role === "worker";
+    const live = () => worker ? projects.live : projects.chatLive[id];
+    const thread = workerSnapshot(id, true);
+    const same = order === "repeat" || order === "resume";
+    const turn = order === "legacy" ? undefined : same ? "first" : "second";
+    const open = () => worker ? projects.openThread(id) : projects.openChat(id);
+    try {
+      app.view = { kind: "project", section: "chat", id };
+      vi.mocked(api.threadGet).mockReset().mockImplementation(async () => workerSnapshot(id, true));
+      vi.mocked(api.projectChat).mockReset().mockResolvedValue({
+        coordinator: role === "coordinator" ? thread.thread : null,
+        reviewer: role === "reviewer" ? thread.thread : null,
+        coordinator_running: true, reviewer_running: true, items: [], decisions: [],
+      });
+      await open();
+      emit({ kind: "delta", thread_id: id, text: "OLD", turn_id: order === "legacy" ? undefined : "first" });
+      if (order === "resume") emit({ kind: "status", thread_id: id, status: "waiting_for_you", turn_id: "first" });
+      if (order !== "missed start") emit({ kind: "status", thread_id: id, status: "working", turn_id: turn });
+      emit({ kind: "delta", thread_id: id, text: "NEW", turn_id: turn });
+      expect(live()).toBe(same ? "OLDNEW" : "NEW");
+      await open();
+      expect(live()).toBe(same ? "OLDNEW" : "NEW");
+      emit({ kind: "status", thread_id: id, status: "working", turn_id: turn });
+      emit({ kind: "delta", thread_id: id, text: "!", turn_id: turn });
+      expect(live()).toBe(same ? "OLDNEW!" : "NEW!");
     } finally {
       await projects.openThread(null);
       await projects.openChat(null);

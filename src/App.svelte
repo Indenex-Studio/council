@@ -112,7 +112,9 @@
     {:else if app.view.kind === "project_new"}
       <ProjectForm />
     {:else if app.view.kind === "thread"}
-      <ThreadView id={app.view.id} />
+      {#key app.view.id}
+        <ThreadView id={app.view.id} />
+      {/key}
     {:else if app.view.kind === "project" && currentProject}
       {#key currentProject.id + app.view.section}
         {#if app.view.section === "settings"}<ProjectForm project={currentProject} />

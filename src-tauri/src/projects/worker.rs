@@ -128,6 +128,8 @@ struct Ctx {
     account_id: String,
     label: String,
     status: String,
+    // Local to the event stream. CLI session IDs span multiple turns.
+    stream_turn: String,
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
@@ -144,15 +146,22 @@ struct Ctx {
     spec: LaunchSpec,
 }
 
+fn starts_stream_turn(old: &str, new: &str) -> bool {
+    !status::RUNNING.contains(&old) && status::RUNNING.contains(&new)
+}
+
 impl Ctx {
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
+        if starts_stream_turn(&old, s) {
+            self.stream_turn = uuid::Uuid::new_v4().to_string();
+        }
         super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
-        emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
+        emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error, "turn_id": self.stream_turn}));
     }
 
     fn add(&self, kind: &str, label: &str, text: &str, data: Option<Value>, status: Option<&str>, ref_: Option<&str>) -> Option<Item> {
@@ -189,7 +198,7 @@ impl Ctx {
                     let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
                 }
             }
-            BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text})),
+            BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text, "turn_id": self.stream_turn})),
             BackendEvent::AssistantText { text, final_answer } => {
                 if !text.trim().is_empty() {
                     self.activity(&text);
@@ -328,6 +337,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             account_id: account.id.clone(),
             label: account.name.clone(),
             status: "starting".into(),
+            stream_turn: uuid::Uuid::new_v4().to_string(),
             interrupting: false,
             stopping: false,
             raw: vec![],
@@ -679,6 +689,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         account_id: launch.account.id.clone(),
         label: launch.account.name.clone(),
         status: thread.status.clone(),
+        stream_turn: uuid::Uuid::new_v4().to_string(),
         interrupting: false,
         stopping: false,
         raw: vec![],
@@ -919,6 +930,17 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn stream_turn_changes_after_completion_but_not_on_approval_or_steering() {
+        for old in ["idle", "failed", "usage_limit"] {
+            assert!(starts_stream_turn(old, "working"));
+        }
+        for old in ["starting", "working", "waiting_for_you"] {
+            assert!(!starts_stream_turn(old, "working"));
+        }
+        assert!(!starts_stream_turn("working", "waiting_for_you"));
+    }
 
     #[tokio::test]
     async fn exit_is_published_after_removal_even_with_unchanged_status() {

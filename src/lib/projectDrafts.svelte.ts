@@ -32,6 +32,17 @@ class ProjectDraft {
 }
 
 const drafts = new Map<string, ProjectDraft>();
+const workers = new Map<string, ProjectDraft>();
+
+export function workerDraft(id: string) {
+  let draft = workers.get(id);
+  if (!draft) {
+    draft = new ProjectDraft();
+    workers.set(id, draft);
+  }
+  return draft;
+}
+
 export function projectDraft(id: string) {
   let draft = drafts.get(id);
   if (!draft) {

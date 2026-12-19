@@ -5,12 +5,13 @@ import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
-// A continuous buffer can span a missed completion. A working transition
-// starts a turn unless it resumes an approval in the same turn.
+// The backend identifies a turn across approval pauses. The local buffer
+// also distinguishes replies within that turn and supports older remotes.
 type PartialReply = {
   text: string;
   buffer: symbol;
-  phase?: { start: number; paused: boolean };
+  turnId?: string;
+  phase?: { paused: boolean };
 };
 
 class ProjectStore {
@@ -151,32 +152,35 @@ class ProjectStore {
   private reconcileIdle(id: string, before: PartialReply | undefined) {
     const current = this.streams.get(id);
     if (!before || current?.buffer !== before.buffer) return;
-    // A pause or resume of the original turn protects its prefix. A pause
-    // in a *new* turn only protects the text received after this read began.
-    const start = current.phase?.start ?? 0;
-    if (current.phase !== before.phase && start === (before.phase?.start ?? 0)) return;
-    this.keepSuffix(id, current, Math.max(before.text.length, start), current.phase?.paused ?? false);
-  }
-
-  // Only text after the working boundary can resume. An approval before
-  // the first delta has an empty suffix, even if the CLI stayed alive.
-  private pauseStream(id: string) {
-    const current = this.streams.get(id);
-    if (!current || current.phase?.paused) return;
-    const start = current.phase?.start ?? 0;
-    if (start) this.keepSuffix(id, current, start, true);
-    else this.streams.set(id, { ...current, phase: { start: 0, paused: true } });
-  }
-
-  private keepSuffix(id: string, current: PartialReply, start: number, paused: boolean) {
-    const text = current.text.slice(start);
+    if (current.phase !== before.phase) return;
+    const text = current.text.slice(before.text.length);
     if (!text) {
       this.clearStream(id);
       return;
     }
-    this.streams.set(id, { text, buffer: Symbol(), phase: { start: 0, paused } });
+    this.streams.set(id, { ...current, text, buffer: Symbol() });
     if (this.view?.thread.id === id) this.live = text;
     if (this.chatLive[id] !== undefined) this.chatLive[id] = text;
+  }
+
+  private pauseStream(id: string) {
+    const current = this.streams.get(id);
+    if (current && !current.phase?.paused)
+      this.streams.set(id, { ...current, phase: { paused: true } });
+  }
+
+  private transitionStream(id: string, turnId: string | undefined, paused: boolean) {
+    const current = this.streams.get(id);
+    // A metadata refresh may repeat working without a turn ID. For legacy
+    // events, only the first working after unclassified text is a boundary.
+    const changed = turnId ? turnId !== current?.turnId :
+      !paused && !current?.turnId && !current?.phase;
+    if (!current || changed) {
+      if (current) this.clearStream(id);
+      this.streams.set(id, { text: "", buffer: Symbol(), turnId, phase: { paused } });
+    } else if (current.phase?.paused !== paused) {
+      this.streams.set(id, { ...current, phase: { paused } });
+    }
   }
 
   async openChat(projectId: string | null) {
@@ -404,21 +408,16 @@ class ProjectStore {
       if (c?.coordinator?.id === id) this.chat = { ...c, coordinator_running: e.running };
       else if (c?.reviewer?.id === id) this.chat = { ...c, reviewer_running: e.running };
     } else if (e.kind === "delta") {
-      const partial = this.streams.get(id);
+      let partial = this.streams.get(id);
+      // A reconnect may have missed both the completion and the next start.
+      if (e.turn_id && partial?.turnId !== e.turn_id) partial = undefined;
       const text = (partial?.text ?? "") + e.text;
-      this.streams.set(id, partial ? { ...partial, text } : { text, buffer: Symbol() });
+      this.streams.set(id, partial ? { ...partial, text } : { text, buffer: Symbol(), turnId: e.turn_id });
       if (seat) this.chatLive[id] = text;
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
       if (endsReply(e)) this.clearStream(id);
-      else if (e.kind === "status" && e.status === "waiting_for_you") this.pauseStream(id);
-      else if (e.kind === "status") {
-        const partial = this.streams.get(id);
-        if (partial) {
-          const start = partial.phase?.paused ? 0 : partial.text.length;
-          this.streams.set(id, { ...partial, phase: { start, paused: false } });
-        }
-      }
+      else if (e.kind === "status") this.transitionStream(id, e.turn_id, e.status === "waiting_for_you");
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }
@@ -449,7 +448,7 @@ class ProjectStore {
         void this.refreshHeader(v, "header");
         break;
       case "delta":
-        this.live += e.text;
+        this.live = this.streams.get(id)!.text;
         break;
       case "activity":
         this.activityRevision++;

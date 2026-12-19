@@ -10,6 +10,7 @@ vi.mock("./api.svelte", () => ({
   isRemote: false, remoteState: {}, onEvent: async () => () => {},
   api: {
     settingsGet: vi.fn(), settingsSet: vi.fn(), threadGet: vi.fn(), threadAnswer: vi.fn(),
+    threadSend: vi.fn(), threadInstructions: vi.fn(),
     selftestMode: async () => null, backupStatus: async () => null,
     updateStatus: async () => null, artifactsList: async () => [],
     projectChatSend: vi.fn(), projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
@@ -157,6 +158,77 @@ it("clears only the submitted draft across remounts, even when a new edit has id
     expect(field().value).toBe("retry");
   } finally {
     await unmount(shell);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("isolates worker drafts, delayed sends and instructions across direct A → B → A visits", async () => {
+  HTMLElement.prototype.scrollTo = vi.fn();
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+  vi.spyOn(app, "load").mockResolvedValue();
+  vi.mocked(api.threadGet).mockImplementation(async id => ({
+    thread: { id, title: id, status: "working" } as Thread,
+    items: [], running: true, dirty: null, delivery: null,
+  }));
+  const sends: (() => void)[] = [];
+  const send = vi.mocked(api.threadSend).mockReset().mockImplementation(() =>
+    new Promise<void>(resolve => sends.push(resolve)));
+  const loads: ((text: string) => void)[] = [];
+  const instructions = vi.mocked(api.threadInstructions).mockReset().mockImplementation(() =>
+    new Promise(resolve => loads.push(text => resolve({ instructions: text, task: "", cloud: false }))));
+  const route = (id: string) => ({ kind: "thread" as const, id, projectId: "project" });
+  const field = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+  const edit = (text: string) => flushSync(() => {
+    field().value = text;
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submit = () => document.querySelector<HTMLButtonElement>(".composer button.primary")!.click();
+  const show = () => document.querySelector<HTMLButtonElement>('button[title^="Everything this worker"]')!.click();
+  const visit = async (id: string) => {
+    app.view = route(id);
+    await vi.waitFor(() => expect(projects.view?.thread.id).toBe(id));
+    await tick();
+  };
+  app.view = route("draft-A");
+  const shell = mount(App, { target: document.body });
+  try {
+    await visit("draft-A");
+    edit("only A");
+    show();
+    await visit("draft-B");
+    expect(field().value).toBe("");
+    edit("only B");
+    show();
+    loads[1]("B instructions");
+    await vi.waitFor(() => expect(document.querySelector(".instr")?.textContent).toContain("B instructions"));
+    await visit("draft-A");
+    expect(field().value).toBe("only A");
+    expect(document.querySelector(".instr")).toBeNull();
+    show();
+    loads[2]("current A");
+    await vi.waitFor(() => expect(document.querySelector(".instr")?.textContent).toContain("current A"));
+    loads[0]("stale A");
+    submit();
+    await tick();
+    expect(document.querySelector(".instr")?.textContent).toContain("current A");
+    await visit("draft-B");
+    expect(field().value).toBe("only B");
+    submit();
+    await visit("draft-A");
+    submit();
+    expect(send.mock.calls).toEqual([["draft-A", "only A"], ["draft-B", "only B"]]);
+    edit("new draft");
+    sends[1]();
+    sends[0]();
+    await tick();
+    expect(field().value).toBe("new draft");
+    await visit("draft-B");
+    expect(field().value).toBe("");
+    expect(instructions.mock.calls).toEqual([["draft-A"], ["draft-B"], ["draft-A"]]);
+  } finally {
+    await unmount(shell);
+    vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }

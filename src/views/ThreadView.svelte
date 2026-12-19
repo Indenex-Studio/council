@@ -1,6 +1,7 @@
 <script lang="ts">
   import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
+  import { workerDraft } from "../lib/projectDrafts.svelte";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -20,19 +21,23 @@
   let { id }: { id: string } = $props();
 
   let tab = $state<"timeline" | "changes">("timeline");
-  let text = $state("");
+  const draft = $derived(workerDraft(id));
   let changes = $state<FileChange[] | null>(null);
   let changesErr = $state<string | null>(null);
   let openFiles = $state<Record<string, boolean>>({});
   let expanded = $state<Record<string, boolean>>({});
   let switching = $state(false);
   let shown = $state<{ instructions: string; task: string; cloud: boolean } | null>(null);
+  let instructionRequest = 0;
   async function toggleInstructions() {
+    const request = ++instructionRequest;
+    const worker = id;
     if (shown) {
       shown = null;
       return;
     }
-    shown = (await projects.run(() => api.threadInstructions(id))) ?? null;
+    const result = await projects.run(() => api.threadInstructions(worker));
+    if (request === instructionRequest && worker === id) shown = result ?? null;
   }
   let switchTo = $state("");
   let switchModel = $state("");
@@ -59,7 +64,12 @@
   $effect(() => {
     tab = "timeline";
     changes = null;
-    return projects.mountThread(id);
+    shown = null;
+    const leave = projects.mountThread(id);
+    return () => {
+      ++instructionRequest;
+      leave();
+    };
   });
   const v = $derived(projects.view?.thread.id === id ? projects.view : null);
   let parked = $state<Record<string, boolean>>({});
@@ -101,10 +111,10 @@
   });
 
   async function send() {
-    if (!text.trim()) return;
-    const m = text;
-    const ok = await projects.run(() => api.threadSend(id, m));
-    if (ok !== undefined) text = "";
+    if (!t || t.status === "done") return;
+    const worker = id;
+    const composer = draft;
+    await projects.run(() => composer.send(message => api.threadSend(worker, message)));
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -339,8 +349,8 @@
 
     {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
-      <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+      <textarea rows="2" bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (draft.text = joinText(draft.text, x))} /><button class="primary" onclick={send} disabled={draft.sending || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}
