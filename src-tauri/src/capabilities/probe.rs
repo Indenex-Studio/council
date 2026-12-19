@@ -288,7 +288,6 @@ pub(super) fn unavailable(v: &Value) -> bool {
 enum Scope {
     BrowserReply,
     TabList,
-    Tab,
     Health,
 }
 
@@ -310,12 +309,6 @@ fn consistent(v: &Value, scope: Scope) -> bool {
         Value::Object(map) => map.iter().all(|(k, x)| match k.as_str() {
             "structuredContent" if matches!(scope, BrowserReply) => consistent(x, TabList),
             "tabs" if matches!(scope, TabList) && x.is_array() => consistent(x, TabList),
-            // Firefox Tab.status describes page loading, not connector health.
-            // Only a real list element gets this exception. Evidence still
-            // requires a tab identifier or URL.
-            "status" if matches!(scope, Tab) => {
-                matches!(x.as_str(), Some("complete" | "loading" | "unloaded"))
-            }
             "status" | "state" => x.as_str().is_some_and(positive_status),
             "enabled" | "connected" | "available" | "paired" | "success" | "ok" | "running" => {
                 x == true
@@ -329,14 +322,11 @@ fn consistent(v: &Value, scope: Scope) -> bool {
             }
             _ => consistent(x, Health),
         }),
-        Value::Array(items) => {
-            let child = if matches!(scope, TabList) {
-                Tab
-            } else {
-                Health
-            };
-            items.iter().all(|item| consistent(item, child))
-        }
+        // Browser tab records are application data, including status and
+        // mutedInfo.reason. evidence() checks their shape separately. Only
+        // the actual tab array is opaque, never its enclosing status fields.
+        Value::Array(_) if matches!(scope, TabList) => true,
+        Value::Array(items) => items.iter().all(|item| consistent(item, Health)),
         _ => true,
     }
 }
@@ -846,8 +836,8 @@ mod tests {
     #[test]
     fn firefox_page_load_status_is_not_connector_health() {
         let tabs = json!([
-            {"id":37,"windowId":1,"active":true,"status":"complete","title":"Docs","url":"https://example.invalid/"},
-            {"id":38,"windowId":1,"active":false,"status":"loading","url":"about:blank"}
+            {"id":37,"windowId":1,"active":true,"status":"complete","title":"Docs","mutedInfo":{"muted":true,"reason":"user"},"url":"https://example.invalid/"},
+            {"id":38,"windowId":1,"active":false,"status":"loading","mutedInfo":{"muted":true,"reason":"extension","extensionId":"fixture@example.invalid"},"url":"about:blank"}
         ]);
         for tool in ["tabs_context_mcp", "list_tabs", "browser_tabs_list"] {
             for data in [tabs.clone(), json!({"status":"connected","tabs":tabs})] {
@@ -861,6 +851,7 @@ mod tests {
                 json!({"tabs":tabs,"status":"loading"}),
                 json!({"tabs":tabs,"connected":false}),
                 json!({"tabs":tabs,"connector":{"status":"expired"}}),
+                json!({"tabs":tabs,"connector":{"reason":"timed out"}}),
                 json!({"tabs":[{"status":"complete"}]}),
             ] {
                 assert!(!successful(tool, &json!({"structuredContent":bad})));
