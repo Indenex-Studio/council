@@ -200,6 +200,12 @@ while True:
                 if "patch-replaced" in text:
                     note("item/fileChange/patchUpdated", {**scope, "itemId": "c2", "changes": [
                         {"kind": {"type": "add"}, "path": "../private", "diff": "replacement-secret"}]})
+                    response = read()
+                    assert response["id"] == request["id"] and response["result"] == {"decision": "decline"}
+                    send(request)
+                    note("item/fileChange/patchUpdated", {**scope, "itemId": "c2", "changes": []})
+                    assert read().get("method") == "turn/steer"  # no second reply
+                    note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
                 elif "item-complete" in text:
                     note("item/completed", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "completed", "changes": changes}})
                 elif "new-turn" in text:

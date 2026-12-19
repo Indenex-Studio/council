@@ -1553,6 +1553,12 @@ mod tests {
             for allow in [true, false] {
                 assert!(answer(&st, &th.id, &card.id, allow, false).await.is_err());
             }
+            if scenario == "patch-replaced" {
+                command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
+                wait_status(&st, &th.id, &["idle"]).await;
+                assert_eq!(st.store.items(&th.id, None).unwrap().iter().filter(|i| i.kind == "approval").count(), 1);
+                assert!(!PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md").exists());
+            }
             stop(&st, &th.id).await.unwrap();
             wait_status(&st, &th.id, &["stopped"]).await;
             assert!(!persisted_events(&st, &th.id).contains("replacement-secret"));

@@ -301,15 +301,24 @@ impl Ctx {
         self.resume_after_expiry("Codex resolved the request");
     }
 
-    fn expire_file_item(&mut self, params: &Value, item: &str) {
-        let keys: Vec<_> = self.approvals.iter().filter_map(|(key, Approval { input, file, .. })| {
+    async fn expire_file_item(&mut self, params: &Value, item: &str,
+        stdin: &mut tokio::process::ChildStdin, refuse: bool) -> Result<()> {
+        let keys: Vec<_> = self.approvals.iter().filter_map(|(key, Approval { input, file, rpc, .. })| {
             (*file && input["threadId"] == params["threadId"] && input["turnId"] == params["turnId"]
-                && input["itemId"].as_str() == Some(item)).then(|| key.clone())
+                && input["itemId"].as_str() == Some(item)).then(|| (key.clone(), rpc.clone()))
         }).collect();
         if !keys.is_empty() {
-            for key in keys { self.expire(&key); }
+            for (key, rpc) in keys {
+                // Replacement withdraws our evidence, not the server's pending RPC.
+                // Retire first so even a replay cannot elicit a second response.
+                self.expire(&key);
+                if refuse {
+                    write_line(stdin, &codex::rpc_result(&rpc, codex::approval_result(false))).await?;
+                }
+            }
             self.resume_after_expiry("Codex changed or completed the proposed file operation");
         }
+        Ok(())
     }
 
     fn resume_after_expiry(&mut self, activity: &str) {
@@ -939,7 +948,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 ctx.server_resolved(p);
             }
             if let Some(item) = ctx.files.observe(&v) {
-                ctx.expire_file_item(p, item);
+                ctx.expire_file_item(p, item, stdin, m != "item/completed").await?;
             } else if !has_id && matches!(m, "item/started" | "item/completed")
                 && matches!(p["item"]["type"].as_str(), Some("fileChange" | "file_change")) {
                 // An unrelated item with the same ID must not affect the tool row either.
@@ -947,7 +956,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
             if has_id && m == "item/fileChange/requestApproval" {
                 if let Some(item) = p["itemId"].as_str() {
-                    ctx.expire_file_item(p, item);
+                    ctx.expire_file_item(p, item, stdin, true).await?;
                 }
             }
             let events = codex::parse_appserver(&v);
