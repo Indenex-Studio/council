@@ -400,9 +400,11 @@
   .decisions:empty { display: none; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   .composer.dragging { outline: 2px dashed var(--accent); }
-  .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .thumb { position: relative; }
-  .thumb img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); display: block; }
+  /* One scrollable row. Leave room for the remove buttons above each thumbnail. */
+  .pending { display: flex; overflow-x: auto; padding: 6px 6px 2px 0; gap: 8px; align-items: center; }
+  @media (max-height: 650px) { .pending + textarea { height: 3em; } }
+  .thumb { flex: none; position: relative; }
+  .thumb img { height: clamp(36px, 7dvh, 64px); max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); display: block; }
   .thumb .x { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); line-height: 1; }
   .attach { padding: 4px 8px; }
   .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
