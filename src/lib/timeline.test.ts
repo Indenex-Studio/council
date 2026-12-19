@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { api, type ProjectChat, type ThreadView } from "./api.svelte";
+import { forgetHistory, historyCache, HistoryCache } from "./historyCache";
 import { chat } from "./chat.svelte";
 import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
@@ -13,12 +14,19 @@ vi.mock("./api.svelte", () => ({
   },
 }));
 
-const project = (id: string) => ({ coordinator: { id }, items: [], has_older: true } as unknown as ProjectChat);
+beforeEach(() => {
+  forgetHistory(null);
+  vi.clearAllMocks();
+});
+
+const project = (id: string, owner = id) => ({
+  coordinator: { id, project_id: owner }, items: [], decisions: [], has_older: true, revision: "r1",
+} as unknown as ProjectChat);
 
 it("a late tail cannot overwrite an expanded history or a new visit", async () => {
   let finish!: (v: ProjectChat) => void;
   const pending = new Promise<ProjectChat>(resolve => finish = resolve);
-  const get = vi.mocked(api.projectChat).mockReturnValueOnce(pending).mockResolvedValueOnce(project("new"));
+  const get = vi.mocked(api.projectChat).mockReturnValueOnce(pending).mockResolvedValueOnce(project("new", "A"));
   const timeline = new Timeline<ProjectChat>("A", false, () => undefined);
   const first = timeline.refresh();
   await timeline.older();
@@ -34,7 +42,8 @@ it("a late tail cannot overwrite an expanded history or a new visit", async () =
   const detached = new Timeline<ProjectChat>("A", false, () => undefined);
   detached.start()();
   await Promise.resolve();
-  expect(detached.view).toBeNull();
+  expect(detached.view?.coordinator?.id).toBe("new");
+  expect(get).toHaveBeenLastCalledWith("A", PAGE * 2, "r1");
 });
 
 it("shows a worker timeline before Git and merges only its metadata", async () => {
@@ -121,7 +130,171 @@ it("resumes only the matching seat's unfinished stream after switching away", as
   const back = visit("A");
   const close = back.start();
   await vi.waitFor(() => expect(back.live.A).toBe("first second"));
-  emit({ kind: "item", thread_id: "A", item: { kind: "assistant", id: "done" } });
+  emit({ kind: "item", thread_id: "A", item: { thread_id: "A", kind: "assistant", id: "done" } });
   expect(back.live).toEqual({});
   close();
+});
+
+function snapshot(id: string, text: string) {
+  const v = project(id);
+  v.items = [{ id: "last", kind: "assistant", thread_id: id, text, created_at: 1 }] as ProjectChat["items"];
+  return v;
+}
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+it("paints A before IPC on A-B-A and reuses its rows only after a matching revision", async () => {
+  const a = snapshot("A", "cached");
+  const get = vi.mocked(api.projectChat);
+  const check = deferred<ProjectChat>();
+  get.mockResolvedValueOnce(a).mockResolvedValueOnce(snapshot("B", "private")).mockReturnValueOnce(check.promise);
+  const visit = (id: string) => new Timeline<ProjectChat>(id, false, () => undefined, "session");
+  await visit("A").refresh();
+  await visit("B").refresh();
+  const back = visit("A");
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(back.view?.items[0].text).toBe("cached");
+  const rows = back.view?.items;
+  const read = back.refresh();
+  expect(back.verified).toBe(false);
+  expect(get).toHaveBeenLastCalledWith("A", PAGE, "r1");
+  check.resolve({ ...project("A"), unchanged: true, has_older: false });
+  await read;
+  expect(back.verified).toBe(true);
+  expect(back.view?.has_older).toBe(true);
+  expect(back.view?.items).toBe(rows);
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(new Timeline("A", false, () => undefined, "new-session").view).toBeNull();
+});
+
+it("gates old approvals, rejects mismatched rows and removes a deleted project mid-read", async () => {
+  const initial = snapshot("P", "approval");
+  Object.assign(initial.items[0], { kind: "approval", status: "open" });
+  historyCache.put("P", initial);
+  const get = vi.mocked(api.projectChat);
+  const t = new Timeline<ProjectChat>("P", false, () => undefined);
+  expect(t.verified).toBe(false);
+  expect(t.view?.items).toEqual([]);
+  get.mockResolvedValueOnce({ ...snapshot("P", "answered"), revision: "r2" });
+  await t.refresh();
+  expect(t.view?.items[0].text).toBe("answered");
+  const pending = deferred<ProjectChat>();
+  get.mockReturnValueOnce(pending.promise);
+  const back = new Timeline<ProjectChat>("P", false, () => undefined);
+  const stop = back.start();
+  forgetHistory({ kind: "project", id: "P" });
+  pending.resolve(initial);
+  await pending.promise;
+  await Promise.resolve();
+  expect(back.view).toBeNull();
+  expect(historyCache.get("project", "P")).toBeUndefined();
+  stop();
+  get.mockResolvedValueOnce(snapshot("foreign", "private"));
+  const wrong = new Timeline<ProjectChat>("P", false, () => undefined);
+  await wrong.refresh();
+  expect(wrong.view).toBeNull();
+  expect(wrong.error).toMatch(/mismatched/i);
+});
+
+it("cannot resurrect an old approval or stream after a newer event during revalidation", async () => {
+  const initial = snapshot("P", "first");
+  historyCache.put("P", initial);
+  const pending = deferred<ProjectChat>();
+  vi.mocked(api.projectChat).mockReturnValueOnce(pending.promise);
+  const t = new Timeline<ProjectChat>("P", false, () => undefined);
+  const stop = t.start();
+  const emit = listeners.get("thread-event")!;
+  emit({ kind: "delta", thread_id: "P", text: "streaming" });
+  expect(t.live.P).toBe("streaming");
+  emit({ kind: "item", thread_id: "P", item: { id: "next", kind: "assistant", thread_id: "P", text: "final", created_at: 2 } });
+  pending.resolve({ ...initial, items: [], unchanged: true });
+  await pending.promise;
+  await Promise.resolve();
+  expect(t.live.P).toBeUndefined();
+  expect(t.view?.items.map(i => i.text)).toEqual(["first", "final"]);
+  expect(t.verified).toBe(false);
+  stop();
+  const revisit = new Timeline<ProjectChat>("P", false, () => undefined);
+  expect(revisit.view?.items.at(-1)?.text).toBe("final");
+});
+
+it("bounds entries and payload, separates kinds and evicts children of a deleted project", () => {
+  const cache = new HistoryCache(2, 4096);
+  const worker = { thread: { id: "A", project_id: "A" }, items: [] } as unknown as ThreadView;
+  cache.put("A", snapshot("A", "seat"));
+  cache.put("A", worker);
+  expect(cache.get<ProjectChat>("project", "A")?.items[0].text).toBe("seat");
+  cache.put("C", snapshot("C", "another"));
+  expect(cache.get("thread", "A")).toBeUndefined();
+  expect(cache.get("project", "A")).toBeTruthy();
+  cache.put("C", snapshot("C", "x".repeat(5000)));
+  expect(cache.get("project", "C")).toBeUndefined();
+  cache.put("A", worker);
+  cache.forget({ kind: "project", id: "A" });
+  expect(cache.get("thread", "A")).toBeUndefined();
+  expect(cache.get("project", "A")).toBeUndefined();
+  const small = new HistoryCache(12, 1500);
+  small.put("a", snapshot("a", "x".repeat(300)));
+  small.put("b", snapshot("b", "x".repeat(300)));
+  expect(small.get("project", "a")).toBeUndefined();
+  expect(small.get("project", "b")).toBeTruthy();
+});
+
+it("restores an Ask window immediately and cannot repopulate it after deletion", async () => {
+  const view = { chat: { id: "A" }, messages: [{ id: "m", text: "saved", chat_id: "A" }], revision: "r" } as unknown as import("./api.svelte").ChatView;
+  const pending = deferred<typeof view>();
+  vi.mocked(api.chatGet).mockResolvedValueOnce(view).mockReturnValueOnce(pending.promise);
+  await chat.open("A");
+  await chat.open(null);
+  const reading = chat.open("A");
+  expect(chat.view?.messages[0].text).toBe("saved");
+  expect(api.chatGet).toHaveBeenLastCalledWith("A", PAGE, "r");
+  forgetHistory({ kind: "chat", id: "A" });
+  pending.resolve(view);
+  await reading;
+  expect(chat.view).toBeNull();
+  expect(historyCache.get("chat", "A")).toBeUndefined();
+});
+
+it("restores a worker without exposing approvals, decisions or another session", async () => {
+  const worker = {
+    thread: { id: "W", project_id: "P", session_id: "one" }, revision: "w1",
+    items: [
+      { id: "msg", thread_id: "W", kind: "assistant", text: "answer" },
+      { id: "approval", thread_id: "W", kind: "approval", status: "open", text: "sensitive" },
+    ],
+    decisions: [{ id: "d", thread_id: "W" }], has_older: false,
+  } as unknown as ThreadView;
+  historyCache.put("W", worker, "one");
+  const t = new Timeline<ThreadView>("W", true, () => undefined, "one", "P");
+  expect(t.view?.items.map(i => i.text)).toEqual(["answer"]);
+  expect(t.view?.decisions).toEqual([]);
+  expect(api.threadGet).not.toHaveBeenCalled();
+  const check = deferred<ThreadView>();
+  vi.mocked(api.threadGet).mockReturnValueOnce(check.promise).mockResolvedValueOnce(worker);
+  const done = t.refresh();
+  expect(t.verified).toBe(false);
+  check.resolve({ ...worker, items: [], unchanged: true, decisions: [] });
+  await done;
+  expect(t.verified).toBe(true);
+  expect(t.view?.items[1].status).toBe("open");
+  expect(t.view?.decisions).toEqual([]);
+  expect(api.threadGet).toHaveBeenNthCalledWith(1, "W", PAGE, "w1");
+  expect(api.threadGet).toHaveBeenNthCalledWith(2, "W", 0);
+  expect(new Timeline("W", true, () => undefined, "two", "P").view).toBeNull();
+  historyCache.put("W", worker, "one");
+  expect(new Timeline("W", true, () => undefined, "one", "foreign").view).toBeNull();
+});
+
+it("discards a rejected cached read, including its unverified controls", async () => {
+  historyCache.put("lost", snapshot("lost", "cached"));
+  const t = new Timeline<ProjectChat>("lost", false, () => undefined);
+  vi.mocked(api.projectChat).mockRejectedValueOnce("no project with id lost");
+  await t.refresh();
+  expect(t.view).toBeNull();
+  expect(t.verified).toBe(false);
+  expect(historyCache.get("project", "lost")).toBeUndefined();
 });
