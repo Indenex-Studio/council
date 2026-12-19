@@ -9,9 +9,10 @@ def measure(browser, width):
     page.wait_for_selector(".ask")
     page.evaluate("""async () => {
         if (window.__TAURI_INTERNALS__) throw Error("devmock only");
-        const {app} = await import('/src/lib/state.svelte.ts');
-        const {projects: p} = await import('/src/lib/projects.svelte.ts');
-        const {api} = await import('/src/lib/api.svelte.ts');
+        const loaded = path => import(performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === path).name);
+        const {app} = await loaded('/src/lib/state.svelte.ts');
+        const {projects: p} = await loaded('/src/lib/projects.svelte.ts');
+        const {api} = await loaded('/src/lib/api.svelte.ts');
         const snapshot = await api.projectChat("p1");
         snapshot.decisions = [];
         snapshot.items = Array.from({length: 24}, (_, i) =>

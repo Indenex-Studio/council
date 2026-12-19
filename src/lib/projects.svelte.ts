@@ -1,4 +1,5 @@
 // Projects, threads and workers, with live updates from running workers.
+import { untrack } from "svelte";
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
 import { Flash } from "./flash.svelte";
 
@@ -48,6 +49,8 @@ class ProjectStore {
   openDecisions = $state<Decision[]>([]);
   private started = false;
   private chatTimer: number | null = null;
+  private chatRequest = 0;
+  private threadRequest = 0;
   private refreshTimer: number | null = null;
 
   async init() {
@@ -98,9 +101,17 @@ class ProjectStore {
   }
 
   async openChat(projectId: string | null) {
-    this.chatProject = projectId;
-    this.chatLive = {};
-    this.chat = projectId ? await api.projectChat(projectId) : null;
+    const request = ++this.chatRequest;
+    if (projectId !== untrack(() => this.chatProject)) {
+      this.chatProject = projectId;
+      this.chatLive = {};
+      this.chat = null;
+      if (this.chatTimer !== null) window.clearTimeout(this.chatTimer);
+      this.chatTimer = null;
+    }
+    if (!projectId) return;
+    const chat = await api.projectChat(projectId);
+    if (request === this.chatRequest) this.chat = chat;
   }
 
   private scheduleChat() {
@@ -108,9 +119,7 @@ class ProjectStore {
     this.chatTimer = window.setTimeout(async () => {
       this.chatTimer = null;
       if (!this.chatProject) return;
-      const id = this.chatProject;
-      const c = await api.projectChat(id);
-      if (this.chatProject === id) this.chat = c;
+      await this.openChat(this.chatProject);
     }, 150);
   }
 
@@ -119,8 +128,10 @@ class ProjectStore {
   }
 
   async openThread(id: string | null) {
+    const request = ++this.threadRequest;
     this.live = "";
-    this.view = id ? await api.threadGet(id) : null;
+    const view = id ? await api.threadGet(id) : null;
+    if (request === this.threadRequest) this.view = view;
   }
 
   private onEvent(e: ThreadEvent) {
@@ -131,7 +142,13 @@ class ProjectStore {
     if (c && (c.coordinator?.id === e.thread_id || c.reviewer?.id === e.thread_id)) {
       if (e.kind === "delta") this.chatLive[e.thread_id] = (this.chatLive[e.thread_id] ?? "") + e.text;
       else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
-        if (e.kind === "item" && e.item.kind === "assistant") this.chatLive[e.thread_id] = "";
+        // Publish the persisted row in the same Svelte flush as removing the
+        // stream. A snapshot already in flight may predate this event.
+        if (e.kind === "item" && e.item.kind === "assistant" && e.item.thread_id === e.thread_id) {
+          this.chatRequest++;
+          if (!c.items.some(i => i.id === e.item.id)) c.items.push(e.item);
+          this.chatLive[e.thread_id] = "";
+        }
         if (e.kind === "status" && !["working", "starting"].includes(e.status)) this.chatLive[e.thread_id] = "";
         this.scheduleChat();
       }
@@ -140,7 +157,7 @@ class ProjectStore {
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {
       case "item":
-        v.items.push(e.item);
+        if (!v.items.some(i => i.id === e.item.id)) v.items.push(e.item);
         if (e.item.kind === "assistant") this.live = "";
         break;
       case "item_updated": {
