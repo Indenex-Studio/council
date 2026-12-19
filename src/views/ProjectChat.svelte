@@ -102,6 +102,15 @@
     return () => void projects.openChat(null);
   });
   const c = $derived(projects.chat?.coordinator?.project_id === project.id || projects.chatProject === project.id ? projects.chat : null);
+  // Read pending scroll input before removing a live seat can shorten the
+  // scroll range. The derived count stays constant across text deltas.
+  const liveCount = $derived([c?.coordinator, c?.reviewer].filter(th => th && projects.chatLive[th.id]).length);
+  let previousLive = 0;
+  $effect.pre(() => {
+    if (liveCount < previousLive) scroller?.dispatchEvent(new Event("before-final"));
+    previousLive = liveCount;
+  });
+
   const coordAcct = $derived(app.accounts.find((a) => a.id === project.coordinator_account_id));
   const revAcct = $derived(app.accounts.find((a) => a.id === project.reviewer_account_id));
   const openDecisions = $derived((c?.decisions ?? []).filter((d) => !d.answer));

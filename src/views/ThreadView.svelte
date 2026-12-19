@@ -304,7 +304,7 @@
           {/if}
         {/each}
         {#if projects.live}
-          <div class="assistant live" data-seat={id}><Markdown text={projects.live} /></div>
+          <div class="assistant live" data-seat={id}><Markdown text={projects.live} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
@@ -388,6 +388,7 @@
   textarea { resize: vertical; }
   .mact { display: flex; justify-content: flex-end; opacity: 0; }
   .assistant:hover .mact, .mact:focus-within { opacity: 1; }
+  .live .mact { visibility: hidden; }
   .mact button { font-size: 11.5px; padding: 0 6px; }
   @media (hover: none) { .mact { opacity: 0.7; } }
   .hov { opacity: 0; }

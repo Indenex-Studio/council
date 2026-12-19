@@ -33,7 +33,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   function remember() {
     // A scroll event can arrive after the DOM swap but before layout. Hit-test
     // the old live rows at the new scroll position, before resolving their IDs.
-    if (dirty) {
+    if (liveSeats.size) {
       for (const { row, start, bottom } of liveSeats.values()) {
         if (start <= s.scrollTop + 12.5 && bottom > s.scrollTop + 6) {
           anchor = row;
@@ -72,7 +72,14 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     remember();
   }
 
+  function clamped(end: number) {
+    return end < previousEnd && expected >= end && s.scrollTop >= end - 1;
+  }
+
   function scroll() {
+    // A browser clamp can deliver its scroll event before ResizeObserver.
+    // Keep the pre-swap anchor until layout resolves its replacement.
+    if (clamped(max())) return;
     if (Math.abs(s.scrollTop - expected) > 0.5) {
       pause();
       // A scroll to the bottom and a new delta can land in the same frame.
@@ -92,8 +99,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     const end = max();
     // ResizeObserver may beat the scroll event. Consume the user's movement
     // while the previous live rows and their geometry are still available.
-    const clamped = end < previousEnd && expected >= end && s.scrollTop >= end - 1;
-    if (!focus && !clamped && Math.abs(s.scrollTop - expected) > 0.5) scroll();
+    if (!focus && !clamped(end) && Math.abs(s.scrollTop - expected) > 0.5) scroll();
     previousEnd = end;
     if (dirty) {
       dirty = false;
@@ -204,6 +210,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   const events = new AbortController();
   const options = { signal: events.signal, passive: true };
   s.addEventListener("scroll", scroll, options);
+  s.addEventListener("before-final", scroll, options);
   s.addEventListener("unpin", pause, options);
   s.addEventListener("wheel", e => { if (e.deltaY < 0) pause(); }, options);
   s.addEventListener("touchmove", pause, options);
