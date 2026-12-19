@@ -1143,6 +1143,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_queues_in_order_until_ready_and_never_dispatches_on_rejection() {
+        for reject in [false, true] {
+            for resume in [false, true] {
+                let (_home, st, sink, events, project) = setup(false);
+                let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+                let th = st.store.create_thread(&project.id, "Ready", "Task", "claude", &account.id, None, "edit_in_worktree", "user").unwrap();
+                let cwd = st.paths.data.join("projects").join(&project.id).join("scratch").join(&th.id);
+                std::fs::create_dir_all(&cwd).unwrap();
+                st.store.set_thread_worktree(&th.id, cwd.to_str().unwrap(), None, None).unwrap();
+                if resume { st.store.set_thread_session(&th.id, Some("sess-fake")).unwrap(); }
+                if reject { std::fs::write(cwd.join("reject"), "").unwrap(); }
+                let mut spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
+                spec.program = fake("fake_claude_readiness.py").into();
+                worker::spawn(st.clone(), sink, th.id.clone(), spec, (!resume).then(|| "one".into())).await.unwrap();
+                for _ in 0..200 {
+                    if cwd.join("waiting").exists() { break; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(cwd.join("waiting").exists());
+                if resume { command(&st, &th.id, Cmd::Send("one".into())).await.unwrap(); }
+                command(&st, &th.id, Cmd::Send("two".into())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(st.store.thread(&th.id).unwrap().status, "starting");
+                assert!(!events.lock().unwrap().iter().any(|(_, v)| v["status"] == "working" || v["status"] == "idle"));
+                std::fs::write(cwd.join("release"), "").unwrap();
+                let status = wait_status(&st, &th.id, &["idle", "failed", "stopped"]).await;
+                assert!(!cwd.join("early").exists());
+                if reject {
+                    assert_eq!(status, "failed");
+                    assert!(!cwd.join("received").exists());
+                    assert!(!events.lock().unwrap().iter().any(|(_, v)| v["status"] == "working" || v["status"] == "idle"));
+                    assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("rejected the initialization")));
+                } else {
+                    assert_eq!(status, "idle");
+                    assert_eq!(std::fs::read_to_string(cwd.join("received")).unwrap(), "one|two");
+                    stop_and_wait(&st, &th.id).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn silent_claude_resume_waits_for_confirmation_and_reports_wrapper_failures() {
         for (program, reason) in [
             (workspace::BWRAP.to_owned(), Some("--bind-fd")),

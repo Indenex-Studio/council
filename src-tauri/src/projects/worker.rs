@@ -44,24 +44,24 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
-    let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
-    }
-    if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
+        // Publish the sender only after the initial turn is first in the FIFO.
+        if let Some(m) = first {
+            let _ = tx.send(Cmd::Send(m));
+        }
+        w.insert(thread_id.clone(), tx);
     }
     let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
     st.store.set_thread_status(&thread_id, "starting", None)?;
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
+        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx).await;
         st.workers.lock().await.remove(&thread_id);
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {
@@ -286,7 +286,7 @@ fn isolation_error(stderr: &str) -> Option<&'static str> {
     })
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
@@ -336,25 +336,18 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             }
         });
 
-        // A successful spawn only proves that the wrapper started. On a silent
-        // Claude resume, use the stream control protocol without sending a user turn.
-        let mut awaiting_ready = account.kind == BackendKind::Claude && !has_first;
+        // Both new and resumed sessions must confirm readiness before any user turn.
+        let mut awaiting_ready = account.kind == BackendKind::Claude;
         let init = if awaiting_ready {
-            Some(json!({"type":"control_request", "request_id":"council-ready", "request":{"subtype":"initialize"}}).to_string())
-        } else if account.kind == BackendKind::Codex {
+            json!({"type":"control_request", "request_id":"council-ready", "request":{"subtype":"initialize"}}).to_string()
+        } else {
             ctx.rpc_next = 1;
             ctx.init_id = 1;
-            Some(codex::rpc_request(1, "initialize", codex::initialize_params()))
-        } else {
-            None
+            codex::rpc_request(1, "initialize", codex::initialize_params())
         };
-        let mut startup_error = None;
-        if let Some(line) = init {
-            if write_line(&mut stdin, &line).await.is_err() {
-                // Collect the wrapper's diagnostic even when it exited before the first write.
-                startup_error = Some("Worker closed its input during initialization.");
-            }
-        }
+        // Collect the wrapper's diagnostic even when it exited before the first write.
+        let mut startup_error = write_line(&mut stdin, &init).await.err()
+            .map(|_| "Worker closed its input during initialization.");
 
         let mut lines = BufReader::new(stdout).lines();
         let mut initialized = account.kind == BackendKind::Claude;
@@ -369,19 +362,25 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     Ok(Some(l)) => {
                         saw_output = true;
                         if awaiting_ready {
-                            if let Ok(v) = serde_json::from_str::<Value>(&l) {
-                                if v["type"] == "control_response" && v["response"]["request_id"] == "council-ready" {
-                                    if v["response"]["subtype"] != "success" {
-                                        startup_error = Some("Claude rejected the initialization request.");
-                                        break;
-                                    }
-                                    awaiting_ready = false;
-                                    if ctx.status == "starting" {
-                                        ctx.set_status("idle", None);
-                                    }
-                                    continue;
+                            let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                            if v["type"] != "control_response" || v["response"]["request_id"] != "council-ready" {
+                                continue;
+                            }
+                            if v["response"]["subtype"] != "success" {
+                                startup_error = Some("Claude rejected the initialization request. Queued messages were not sent.");
+                                break;
+                            }
+                            awaiting_ready = false;
+                            if ctx.queued.is_empty() && rx.is_empty() {
+                                ctx.set_status("idle", None);
+                            }
+                            for text in std::mem::take(&mut ctx.queued) {
+                                if send(&mut ctx, &mut stdin, text).await.is_err() {
+                                    startup_error = Some("Claude closed its input while receiving queued messages.");
+                                    break;
                                 }
                             }
+                            continue;
                         }
                         ctx.raw.push(l.clone());
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
@@ -406,11 +405,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         terminate(pid);
                         break;
                     }
-                    Some(Cmd::Send(text)) => {
-                        if let Err(e) = send(&mut ctx, &mut stdin, text).await {
-                            if ctx.status != "starting" { return Err(e); }
-                            startup_error = Some("Worker closed its input during startup.");
-                        }
+                    Some(Cmd::Send(text)) if awaiting_ready => ctx.queued.push(text),
+                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Interrupt) if awaiting_ready => {
+                        ctx.stopping = true;
+                        terminate(pid);
+                        break;
                     }
                     Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
