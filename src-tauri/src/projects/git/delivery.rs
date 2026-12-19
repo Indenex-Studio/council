@@ -2,6 +2,7 @@
 use super::{git, valid_sha};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -22,12 +23,13 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     let uncommitted = status.lines().any(|s| !s.starts_with("# "));
 
     // One successful enumeration distinguishes absent refs from an unreachable device.
+    let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
     let published = format!("refs/remotes/origin/{branch}");
-    let refs = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &upstream, &published])?;
+    let refs = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published])?;
     let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
     let pushed = lookup(&published);
-    let counts = start.filter(|s| valid_sha(s)).and_then(|sha| counts(wt, head, sha, lookup(&upstream), pushed).ok());
+    let counts = start.filter(|s| valid_sha(s)).and_then(|sha| counts(wt, branch, head, sha, lookup(&local), lookup(&upstream), pushed).ok());
     Ok(Delivery {
         uncommitted,
         commits: counts.map(|c| c.0),
@@ -36,30 +38,62 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     })
 }
 
-fn counts(wt: &Path, head: &str, start: &str, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
+fn counts(wt: &Path, branch: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
     if head == start {
         return Ok((0, 0));
     }
     ensure!(git(wt, &["rev-parse", "--is-shallow-repository"])?.trim() == "false", "Incomplete history");
     // A rewritten or unrelated branch cannot safely be attributed to this worker.
     git(wt, &["merge-base", "--is-ancestor", start, head])?;
-    if upstream.is_none() {
-        // Without the base tracking ref we cannot identify history brought in by a merge.
-        let merges = git(wt, &["rev-list", "--merges", "-1", head, "--not", start])?;
-        ensure!(merges.trim().is_empty(), "Missing base ancestry");
-    }
-    // Subtract the union, even when the base has diverged or been merged into the worker.
-    let mut args = vec!["rev-list", "--count", head, "--not", start];
+    let mut args = vec!["rev-list", head, "--not", start];
     args.extend(upstream);
-    let commits = git(wt, &args)?.trim().parse()?;
+    ensure!(local.is_some() || upstream.is_some(), "No base ancestry available");
+    let history = git(wt, &args)?;
+    let mut work: HashSet<_> = history.lines().collect();
+    // A local base can advance in either direction: the worker can inherit its
+    // commits, or main can absorb still-unpublished worker commits. Consult the
+    // branch reflog only when local ancestry changes attribution.
+    if let Some(base) = local.filter(|b| Some(*b) != upstream && *b != start) {
+        let mut exclusions = args.clone();
+        exclusions.push(base);
+        let unique = git(wt, &exclusions)?;
+        let unique: HashSet<_> = unique.lines().collect();
+        if unique.len() != work.len() {
+            let own = recorded_commits(wt, branch, start, head)?;
+            work.retain(|sha| unique.contains(*sha) || own.contains(*sha));
+        }
+    }
+    let commits = work.len() as i64;
     let unpushed = match published {
         Some(sha) if commits > 0 => {
             args.push(sha);
-            git(wt, &args)?.trim().parse()?
+            git(wt, &args)?.lines().filter(|c| work.contains(*c)).count() as i64
         }
         _ => commits,
     };
     Ok((commits, unpushed))
+}
+
+fn recorded_commits(wt: &Path, branch: &str, start: &str, head: &str) -> Result<HashSet<String>> {
+    let mut own = HashSet::new();
+    let log = git(wt, &["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}")])?;
+    ensure!(log.split_whitespace().next() == Some(head), "Branch moved or reflog unavailable");
+    let mut reached_start = false;
+    for line in log.lines() {
+        let (sha, action) = line.split_once(' ').context("Missing reflog action")?;
+        if sha == start {
+            reached_start = true;
+            break;
+        }
+        if action.starts_with("commit:") || action.starts_with("commit (") || action.starts_with("cherry-pick:") ||
+            (action.starts_with("merge ") && action.contains("Merge made by")) {
+            own.insert(sha.to_owned());
+        } else {
+            ensure!(action.ends_with(": Fast-forward"), "Ambiguous branch movement");
+        }
+    }
+    ensure!(reached_start, "Incomplete branch reflog");
+    Ok(own)
 }
 
 impl Delivery {
@@ -93,7 +127,8 @@ mod tests {
         let remote = r.join("origin.git");
         git(r, &["init", "--bare", "-q", remote.to_str().unwrap()]).unwrap();
         git(r, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
-        let upstream = r.join("upstream");
+        let local = format!("refs/heads/{base}");
+    let upstream = r.join("upstream");
         add_worktree(r, &upstream, "upstream", "main").unwrap();
         let publish = || git(&upstream, &["push", "-q", "origin", "HEAD:main"]).unwrap();
         for _ in 0..10 {
@@ -145,10 +180,42 @@ mod tests {
         assert_eq!(check().unpushed, Some(3));
         commit(r);
         git(&w, &["merge", "-q", "--no-edit", "main"]).unwrap();
-        assert_eq!(check().commits, None);
+        assert_eq!(check().commits, Some(4));
         git(r, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
         let d = check();
         assert_eq!((d.commits, d.unpushed), (Some(4), Some(4)));
+    }
+
+    #[test]
+    fn local_fast_forward_with_missing_or_stale_origin() {
+        for stale in [false, true] {
+            let repo = temp_repo();
+            let r = repo.path();
+            let w = r.join("worker");
+            add_worktree(r, &w, "worker", "main").unwrap();
+            let start = head_sha(&w).unwrap();
+            if stale {
+                git(r, &["update-ref", "refs/remotes/origin/main", &start]).unwrap();
+            }
+            let check = || delivery(&w, "worker", "main", Some(&start)).unwrap();
+            commit(r);
+            commit(r);
+            git(&w, &["merge", "--ff-only", "main"]).unwrap();
+            let d = check();
+            assert_eq!((d.commits, d.unpushed, d.summary()), (Some(0), Some(0), None));
+            commit(&w);
+            assert_eq!(check().unpushed, Some(1));
+            // Reverse the direction. Advancing only local main is not publication.
+            git(r, &["merge", "--ff-only", "worker"]).unwrap();
+            assert_eq!(check().unpushed, Some(1));
+            git(r, &["update-ref", "refs/remotes/origin/worker", "worker"]).unwrap();
+            assert_eq!(check().unpushed, Some(0));
+            commit(&w);
+            let d = check();
+            assert_eq!((d.commits, d.unpushed), (Some(2), Some(1)));
+            git(r, &["reflog", "expire", "--expire=all", "refs/heads/worker"]).unwrap();
+            assert_eq!(check().commits, None);
+        }
     }
 
     #[test]
