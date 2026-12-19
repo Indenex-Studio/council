@@ -67,7 +67,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_ge
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        let thread = st.store.begin_run(&thread_id, &spec.account.id, expected_generation)?;
+        let thread = st.store.begin_local_run(&thread_id, &spec.account.id, expected_generation)?;
         w.insert(thread_id.clone(), tx.clone());
         thread
     };
@@ -78,7 +78,6 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_ge
         let _ = tx.send(Cmd::Send(m));
     }
     let old = thread.status.clone();
-    st.store.set_run_status(&thread_id, generation, "starting", None)?;
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
@@ -981,8 +980,35 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
 }
 
 #[cfg(test)]
-mod site_tests {
+mod worker_tests {
     use super::*;
+
+    fn fixture() -> (AppState, Thread, LaunchSpec) {
+        let dir = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let paths = crate::paths::Paths::under(dir);
+        let store = crate::store::Store::in_memory().unwrap();
+        let project = store.create_project(&crate::store::ProjectInput { name: "Test".into(), short: "ts".into(), ..Default::default() }).unwrap();
+        let thread = store.create_thread(&project.id, "Web", "read", "claude", "a", None, "read_only", "user").unwrap();
+        let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Claude, name: "fixture".into(), folder: None };
+        let spec = LaunchSpec::chat_seat(dir.join("unused"), account, dir.to_owned());
+        (AppState::new(paths, store, Default::default()), thread, spec)
+    }
+
+    #[tokio::test]
+    async fn startup_status_failure_publishes_no_sender_or_grants() {
+        let (mut state, thread, spec) = fixture();
+        state.mcp_helper = Some(spec.program.clone());
+        let st = Arc::new(state);
+        st.store.conn().execute_batch("CREATE TRIGGER fail_start BEFORE UPDATE OF status ON threads
+            WHEN new.status='starting' BEGIN SELECT RAISE(ABORT,'forced status failure'); END;").unwrap();
+        let result = spawn(st.clone(), st.sink(), thread.id.clone(), thread.generation, spec, None).await;
+        assert!(result.unwrap_err().to_string().contains("forced status failure"));
+        assert!(!st.workers.lock().await.contains_key(&thread.id));
+        assert!(!st.grants.has_thread(&thread.id));
+        assert_eq!(st.store.thread(&thread.id).unwrap().generation, thread.generation);
+        st.store.conn().execute_batch("DROP TRIGGER fail_start").unwrap();
+        st.store.begin_local_run(&thread.id, "a", thread.generation).unwrap();
+    }
 
     #[test]
     fn website_permission_requires_the_matching_live_open_request() {

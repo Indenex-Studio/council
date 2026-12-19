@@ -44,6 +44,10 @@ impl Grants {
     pub fn get(&self, token: &str) -> Option<Grant> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
     }
+    #[cfg(test)]
+    pub fn has_thread(&self, id: &str) -> bool {
+        self.0.lock().unwrap().values().any(|g| g.thread_id == id)
+    }
     /// Revoke every token of a session that ended.
     pub fn revoke_thread(&self, thread_id: &str) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id);
