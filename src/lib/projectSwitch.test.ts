@@ -4,7 +4,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
-import { api, type Settings, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
+import { api, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
 import { PAGE } from "./historyCache";
 
 let emit: (e: ThreadEvent) => void;
@@ -15,7 +15,7 @@ vi.mock("./api.svelte", () => ({
     return () => {};
   },
   api: {
-    settingsGet: vi.fn(), settingsSet: vi.fn(), threadGet: vi.fn(), threadAnswer: vi.fn(),
+    settingsGet: vi.fn(), settingsSet: vi.fn(), threadGet: vi.fn(), threadAnswer: vi.fn(), threadAllowSite: vi.fn(),
     selftestMode: async () => null, backupStatus: async () => null,
     updateStatus: async () => null, artifactsList: async () => [],
     projectChatSend: vi.fn(), projectGroupChats: vi.fn(async () => []), projectChat: vi.fn(),
@@ -190,22 +190,15 @@ it("clears only the submitted draft across remounts, even when a new edit has id
   }
 });
 
-it.each(["read", "write"])("keeps a WebFetch approval on its original request during settings %s", async phase => {
+it("keeps a pending WebFetch approval on its original request and generation after navigation", async () => {
   HTMLElement.prototype.scrollTo = vi.fn();
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
   vi.spyOn(app, "load").mockResolvedValue();
   let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
-  vi.mocked(api.settingsGet).mockImplementation(async () => {
-    if (phase === "read") await blocked;
-    return { allowed_sites: [] } as unknown as Settings;
-  });
-  vi.mocked(api.settingsSet).mockImplementation(async settings => {
-    if (phase === "write") await blocked;
-    return settings;
-  });
+  const allow = vi.mocked(api.threadAllowSite).mockReturnValueOnce(blocked);
   vi.mocked(api.threadGet).mockImplementation(async id => ({
-    thread: { id, title: id, project_id: "project", status: "waiting_for_you" } as Thread,
+    thread: { id, title: id, project_id: "project", status: "waiting_for_you", generation: 9 } as Thread,
     decisions: [], has_older: false, revision: "", unchanged: false,
     items: [{ id: "request-" + id, thread_id: id, kind: "approval", status: "open", label: "WebFetch",
       text: "example", data: { input: { url: "https://example.invalid/" } } } as Item],
@@ -220,13 +213,16 @@ it.each(["read", "write"])("keeps a WebFetch approval on its original request du
     const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".approval button"))
       .find(b => b.textContent.includes("Always allow"))!;
     button.click();
-    if (phase === "write") await vi.waitFor(() => expect(api.settingsSet).toHaveBeenCalled());
+    expect(allow).toHaveBeenCalledExactlyOnceWith("A", "request-A", 9, "example.invalid");
     app.view = { kind: "thread", id: "B", projectId: "project" };
     await vi.waitFor(() => expect(document.querySelector("main h1")?.textContent).toBe("B"));
     original.id = "later-request";
     expect(answer).not.toHaveBeenCalled();
     release();
-    await vi.waitFor(() => expect(answer).toHaveBeenCalledExactlyOnceWith("A", "request-A", true));
+    await blocked;
+    expect(allow).toHaveBeenCalledTimes(1);
+    expect(api.settingsSet).not.toHaveBeenCalled();
+    expect(answer).not.toHaveBeenCalled();
     expect(document.querySelector("main h1")?.textContent).toBe("B");
   } finally {
     release();

@@ -575,6 +575,13 @@ pub async fn thread_answer(st: State<'_, Shared>, id: String, item_id: String, a
 }
 
 #[tauri::command]
+pub async fn thread_allow_site(st: State<'_, Shared>, id: String, item_id: String, generation: i64, site: String) -> R<()> {
+    let (result, response) = tokio::sync::oneshot::channel();
+    projects::command(&st, &id, projects::worker::Cmd::AllowSite { item_id, generation, site, result }).await.map_err(err)?;
+    response.await.map_err(|_| "The worker stopped before answering".to_string())?.map_err(err)
+}
+
+#[tauri::command]
 pub async fn thread_interrupt(st: State<'_, Shared>, id: String) -> R<()> {
     projects::interrupt(&st, &id).await.map_err(err)
 }
