@@ -37,8 +37,8 @@ pub(super) fn directory(data: &Path, dir: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-pub(super) fn open(data: &Path) -> Result<Connection> {
-    let path = directory(data, "worker-artifacts")?.join("private.sqlite");
+pub(super) fn database(data: &Path, folder: &str) -> Result<Connection> {
+    let path = directory(data, folder)?.join("private.sqlite");
     use std::os::unix::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -48,8 +48,13 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
     ensure!(m.is_file() && m.nlink() == 1 && m.mode() & 0o077 == 0, "unsafe artifact database");
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(15))?;
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    Ok(db)
+}
+
+pub(super) fn open(data: &Path) -> Result<Connection> {
+    let db = database(data,"worker-artifacts")?;
     db.execute_batch("
-        PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS captures(
           project TEXT NOT NULL, author TEXT NOT NULL, ticket TEXT PRIMARY KEY,
           manifest BLOB, acknowledged INTEGER NOT NULL DEFAULT 0);

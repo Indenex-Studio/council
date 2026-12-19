@@ -5,10 +5,16 @@ The Council host owns the durable copy in `worker-artifacts/private.sqlite` unde
 ## Handoff
 
 1. Keep generated files out of version control. On the worker, check that `.council-tmp/` is ignored before writing there, particularly on an SSH device. Local Council workers normally have this exclusion. Use plain ASCII basenames starting with a letter or digit and containing letters, digits, dots, underscores or dashes, up to 128 bytes. Links and subdirectories are rejected.
-2. Call `upload_worker_artifact({"name":"change.bundle"})`. Save the returned ID, byte count and SHA-256. Retry the same file after interruption. Council resumes matching uploads, discards incomplete uploads older than seven days on a new upload, and only lists verified files. Limits are 512 MiB per file and 8 GiB or 4,096 files per project including pending transfers. Completed files have no automatic expiry.
+2. Call `upload_worker_artifact({"name":"change.bundle"})`. Save the returned ID, byte count and SHA-256. After interruption retry the same name from the same project, worker thread and device. The helper resumes the saved original even if the scratch file is gone or replaced. Use a different name for different bytes. Limits are 512 MiB per file and 8 GiB or 4,096 files per project including pending transfers. Completed files have no automatic expiry.
 3. The coordinator can use `list_worker_artifacts({"page":0})` to find files by worker thread. Each page has up to 50 entries. Workers see their own files and those explicitly shared with them. The second seat also needs explicit sharing using `worker="reviewer"`.
 4. To give an independent reviewer access, the coordinator calls `share_worker_artifact({"id":"…","worker":"3","allow":true})` for each file. Use `false` to revoke future reads. Existing downloads remain on the recipient's device.
 5. Call `download_worker_artifact({"id":"…"})` on the receiving device. Council materializes a verified copy under its private `worker-downloads/` folder and returns the path. Both devices need the updated Council helper. Transfers use the existing authenticated socket, forwarded over SSH for remote workers. No private file contents belong in messages, Knowledge or a public branch.
+
+### Interrupted local and SSH uploads
+
+The sending helper commits a private snapshot in `worker-outbox/private.sqlite` before the first transfer. Scratch cleanup cannot remove that snapshot. If the helper exits before this initial local commit, it has no durable source yet. Use updated helpers on both devices and restart older sessions so the helper receives its upload scope. The outbox stays on the sending device, outside the backup mirror. A retry confirms the authenticated project and worker before releasing bytes.
+
+The helper clears only the matching snapshot after Council confirms its artifact ID and full length. A lost acknowledgment is safe to retry. Inactive snapshots expire after seven days and are reclaimed on the next upload in that project on that device. The outbox separately enforces the same per-project limits as the host. Cleanup never removes the original source or a completed host artifact.
 
 ## Exact unpublished cloud review
 
@@ -20,6 +26,8 @@ The Council host owns the durable copy in `worker-artifacts/private.sqlite` unde
 4. The reviewer calls `worker_review_receipt({"id":"7"})`, checks `list_worker_artifacts`, then calls `download_worker_artifact({"id":"PATCH_ID"})` and the same tool for the bundle. Inspect the whole verified patch and associated commits. Where the trusted base is present, `git bundle verify PATH` and `git bundle list-heads PATH HEAD` check prerequisites and the advertised tip. Never execute received files. Withhold a pass if the evidence is insufficient.
 5. The reviewer calls `record_review({"id":"7","ticket":"TICKET","reviewed_base":"BASE_SHA","reviewed_commit":"HEAD_SHA","passed":true,"summary":"What was checked and found"})` using the receipt's exact values and actual verdict. Council checks the current ticket, project, both file permissions and contents without querying an unpublished branch. A new capture supersedes the previous ticket. Revoke both shares with `allow:false` after the verdict.
 6. Private work ends here. Review never pushes a branch. Any publication needs separate owner authorization. The cloud PR gate requires a passing verdict for the latest verified receipt and matching GitHub branch HEAD.
+
+Council copies only the pinned base commit and its tree to the bare verifier. It imports the submitted pack separately, checks HEAD in that pack's index and checks connectivity without launcher alternates. Objects from later launcher checkouts cannot fill holes in the bundle. Earlier receipts verified with launcher-wide alternates remain stored but cannot authorize a new verdict or publication. Obtain a fresh capture before review.
 
 The Rust regression `unpublished_patch_survives_restart_and_workspace_loss` exercises capture, producer removal, the MCP calls, helper download, wrong revisions, corrupt bytes, revocation and patch application in an isolated repository. Run it with `cargo test --lib unpublished_patch_survives_restart_and_workspace_loss` in `src-tauri`. It uses local Git and Python 3. No live cloud task or SSH device is required.
 
@@ -37,6 +45,8 @@ Pending capture blocks coordinator Stop, Mark Done, thread removal and project d
 
 ## Irrecoverable expiry
 
-After checking Resume, the owner can stop the worker and use **Abandon pending capture…** in the main desktop thread window. Enter a reason and confirm the ticket in the native dialog. Remote clients, coordinators and workers cannot invoke this operation. Council checks the ticket again and refuses if the worker resumed.
+After checking Resume, the owner can stop the worker and use **Abandon capture recovery…** in the main desktop thread window. Enter a reason and confirm the ticket in the native dialog. Remote clients, coordinators and workers cannot invoke this operation. Council checks the ticket again and refuses if the worker resumed.
+
+For pre-upgrade cloud sessions without any capture record, removal stays blocked by default. The same desktop action is available even on a stopped thread already marked done. A separate confirmation explains that no capture record exists. Confirmation creates a legacy abandonment audit entry with zero discarded files. Canceling leaves the thread protected. A changed session or a new capture invalidates the confirmation.
 
 The private database records the ticket, project, worker, time, reason and count of discarded files. Incomplete blocks and their quota reservations are removed for that worker only. Verified files remain. Abandonment enables removal and never counts as success, a review or publication permission. It cannot restore missing bytes. Resume starts a new capture.

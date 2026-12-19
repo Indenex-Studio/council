@@ -1,19 +1,20 @@
 //! The stdio helper runs beside the CLI, including on an SSH device. Keep bytes on the
 //! existing private socket. The CLI receives only a receipt or a verified local path.
-use super::{private::*, Grant};
+use super::{private::*, Grant, Owner};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Frame {
+    Identify { file: FileInfo },
     Put { file: FileInfo, offset: u64, data: String },
     Get { id: String, offset: u64 },
 }
@@ -21,12 +22,16 @@ enum Frame {
 pub(super) fn receive(root: &Path, g: &Grant, frame: Value) -> Result<Value> {
     let mut db = open(root)?;
     match serde_json::from_value(frame)? {
+        Frame::Identify { file } => {
+            ensure!(g.owner == Owner::Worker && valid_name(&file.name) && file.size <= LIMIT, "invalid publisher");
+            Ok(json!({"id":identity(&g.project_id,&g.thread_id,&file)?}))
+        }
         Frame::Put { file, offset, data } => put(&mut db,g,&file,offset,&data),
         Frame::Get { id, offset } => get(&db,g,&id,offset),
     }
 }
 
-fn upload(root: &Path, name: &str, mut send: impl FnMut(Value) -> Result<Value>) -> Result<Value> {
+pub(super) fn source(root: &Path, name: &str) -> Result<std::fs::File> {
     ensure!(valid_name(name), "use a plain filename inside .council-tmp");
     // Pin both directories. A worker swapping either for a symlink cannot redirect the read.
     use std::os::fd::AsRawFd;
@@ -34,35 +39,10 @@ fn upload(root: &Path, name: &str, mut send: impl FnMut(Value) -> Result<Value>)
     let pinned = pin(root)?;
     let scratch = pin(&Path::new("/proc/self/fd").join(pinned.as_raw_fd().to_string()).join(crate::projects::WORKER_TMP))?;
     let source = Path::new("/proc/self/fd").join(scratch.as_raw_fd().to_string()).join(name);
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(source)?;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(source)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.nlink() == 1 && meta.len() <= LIMIT, "expected a regular file with one link up to 512 MiB");
-    let mut hash = Sha256::new();
-    let mut buf = vec![0;BLOCK];
-    let mut size = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 { break }
-        size += n as u64;
-        ensure!(size <= LIMIT, "file grew past size limit");
-        hash.update(&buf[..n]);
-    }
-    ensure!(size == meta.len(), "file changed while hashing");
-    let info = FileInfo { name: name.into(), size, sha256: format!("{:x}", hash.finalize()) };
-    let mut offset = 0;
-    loop {
-        file.seek(SeekFrom::Start(offset))?;
-        let bytes = &mut buf[..BLOCK.min((size-offset) as usize)];
-        file.read_exact(bytes)?;
-        let reply = send(json!({"op":"put","file":info,"offset":offset,"data":STANDARD.encode(bytes)}))?;
-        let next = reply["offset"].as_u64().context("missing offset")?;
-        if reply["complete"] == true {
-            ensure!(next == size, "short upload");
-            return Ok(json!({"id":reply["id"],"file":info}));
-        }
-        ensure!(next > offset && next < size, "invalid upload offset");
-        offset = next;
-    }
+    Ok(file)
 }
 
 pub(super) fn download(data: &Path, id: &str, mut send: impl FnMut(Value) -> Result<Value>) -> Result<Value> {
@@ -106,14 +86,15 @@ pub(super) fn intercept(msg: &Value, relay: impl Fn(Value) -> Value) -> Option<V
         Ok(reply["result"].clone())
     };
     let result = (|| -> Result<Value> {
+        let paths = crate::paths::Paths::from_env()?;
+        std::fs::create_dir_all(&paths.data)?;
         if name == "upload_worker_artifact" {
             let path = std::env::var("COUNCIL_WORKTREE").context("no worker root")?;
             let root = crate::node::expand(&path);
-            ensure!(root.is_absolute() && root.symlink_metadata()?.is_dir(), "invalid worktree");
-            upload(&root,p["arguments"]["name"].as_str().context("missing name")?,send)
+            let (project_id,thread_id) = serde_json::from_str(&std::env::var("COUNCIL_UPLOAD_OWNER").context("restart worker to refresh upload scope")?)?;
+            let owner = Grant { project_id,thread_id,owner:Owner::Worker };
+            super::outbox::upload(&paths.data,&owner,&root,p["arguments"]["name"].as_str().context("missing name")?,send)
         } else {
-            let paths = crate::paths::Paths::from_env()?;
-            std::fs::create_dir_all(&paths.data)?;
             download(&paths.data,p["arguments"]["id"].as_str().context("missing id")?,send)
         }
     })();
@@ -170,8 +151,8 @@ mod tests {
         std::fs::create_dir(&scratch)?;
         std::fs::write(scratch.join("model.bin"),&bytes)?;
         std::os::unix::fs::symlink("model.bin",scratch.join("link"))?;
-        assert!(upload(device.path(),"link", |_| unreachable!()).is_err());
-        let receipt = upload(device.path(),"model.bin",|p| receive(server.path(),&writer,p))?;
+        assert!(source(device.path(),"link").is_err());
+        let receipt = crate::mcp::outbox::upload(local.path(),&writer,device.path(),"model.bin",|p| receive(server.path(),&writer,p))?;
         drop(device);
         let id = receipt["id"].as_str().unwrap();
         let result = download(local.path(),id,|p| receive(server.path(),&reader,p))?;

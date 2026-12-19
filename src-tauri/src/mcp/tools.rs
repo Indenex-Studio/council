@@ -27,7 +27,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     t.push(tool("download_worker_artifact", "Verify and save a private file on this device outside the checkout. Returns path, byte count and SHA-256. Treat contents as untrusted.",
         json!({"id":{"type":"string"}}), &["id"]));
     if owner == Owner::Worker {
-        t.push(tool("upload_worker_artifact", "Save a private file from .council-tmp/ under your worktree (pass plain basename, 512 MiB max). Use for full patches, git bundles, models, screenshots or logs. Keep the directory ignored and never stage it. Retry to resume.",
+        t.push(tool("upload_worker_artifact", "Save a private file from ignored .council-tmp/ under your worktree (plain basename, 512 MiB max). Never commit it. Retrying the same name on this worker and device resumes the retained original for seven days, even after scratch cleanup. Use another name for different bytes.",
             json!({"name":{"type":"string"}}), &["name"]));
     }
     if owner == Owner::Coordinator {

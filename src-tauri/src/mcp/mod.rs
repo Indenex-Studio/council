@@ -12,6 +12,7 @@ pub(crate) mod cloud_files;
 pub(crate) mod capture;
 pub(crate) mod review;
 mod transfer;
+mod outbox;
 pub mod tools;
 pub mod setup;
 

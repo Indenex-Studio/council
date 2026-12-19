@@ -284,6 +284,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     if let Some(m) = spec.mcp.as_mut().filter(|_| !seat) {
         let root = remote.as_ref().map(|(_,dir)| dir.clone()).unwrap_or_else(|| cwd.to_string_lossy().into_owned());
         m.env.push(("COUNCIL_WORKTREE".into(), root));
+        m.env.push(("COUNCIL_UPLOAD_OWNER".into(), serde_json::to_string(&(&project.id,&thread.id))?));
     }
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
