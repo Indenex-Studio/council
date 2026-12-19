@@ -672,13 +672,24 @@ pub struct ChatView {
     pub seats: Vec<Seat>,
     pub messages: Vec<Message>,
     pub running_group: bool,
+    pub has_older: bool,
+    pub latest_summary: Option<String>,
+    pub has_answer: bool,
 }
 
-pub async fn chat_view(st: &AppState, id: &str) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>) -> Result<ChatView> {
+    let chat = st.store.chat(id)?;
+    let (messages, has_older) = match limit {
+        Some(n) => st.store.recent_messages(id, n, chat.kind == "ask")?,
+        None => (st.store.messages(id)?, false),
+    };
     Ok(ChatView {
-        chat: st.store.chat(id)?,
+        chat,
         seats: st.store.seats(id)?,
-        messages: st.store.messages(id)?,
+        messages,
+        has_older,
+        latest_summary: st.store.latest_summary(id)?,
+        has_answer: st.store.has_answer(id)?,
         running_group: st.engines.lock().await.contains_key(id),
     })
 }

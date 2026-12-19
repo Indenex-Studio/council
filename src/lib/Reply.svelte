@@ -35,7 +35,7 @@
   const elapsed = $derived(running ? chat.now - m.created_at : (m.elapsed_ms ?? 0));
   let copied = $state(false);
   let menu = $state(false);
-  const blocks = $derived(running ? [] : codeBlocks(text));
+  const blocks = $derived(running || !/(?:```|~~~)/.test(text) ? [] : codeBlocks(text));
 
   const kindOf = (lang: string): { kind: "html" | "md" | "code" | "svg" | "mermaid" | "csv"; lang: string | null } => {
     const l = lang.toLowerCase();
@@ -86,7 +86,7 @@
 
   <div class="body">
     {#if text}
-      <Markdown {text} />
+      <Markdown streaming={running} {text} />
     {:else if running}
       <p class="muted small">{chat.activity[m.id] ? `Working: ${chat.activity[m.id]}` : "Thinking…"}</p>
     {/if}

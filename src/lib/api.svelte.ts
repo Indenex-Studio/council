@@ -265,6 +265,9 @@ export interface Message {
 }
 
 export interface ChatView {
+  has_older: boolean;
+  latest_summary: string | null;
+  has_answer: boolean;
   chat: Chat;
   seats: Seat[];
   messages: Message[];
@@ -660,7 +663,7 @@ export const api = {
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
-  chatGet: (id: string) => invoke<ChatView>("chat_get", { id }),
+  chatGet: (id: string, limit?: number) => invoke<ChatView>("chat_get", { id, limit }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>

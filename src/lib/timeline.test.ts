@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
 import { api, type ProjectChat, type ThreadView } from "./api.svelte";
+import { chat } from "./chat.svelte";
 import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 vi.mock("./api.svelte", () => ({
-  api: { projectChat: vi.fn(), threadGet: vi.fn() },
+  api: { chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn() },
   onEvent: async () => () => {},
 }));
 
@@ -71,4 +72,29 @@ it("keeps the first visible message at the same offset on prepend", () => {
   restore?.();
   expect(s.scrollTop).toBe(300);
   s.remove();
+});
+
+it("rejects a stale Ask result after switching A → B → A and closing", async () => {
+  const view = (id: string, title: string) => ({
+    chat: { id, title }, messages: [], seats: [], has_older: true,
+  } as unknown as import("./api.svelte").ChatView);
+  const get = vi.mocked(api.chatGet);
+  let finish!: (v: ReturnType<typeof view>) => void;
+  get.mockReturnValueOnce(new Promise(resolve => finish = resolve))
+    .mockResolvedValueOnce(view("B", "second"))
+    .mockResolvedValueOnce(view("A", "third"));
+  const first = chat.open("A");
+  await chat.open("B");
+  const third = chat.open("A");
+  expect(chat.view).toBeNull();
+  await third;
+  finish(view("A", "stale"));
+  await first;
+  expect(chat.view?.chat.title).toBe("third");
+  get.mockResolvedValueOnce(view("A", "old history"));
+  const older = chat.older();
+  await chat.open(null);
+  await older;
+  expect(chat.view).toBeNull();
+  expect(get).toHaveBeenLastCalledWith("A", PAGE * 2);
 });

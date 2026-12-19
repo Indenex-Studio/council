@@ -140,8 +140,8 @@ pub fn chats_recent(st: State<'_, Shared>) -> R<Vec<crate::store::Chat>> {
 }
 
 #[tauri::command]
-pub async fn chat_get(st: State<'_, Shared>, id: String) -> R<chats::ChatView> {
-    chats::chat_view(&st, &id).await.map_err(err)
+pub async fn chat_get(st: State<'_, Shared>, id: String, limit: Option<u32>) -> R<chats::ChatView> {
+    chats::chat_view(&st, &id, limit).await.map_err(err)
 }
 
 #[tauri::command]

@@ -341,7 +341,7 @@
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
       {#if th && timeline.live[th.id]}
-        <div class="assistant live"><Markdown text={timeline.live[th.id]} /></div>
+        <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
       {:else if th && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}

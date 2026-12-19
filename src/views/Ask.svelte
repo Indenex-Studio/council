@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { draftFor } from "../lib/timeline.svelte";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -18,7 +19,7 @@
   const isOn = (id: string) => (overrides[id] ?? usable(id)) && app.accountHealth(id) !== "signed_out";
   const chosen = $derived(app.accounts.filter((a) => isOn(a.id)).map((a) => a.id));
 
-  let prompt = $state("");
+  const draft = $derived(draftFor("ask:" + (chat.view?.chat.id ?? "new")));
   let sending = $state(false);
   let scroller: HTMLElement | undefined = $state();
 
@@ -35,7 +36,7 @@
     return [...byEx.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e);
   });
   const anyRunning = $derived(!!v && v.messages.some((m) => m.status === "running"));
-  const canGroup = $derived(!!v && v.seats.filter((s) => s.role === "ask").length >= 2 && v.messages.some((m) => m.speaker === "seat" && m.status === "done"));
+  const canGroup = $derived(!!v && v.seats.filter((s) => s.role === "ask").length >= 2 && v.has_answer);
 
   function seatKind(seatId: string | null) {
     return v?.seats.find((s) => s.id === seatId)?.backend ?? "claude";
@@ -46,14 +47,18 @@
   }
 
   async function send() {
-    if (!prompt.trim() || chosen.length === 0 || sending) return;
+    if (!draft.text.trim() || chosen.length === 0 || sending) return;
     sending = true;
-    const ok = await chat.send(prompt, chosen);
+    const owner = draft;
+    const text = owner.text;
+    const ok = await chat.send(text, chosen);
     sending = false;
     if (ok) {
-      prompt = "";
+      if (owner.text === text) owner.text = "";
       // Your question near the top, its answers growing below it.
+      const id = chat.view?.chat.id;
       setTimeout(() => {
+        if (chat.view?.chat.id !== id) return;
         const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
         const el = all?.[all.length - 1];
         if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
@@ -73,8 +78,9 @@
   }
   async function remove() {
     if (!v || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
-    const ok = await chat.run(() => api.chatDelete(v.chat.id));
-    if (ok !== undefined) {
+    const id = v.chat.id;
+    const ok = await chat.run(() => api.chatDelete(id));
+    if (ok !== undefined && chat.view?.chat.id === id) {
       await chat.open(null);
       await chat.loadRecent();
     }
@@ -95,27 +101,32 @@
     </div>
 
     <div class="scroll" bind:this={scroller}>
-      {#if !v}
+    {#if v?.has_older}
+      <button class="ghost small" disabled={chat.loading} onclick={() => chat.older(scroller)}>Load older messages</button>
+    {/if}
+      {#if !v && chat.loading}<div class="muted">Loading…</div>
+      {:else if !v}
         <div class="empty">
           <p class="muted">Send one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your prompts and its own answers. Then, if you like, start a group chat and let them discuss.</p>
         </div>
       {:else}
-        {#each exchanges as ex, i (i)}
+        {#each exchanges as ex (ex.user?.id ?? ex.replies[0]?.id)}
           {#if ex.user}
             <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><Markdown text={ex.user.text} /></div>
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
-              <Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
+              <div data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} /></div>
             {/each}
           </div>
         {/each}
       {/if}
-      <JumpNav {scroller} key={v?.chat.id ?? ""} mine=".prompt" />
+      <JumpNav {scroller} reveal={() => chat.older(undefined, true)} key={v?.chat.id ?? ""} mine=".prompt" />
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
 
+    {#if v || !chat.loading}
     <div class="composer card">
       <div class="seats row">
         {#each app.accounts as a (a.id)}
@@ -128,13 +139,14 @@
           </label>
         {/each}
       </div>
-      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={prompt} onkeydown={onKey} aria-label="Prompt"></textarea>
+      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
-        <MicButton onText={(t) => (prompt = joinText(prompt, t))} />
-        <button class="primary" onclick={send} disabled={!prompt.trim() || chosen.length === 0 || sending}>Send</button>
+        <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
+        <button class="primary" onclick={send} disabled={!draft.text.trim() || chosen.length === 0 || sending}>Send</button>
       </div>
     </div>
+    {/if}
   </div>
 {/if}
 

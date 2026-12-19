@@ -18,7 +18,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "setup_status" => res(commands::setup_status(app.state()).await),
         "setup_test_prompt" => res(commands::setup_test_prompt(app.state(), arg(&a, "id")?).await),
         "chats_recent" => res(commands::chats_recent(app.state())),
-        "chat_get" => res(commands::chat_get(app.state(), arg(&a, "id")?).await),
+        "chat_get" => res(commands::chat_get(app.state(), arg(&a, "id")?, arg(&a, "limit")?).await),
         "chat_rename" => res(commands::chat_rename(app.state(), arg(&a, "id")?, arg(&a, "title")?)),
         "chat_delete" => res(commands::chat_delete(app.state(), arg(&a, "id")?).await),
         "ask_send" => res(commands::ask_send(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "prompt")?, arg(&a, "accountIds")?).await),
