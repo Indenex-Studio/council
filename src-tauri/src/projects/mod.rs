@@ -763,25 +763,47 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
+    let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    let receipt = if thread.cloud {
+        if is_running(&st, thread_id).await {
+            command(&st, thread_id, Cmd::Send(labelled)).await?;
+        } else {
+            start_cloud(st.clone(), sink.clone(), &thread, Some(labelled)).await?;
+        }
+        None
+    } else {
+        let (cmd, receipt) = if thread.backend == "claude" {
+            let (reply, written) = tokio::sync::oneshot::channel();
+            (Cmd::Submit { text: labelled, reply }, Some(written))
+        } else {
+            (Cmd::Send(labelled), None)
+        };
+        if is_running(&st, thread_id).await {
+            let reserve = thread.kind == "worker" && thread.status == "idle";
+            if reserve { st.store.set_thread_status(thread_id, "starting", None)?; }
+            if let Err(err) = command(&st, thread_id, cmd).await {
+                if reserve { st.store.set_thread_status(thread_id, "idle", None)?; }
+                return Err(err);
+            }
+        } else {
+            let spec = worker_spec(&st, &thread).await?;
+            worker::spawn_command(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(cmd)).await?;
+        }
+        receipt
+    };
+    // Dispatch must acquire this same lock to claim capacity. A mailbox
+    // enqueue alone does not mean Claude received the prompt.
+    drop(_guard);
+    if let Some(written) = receipt {
+        written.await.context("Worker stopped before confirming message delivery")??;
+    }
     let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
     emit_item(&sink, &it);
-    let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
-    if is_running(&st, thread_id).await {
-        let reserve = thread.kind == "worker" && !thread.cloud && thread.status == "idle";
-        if reserve { st.store.set_thread_status(thread_id, "starting", None)?; }
-        let sent = command(&st, thread_id, Cmd::Send(labelled)).await;
-        if reserve && sent.is_err() { st.store.set_thread_status(thread_id, "idle", None)?; }
-        sent
-    } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
-    } else {
-        let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
-    }
+    Ok(())
 }
 
 pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool) -> Result<()> {
@@ -1311,6 +1333,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_claude_worker_reports_limit_during_queued_send_without_false_submission() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Worker","Task","claude","a",None,"read_only","user").unwrap();
+        st.store.set_thread_status(&t.id,"working",None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        let submit = || send(st.clone(),sink.clone(),&t.id,"Keep this draft","Owner");
+        let (result, ()) = tokio::join!(submit(),worker::limited_seat(&st,&sink,&t.id,&mut rx,true));
+        assert!(result.unwrap_err().to_string().contains("usage limit"));
+        assert!(st.store.items(&t.id,None).unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(st.queue_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
     async fn delayed_claude_messages_keep_single_slot_until_second_turn_interrupted() {
         let (_dir, st, sink, _, p) = setup(false);
         st.settings.write().unwrap().max_workers = 1;
@@ -1321,9 +1358,16 @@ mod tests {
         st.store.set_thread_status(&t.id,"working",None).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         st.workers.lock().await.insert(t.id.clone(),tx);
-        for msg in ["one","two"] {
-            send(st.clone(),sink.clone(),&t.id,msg,"Coordinator").await.unwrap();
+        let one = send(st.clone(),sink.clone(),&t.id,"one","Coordinator");
+        let two = send(st.clone(),sink.clone(),&t.id,"two","Coordinator");
+        tokio::pin!(one, two);
+        tokio::select! {
+            biased;
+            r = &mut one => panic!("premature acknowledgment: {r:?}"),
+            r = &mut two => panic!("premature acknowledgment: {r:?}"),
+            _ = std::future::ready(()) => {}
         }
+        assert!(st.store.items(&t.id,None).unwrap().is_empty());
         st.store.set_thread_status(&t.id,"idle",None).unwrap();
         let (log, mut starts) = tokio::sync::mpsc::unbounded_channel();
         coordinator::TEST_LAUNCH.scope(log, async {
@@ -1332,6 +1376,9 @@ mod tests {
             assert_eq!(id, queued.id);
             assert_eq!(first.as_deref(), Some("Next"));
             worker::delayed_message(&st,&sink,&t.id,&id,rx).await;
+            one.await.unwrap();
+            two.await.unwrap();
+            assert_eq!(st.store.items(&t.id,None).unwrap().len(), 2);
             let (_, task, _rx) = starts.try_recv().unwrap();
             assert_eq!(task.as_deref(), Some("Next task"));
             assert!(starts.try_recv().is_err());

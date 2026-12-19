@@ -101,11 +101,20 @@
     return () => clearTimeout(h);
   });
 
+  let sending = $state(false);
   async function send() {
-    if (!text.trim()) return;
-    const m = text;
-    const ok = await projects.run(() => api.threadSend(id, m));
-    if (ok !== undefined && text === m) text = "";
+    if (sending || !text.trim()) return;
+    const target = id;
+    const draft = text;
+    sending = true;
+    try {
+      await projects.run(async () => {
+        await api.threadSend(target, draft);
+        if (id === target && text === draft) text = "";
+      });
+    } finally {
+      sending = false;
+    }
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -344,7 +353,7 @@
     {:else}
       <div class="composer card">
         <textarea rows="2" bind:value={text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-        <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={!text.trim() || t.status === "done"}>Send</button></div>
+        <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (text = joinText(text, x))} /><button class="primary" onclick={send} disabled={sending || !text.trim() || t.status === "done"}>Send</button></div>
       </div>
     {/if}
   </div>

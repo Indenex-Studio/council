@@ -202,7 +202,7 @@ pub async fn deliver(st: &Arc<AppState>, sink: &Sink, destination: &Thread, item
     st.store.require_dispatch_clear(thread_id)?;
     if let Some(sender) = sender {
         let (reply, accepted) = tokio::sync::oneshot::channel();
-        sender.send(super::worker::Cmd::SeatMessage { text: sent.to_string(), reply })
+        sender.send(super::worker::Cmd::Submit { text: sent.to_string(), reply })
             .map_err(|_| anyhow::anyhow!("Session stopped before accepting your message"))?;
         accepted.await.context("Session stopped before accepting your message")??;
     } else {

@@ -189,3 +189,52 @@ test.each([
     vi.restoreAllMocks();
   }
 });
+
+test.each([
+  { limited: true, edited: true },
+  { limited: true, edited: false },
+  { limited: false, edited: true },
+  { limited: false, edited: false },
+])("queued Claude worker send preserves unsent edits (limited=$limited, edited=$edited)", async ({ limited, edited }) => {
+  const thread = { id: "worker", project_id: "demo", kind: "worker", backend: "claude",
+    status: "working", task: "Original task", profile: "read_only" } as Thread;
+  vi.spyOn(api, "threadGet").mockImplementation(async () => ({
+    thread: { ...thread }, items: [], running: true, delivery_paused: false, delivery: null, dirty: null,
+  }));
+  let finish!: () => void;
+  const send = vi.spyOn(api, "threadSend").mockImplementation(() => new Promise<void>((resolve, reject) => {
+    finish = () => thread.status === "usage_limit" ? reject(new Error("Claude reached its usage limit")) : resolve();
+  }));
+  const component = mount(ThreadView, { target: document.body, props: { id: thread.id } });
+  try {
+    await tick();
+    await tick();
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === "Send")!;
+    const draft = document.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    const edit = (value: string) => {
+      draft.value = value;
+      draft.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submission = vi.spyOn(projects, "run");
+    edit("Original");
+    await tick();
+    button.click();
+    await tick();
+    expect(button.disabled).toBe(true);
+    expect(send).toHaveBeenCalledWith(thread.id, "Original");
+    if (edited) edit("Newer edits");
+    thread.status = limited ? "usage_limit" : "idle";
+    await projects.openThread(thread.id);
+    await tick();
+    expect(draft.value).toBe(edited ? "Newer edits" : "Original");
+    finish();
+    await submission.mock.results[0].value;
+    await tick();
+    expect(draft.value).toBe(edited ? "Newer edits" : limited ? "Original" : "");
+    if (limited) expect(projects.error).toContain("usage limit");
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    await unmount(component);
+    vi.restoreAllMocks();
+  }
+});

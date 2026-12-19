@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 pub enum Cmd {
     Send(String),
     RetryMessages,
-    SeatMessage { text: String, reply: tokio::sync::oneshot::Sender<Result<()>> },
+    Submit { text: String, reply: tokio::sync::oneshot::Sender<Result<()>> },
     /// Poll durable coordinator notes from the single consumer when idle.
     Heartbeat,
     PendingAnswers,
@@ -49,6 +49,11 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    spawn_command(st, sink, thread_id, spec, first.map(Cmd::Send)).await
+}
+
+/// Keep a submission receipt attached when restarting a stopped worker.
+pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<Cmd>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
@@ -63,7 +68,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
+        let _ = tx.send(m);
     }
     let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
     st.store.set_thread_status(&thread_id, "starting", None)?;
@@ -98,7 +103,7 @@ struct Ctx {
     status: String,
     interrupting: bool,
     claude_submitted: bool,
-    // A seat submission stays pending behind an active prompt. Only a
+    // A Claude submission stays pending behind an active prompt. Only a
     // successful write can let the chat record it and clear its draft.
     claude_queue: std::collections::VecDeque<(String, Option<tokio::sync::oneshot::Sender<Result<()>>>)>,
     claude_completion: Option<&'static str>,
@@ -516,8 +521,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
-                    Some(Cmd::SeatMessage { text, reply }) => {
-                        submit_seat_message(&mut ctx, &mut stdin, text, reply).await?;
+                    Some(Cmd::Submit { text, reply }) => {
+                        submit_message(&mut ctx, &mut stdin, text, reply).await?;
                     }
                     Some(Cmd::RetryMessages) => dispatch_message(&mut ctx, &mut stdin, None).await?,
                     Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
@@ -668,7 +673,7 @@ pub(super) const CLAUDE_LIMIT: &str = "Claude reached its usage limit. Your mess
 
 // Recheck on the owning loop: a limit or interrupt may have arrived
 // since the coordinator checked the persisted state.
-async fn submit_seat_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+async fn submit_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
     text: String, reply: tokio::sync::oneshot::Sender<Result<()>>) -> Result<()> {
     let available = if ctx.interrupting || ctx.stopping {
         Err(anyhow::anyhow!("Interruption is still in progress. Your message was not sent."))
@@ -694,17 +699,17 @@ async fn submit_seat_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWr
 pub(super) async fn limited_seat(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, behind_turn: bool) {
     let mut ctx = fixture_context(st, sink, id);
     let mut wire = Vec::new();
-    let Some(Cmd::SeatMessage { text, reply }) = rx.recv().await else { panic!("missing message") };
+    let Some(Cmd::Submit { text, reply }) = rx.recv().await else { panic!("missing message") };
     let limit = BackendEvent::RateLimit { limited: true, used_pct: None, resets_at: None };
     if behind_turn {
         send(&mut ctx, &mut wire, "Earlier turn".into()).await.unwrap();
         wire.clear();
-        submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
         assert_eq!(ctx.claude_queue.len(), 1);
         ctx.event_status(&limit);
     } else {
         ctx.event_status(&limit);
-        submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
     }
     assert_eq!(ctx.status, "usage_limit");
     assert!(ctx.claude_queue.is_empty() && wire.is_empty());
@@ -714,9 +719,9 @@ pub(super) async fn limited_seat(st: &Arc<AppState>, sink: &Sink, id: &str, rx: 
 pub(super) async fn seat_reply(st: &Arc<AppState>, sink: &Sink, id: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, interrupting: bool) {
     let mut ctx = fixture_context(st, sink, id);
     ctx.interrupting = interrupting;
-    let Some(Cmd::SeatMessage { text, reply }) = rx.recv().await else { panic!("missing seat message") };
+    let Some(Cmd::Submit { text, reply }) = rx.recv().await else { panic!("missing seat message") };
     let mut wire = Vec::new();
-    submit_seat_message(&mut ctx, &mut wire, text, reply).await.unwrap();
+    submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
     if interrupting {
         assert!(wire.is_empty());
     } else {
@@ -833,8 +838,8 @@ pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, o
     ctx.status = "idle".into();
     let mut wire = Vec::new();
     for _ in 0..2 {
-        let Ok(Cmd::Send(text)) = rx.try_recv() else { panic!("missing delayed message") };
-        dispatch_message(&mut ctx, &mut wire, Some(text)).await.unwrap();
+        let Ok(Cmd::Submit { text, reply }) = rx.try_recv() else { panic!("missing delayed message") };
+        submit_message(&mut ctx, &mut wire, text, reply).await.unwrap();
     }
     assert!(wire.is_empty());
     assert_eq!(ctx.status, "idle");
@@ -1345,7 +1350,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     if answers.is_empty() { continue; }
                     super::dispatch::note_text(&answers)
                 }
-                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::SeatMessage { .. } | Cmd::Answer { .. }) => continue,
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::Submit { .. } | Cmd::Answer { .. }) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -1525,7 +1530,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::SeatMessage { .. } | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::Submit { .. } | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
             }
         }
     }
