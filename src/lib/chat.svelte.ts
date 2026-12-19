@@ -44,18 +44,27 @@ class ChatStore {
   private request = 0;
   private limit: number | undefined = PAGE;
   private finished = new Set<string>();
+  private streamOwners = new Map<string, { chat: string; project: string | null }>();
+  private retries = new Map<string, { prefix: number; activity: boolean }>();
   private streamsDuringRead = new Set<string>();
   private expansion?: { limit: number | undefined; scroller?: HTMLElement };
   loading = $state(false);
 
   constructor() {
     onForget(removal => {
-      if (!removal || (removal.kind === "chat" && removal.id === this.target) ||
-          (removal.kind === "project" && (!this.view || this.view.chat.project_id === removal.id))) {
-        void this.open(null);
+      if (!removal) {
         this.live = {};
         this.activity = {};
+        this.streamOwners.clear();
+        this.retries.clear();
+      } else {
+        for (const [id, owner] of this.streamOwners) {
+          if ((removal.kind === "chat" && owner.chat === removal.id) ||
+              (removal.kind === "project" && owner.project === removal.id)) this.clearStream(id);
+        }
       }
+      if (!removal || (removal.kind === "chat" && removal.id === this.target) ||
+          (removal.kind === "project" && this.expectedProject === removal.id)) void this.open(null);
     });
   }
 
@@ -178,7 +187,9 @@ class ChatStore {
       this.view = v;
       this.contextReady = true;
       for (const m of v.messages) {
-        if (m.status !== "running" && !this.streamsDuringRead.has(m.id)) this.clearStream(m.id);
+        const owner = this.streamOwners.get(m.id);
+        if (owner) owner.project = this.expectedProject;
+        if (m.status !== "running" && !this.streamsDuringRead.has(m.id) && !this.retries.has(m.id)) this.clearStream(m.id);
       }
       for (const message of this.finished) this.onFinished?.(message);
       this.finished.clear();
@@ -207,21 +218,44 @@ class ChatStore {
   }
 
   private clearStream(id: string) {
+    this.streamOwners.delete(id);
+    this.retries.delete(id);
     delete this.live[id];
     delete this.activity[id];
   }
 
-  retry(id: string) {
-    this.clearStream(id);
-    return this.run(() => api.replyRetry(id));
+  async retry(id: string) {
+    if (this.retries.has(id)) return;
+    // A rejected retry belongs to the still-running attempt. Keep rendering it
+    // while awaiting IPC. On success only discard data from before the call.
+    const attempt = { prefix: this.live[id]?.length ?? 0, activity: false };
+    this.retries.set(id, attempt);
+    this.error = null;
+    try {
+      await api.replyRetry(id);
+      if (this.retries.get(id) !== attempt) return; // finished or removed
+      if (attempt.prefix) this.live[id] = this.live[id].slice(attempt.prefix);
+      if (!attempt.activity) delete this.activity[id];
+    } catch (e) {
+      if (this.retries.get(id) === attempt) this.error = String(e);
+    } finally {
+      if (this.retries.get(id) === attempt) this.retries.delete(id);
+    }
   }
 
   private onChatEvent(e: ChatEvent) {
     // Running retries may be older than the window and vanish from the next
     // snapshot. Finish them by ID, before any delayed reload can race a retry.
     if (e.kind === "finished") this.clearStream(e.message_id);
-    if (this.loading && e.chat_id === this.target && (e.kind === "delta" || e.kind === "activity")) {
-      this.streamsDuringRead.add(e.message_id);
+    if (e.kind === "delta" || e.kind === "activity") {
+      if (!this.streamOwners.has(e.message_id)) {
+        this.streamOwners.set(e.message_id, {
+          chat: e.chat_id, project: e.chat_id === this.target ? this.expectedProject : null,
+        });
+      }
+      if (this.loading && e.chat_id === this.target) this.streamsDuringRead.add(e.message_id);
+      const attempt = this.retries.get(e.message_id);
+      if (attempt && e.kind === "activity") attempt.activity = true;
     }
     if (e.kind === "delta") this.live[e.message_id] = (this.live[e.message_id] ?? "") + e.text;
     else if (e.kind === "activity") this.activity[e.message_id] = e.text;
