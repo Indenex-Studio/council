@@ -1,9 +1,10 @@
+import { ImageDraft } from "./images.svelte";
 import { onForget } from "./historyCache";
 
 // One composer per project in this window. A keyed remount must see pending
 // sends and uploads, but a later edit (even identical text) is a new draft.
-class ProjectDraft {
-  constructor(private id: string) {}
+class ProjectDraft extends ImageDraft {
+  constructor(private id: string) { super(); }
 
   capture(join: (before: string, text: string) => string) {
     return (text: string) => {
@@ -13,8 +14,6 @@ class ProjectDraft {
 
   private value = $state("");
   private revision = 0;
-  pending = $state<{ id: string; url: string }[]>([]);
-  adding = $state(0);
   sending = $state(false);
 
   get text() {
@@ -26,7 +25,7 @@ class ProjectDraft {
   }
 
   async send(submit: (text: string, images: string[]) => Promise<void>) {
-    if (this.sending || this.adding || (!this.text.trim() && !this.pending.length)) return false;
+    if (this.sending || this.blocked || (!this.text.trim() && !this.pending.length)) return false;
     const revision = this.revision;
     const images = new Set(this.pending);
     this.sending = true;

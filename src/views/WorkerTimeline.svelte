@@ -1,4 +1,8 @@
 <script lang="ts">
+  import Attachments from "../lib/Attachments.svelte";
+  import AttachButton from "../lib/AttachButton.svelte";
+  import MessageImages from "../lib/MessageImages.svelte";
+  import { imageInput } from "../lib/images.svelte";
   import { Timeline, draftFor } from "../lib/timeline.svelte";
   import { onMount, untrack } from "svelte";
   import { isSend } from "../lib/enter";
@@ -106,12 +110,13 @@
   });
 
   async function send() {
-    if (!timeline.canAct || draft.posting || !draft.text.trim() || !t || t.status === "done") return;
+    if (!timeline.canAct || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || !t || t.status === "done") return;
     const m = draft.text;
+    const images = draft.snapshot();
     const revision = draft.revision;
     draft.posting = true;
     try {
-      const sent = await timeline.mutate(async () => { await api.threadSend(id, m); return true; });
+      const sent = await timeline.mutate(async () => { await api.threadSend(id, m, ...images.args); images.accept(); return true; });
       if (sent && draft.revision === revision) {
         draft.text = "";
         scroller?.dispatchEvent(new Event("sent"));
@@ -172,6 +177,8 @@
     if (!host || !t || t.generation === undefined || !timeline.canApprove(i)) return;
     await api.threadAllowSite(id, i.id, t.generation, host);
   }
+  const canAttach = $derived(timeline.canAct && !!t && t.status !== "done");
+  const scope = $derived(JSON.stringify([projectId, t?.account_id]));
 </script>
 
 {#if !v || !t}
@@ -263,7 +270,7 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><MessageImages ids={i.data?.images} /><Markdown text={i.text} /></div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
@@ -354,9 +361,10 @@
     {/if}
 
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
-    <div class="composer card">
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
+    <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+      <Attachments {draft} />
+    <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

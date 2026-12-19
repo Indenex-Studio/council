@@ -1,3 +1,4 @@
+import { ImageDraft } from "./images.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { tick } from "svelte";
 import { endsReply, OpeningThread } from "./openingThread";
@@ -8,8 +9,8 @@ import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, matchesRun, sea
 export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
-class Draft {
-  constructor(private key: string, readonly projectId?: string) {}
+class Draft extends ImageDraft {
+  constructor(private key: string, readonly projectId?: string) { super(); }
 
   // Resolve ownership when the recording starts. A deleted draft must never
   // be recreated or receive text, even if its conversation ID is reused.
@@ -28,8 +29,6 @@ class Draft {
     if (this.value !== value) this.revision++;
     this.value = value;
   }
-  pending = $state<{ id: string; url: string }[]>([]);
-  adding = $state(0);
 }
 const drafts = new Map<string, Draft>();
 export function draftFor(key: string, projectId?: string) {

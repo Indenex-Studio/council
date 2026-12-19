@@ -256,6 +256,7 @@ export interface Seat {
 export type MessageStatus = "running" | "done" | "failed" | "stopped" | "usage_limit" | "not_signed_in" | "timed_out";
 
 export interface Message {
+  images?: string[];
   id: string;
   chat_id: string;
   seat_id: string | null;
@@ -685,12 +686,12 @@ export const api = {
   chatGet: (id: string, limit?: number, known?: string, after?: string, refresh?: string[], runningAfter?: string) => invoke<ChatView>("chat_get", { id, limit, known, after, refresh, runningAfter }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_delete", { id, expectedProject, expectedGeneration }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),
-  askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>
-    invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds }),
+  askSend: (chatId: string | null, prompt: string, accountIds: string[], images?: string[]) =>
+    invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds, images }),
   replyStop: (messageId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("reply_stop", { messageId, expectedProject, expectedGeneration }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
-  groupPost: (chatId: string, text: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_post", { chatId, text, expectedProject, expectedGeneration }),
+  groupPost: (chatId: string, text: string, expectedProject: string | null, expectedGeneration: number, images?: string[]) => invoke<void>("group_post", { chatId, text, expectedProject, expectedGeneration, images }),
   groupRun: (chatId: string, rounds: number, only: string | null, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_run", { chatId, rounds, only, expectedProject, expectedGeneration }),
   groupStop: (chatId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_stop", { chatId, expectedProject, expectedGeneration }),
   groupSummarize: (chatId: string, accountId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_summarize", { chatId, accountId, expectedProject, expectedGeneration }),
@@ -745,6 +746,7 @@ export const api = {
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
   projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
   /** Save a pasted image (a data: URL); returns its id for the message. */
+  clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
@@ -792,7 +794,7 @@ export const api = {
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
   threadGet: (id: string, limit?: number, key?: string | string[]) => invoke<ThreadView>("thread_get",
     Array.isArray(key) ? { id, limit, messageIds: key } : limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
-  threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
+  threadSend: (id: string, text: string, images?: string[]) => invoke<void>("thread_send", { id, text, images }),
   threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
     invoke<void>("thread_allow_site", { id, itemId, generation, site }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
