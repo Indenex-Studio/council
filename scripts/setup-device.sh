@@ -5,21 +5,46 @@
 #   curl -fsSL https://raw.githubusercontent.com/Indenex/council/main/scripts/setup-device.sh -o setup-device.sh
 #   bash setup-device.sh                 # Tailscale SSH, Council, the runner rule
 #   bash setup-device.sh --runners       # …and install the Hearthwood CI runners (tools/laptop-runners.sh)
-#   bash setup-device.sh --check-isolation  # only check the installed Council helper
+#   bash setup-device.sh --check-isolation  # check /usr/bin/bwrap and the installed Council helper
 #   bash setup-device.sh --clis          # …and install the claude and codex CLIs (to run workers there)
 #
 # It never signs in for you: Tailscale, GitHub and the CLIs each show you their own sign-in.
 # Safe to run again: each step skips what's already done.
 set -euo pipefail
 
+# Check the exact binary used by Council before sudo or any setup changes.
+# Backports can provide these features independently of the version string.
+require_bubblewrap() {
+  local options
+  if options="$(/usr/bin/bwrap --help 2>/dev/null)" &&
+     [[ $options =~ [[:space:]]--bind-fd[[:space:]] &&
+        $options =~ [[:space:]]--perms[[:space:]] &&
+        $options =~ [[:space:]]--tmpfs[[:space:]] ]]; then
+    return 0
+  fi
+  cat >&2 <<'PREREQUISITE'
+Council requires /usr/bin/bwrap with --bind-fd, --perms and --tmpfs.
+Install Bubblewrap 0.10.0 or newer or a compatible signed backport.
+On Debian or Ubuntu run sudo apt-get install bubblewrap.
+On Fedora run sudo dnf install bubblewrap (sudo dnf upgrade bubblewrap if already installed).
+If your distribution only offers an incompatible version, use its signed
+backports or upgrade to a supported OS release, then rerun setup-device.sh.
+PREREQUISITE
+  return 1
+}
+
 # With pipefail, a helper that prints a success response and then fails is
 # still a failure. Slurp the entire stream before accepting exactly one object.
 check_device_isolation() {
   "$HOME/.local/bin/council" node <<<'{"op":"hello"}' 2>/dev/null |
-    jq -ces 'select(length == 1) | .[0] | select(.ok == true and .worker_isolation == true)' 2>/dev/null
+    jq -ces 'select(length == 1) | .[0] | select(.ok == true and .worker_isolation == true)' 2>/dev/null || {
+      echo "Worker isolation failed. Check jq, update Council and run bash setup-device.sh --check-isolation again. If namespaces are blocked, use a host that supports unprivileged Bubblewrap." >&2
+      return 1
+    }
 }
 
 if [[ $# == 1 && $1 == --check-isolation ]]; then
+  require_bubblewrap
   check_device_isolation >/dev/null
   exit 0
 fi
@@ -48,6 +73,7 @@ ask() { local r; read -rp "    $1 [Y/n] " r; [ -z "$r" ] || [ "${r,,}" = y ]; }
 [ -z "${CONTAINER_ID:-}" ] || die "run this on the laptop itself, not inside a distrobox/toolbox."
 command -v sudo >/dev/null || die "sudo is missing."
 if command -v apt-get >/dev/null; then PM=apt; elif command -v dnf >/dev/null; then PM=dnf; elif command -v rpm-ostree >/dev/null; then PM=ostree; else PM=none; fi
+require_bubblewrap
 sudo -v
 
 pkg_install() {  # pkg_install <apt names> -- <dnf names>
@@ -113,8 +139,7 @@ Terminal=false
 Categories=Utility;Development;
 StartupWMClass=council
 DESK
-hello="$(check_device_isolation)" ||
-  die "Worker isolation failed. Update Council and verify Bubblewrap supports --bind-fd, --perms, --tmpfs and namespaces here."
+hello="$(check_device_isolation)"
 ok "Council $(echo "$hello" | jq -r .version) at ~/.local/bin/council (it updates itself when you open it)"
 
 # ---- 4. Runner rule ----------------------------------------------------------------------------------------------------
