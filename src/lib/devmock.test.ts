@@ -254,7 +254,8 @@ describe("preview reference validation and event isolation", () => {
     expect(await invoke("project_chat", { projectId: "p1" })).toMatchObject({ decisions: [expected] });
     expect(await invoke("project_chat", { projectId: "p2" })).toMatchObject({ decisions: [] });
     mock.mockListen("thread-event", (payload) => {
-      (payload as { item: Item }).item.thread_id = "t2";
+      const { item } = payload as { item?: Item };
+      if (item) item.thread_id = "t2";
     });
     await invoke("thread_answer", { id: "t1", itemId: "i6", allow: true });
     const thread = await invoke<ThreadView>("thread_get", { id: "t1" });
@@ -317,7 +318,47 @@ describe("preview reference validation and event isolation", () => {
     await invoke("thread_answer", { ...request, allow });
     await expect(invoke("thread_answer", { ...request, allow: !allow })).rejects.toThrow();
     expect((await read()).items.find((i) => i.id === "i6")?.status).toBe(allow ? "approved_for_thread" : "denied");
-    expect(events).toHaveBeenCalledTimes(1);
+    expect(events.mock.calls.map(([event]) => event.kind)).toEqual(["item_updated", "status"]);
+    expect(events).toHaveBeenLastCalledWith({ kind: "status", thread_id: "t1", status: "working", error: null });
+    expect((await read()).thread.status).toBe("working");
+    expect(await invoke("workers_list")).toContainEqual(expect.objectContaining({
+      thread: expect.objectContaining({ id: "t1", status: "working" }), running: true,
+    }));
+  });
+
+  it("fails a retry when the original seat's account has been removed", async () => {
+    const id = await ask("a1");
+    await vi.runAllTimersAsync();
+    const reply = (await readChat(id)).messages[1];
+    await invoke("account_remove", { id: "a1" });
+    const events = vi.fn();
+    mock.mockListen("chat-event", events);
+    await invoke("reply_retry", { messageId: reply.id });
+    await vi.runAllTimersAsync();
+    expect((await readChat(id)).messages[1]).toMatchObject({
+      id: reply.id, text: "", status: "failed", elapsed_ms: null, error: expect.stringContaining("account was removed"),
+    });
+    expect(events.mock.calls.map(([event]) => event.kind)).toEqual(["changed", "finished"]);
+    await expect(invoke("reply_stop", { messageId: reply.id })).rejects.toThrow();
+  });
+
+  it("times each stopped or completed retry from that attempt while keeping the original timestamp", async () => {
+    const id = await ask("a1");
+    await vi.runAllTimersAsync();
+    const reply = (await readChat(id)).messages[1];
+    const target = { messageId: reply.id };
+    vi.advanceTimersByTime(60_000);
+    await invoke("reply_retry", target);
+    const started = performance.now();
+    await invoke("reply_stop", target);
+    const stopped = performance.now() - started;
+    expect((await readChat(id)).messages[1]).toMatchObject({ created_at: reply.created_at, elapsed_ms: stopped });
+    vi.advanceTimersByTime(60_000);
+    await invoke("reply_retry", target);
+    const restarted = performance.now();
+    await vi.runAllTimersAsync();
+    const elapsed = performance.now() - restarted;
+    expect((await readChat(id)).messages[1]).toMatchObject({ status: "done", created_at: reply.created_at, elapsed_ms: elapsed });
   });
 
   it("stops a running reply once and retries only the inactive Ask seat", async () => {

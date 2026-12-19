@@ -49,7 +49,7 @@ function fire(name: string, payload: unknown) {
 let chats: Chat[] = [];
 let seats: Seat[] = [];
 let messages: Message[] = [];
-const timers = new Map<string, number>();
+const timers = new Map<string, { timer: number; startedAt: number }>();
 const SAMPLE = [
   "Here's a short answer with some **Markdown**.\n\n",
   "```html\n<!doctype html><h1 style=\"color:#b8572f\">Hello</h1><button onclick=\"this.textContent='Clicked'\">Click</button>\n```\n\n",
@@ -65,16 +65,28 @@ function addMsg(m: Partial<Message> & { chat_id: string; speaker: Message["speak
 }
 function stream(msg: Message, done?: () => void) {
   const acct = accounts.find((a) => a.id === seats.find((s) => s.id === msg.seat_id)?.account_id);
-  if (acct?.id === "a2") {
-    // Simulate an account at its usage limit.
-    const t = window.setTimeout(() => {
+  const startedAt = performance.now();
+  function schedule(step: () => void, delay: number) {
+    timers.set(msg.id, { timer: window.setTimeout(step, delay), startedAt });
+  }
+  if (!acct) {
+    schedule(() => {
       timers.delete(msg.id);
-      Object.assign(msg, { status: "usage_limit", elapsed_ms: 900, error: "You've hit your weekly limit · resets Dec 18, 9pm" });
+      Object.assign(msg, { status: "failed", text: "", elapsed_ms: null, error: "This seat's account was removed in Settings" });
+      fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
+      done?.();
+    }, 0);
+    return;
+  }
+  if (acct.id === "a2") {
+    // Simulate an account at its usage limit.
+    schedule(() => {
+      timers.delete(msg.id);
+      Object.assign(msg, { status: "usage_limit", elapsed_ms: Math.floor(performance.now() - startedAt), error: "You've hit your weekly limit · resets Dec 18, 9pm" });
       fire("account-limit", { account_id: acct.id, limited: true, resets_at: null });
       fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
       done?.();
     }, 900);
-    timers.set(msg.id, t);
     return;
   }
   let i = 0;
@@ -83,29 +95,30 @@ function stream(msg: Message, done?: () => void) {
       msg.text += SAMPLE[i];
       fire("chat-event", { kind: "delta", chat_id: msg.chat_id, message_id: msg.id, text: SAMPLE[i] });
       i++;
-      timers.set(msg.id, window.setTimeout(step, 500 + Math.random() * 500));
+      schedule(step, 500 + Math.random() * 500);
     } else {
-      Object.assign(msg, { status: "done", elapsed_ms: Date.now() - msg.created_at });
+      Object.assign(msg, { status: "done", elapsed_ms: Math.floor(performance.now() - startedAt) });
       timers.delete(msg.id);
       fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
       done?.();
     }
   };
-  timers.set(msg.id, window.setTimeout(step, 400));
+  schedule(step, 400);
 }
 
 // Track the current round reply separately from summaries in the same chat.
 const engines = new Map<string, string>();
 
 function clearReplyTimer(id: string) {
-  clearTimeout(timers.get(id));
+  clearTimeout(timers.get(id)?.timer);
   timers.delete(id);
 }
 
 function stopReply(m: Message) {
-  if (!timers.has(m.id)) throw new Error("That reply isn't running");
+  const attempt = timers.get(m.id);
+  if (!attempt) throw new Error("That reply isn't running");
   clearReplyTimer(m.id);
-  Object.assign(m, { status: "stopped", elapsed_ms: Date.now() - m.created_at });
+  Object.assign(m, { status: "stopped", elapsed_ms: Math.floor(performance.now() - attempt.startedAt) });
   fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id });
   if (engines.get(m.chat_id) === m.id) {
     engines.delete(m.chat_id);
@@ -136,7 +149,7 @@ function runGroup(chat: Chat, rounds: number, only: unknown) {
     stream(m, () => {
       if (m.status !== "done") {
         engines.delete(chatId);
-        fire("group-state", { chat_id: chatId, running: false, round: item.r, rounds, speaker: null, error: `${item.s.label} couldn't reply (usage limit).`, trimmed: 0 });
+        fire("group-state", { chat_id: chatId, running: false, round: item.r, rounds, speaker: null, error: `${item.s.label} couldn't reply. ${m.error ?? m.status}`, trimmed: 0 });
         return;
       }
       next();
@@ -509,6 +522,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         }
         item.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied";
         fire("thread-event", { thread_id: thread.id, kind: "item_updated", item });
+        if (!mockItems.some((i) => i.thread_id === thread.id && i.kind === "approval" && i.status === "open")) {
+          thread.status = "working";
+          thread.error = null;
+          thread.updated_at = Date.now();
+          thread.last_activity = "Working";
+          fire("thread-event", { thread_id: thread.id, kind: "status", status: thread.status, error: null });
+        }
         return null;
       }
       case "files_list": return scoped(files).map(({ name, size, modified, kind }) => ({ name, size, modified, kind }));
