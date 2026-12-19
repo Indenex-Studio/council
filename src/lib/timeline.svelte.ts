@@ -52,7 +52,9 @@ onForget(removal => {
   if (kind === "thread") streams.delete(id);
   if (kind === "chat") {
     drafts.delete("ask:" + id);
-    drafts.delete("group:" + id);
+    for (const key of drafts.keys()) {
+      if (key === "group:" + id || key.startsWith("group:" + id + ":")) drafts.delete(key);
+    }
   } else drafts.delete((kind === "thread" ? "ThreadView:" : "ProjectChat:") + id);
 });
 const observers = new Set<(e: ThreadEvent) => void>();

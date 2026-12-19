@@ -180,13 +180,22 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
     chats::group_start(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
 }
 
+// A relink must not slip between the association check and starting a group
+// action. Concurrent sends can share this lock. Running engines and summaries
+// protect the association after the launch command returns.
+static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String) -> R<()> {
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
     chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>) -> R<()> {
+pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
     chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds, only).await.map_err(err)
 }
 
@@ -196,7 +205,9 @@ pub async fn group_stop(st: State<'_, Shared>, chat_id: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String) -> R<()> {
+pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
     chats::group_summarize(st.inner().clone(), chats::tauri_sink(app), chat_id, account_id).await.map_err(err)
 }
 
@@ -994,7 +1005,9 @@ pub fn project_group_chats(st: State<'_, Shared>, project_id: String) -> R<Vec<c
 }
 
 #[tauri::command]
-pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String) -> R<()> {
+pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
     chats::project_group_to_coordinator(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
 }
 
@@ -1257,15 +1270,18 @@ pub fn remote_revoke(st: State<'_, Shared>, id: String) -> R<()> {
 /// Link a group chat to a project (or unlink it): its seats then get the project's instructions and
 /// files, and read its repo.
 #[tauri::command]
-pub fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>) -> R<()> {
-    let chat = st.store.chat(&chat_id).map_err(err)?;
-    if chat.kind != "group" {
-        return Err("Only group chats can belong to a project".into());
+pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>, expected_project: Option<String>) -> R<()> {
+    let _link = GROUP_LINK.write().await;
+    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    if st.engines.lock().await.contains_key(&chat_id) || st.store.has_running_message(&chat_id).map_err(err)? {
+        return Err("Wait for the group chat to finish before changing projects.".into());
     }
     if let Some(p) = &project_id {
         st.store.project(p).map_err(err)?;
     }
-    st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)
+    st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)?;
+    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "project_id": project_id}));
+    Ok(())
 }
 
 // ---- Backup to GitHub ---------------------------------------------------------------------------

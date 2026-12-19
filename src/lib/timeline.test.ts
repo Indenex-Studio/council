@@ -2,12 +2,12 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { api, type ProjectChat, type ThreadView } from "./api.svelte";
 import { forgetHistory, historyCache, HistoryCache } from "./historyCache";
-import { chat } from "./chat.svelte";
+import { chat, groupDraft } from "./chat.svelte";
 import { anchor, draftFor, PAGE, Timeline } from "./timeline.svelte";
 
 const listeners = vi.hoisted(() => new Map<string, (e: unknown) => void>());
 vi.mock("./api.svelte", () => ({
-  api: { replyRetry: vi.fn(), chatsRecent: async () => [], accountLimits: async () => [], groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn(), threadRunning: vi.fn() },
+  api: { chatSetProject: vi.fn(), replyRetry: vi.fn(), chatsRecent: async () => [], accountLimits: async () => [], groupPost: vi.fn(), groupRun: vi.fn(), chatGet: vi.fn(), projectChat: vi.fn(), threadGet: vi.fn(), threadRunning: vi.fn() },
   onEvent: async (name: string, cb: (e: unknown) => void) => {
     listeners.set(name, cb);
     return () => listeners.delete(name);
@@ -343,7 +343,7 @@ it("discards a rejected cached read, including its unverified controls", async (
 
 function groupView(id: string, running = false) {
   return {
-    chat: { id, kind: "group" }, seats: [], messages: [], running_group: running, has_older: true,
+    chat: { id, kind: "group", project_id: null }, seats: [], messages: [], running_group: running, has_older: true,
   } as unknown as import("./api.svelte").ChatView;
 }
 
@@ -364,8 +364,8 @@ it("finishes one idle group post in A after A-B-A-B without touching newer draft
   await chat.open("B");
   pending.resolve();
   await first;
-  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original");
-  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A");
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original", null);
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A", null);
   expect(a.text).toBe("new draft");
   expect(b.text).toBe("B draft");
   expect(chat.view?.chat.id).toBe("B");
@@ -373,6 +373,8 @@ it("finishes one idle group post in A after A-B-A-B without touching newer draft
 });
 
 it("does not start a second round for a running group or clear a retyped draft", async () => {
+  vi.mocked(api.chatGet).mockResolvedValueOnce(groupView("A"));
+  await chat.open("A");
   const draft = draftFor("group:A");
   draft.text = "same";
   const post = chat.postGroup("A", null, true);
@@ -384,6 +386,8 @@ it("does not start a second round for a running group or clear a retyped draft",
 });
 
 it("keeps failed posts retryable and never runs a deleted group's pending round", async () => {
+  vi.mocked(api.chatGet).mockResolvedValueOnce(groupView("A"));
+  await chat.open("A");
   const draft = draftFor("group:A");
   draft.text = "retry";
   vi.mocked(api.groupPost).mockRejectedValueOnce("busy");
@@ -502,4 +506,92 @@ it("clears finished out-of-window retries immediately and keeps a newer stream d
   } finally {
     vi.useRealTimers();
   }
+});
+
+function linkedView(project: string | null) {
+  const v = groupView("G");
+  v.chat.project_id = project;
+  v.revision = "revision-" + project;
+  return v;
+}
+
+it("does not expose a previous project's warm group or send until association is verified", async () => {
+  const check = deferred<ReturnType<typeof linkedView>>();
+  const get = vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A")).mockReturnValueOnce(check.promise);
+  await chat.open("G", "A");
+  groupDraft("G", "A").text = "private to A";
+  const opening = chat.open("G", "B");
+  expect(chat.view).toBeNull();
+  expect(get).toHaveBeenLastCalledWith("G", PAGE);
+  expect(groupDraft("G", "B").text).toBe("");
+  groupDraft("G", "B").text = "post to B";
+  await chat.postGroup("G", null, false);
+  expect(api.groupPost).not.toHaveBeenCalled();
+  check.resolve(linkedView("B"));
+  await opening;
+  await chat.postGroup("G", "seat-B", false);
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("G", "post to B", "B");
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, "seat-B", "B");
+  expect(groupDraft("G", "A").text).toBe("private to A");
+});
+
+it("disables a same-project preview and rejects a revalidation for a different association", async () => {
+  const check = deferred<ReturnType<typeof linkedView>>();
+  const get = vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A")).mockReturnValueOnce(check.promise);
+  await chat.open("G", "A");
+  await chat.open(null);
+  const opening = chat.open("G", "A");
+  expect(chat.view?.chat.project_id).toBe("A");
+  expect(get).toHaveBeenLastCalledWith("G", PAGE, "revision-A");
+  groupDraft("G", "A").text = "do not send";
+  await chat.postGroup("G", null, false);
+  expect(chat.contextReady).toBe(false);
+  check.resolve(linkedView(null));
+  await opening;
+  expect(chat.view).toBeNull();
+  expect(historyCache.get("chat", "G", "A")).toBeUndefined();
+  expect(api.groupPost).not.toHaveBeenCalled();
+});
+
+it("evicts before relink, ignores a late read and waits for fresh destination context", async () => {
+  const old = deferred<ReturnType<typeof linkedView>>();
+  const next = deferred<ReturnType<typeof linkedView>>();
+  const link = deferred<void>();
+  vi.mocked(api.chatSetProject).mockReturnValueOnce(link.promise);
+  vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A")).mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+  await chat.open("G", "A");
+  const reload = chat.reload();
+  const relink = chat.relink("G", "B");
+  expect(api.chatSetProject).toHaveBeenCalledExactlyOnceWith("G", "B", "A");
+  expect(chat.view).toBeNull();
+  expect(historyCache.get("chat", "G", "A")).toBeUndefined();
+  old.resolve(linkedView("A"));
+  await reload;
+  expect(chat.view).toBeNull();
+  link.resolve();
+  expect(await relink).toBe(true);
+  const opening = chat.open("G", "B");
+  expect(chat.view).toBeNull();
+  next.resolve(linkedView("B"));
+  await opening;
+  expect(chat.view?.chat.project_id).toBe("B");
+});
+
+it("keeps a pending post and its round scoped to A when switching to another chat", async () => {
+  const posted = deferred<void>();
+  vi.mocked(api.groupPost).mockReturnValueOnce(posted.promise);
+  vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A")).mockResolvedValueOnce(groupView("other"));
+  await chat.open("G", "A");
+  const draft = groupDraft("G", "A");
+  draft.text = "first";
+  const send = chat.postGroup("G", null, false);
+  expect(await chat.relink("G", null)).toBe(false);
+  expect(api.chatSetProject).not.toHaveBeenCalled();
+  await chat.open("other");
+  draft.text = "next";
+  posted.resolve();
+  await send;
+  expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, null, "A");
+  expect(draft.text).toBe("next");
+  expect(chat.view?.chat.id).toBe("other");
 });
