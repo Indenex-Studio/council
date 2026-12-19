@@ -36,6 +36,8 @@ pub struct Message {
     pub speaker: String,
     pub label: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// running | done | failed | stopped | usage_limit | not_signed_in | timed_out
     pub status: String,
     pub elapsed_ms: Option<i64>,
@@ -75,11 +77,13 @@ fn msg_row(r: &Row) -> rusqlite::Result<Message> {
         error: r.get(8)?,
         exchange: r.get(9)?,
         created_at: r.get(10)?,
+        images: serde_json::from_str(&r.get::<_, String>(11)?).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e)))?,
     })
 }
 const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at, association_generation";
 const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
-const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at";
+const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at, images";
 
 impl Store {
     pub fn create_chat(&self, kind: &str, title: &str) -> Result<Chat> {
@@ -219,10 +223,14 @@ impl Store {
     }
 
     pub fn add_message(&self, m: NewMessage) -> Result<Message> {
+        self.add_message_with_images(m, &[])
+    }
+
+    pub fn add_message_with_images(&self, m: NewMessage, images: &[String]) -> Result<Message> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(
-            "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms()],
+            "INSERT INTO messages(id, chat_id, seat_id, speaker, label, text, status, exchange, created_at, images) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, m.chat_id, m.seat_id, m.speaker, m.label, m.text, m.status, m.exchange, now_ms(), serde_json::to_string(images)?],
         )?;
         self.touch_chat(m.chat_id)?;
         self.message(&id)

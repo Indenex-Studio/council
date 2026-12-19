@@ -583,7 +583,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -817,25 +817,33 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
-    crate::chats::validate_prompt(text)?;
+    send_with(st, sink, thread_id, text, from, &[]).await
+}
+
+pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String]) -> Result<()> {
+    let mut prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud && !images.is_empty() {
+        bail!("Cloud workers cannot receive images. Remove the attachments or use a local or device worker.");
+    }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
-    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
+    let data = (!images.is_empty()).then(|| serde_json::json!({"images": images}));
+    let it = st.store.add_item(thread_id, "user", from, text, data.as_ref(), None, None)?;
     emit_item(&sink, &it);
-    let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    prompt.text = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
     if is_running(&st, thread_id).await {
-        command(&st, thread_id, Cmd::Send(labelled)).await
+        command(&st, thread_id, Cmd::Send(prompt)).await
     } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
+        start_cloud(st.clone(), sink, &thread, Some(prompt.text)).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(labelled)).await
+        worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(prompt)).await
     }
 }
 
@@ -905,7 +913,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg.map(Into::into)).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -928,7 +936,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff.into())).await
 }
 
 /// A plain summary built from the timeline and git, no model call.

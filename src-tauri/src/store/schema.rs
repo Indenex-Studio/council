@@ -293,6 +293,7 @@ const MIGRATIONS: &[&str] = &[
         UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
     END;
     "#,
+    "ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]';",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

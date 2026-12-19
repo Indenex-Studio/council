@@ -167,15 +167,15 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 }
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
-pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: crate::backends::Prompt, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
     if super::is_running(st, thread_id).await {
-        super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+        super::command(st, thread_id, super::worker::Cmd::Send(sent)).await
     } else {
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), t.generation, spec, Some(sent.to_string())).await
+        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), t.generation, spec, Some(sent)).await
     }
 }
 
@@ -191,14 +191,7 @@ pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &s
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
 pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String]) -> Result<()> {
-    let files: Vec<std::path::PathBuf> = images.iter().map(|id| crate::visuals::chat_image(&st.paths.data, id).map(|(p, _)| p).context("A pasted image went missing; paste it again")).collect::<Result<_>>()?;
-    if images.len() > 10 {
-        bail!("At most 10 images per message");
-    }
-    if files.is_empty() {
-        crate::chats::validate_prompt(text)?;
-    }
-    let marks: String = files.iter().map(|p| format!("\n{}", crate::backends::image_marker(p))).collect();
+    let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let project = st.store.project(project_id)?;
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
@@ -208,12 +201,12 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
         let notes = take_notes(&st, project_id);
-        let sent = if notes.is_empty() { format!("{text}{marks}") } else { format!("{}\n\n{text}{marks}", notes.join("\n")) };
+        let sent = if notes.is_empty() { format!("{text}") } else { format!("{}\n\n{text}", notes.join("\n")) };
         for n in &notes {
             let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
             emit_item(&sink, &it);
         }
-        deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await?;
+        deliver(&st, &sink, &c.id, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images.clone() }, Some(chat.clone())).await?;
     }
     if to_reviewer {
         let r = seat(&st, &project, "reviewer")?;
@@ -225,8 +218,8 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
                 context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
             }
         }
-        let sent = format!("{context}[{me}]: {text}{marks}");
-        deliver(&st, &sink, &r.id, "user", &me, text, &sent, Some(chat)).await?;
+        let sent = format!("{context}[{me}]: {text}");
+        deliver(&st, &sink, &r.id, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images }, Some(chat)).await?;
     }
     Ok(())
 }
@@ -271,7 +264,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone())).await
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone().into())).await
     }
     .await;
     if let Err(e) = started {
@@ -291,7 +284,7 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
             emit_item(sink, &it);
         }
     }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n"))).await;
+    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n").into())).await;
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -387,7 +380,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone())).await
+            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone().into())).await
         }
         .await;
         if let Err(e) = started {
@@ -512,7 +505,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     // Nobody is waiting any more (timed out or restarted): send it as a message.
     let msg = format!("[Council] The user answered your earlier question \"{}\": {answer}", d.question.chars().take(200).collect::<String>());
-    deliver(&st, &sink, &d.thread_id, "note", "Council", &msg, &msg, None).await
+    deliver(&st, &sink, &d.thread_id, "note", "Council", &msg, msg.clone().into(), None).await
 }
 
 #[cfg(test)]

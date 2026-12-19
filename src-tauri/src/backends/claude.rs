@@ -155,25 +155,19 @@ fn mcp_config_json(council: Option<&McpLaunch>, servers: &[crate::settings::McpS
 }
 
 /// A user message line for `--input-format stream-json`.
-pub fn user_message_line(text: &str) -> String {
-    let (text, imgs) = split_images(text);
-    if imgs.is_empty() {
-        return json!({"type": "user", "message": {"role": "user", "content": text}}).to_string();
-    }
-    use base64::Engine;
+pub fn user_message_line(prompt: &Prompt) -> Result<String> {
     let mut content = vec![];
-    for p in &imgs {
-        let Ok(bytes) = std::fs::read(p) else { continue };
-        let mime = match p.extension().and_then(|e| e.to_str()) {
-            Some("jpg") | Some("jpeg") => "image/jpeg",
-            Some("webp") => "image/webp",
-            Some("gif") => "image/gif",
-            _ => "image/png",
-        };
-        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}));
+    for path in &prompt.images {
+        let (mime, data) = encoded_image(path)?;
+        content.push(json!({"type":"image", "source":{"type":"base64", "media_type":mime, "data":data}}));
     }
-    content.push(json!({"type": "text", "text": if text.trim().is_empty() { "(image)".to_string() } else { text }}));
-    json!({"type": "user", "message": {"role": "user", "content": content}}).to_string()
+    let content = if content.is_empty() {
+        json!(prompt.text)
+    } else {
+        content.push(json!({"type":"text", "text":prompt.body()}));
+        json!(content)
+    };
+    Ok(json!({"type":"user", "message":{"role":"user", "content":content}}).to_string())
 }
 
 /// Ask a running session to stop its current turn (the process stays up).
@@ -513,18 +507,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let img = d.path().join("a.png");
         std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
-        let msg = format!("look at this\n{}", image_marker(&img));
-        let v: Value = serde_json::from_str(&user_message_line(&msg)).unwrap();
+        let msg = Prompt { text: "look at this".into(), images: vec![img.clone()] };
+        let v: Value = serde_json::from_str(&user_message_line(&msg).unwrap()).unwrap();
         let c = v["message"]["content"].as_array().unwrap();
         assert_eq!(c[0]["type"], "image");
         assert_eq!(c[0]["source"]["media_type"], "image/png");
         assert_eq!(c[1]["text"], "look at this");
-        let plain: Value = serde_json::from_str(&user_message_line("hi")).unwrap();
+        let plain: Value = serde_json::from_str(&user_message_line(&"hi".into()).unwrap()).unwrap();
         assert_eq!(plain["message"]["content"], "hi");
-        let x = super::super::codex::turn_start_params("t", &msg);
+        let x = super::super::codex::turn_start_params("t", &msg).unwrap();
         assert_eq!(x["input"][0]["text"], "look at this");
-        assert_eq!(x["input"][1]["type"], "localImage");
-        assert_eq!(x["input"][1]["path"], img.to_string_lossy().as_ref());
+        assert_eq!(x["input"][1]["type"], "image");
+        assert_eq!(x["input"][1]["url"], format!("data:image/png;base64,{}", c[0]["source"]["data"].as_str().unwrap()));
+        assert_eq!(super::super::codex::turn_steer_params("t", "u", &msg).unwrap()["input"], x["input"]);
+        let missing = Prompt { text: "hi".into(), images: vec![d.path().join("missing")] };
+        assert!(user_message_line(&missing).is_err());
+        assert!(super::super::codex::turn_start_params("t", &missing).is_err());
     }
 
     #[test]
@@ -545,7 +543,7 @@ mod tests {
         assert_eq!(v["response"]["response"]["behavior"], "deny");
         let v: Value = serde_json::from_str(&approval_line("r1", true, &json!({"command": "x"}), "")).unwrap();
         assert_eq!(v["response"]["response"]["updatedInput"]["command"], "x");
-        let v: Value = serde_json::from_str(&user_message_line("hi")).unwrap();
+        let v: Value = serde_json::from_str(&user_message_line(&"hi".into()).unwrap()).unwrap();
         assert_eq!(v["message"]["content"], "hi");
     }
 

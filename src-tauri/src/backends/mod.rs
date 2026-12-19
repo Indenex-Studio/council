@@ -424,26 +424,33 @@ mod tests {
     }
 }
 
-/// Pasted images travel inside a message's text as `[[council-image:<path>]]` lines (messages are plain
-/// strings through Council's queues); each CLI gets them as real images when the message is sent.
-pub const IMAGE_MARK: &str = "[[council-image:";
-
-pub fn image_marker(path: &std::path::Path) -> String {
-    format!("{IMAGE_MARK}{}]]", path.display())
+/// Only validated Council files enter the queue. Prompt text is never parsed as a path.
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<PathBuf>,
 }
 
-/// The message's text without the markers, and the images' paths.
-pub fn split_images(text: &str) -> (String, Vec<PathBuf>) {
-    let mut out = vec![];
-    let mut imgs = vec![];
-    for l in text.lines() {
-        match l.trim().strip_prefix(IMAGE_MARK).and_then(|r| r.strip_suffix("]]")) {
-            Some(p) => imgs.push(PathBuf::from(p)),
-            None => out.push(l),
-        }
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Self { text, images: vec![] }
     }
-    if imgs.is_empty() {
-        return (text.to_string(), imgs);
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self { text.to_owned().into() }
+}
+
+impl Prompt {
+    pub fn body(&self) -> &str {
+        if self.text.trim().is_empty() && !self.images.is_empty() { "(image)" } else { &self.text }
     }
-    (out.join("\n").trim_end().to_string(), imgs)
+}
+
+fn encoded_image(path: &std::path::Path) -> Result<(&'static str, String)> {
+    use base64::Engine;
+    use anyhow::Context;
+    let bytes = std::fs::read(path).context("Cannot read attachment. Paste the image again")?;
+    let (mime, _) = crate::visuals::sniff(&bytes).filter(|(m, _)| m.starts_with("image/")).context("Invalid image attachment")?;
+    Ok((mime, base64::engine::general_purpose::STANDARD.encode(bytes)))
 }

@@ -16,6 +16,7 @@ pub fn clamp_rounds(n: u32) -> u32 {
 pub struct Line {
     pub speaker: String,
     pub text: String,
+    pub images: Vec<String>,
 }
 
 /// Messages that belong in the shared transcript: the user's, finished replies, summaries.
@@ -34,12 +35,14 @@ pub fn transcript_lines(messages: &[Message]) -> Vec<Line> {
                 _ => m.label.clone(),
             },
             text: m.text.trim().to_string(),
+            images: m.images.clone(),
         })
         .collect()
 }
 
 fn render(l: &Line) -> String {
-    format!("[{}]: {}\n\n", l.speaker, l.text)
+    let suffix = if l.images.is_empty() { String::new() } else { format!(" [{} attached image(s), in order]", l.images.len()) };
+    format!("[{}]: {}{suffix}\n\n", l.speaker, l.text)
 }
 
 /// Drop the oldest lines (keeping the very first one, which frames the discussion) until the rendered
@@ -75,7 +78,7 @@ pub fn others_phrase(others: &[String]) -> String {
 }
 
 /// The exact turn prompt from the brief, followed by the labelled transcript.
-pub fn turn_prompt(me: &str, others: &[String], lines: &[Line]) -> (String, usize) {
+pub fn turn_prompt(me: &str, others: &[String], lines: &[Line]) -> (String, usize, Vec<String>) {
     let (kept, dropped) = trim(lines, TRANSCRIPT_LIMIT);
     let mut p = format!(
         "You are \"{me}\" in a group discussion with {} and the user. Here is the conversation so far, each message labelled by speaker. Reply as {me}. Respond to the others' points directly: agree, disagree, correct or build on them. Be concise. Don't repeat what's already been said.\n\n",
@@ -89,10 +92,10 @@ pub fn turn_prompt(me: &str, others: &[String], lines: &[Line]) -> (String, usiz
         p.push_str(&render(l));
     }
     p.push_str(&format!("--- End of conversation ---\n\nReply now as {me}, without a speaker label."));
-    (p, dropped)
+    (p, dropped, kept.into_iter().flat_map(|l| l.images).collect())
 }
 
-pub fn summary_prompt(me: &str, lines: &[Line]) -> (String, usize) {
+pub fn summary_prompt(me: &str, lines: &[Line]) -> (String, usize, Vec<String>) {
     let (kept, dropped) = trim(lines, TRANSCRIPT_LIMIT);
     let mut p = format!(
         "You are \"{me}\". Summarize the group discussion below for the user. List, in short bullets: the points everyone agrees on; the disagreements (say who holds which view); and any open questions. Don't add new arguments.\n\n--- Conversation ---\n\n"
@@ -101,7 +104,7 @@ pub fn summary_prompt(me: &str, lines: &[Line]) -> (String, usize) {
         p.push_str(&render(l));
     }
     p.push_str("--- End ---");
-    (p, dropped)
+    (p, dropped, kept.into_iter().flat_map(|l| l.images).collect())
 }
 
 #[cfg(test)]
@@ -121,10 +124,11 @@ mod tests {
             error: None,
             exchange: 0,
             created_at: 0,
+            images: vec![],
         }
     }
     fn line(s: &str, t: &str) -> Line {
-        Line { speaker: s.into(), text: t.into() }
+        Line { speaker: s.into(), text: t.into(), images: vec![] }
     }
 
     #[test]
@@ -180,7 +184,7 @@ mod tests {
 
     #[test]
     fn prompt_has_the_brief_wording() {
-        let (p, dropped) = turn_prompt("Claude", &["ChatGPT".into(), "Claude 2".into()], &[line("User", "Tabs or spaces?"), line("ChatGPT", "Spaces.")]);
+        let (p, dropped, _) = turn_prompt("Claude", &["ChatGPT".into(), "Claude 2".into()], &[line("User", "Tabs or spaces?"), line("ChatGPT", "Spaces.")]);
         assert_eq!(dropped, 0);
         assert!(p.starts_with("You are \"Claude\" in a group discussion with ChatGPT and Claude 2 and the user."));
         assert!(p.contains("Reply as Claude. Respond to the others' points directly: agree, disagree, correct or build on them. Be concise. Don't repeat what's already been said."));

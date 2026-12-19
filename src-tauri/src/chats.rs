@@ -149,7 +149,7 @@ enum Mode {
 }
 
 /// Run one reply for one seat into an existing "running" message. Returns the final status.
-async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) -> TurnStatus {
+async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: crate::backends::Prompt, mode: Mode, cancel: CancellationToken) -> TurnStatus {
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
@@ -177,7 +177,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         }
         let mut raw = Vec::new();
         let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());
-        let out = turn::run(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
+        let out = turn::run_prompt(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
             raw.push(line.to_string());
             for e in events {
                 match e {
@@ -326,7 +326,11 @@ pub(crate) fn title_from(prompt: &str) -> String {
 }
 
 pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
-    validate_prompt(&prompt)?;
+    ask_send_with(st, app, chat_id, prompt, account_ids, &[]).await
+}
+
+pub async fn ask_send_with(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: &[String]) -> Result<AskSent> {
+    let input = crate::visuals::chat_prompt(&st.paths.data, &prompt, images)?;
     if account_ids.is_empty() {
         bail!("Pick at least one seat");
     }
@@ -339,7 +343,7 @@ pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, pro
             }
             c
         }
-        None => st.store.create_chat("ask", &title_from(&prompt))?,
+        None => st.store.create_chat("ask", &title_from(input.body()))?,
     };
     let mut seats = st.store.seats(&chat.id)?;
     for a in &accounts {
@@ -349,17 +353,17 @@ pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, pro
     }
     let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
     let user_name = st.settings().user_name;
-    st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange })?;
+    st.store.add_message_with_images(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange }, images)?;
     for a in &accounts {
         let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
         let m = st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange })?;
-        start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, CancellationToken::new()).await;
+        start_reply(st.clone(), app.clone(), seat, m.id, input.clone(), Mode::Ask, CancellationToken::new()).await;
     }
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(AskSent { chat_id: chat.id })
 }
 
-async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) {
+async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: crate::backends::Prompt, mode: Mode, cancel: CancellationToken) {
     st.replies.lock().await.insert(message_id.clone(), cancel.clone());
     tokio::spawn(run_reply(st, app, seat, message_id, prompt, mode, cancel));
 }
@@ -390,8 +394,8 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
         .messages(&chat.id)?
         .into_iter()
         .find(|x| x.speaker == "user" && x.exchange == m.exchange)
-        .map(|x| x.text)
         .ok_or_else(|| anyhow!("Couldn't find the prompt for this reply"))?;
+    let prompt = crate::visuals::chat_prompt(&st.paths.data, &prompt.text, &prompt.images)?;
     st.store.restart_message(&message_id)?;
     start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
     emit(&app, ChatEvent::Changed { chat_id: chat.id });
@@ -427,13 +431,17 @@ pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Resul
 }
 
 pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: String) -> Result<()> {
-    validate_prompt(&text)?;
+    group_post_with(st, app, chat_id, text, &[]).await
+}
+
+pub async fn group_post_with(st: Arc<AppState>, app: Sink, chat_id: String, text: String, images: &[String]) -> Result<()> {
+    crate::visuals::chat_prompt(&st.paths.data, &text, images)?;
     let chat = st.store.chat(&chat_id)?;
     if chat.kind != "group" {
         bail!("Not a group chat");
     }
     let user_name = st.settings().user_name;
-    st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 })?;
+    st.store.add_message_with_images(NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 }, images)?;
     emit(&app, ChatEvent::Changed { chat_id });
     Ok(())
 }
@@ -488,8 +496,12 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
                         break 'outer;
                     }
                 };
-                let (prompt, trimmed) = groupchat::turn_prompt(&seat.label, &others, &lines);
-                let prompt = format!("{ctx}{prompt}");
+                let (prompt, trimmed, ids) = groupchat::turn_prompt(&seat.label, &others, &lines);
+                let images = match crate::visuals::attachment_paths(&st.paths.data, &ids) {
+                    Ok(images) => images,
+                    Err(e) => { g.error = Some(e.to_string()); break 'outer; }
+                };
+                let prompt = crate::backends::Prompt { text: format!("{ctx}{prompt}"), images };
                 g.trimmed = trimmed;
                 g.speaker = Some(seat.label.clone());
                 emit_group(&app, &g);
@@ -593,13 +605,13 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
         st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "group")?;
     }
     // The project chat so far: the user's messages and the seats' answers, in order (last 20).
-    let mut lines: Vec<(i64, &'static str, String, String)> = vec![];
+    let mut lines: Vec<(i64, &'static str, String, String, Vec<String>)> = vec![];
     for (kind, who) in [("coordinator", "Coordinator"), ("reviewer", "Second seat")] {
         if let Some(t) = st.store.seat_thread(&project_id, kind)? {
             for i in st.store.items(&t.id, None)? {
                 match i.kind.as_str() {
-                    "user" if kind == "coordinator" && i.label != "Council" => lines.push((i.created_at, "user", i.label.clone(), i.text.clone())),
-                    "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone())),
+                    "user" if kind == "coordinator" && i.label != "Council" => lines.push((i.created_at, "user", i.label.clone(), i.text.clone(), i.data.as_ref().and_then(|d| d.get("images")).map(|ids| serde_json::from_value(ids.clone())).transpose()?.unwrap_or_default())),
+                    "assistant" => lines.push((i.created_at, "seat", who.to_string(), i.text.clone(), vec![])),
                     _ => {}
                 }
             }
@@ -607,9 +619,9 @@ pub async fn project_group_start(st: Arc<AppState>, app: Sink, project_id: Strin
     }
     lines.sort_by_key(|l| l.0);
     let seeded = lines.len().min(20);
-    for (_, speaker, label, text) in lines.into_iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+    for (_, speaker, label, text, images) in lines.into_iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
         let text: String = text.chars().take(4000).collect();
-        st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker, label: &label, text: &text, status: "done", exchange: 0 })?;
+        st.store.add_message_with_images(NewMessage { chat_id: &chat.id, seat_id: None, speaker, label: &label, text: &text, status: "done", exchange: 0 }, &images)?;
     }
     let note = if seeded > 0 { format!("Group chat opened from the project chat, with its last {seeded} messages. Everyone sees the project's instructions and files, and can read its repo.") } else { "Group chat for the project. Everyone sees the project's instructions and files, and can read its repo.".into() };
     st.store.add_message(NewMessage { chat_id: &chat.id, seat_id: None, speaker: "system", label: "", text: &note, status: "done", exchange: 0 })?;
@@ -651,11 +663,12 @@ pub async fn group_summarize(st: Arc<AppState>, app: Sink, chat_id: String, acco
         .find(|s| s.role == "group" && s.account_id == account_id)
         .context("That model isn't in this group chat")?;
     let lines = groupchat::transcript_lines(&st.store.messages(&chat_id)?);
-    let (prompt, _) = groupchat::summary_prompt(&seat.label, &lines);
+    let (prompt, _, ids) = groupchat::summary_prompt(&seat.label, &lines);
     let prompt = match chat.project_id.as_deref() {
         Some(p) => format!("{}{prompt}", project_context(&st, p)),
         None => prompt,
     };
+    let prompt = crate::backends::Prompt { text: prompt, images: crate::visuals::attachment_paths(&st.paths.data, &ids)? };
     let m = st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: Some(&seat.id), speaker: "summary", label: &seat.label, text: "", status: "running", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id });
     start_reply(st, app, seat, m.id, prompt, Mode::Fresh, CancellationToken::new()).await;

@@ -169,8 +169,8 @@ pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Op
 }
 
 #[tauri::command]
-pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> R<chats::AskSent> {
-    chats::ask_send(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids).await.map_err(err)
+pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: Option<Vec<String>>) -> R<chats::AskSent> {
+    chats::ask_send_with(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids, &images.unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -196,10 +196,10 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
 static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64, images: Option<Vec<String>>) -> R<()> {
     let _link = GROUP_LINK.read().await;
     st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
-    chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
+    chats::group_post_with(st.inner().clone(), chats::tauri_sink(app), chat_id, text, &images.unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -565,9 +565,9 @@ pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, k
 }
 
 #[tauri::command]
-pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String) -> R<()> {
+pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>) -> R<()> {
     let me = st.settings().user_name;
-    projects::send(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me).await.map_err(err)
+    projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -883,6 +883,22 @@ pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: 
 }
 
 /// Save an image pasted or dropped into a chat box (base64); its id goes with the message.
+/// Desktop only. Requested by a focused composer on explicit paste when WebKit
+/// doesn't expose a screenshot as a File. GTK negotiates image targets only.
+#[tauri::command]
+pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_image(move |_, image| {
+            let result = image.map(|pixbuf| pixbuf.save_to_bufferv("png", &[]).map_err(err)).transpose();
+            let _ = tx.send(result);
+        });
+    }).map_err(err)?;
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
+        .map_err(|_| "Clipboard timed out. Paste again or attach a file.".to_string())?.map_err(err)??;
+    bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
+}
+
 #[tauri::command]
 pub fn chat_image_add(st: State<'_, Shared>, data: String) -> R<String> {
     use base64::Engine;
