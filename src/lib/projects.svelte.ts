@@ -1,6 +1,6 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
-import { clearStream, idleSnapshot, observeThreads, processSnapshot, streamText } from "./timeline.svelte";
+import { clearStream, idleSnapshot, observeThreads, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
 import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
@@ -130,6 +130,7 @@ class ProjectStore {
   // Only retain streaming text, never whole histories. Events may arrive
   // before the initial snapshot identifies the two seat threads.
   private changedWhileOpening = new Set<string>();
+  private seatTransitions = new Map<string, Extract<ThreadEvent, { kind: "status" }>>();
 
   private clearStream(id: string) {
     clearStream(id);
@@ -163,6 +164,7 @@ class ProjectStore {
     const visit = this.chatVisit;
     const changed = processSnapshot();
     const reconcile = idleSnapshot();
+    this.seatTransitions.clear();
     this.chatReading = true;
     try {
       const chat = await api.projectChat(projectId);
@@ -178,6 +180,11 @@ class ProjectStore {
         const seated = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
         if (!seated) this.clearStream(seat.id);
         else if (seat.status === "idle") reconcile(seat.id);
+        const transition = this.seatTransitions.get(seat.id);
+        if (transition) {
+          seat.status = transition.status;
+          seat.error = transition.error ?? null;
+        }
         const text = streamText(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -238,7 +245,7 @@ class ProjectStore {
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
-      else if (wasIdle && view.thread.status !== "waiting_for_you") reconcile(id);
+      else if (wasIdle) reconcile(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
@@ -270,6 +277,7 @@ class ProjectStore {
     const running = scope === "header" ? ++this.runningRequest : null;
     const activity = this.activityRevision;
     const plan = this.planRevision;
+    const before = streamVersion(view.thread.id);
     const reconcile = idleSnapshot();
     try {
       const fresh = await api.threadGet(view.thread.id, 0);
@@ -281,16 +289,20 @@ class ProjectStore {
       // Opening already merged the events and may have a newer registry
       // probe pending. Its Git follow-up must not replace either result.
       if (running === null) return;
-      this.applyRunning(view, running, fresh.running);
       const current = view.thread;
-      if (fresh.thread.status === "idle" && current.status !== "waiting_for_you") {
+      const latest = running === this.runningRequest;
+      const partial = streamVersion(current.id);
+      const newerText = partial !== undefined && partial !== before;
+      if (latest && fresh.thread.status === "idle") {
         reconcile(current.id);
         this.live = streamText(current.id) ?? "";
       }
+      if (!newerText) this.applyRunning(view, running, fresh.running);
+      const acceptStatus = latest && !newerText && ["starting", "working", "waiting_for_you"].includes(current.status);
       view.thread = {
         ...fresh.thread,
-        status: current.status,
-        error: current.error,
+        status: acceptStatus ? fresh.thread.status : current.status,
+        error: acceptStatus ? fresh.thread.error : current.error,
         last_activity: activity === this.activityRevision ? fresh.thread.last_activity : current.last_activity,
         plan: plan === this.planRevision ? fresh.thread.plan : current.plan,
       };
@@ -313,6 +325,7 @@ class ProjectStore {
     } else if (e.kind === "delta") {
       if (seat) this.chatLive[id] = streamText(id) ?? "";
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
+      if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
       if (endsReply(e)) this.clearStream(id);
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);

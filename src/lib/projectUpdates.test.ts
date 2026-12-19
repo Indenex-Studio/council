@@ -720,3 +720,108 @@ it("a late idle snapshot preserves a new worker generation, even with identical 
     vi.useRealTimers();
   }
 });
+
+it.each(["worker", "coordinator", "reviewer"])(
+  "an idle read retires the prior turn even when the new %s turn pauses", async role => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "turn-" + role;
+    const worker = role === "worker";
+    const live = () => worker ? projects.live : projects.chatLive[id];
+    const snapshot = { id, status: "idle" } as Thread;
+    const chat = deferred<ProjectChat>();
+    const thread = deferred<ThreadView>();
+    try {
+      app.view = { kind: "project", section: "chat", id };
+      if (worker) vi.mocked(api.threadGet).mockReset().mockReturnValueOnce(thread.promise)
+        .mockResolvedValue(workerSnapshot(id, true));
+      else vi.mocked(api.projectChat).mockReset().mockReturnValueOnce(chat.promise);
+      emit({ kind: "delta", thread_id: id, text: "old" });
+      const opening = worker ? projects.openThread(id) : projects.openChat(id);
+      emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: "new" });
+      emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      if (worker) thread.resolve({ ...workerSnapshot(id, true), thread: snapshot });
+      else chat.resolve({
+        coordinator: role === "coordinator" ? snapshot : null, reviewer: role === "reviewer" ? snapshot : null,
+        coordinator_running: true, reviewer_running: true, items: [], decisions: [],
+        has_older: false, revision: "", unchanged: false,
+      });
+      await opening;
+      expect(live()).toBe("new");
+      const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
+      expect((worker ? projects.view?.thread : seat)?.status).toBe("waiting_for_you");
+      emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: " resumed" });
+      expect(live()).toBe("new resumed");
+    } finally {
+      await projects.openThread(null);
+      await projects.openChat(null);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["none", "approval", "restart", "delta", "next turn"])(
+  "an idle header ends busy state unless overtaken by a newer transition (%s)", async transition => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "busy-" + transition;
+    const header = deferred<ThreadView>();
+    const newer = deferred<ThreadView>();
+    try {
+      vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(workerSnapshot(id, true))
+        .mockReturnValueOnce(header.promise).mockReturnValue(newer.promise);
+      await projects.openThread(id);
+      emit({ kind: "delta", thread_id: id, text: "old" });
+      emit({ kind: "status", thread_id: id, status: "working" });
+      if (transition === "approval") emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      if (transition === "restart") emit({ kind: "process", thread_id: id, generation: 314, running: true });
+      if (transition === "next turn") {
+        emit({ kind: "status", thread_id: id, status: "idle" });
+        emit({ kind: "status", thread_id: id, status: "working" });
+      }
+      if (["restart", "delta", "next turn"].includes(transition)) emit({ kind: "delta", thread_id: id, text: "new" });
+      const result = workerSnapshot(id, true);
+      result.thread.status = "idle";
+      header.resolve(result);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(projects.live).toBe(transition === "none" ? "" : transition === "approval" ? "old" : "new");
+      expect(projects.view?.thread.status).toBe(transition === "none" ? "idle" :
+        transition === "approval" ? "waiting_for_you" : "working");
+      expect(projects.view?.running).toBe(true);
+    } finally {
+      await projects.openThread(null);
+      newer.resolve(workerSnapshot(id, true));
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["pause", "turn"])("a delayed idle read honors the exact %s boundary", async boundary => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "boundary-" + boundary;
+    const snapshot = workerSnapshot(id, true);
+    snapshot.thread.status = "idle";
+    vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(snapshot);
+    emit({ kind: "delta", thread_id: id, text: "one" });
+    const opening = projects.openThread(id);
+    emit({ kind: "delta", thread_id: id, text: " two" });
+    if (boundary === "turn") {
+      emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: "three" });
+    }
+    emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+    await opening;
+    expect(projects.live).toBe(boundary === "turn" ? "three" : "one two");
+    expect(projects.view?.thread.status).toBe("waiting_for_you");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
