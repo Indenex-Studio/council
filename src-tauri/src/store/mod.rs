@@ -72,7 +72,10 @@ impl Store {
     }
 
     pub(crate) fn bind_route(&self, id: &str, project: Option<&str>, thread: Option<&str>, chat: Option<&str>, route: &str) -> Result<()> {
-        let db = self.conn();
+        Self::bind_route_on(&self.conn(), id, project, thread, chat, route)
+    }
+
+    fn bind_route_on(db: &Connection, id: &str, project: Option<&str>, thread: Option<&str>, chat: Option<&str>, route: &str) -> Result<()> {
         db.execute(
             "INSERT INTO send_routes(id,project_id,thread_id,chat_id,route) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
             params![id, project, thread, chat, route],

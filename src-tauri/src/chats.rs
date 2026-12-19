@@ -325,6 +325,42 @@ pub(crate) fn title_from(prompt: &str) -> String {
     t
 }
 
+fn prepare_ask(
+    st: &AppState, attempt: &crate::outgoing::Attempt, chat_id: Option<String>, prompt: &str,
+    accounts: &[Account], reply: Option<&crate::replies::Quote>,
+) -> Result<(crate::store::Chat, Vec<Seat>, i64)> {
+    let previous = st.store.find_message(&attempt.id)?;
+    let mut recipients: Vec<_> = accounts.iter().map(|a| a.id.clone()).collect();
+    recipients.sort();
+    recipients.dedup();
+    let existing = chat_id.or_else(|| previous.as_ref().map(|m| m.chat_id.clone()));
+    let chat = match &existing {
+        Some(id) => st.store.chat(id)?,
+        None => st.store.first_ask(&attempt.id, &title_from(prompt), &recipients)?,
+    };
+    if chat.kind != "ask" {
+        bail!("This chat is a group chat now; post in the group timeline instead");
+    }
+    if existing.is_some() {
+        attempt.bind_chat(&st.store, &chat.id, &recipients)?;
+    }
+    let mut seats = st.store.seats(&chat.id)?;
+    for a in accounts {
+        if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
+            seats.push(st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?);
+        }
+    }
+    let exchange = if let Some(user) = previous {
+        user.exchange
+    } else {
+        let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
+        let user_name = st.settings().user_name;
+        st.store.insert_message(&attempt.id, NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: prompt, status: "done", exchange }, reply)?;
+        exchange
+    };
+    Ok((chat, seats, exchange))
+}
+
 pub async fn ask_send(st: Arc<AppState>, app: Sink, chat_id: Option<String>, prompt: String, account_ids: Vec<String>) -> Result<AskSent> {
     ask_send_reply(st, app, chat_id, prompt, account_ids, None, None).await
 }
@@ -336,36 +372,8 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
         bail!("Pick at least one seat");
     }
     let attempt = crate::outgoing::Attempt::begin(send_id, ("ask", &chat_id, &prompt, reply_to))?;
-    let previous = st.store.find_message(&attempt.id)?;
     let accounts: Vec<Account> = account_ids.iter().map(|id| st.store.account(id)).collect::<Result<_>>()?;
-    let chat = match chat_id.or_else(|| previous.as_ref().map(|m| m.chat_id.clone())) {
-        Some(id) => {
-            let c = st.store.chat(&id)?;
-            if c.kind != "ask" {
-                bail!("This chat is a group chat now; post in the group timeline instead");
-            }
-            c
-        }
-        None => st.store.create_chat("ask", &title_from(&prompt))?,
-    };
-    let mut recipients = account_ids;
-    recipients.sort();
-    recipients.dedup();
-    attempt.bind_chat(&st.store, &chat.id, &recipients)?;
-    let mut seats = st.store.seats(&chat.id)?;
-    for a in &accounts {
-        if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
-            seats.push(st.store.add_seat(&chat.id, &a.id, a.kind.as_str(), &a.name, "ask")?);
-        }
-    }
-    let exchange = if let Some(user) = previous {
-        user.exchange
-    } else {
-        let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
-        let user_name = st.settings().user_name;
-        st.store.insert_message(&attempt.id, NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: &prompt, status: "done", exchange }, reply.as_ref())?;
-        exchange
-    };
+    let (chat, seats, exchange) = prepare_ask(&st, &attempt, chat_id, &prompt, &accounts, reply.as_ref())?;
     let prompt = crate::replies::context(&prompt, reply.as_ref());
     for a in &accounts {
         let seat = seats.iter().find(|s| s.role == "ask" && s.account_id == a.id).cloned().expect("added above");
@@ -745,6 +753,46 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn first_ask_recovers_route_seats_and_prompt_after_interrupted_writes() {
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = AppState::new(Paths::under(root), Store::in_memory().unwrap(), Settings::default());
+        let db = &st.store;
+        let accounts = [
+            db.add_account(BackendKind::Claude, "One", None).unwrap(),
+            db.add_account(BackendKind::Codex, "Two", None).unwrap(),
+        ];
+        let token = uuid::Uuid::new_v4().to_string();
+        let prepare = |seats: &[Account]| {
+            let attempt = crate::outgoing::Attempt::begin(Some(&token), "first ask").unwrap();
+            prepare_ask(&st, &attempt, None, "hello", seats, None)
+        };
+        db.conn().execute_batch("
+            CREATE TEMP TRIGGER fail_route BEFORE INSERT ON send_routes BEGIN SELECT RAISE(ABORT, 'route'); END;
+            CREATE TEMP TRIGGER fail_seat BEFORE INSERT ON seats WHEN NEW.sort = 1 BEGIN SELECT RAISE(ABORT, 'seat'); END;
+            CREATE TEMP TRIGGER fail_prompt BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'prompt'); END;
+        ").unwrap();
+        assert!(prepare(&accounts).is_err());
+        assert!(db.recent_chats(10).unwrap().is_empty());
+        db.conn().execute_batch("DROP TRIGGER fail_route").unwrap();
+        assert!(prepare(&accounts).is_err());
+        let id = db.recent_chats(10).unwrap()[0].id.clone();
+        assert_eq!(db.seats(&id).unwrap().len(), 1);
+        assert!(prepare(&accounts[..1]).err().unwrap().to_string().contains("Recipients changed"));
+        db.conn().execute_batch("DROP TRIGGER fail_seat").unwrap();
+        assert!(prepare(&accounts).is_err());
+        assert_eq!(db.seats(&id).unwrap().len(), 2);
+        assert!(db.messages(&id).unwrap().is_empty());
+        db.conn().execute_batch("DROP TRIGGER fail_prompt").unwrap();
+        for _ in 0..2 {
+            let (chat, seats, exchange) = prepare(&accounts).unwrap();
+            assert_eq!(chat.id, id);
+            assert_eq!((seats.len(), exchange), (2, 0));
+        }
+        assert_eq!(db.recent_chats(10).unwrap().len(), 1);
+        assert_eq!(db.messages(&id).unwrap().len(), 1);
+    }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
 

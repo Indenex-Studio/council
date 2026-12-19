@@ -96,6 +96,30 @@ impl Store {
         self.chat(&id)
     }
 
+    // The route is a recovery record even if seat or prompt insertion fails.
+    // Never commit an empty first chat without a way to find it on retry.
+    pub(crate) fn first_ask(&self, attempt: &str, title: &str, recipients: &[String]) -> Result<Chat> {
+        let route = serde_json::to_string(recipients)?;
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let bound: Option<String> = tx.query_row(
+            "SELECT chat_id FROM send_routes WHERE id = ?1", [attempt], |r| r.get(0),
+        ).optional()?;
+        let id = match bound {
+            Some(id) => id,
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO chats(id, kind, title, created_at, updated_at) VALUES (?1, 'ask', ?2, ?3, ?3)",
+                    params![id, title, now_ms()])?;
+                id
+            }
+        };
+        Self::bind_route_on(&tx, attempt, None, None, Some(&id), &route)?;
+        let chat = tx.query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE id = ?1"), [&id], chat_row)?;
+        tx.commit()?;
+        Ok(chat)
+    }
+
     pub fn chat(&self, id: &str) -> Result<Chat> {
         self.conn()
             .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE id = ?1"), params![id], chat_row)
