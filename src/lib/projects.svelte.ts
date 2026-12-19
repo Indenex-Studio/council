@@ -7,6 +7,11 @@ import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
 
+
+function turnFinished(status: Thread["status"]) {
+  return status === "idle" || status === "failed" || status === "usage_limit";
+}
+
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
   // and history item add dependencies on each navigation.
@@ -184,9 +189,11 @@ class ProjectStore {
           if (seat === chat.coordinator) chat.coordinator_running = running;
           else chat.reviewer_running = running;
         }
-        const seated = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
-        if (!seated) this.clearStream(seat.id);
-        else if (seat.status === "idle") reconcile(seat.id);
+        const running = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
+        const message = streamVersion(seat.id)?.messageId;
+        if (!running || (message && chat.items.some(item => item.id === message))) this.clearStream(seat.id);
+        else if (turnFinished(seat.status)) reconcile(seat.id);
+        // Reconcile against the original snapshot before overlaying events.
         const transition = this.seatTransitions.get(seat.id);
         if (transition) {
           seat.status = transition.status;
@@ -259,13 +266,14 @@ class ProjectStore {
     try {
       const view = await api.threadGet(id);
       if (this.opening !== opening) return;
-      const wasIdle = view.thread.status === "idle";
+      const finished = turnFinished(view.thread.status);
       this.itemPositions = opening.merge(view);
       this.view = view;
       // A reconnect can miss the final assistant item and process exit.
       // Use the merged result so a newer registration wins over a stale read.
-      if (view.running === false) this.clearStream(id);
-      else if (wasIdle) reconcile(id);
+      const message = streamVersion(id)?.messageId;
+      if (view.running === false || (message && this.itemPositions.has(message))) this.clearStream(id);
+      else if (finished) reconcile(id);
       else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
@@ -314,7 +322,7 @@ class ProjectStore {
       const latest = running === this.runningRequest;
       const partial = streamVersion(current.id);
       const newerText = partial !== undefined && partial !== before;
-      if (latest && fresh.thread.status === "idle") {
+      if (latest && turnFinished(fresh.thread.status)) {
         // A retry belongs to the same turn. Don't keep slicing off its
         // earlier deltas if another one arrives during confirmation.
         if (scope !== "confirm" || !newerText) reconcile(current.id);

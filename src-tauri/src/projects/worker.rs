@@ -160,6 +160,7 @@ struct Ctx {
     status: String,
     // Local to the event stream. CLI session IDs span multiple turns.
     stream_turn: String,
+    stream_message: Option<String>,
     interrupting: bool,
     stopping: bool,
     raw: Vec<String>,
@@ -192,6 +193,7 @@ impl Ctx {
             label: account.name.clone(),
             status: "starting".into(),
             stream_turn: uuid::Uuid::new_v4().to_string(),
+            stream_message: None,
             interrupting: false,
             stopping: false,
             raw: vec![],
@@ -217,6 +219,7 @@ impl Ctx {
         }
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
+            self.stream_message = None;
         }
         super::status_changed(&self.st, &self.thread_id, &old, s);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error, "turn_id": self.stream_turn}));
@@ -258,11 +261,19 @@ impl Ctx {
                     let _ = self.st.store.set_run_field(&self.thread_id, self.generation, "session_id", &session_id);
                 }
             }
-            BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text, "turn_id": self.stream_turn})),
+            BackendEvent::TextDelta { text } => {
+                let id = self.stream_message.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                emit(&self.sink, &self.thread_id, "delta", json!({"text": text, "turn_id": self.stream_turn, "message_id": id}));
+            }
             BackendEvent::AssistantText { text, final_answer } => {
+                let message = self.stream_message.take();
                 if !text.trim().is_empty() {
                     self.activity(&text);
-                    self.add("assistant", &self.label.clone(), &text, Some(json!({"final": final_answer})), None, None);
+                    let id = message.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let data = json!({"final": final_answer});
+                    if let Ok(item) = self.st.store.add_item_with_id(&id, &self.thread_id, "assistant", &self.label, &text, Some(&data), None, None) {
+                        emit_item(&self.sink, &item);
+                    }
                 }
             }
             BackendEvent::ToolCall { id, kind, title, input } => {
@@ -809,6 +820,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         stream_turn: uuid::Uuid::new_v4().to_string(),
+        stream_message: None,
         interrupting: false,
         stopping: false,
         raw: vec![],
