@@ -453,8 +453,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 BackendKind::Codex => &s.codex_branch_pattern,
             };
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
-            let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
+            let dir = crate::devices::worktree_path(&project.id, &branch);
             st.store.reserve_worktree(&thread.id, &project, &crate::devices::remote_path(dev, &dir), &branch, &base)?;
+            crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
@@ -466,6 +467,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 };
                 let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
+                st.store.reserve_worktree(&thread.id, &project, &dir.to_string_lossy(), &branch, base)?;
                 let start = match &n.start_from {
                     Some(b) => {
                         let _ = git::git(Path::new(repo), &["fetch", "-q", "origin", b]);
@@ -474,7 +476,6 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                     None => base.clone(),
                 };
                 git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
-                st.store.reserve_worktree(&thread.id, &project, &dir.to_string_lossy(), &branch, base)?;
             }
             _ => {
                 let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);

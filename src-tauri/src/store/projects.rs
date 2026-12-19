@@ -421,10 +421,10 @@ impl Store {
     }
     pub(crate) fn reserve_worktree(&self, id: &str, p: &Project, path: &str, branch: &str, base: &str) -> Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE threads SET worktree_path=?1,branch=?2,base=?3,updated_at=?4
-             WHERE id=?5 AND project_id=?6 AND branch IS NULL AND cloud=0 AND kind='worker'",
+             WHERE id=?5 AND project_id=?6 AND branch IS NULL AND cloud=0 AND kind='worker' AND status='starting'",
             params![path, branch, base, now_ms(), id, p.id],
         )?;
         if changed != 1 { bail!("Cannot reassign a worker branch"); }
@@ -433,6 +433,13 @@ impl Store {
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![id, p.id, p.github_repo, p.repo_path, branch, base, path],
         )?;
+        // The write lock covers both the tentative claim and the same
+        // ownership check used at publication. A loser rolls back both rows.
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publication_targets WHERE thread_id=?1 AND cloud=0)",
+            [id], |r| r.get(0),
+        )?;
+        if !valid { bail!("Worktree destination changed or the branch is already reserved"); }
         tx.commit()?;
         Ok(())
     }
@@ -576,7 +583,7 @@ impl Store {
     pub fn set_thread_cloud(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
         let env = project.worker_tools.codex_cloud_env.trim();
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "UPDATE threads SET cloud=1, cloud_env=nullif(?1,''), branch=?2, base=?3, worktree_path=NULL
              WHERE id=?4 AND project_id=?5 AND cloud=0 AND session_id IS NULL AND branch IS NULL

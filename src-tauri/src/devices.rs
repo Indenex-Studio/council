@@ -211,11 +211,15 @@ pub fn repo_on(d: &DeviceConfig, project_id: &str) -> Result<String> {
     d.repos.get(project_id).cloned().with_context(|| format!("Set this project's repo folder on {} first (Settings → Devices)", d.name))
 }
 
+pub(crate) fn worktree_path(project_id: &str, branch: &str) -> String {
+    format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"))
+}
+
 /// Make the worker's worktree on the device: fetch the base branch and branch off what's on GitHub
 /// (the device's checkout may be behind). Returns the folder there.
 pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str) -> Result<String> {
     let repo = repo_on(d, project_id)?;
-    let dir = format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"));
+    let dir = worktree_path(project_id, branch);
     let _ = git(&d.name, &repo, &["fetch", "-q", "origin", base]);
     let start = if git(&d.name, &repo, &["rev-parse", "-q", "--verify", &format!("origin/{base}")]).is_ok() { format!("origin/{base}") } else { base.to_string() };
     git(&d.name, &repo, &["worktree", "add", "-q", "-b", branch, &dir, &start]).with_context(|| format!("making the worktree on {}", d.name))?;

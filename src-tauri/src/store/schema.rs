@@ -262,6 +262,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // Additive objects independent of the numbered timeline and worker
     // migrations. Reopening an older database must not infer cloud identity.
     let tx = conn.unchecked_transaction()?;
+    // Replace only the old view definitions on upgrade. Existing claims,
+    // including conflicting ones, must survive for inspection and recovery.
+    if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('exclusive_branch_owners_v1','1')", [])? == 1 {
+        tx.execute_batch("DROP VIEW IF EXISTS publication_targets; DROP VIEW IF EXISTS valid_codex_reservations;")?;
+    }
     tx.execute_batch(include_str!("cloud_binding.sql"))?;
     tx.execute_batch(include_str!("scan.sql"))?;
     if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('chat_sources_v1','1')", [])? == 1 {
