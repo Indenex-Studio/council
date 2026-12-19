@@ -190,16 +190,16 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
 static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>) -> R<()> {
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>, expected_project: Option<String>) -> R<()> {
+pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>, expected_project: Option<String>, expected_generation: i64) -> R<()> {
     let _link = GROUP_LINK.read().await;
-    st.store.check_group_project(&chat_id, expected_project.as_deref()).map_err(err)?;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds, only).await.map_err(err)
 }
 
@@ -1293,7 +1293,8 @@ pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id
         st.store.project(p).map_err(err)?;
     }
     st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)?;
-    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "project_id": project_id}));
+    let generation = st.store.chat(&chat_id).map_err(err)?.association_generation;
+    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "project_id": project_id, "association_generation": generation}));
     Ok(())
 }
 

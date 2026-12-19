@@ -233,6 +233,7 @@ export interface AppInfo {
 
 export interface Chat {
   id: string;
+  association_generation: number;
   project_id: string | null;
   kind: "ask" | "group" | "project";
   title: string;
@@ -682,8 +683,8 @@ export const api = {
   replyStop: (messageId: string, expectedProject: string | null) => invoke<void>("reply_stop", { messageId, expectedProject }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
-  groupPost: (chatId: string, text: string, expectedProject: string | null) => invoke<void>("group_post", { chatId, text, expectedProject }),
-  groupRun: (chatId: string, rounds: number, only: string | null, expectedProject: string | null) => invoke<void>("group_run", { chatId, rounds, only, expectedProject }),
+  groupPost: (chatId: string, text: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_post", { chatId, text, expectedProject, expectedGeneration }),
+  groupRun: (chatId: string, rounds: number, only: string | null, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_run", { chatId, rounds, only, expectedProject, expectedGeneration }),
   groupStop: (chatId: string, expectedProject: string | null) => invoke<void>("group_stop", { chatId, expectedProject }),
   groupSummarize: (chatId: string, accountId: string, expectedProject: string | null) => invoke<void>("group_summarize", { chatId, accountId, expectedProject }),
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),

@@ -9,6 +9,7 @@ use serde::Serialize;
 pub struct Chat {
     pub id: String,
     pub project_id: Option<String>,
+    pub association_generation: i64,
     pub kind: String, // ask | group | project
     pub title: String,
     pub created_at: i64,
@@ -56,7 +57,7 @@ pub struct NewMessage<'a> {
 }
 
 fn chat_row(r: &Row) -> rusqlite::Result<Chat> {
-    Ok(Chat { id: r.get(0)?, project_id: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)? })
+    Ok(Chat { id: r.get(0)?, project_id: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)?, association_generation: r.get(6)? })
 }
 fn seat_row(r: &Row) -> rusqlite::Result<Seat> {
     Ok(Seat { id: r.get(0)?, chat_id: r.get(1)?, account_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(), backend: r.get(3)?, label: r.get(4)?, session_id: r.get(5)?, role: r.get(6)? })
@@ -76,7 +77,7 @@ fn msg_row(r: &Row) -> rusqlite::Result<Message> {
         created_at: r.get(10)?,
     })
 }
-const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at";
+const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at, association_generation";
 const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
 const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at";
 
@@ -121,6 +122,16 @@ impl Store {
         let chat = self.chat(id)?;
         if chat.kind != "group" || chat.project_id.as_deref() != expected {
             bail!("The group chat's project changed. Reopen it before sending.");
+        }
+        Ok(())
+    }
+
+    // Called under GROUP_LINK through dispatch, including Remote. Both the
+    // post and its subsequent round must match the original verified snapshot.
+    pub fn check_group_dispatch(&self, id: &str, project: Option<&str>, generation: i64) -> Result<()> {
+        let chat = self.chat(id)?;
+        if chat.kind != "group" || chat.project_id.as_deref() != project || chat.association_generation != generation {
+            bail!("The group chat changed projects. Reopen it before starting a round.");
         }
         Ok(())
     }
@@ -323,6 +334,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_rejects_a_relinked_post_even_before_notifications_arrive() {
+        let s = Store::in_memory().unwrap();
+        let id = s.create_chat("group", "Context").unwrap().id;
+        s.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'First', 1), ('B', 'Second', 1)", []).unwrap();
+        s.set_chat_project(&id, "A").unwrap();
+        let posted = s.chat(&id).unwrap().association_generation;
+        s.check_group_dispatch(&id, Some("A"), posted).unwrap();
+        s.set_chat_project_opt(&id, Some("B")).unwrap();
+        s.set_chat_project_opt(&id, Some("A")).unwrap();
+        assert!(s.check_group_dispatch(&id, Some("A"), posted).is_err());
+        s.check_group_dispatch(&id, Some("A"), posted + 2).unwrap();
+        s.set_chat_project_opt(&id, None).unwrap();
+        assert!(s.check_group_dispatch(&id, None, 0).is_err());
+        s.check_group_dispatch(&id, None, posted + 3).unwrap();
+    }
 
     #[test]
     fn group_actions_require_the_current_association_including_unlinked() {

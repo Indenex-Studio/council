@@ -2,8 +2,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
 import { api, type ChatView, type Project, type ProjectChat } from "./api.svelte";
-import { chat } from "./chat.svelte";
+import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
+import { mockInvoke } from "./devmock";
 import Ask from "../views/Ask.svelte";
 import ProjectChatView from "../views/ProjectChat.svelte";
 
@@ -29,9 +30,43 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("rejects a round after A-B-A before any relink notification reaches the client", async () => {
+  const id = await mockInvoke<string>("project_group_start", { projectId: "A" });
+  const read = () => mockInvoke<ChatView>("chat_get", { id });
+  vi.spyOn(api, "chatGet").mockImplementation(read);
+  await chat.open(id, "A");
+  const stored = deferred<void>();
+  const release = deferred<void>();
+  vi.spyOn(api, "groupPost").mockImplementation(async (chatId, text, expectedProject, expectedGeneration) => {
+    await mockInvoke("group_post", { chatId, text, expectedProject, expectedGeneration });
+    stored.resolve();
+    await release.promise;
+  });
+  const run = vi.spyOn(api, "groupRun").mockImplementation((chatId, rounds, only, expectedProject, expectedGeneration) =>
+    mockInvoke("group_run", { chatId, rounds, only, expectedProject, expectedGeneration }));
+  const draft = groupDraft(id, "A");
+  draft.text = "original post";
+  const sending = chat.postGroup(id, null, false);
+  await stored.promise;
+  draft.text = "new draft";
+  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "A", projectId: "B" });
+  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "B", projectId: "A" });
+  expect(chat.view?.chat.association_generation).toBe(1);
+  release.resolve();
+  await sending;
+  expect(run).toHaveBeenCalledExactlyOnceWith(id, 1, null, "A", 1);
+  expect(draft.postError).toContain("changed projects");
+  expect(draft.text).toBe("new draft");
+  const current = await read();
+  expect(current.chat.association_generation).toBe(3);
+  expect(current.running_group).toBe(false);
+  expect(current.messages.filter(m => m.text === "original post")).toHaveLength(1);
+  await expect(mockInvoke("group_post", { chatId: id, text: "stale", expectedProject: "A", expectedGeneration: 1 })).rejects.toThrow("changed projects");
+});
+
 it("keeps cached group actions unavailable until verification and passes the verified association", async () => {
   const view = {
-    chat: { id: "G", project_id: "A", kind: "group", title: "Group" },
+    chat: { id: "G", association_generation: 2, project_id: "A", kind: "group", title: "Group" },
     messages: [{ id: "m", chat_id: "G", speaker: "seat", status: "done", label: "Seat", text: "answer" }],
     seats: [], revision: "r", running_group: false,
   } as unknown as ChatView;
