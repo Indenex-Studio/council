@@ -407,9 +407,20 @@ impl Store {
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
         self.set_thread(id, "session_id", &session)
     }
-    pub fn begin_run(&self, id: &str) -> Result<Thread> {
+    pub fn begin_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
         let c = self.conn();
-        c.execute("UPDATE threads SET generation=generation+1, last_activity=NULL WHERE id=?1", [id])?;
+        // Discovery can await external programs. Claim only the exact runner
+        // and project seat for which the launch was prepared, including A-B-A.
+        if c.execute(
+            "UPDATE threads SET generation=generation+1, last_activity=NULL
+             WHERE id=?1 AND account_id=?2 AND generation=?3 AND
+             (kind='worker' OR EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id AND
+               CASE threads.kind WHEN 'coordinator' THEN p.coordinator_account_id
+                                 WHEN 'reviewer' THEN p.reviewer_account_id END = ?2))",
+            params![id, account, generation],
+        )? != 1 {
+            bail!("The runner changed while preparing the launch. Retry with the current account.");
+        }
         Ok(c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [id], thread_row)?)
     }
 
@@ -757,13 +768,25 @@ mod tests {
     #[test]
     fn stale_run_cannot_change_a_reassigned_seat() {
         let s = Store::in_memory().unwrap();
-        let p = s.create_project(&input("P")).unwrap();
+        let mut config = input("P");
+        config.coordinator_account_id = Some("a1".into());
+        let p = s.create_project(&config).unwrap();
         let id = s.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap().id;
-        let old = s.begin_run(&id).unwrap().generation;
+        config.coordinator_account_id = Some("a2".into());
+        s.update_project(&p.id, &config).unwrap();
+        assert!(s.begin_run(&id, "a1", 0).is_err());
+        config.coordinator_account_id = Some("a1".into());
+        s.update_project(&p.id, &config).unwrap();
+        assert!(s.begin_run(&id, "a2", 0).is_err());
+        let old = s.begin_run(&id, "a1", 0).unwrap().generation;
+        assert_eq!(old, 1);
         assert!(s.set_run_field(&id, old, "last_activity", "old").unwrap());
         s.set_thread_runner(&id, "codex", "a2", None).unwrap();
         s.set_thread_runner(&id, "claude", "a1", None).unwrap();
-        let current = s.begin_run(&id).unwrap().generation;
+        assert!(s.begin_run(&id, "a1", old).is_err());
+        let latest = s.thread(&id).unwrap().generation;
+        assert_eq!(latest, old + 2);
+        let current = s.begin_run(&id, "a1", latest).unwrap().generation;
         assert!(current > old);
         assert!(!s.set_run_field(&id, old, "session_id", "obsolete").unwrap());
         assert!(!s.set_run_status(&id, old, "failed", None).unwrap());
