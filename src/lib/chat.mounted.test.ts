@@ -477,3 +477,25 @@ it.each(["ipc", "git", "unknown"])("retries failed Git metadata (%s) before enab
     expect(target.textContent).not.toContain("Git unavailable");
   } finally { await unmount(component); }
 });
+
+it("New chat leaves a project group for an empty Ask composer without losing its draft", async () => {
+  const projectId = "new-chat";
+  const id = await mockInvoke<string>("project_group_start", { projectId });
+  app.view = { kind: "project", id: projectId, section: "group", chat: id };
+  const component = mount(ProjectGroup, { target, props: { chatId: id } });
+  try {
+    await vi.waitFor(() => expect(action("New chat")).toBeTruthy());
+    groupDraft(id, projectId).text = "save for later";
+    action("New chat").click();
+    await tick();
+    expect(app.view).toEqual({ kind: "ask" });
+    expect(chat.view).toBeNull();
+    expect(groupDraft(id, projectId).text).toBe("save for later");
+  } finally { await unmount(component); }
+  const ask = mount(Ask, { target });
+  try {
+    await tick();
+    expect(target.querySelector("textarea")?.value).toBe("");
+    expect(target.textContent).not.toContain("Loading…");
+  } finally { await unmount(ask); }
+});

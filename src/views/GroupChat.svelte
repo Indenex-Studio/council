@@ -65,6 +65,13 @@
       void post();
     }
   }
+  function newChat() {
+    const route = app.view;
+    if (route.kind === "project" && route.section === "group" && route.chat === id) {
+      app.view = { kind: "ask" };
+    }
+    void chat.open(null);
+  }
   async function remove() {
     if (!ready || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
@@ -118,7 +125,7 @@
         {#if linked}{linked.repo_path ? `· they can read ${linked.repo_path}` : "· this project has no repo folder"}{:else if !projects.list.length}· create a project (with its repo folder) to let them read the code{/if}
       </label>
     </div>
-    <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
+    <button class="ghost" onclick={newChat}>New chat</button>
     <button class="ghost danger" onclick={remove} disabled={!ready || running}>Delete</button>
   </div>
 
