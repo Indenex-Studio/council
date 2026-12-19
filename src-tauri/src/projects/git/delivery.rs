@@ -29,7 +29,7 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     let refs = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published])?;
     let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
     let pushed = lookup(&published);
-    let counts = start.filter(|s| valid_sha(s)).and_then(|sha| counts(wt, branch, head, sha, lookup(&local), lookup(&upstream), pushed).ok());
+    let counts = start.filter(|s| valid_sha(s)).and_then(|sha| counts(wt, branch, base, head, sha, lookup(&local), lookup(&upstream), pushed).ok());
     Ok(Delivery {
         uncommitted,
         commits: counts.map(|c| c.0),
@@ -38,7 +38,7 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     })
 }
 
-fn counts(wt: &Path, branch: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
+fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
     if head == start {
         return Ok((0, 0));
     }
@@ -64,8 +64,19 @@ fn counts(wt: &Path, branch: &str, head: &str, start: &str, local: Option<&str>,
         let unique = git(wt, &exclusions)?;
         let unique: HashSet<_> = unique.lines().collect();
         if unique.len() != work.len() {
-            let own = recorded_commits(wt, branch, start, head)?;
-            work.retain(|sha| unique.contains(*sha) || own.contains(*sha));
+            let (own, inherited) = recorded_commits(wt, branch, base_name, start, head)?;
+            // Local main may have followed the worker, including a whole topic
+            // brought in by fast-forward. Only discard shared history proven
+            // to have entered through the base, never an unclassified commit.
+            let unexplained: HashSet<_> = work.difference(&unique).copied().filter(|sha| !own.contains(*sha)).collect();
+            if !unexplained.is_empty() {
+                ensure!(!inherited.is_empty(), "Unattributed local history");
+                let mut remaining = args.clone();
+                remaining.extend(inherited.iter().map(String::as_str));
+                let remaining = git(wt, &remaining)?;
+                ensure!(!remaining.lines().any(|sha| unexplained.contains(sha)), "Unattributed local history");
+                work.retain(|sha| !unexplained.contains(*sha));
+            }
         }
     }
     let commits = work.len() as i64;
@@ -79,7 +90,8 @@ fn counts(wt: &Path, branch: &str, head: &str, start: &str, local: Option<&str>,
     Ok((commits, unpushed))
 }
 
-fn recorded_commits(wt: &Path, branch: &str, start: &str, head: &str) -> Result<HashSet<String>> {
+fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str) -> Result<(HashSet<String>, Vec<String>)> {
+    let mut inherited = Vec::new();
     let mut own = HashSet::new();
     let log = git(wt, &["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}")])?;
     ensure!(log.split_whitespace().next() == Some(head), "Branch moved or reflog unavailable");
@@ -94,11 +106,13 @@ fn recorded_commits(wt: &Path, branch: &str, start: &str, head: &str) -> Result<
             (action.starts_with("merge ") && action.contains("Merge made by")) {
             own.insert(sha.to_owned());
         } else {
-            ensure!(action.ends_with(": Fast-forward"), "Ambiguous branch movement");
+            let source = action.strip_prefix("merge ").and_then(|s| s.strip_suffix(": Fast-forward"));
+            ensure!(source == Some(base) || source.and_then(|s| s.strip_prefix("refs/heads/")) == Some(base), "Ambiguous branch movement");
+            inherited.push(sha.to_owned());
         }
     }
     ensure!(reached_start, "Incomplete branch reflog");
-    Ok(own)
+    Ok((own, inherited))
 }
 
 impl Delivery {
@@ -132,8 +146,7 @@ mod tests {
         let remote = r.join("origin.git");
         git(r, &["init", "--bare", "-q", remote.to_str().unwrap()]).unwrap();
         git(r, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
-        let local = format!("refs/heads/{base}");
-    let upstream = r.join("upstream");
+        let upstream = r.join("upstream");
         add_worktree(r, &upstream, "upstream", "main").unwrap();
         let publish = || git(&upstream, &["push", "-q", "origin", "HEAD:main"]).unwrap();
         for _ in 0..10 {
@@ -221,6 +234,28 @@ mod tests {
             git(r, &["reflog", "expire", "--expire=all", "refs/heads/worker"]).unwrap();
             assert_eq!(check().commits, None);
         }
+    }
+
+    #[test]
+    fn unpublished_topic_then_local_base_fast_forward_is_ambiguous() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        git(r, &["update-ref", "refs/remotes/origin/main", &start]).unwrap();
+        let worker = r.join("worker");
+        let topic = r.join("topic");
+        add_worktree(r, &worker, "worker", "main").unwrap();
+        add_worktree(r, &topic, "topic", "main").unwrap();
+        commit(&topic);
+        commit(&topic);
+        git(&worker, &["merge", "--ff-only", "topic"]).unwrap();
+        let check = || delivery(&worker, "worker", "main", Some(&start)).unwrap();
+        assert_eq!(check().unpushed, Some(2));
+        git(r, &["merge", "--ff-only", "worker"]).unwrap();
+        let d = check();
+        assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
+        git(r, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+        assert_eq!(check().unpushed, Some(0));
     }
 
     #[test]
