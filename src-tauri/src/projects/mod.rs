@@ -1141,11 +1141,14 @@ mod tests {
 
     #[test]
     fn default_base_follows_symbolic_head_despite_tag_and_branch_collisions() {
-        let (_home, st, _sink, _events, project) = setup(true);
+        let (home, st, _sink, _events, project) = setup(true);
         let repo = Path::new(project.repo_path.as_deref().unwrap());
         git::git(repo, &["branch", "heads/main"]).unwrap();
         git::git(repo, &["tag", "main"]).unwrap();
-        git::git(repo, &["commit", "-q", "--allow-empty", "-m", "advance main"]).unwrap();
+        git::git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        std::fs::write(repo.join("base.txt"), "base only").unwrap();
+        git::git(repo, &["add", "base.txt"]).unwrap();
+        git::git(repo, &["commit", "-qm", "advance main"]).unwrap();
         let mut input = project_input(&project);
         input.base_branch = None;
         let normalized = normalize(&st, input.clone()).unwrap();
@@ -1153,6 +1156,22 @@ mod tests {
         let base = git::branch_commit(repo, normalized.base_branch.as_deref().unwrap()).unwrap();
         assert_eq!(base, git::git(repo, &["rev-parse", "HEAD"]).unwrap().trim());
         assert_ne!(base, git::branch_commit(repo, "heads/main").unwrap());
+
+        let wt = home.path().join("worker");
+        git::add_worktree(repo, &wt, "worker", "main").unwrap();
+        std::fs::write(wt.join("worker.txt"), "worker only").unwrap();
+        git::git(&wt, &["add", "worker.txt"]).unwrap();
+        git::git(&wt, &["commit", "-qm", "worker change"]).unwrap();
+        for detached in [false, true] {
+            if detached {
+                git::git(&wt, &["switch", "--detach", "-q", "HEAD"]).unwrap();
+            }
+            let delivery = git::delivery(&wt, "worker", "main").unwrap();
+            assert_eq!((delivery.commits, delivery.unpushed), (1, 1));
+            let files = git::changes(&wt, "main").unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "worker.txt");
+        }
 
         git::git(repo, &["switch", "--detach", "-q", "HEAD"]).unwrap();
         assert!(normalize(&st, input).is_err());

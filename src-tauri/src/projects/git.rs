@@ -118,13 +118,33 @@ pub struct Delivery {
     pub commits: i64,
 }
 
+/// Resolve exact branch names to object IDs before passing them to revision
+/// commands. Even a fully spelled revision can match a tag in another namespace.
+/// Use the device-aware Git transport for both delivery and Changes.
+fn comparison_base(wt: &Path, base: &str) -> Result<String> {
+    let local = format!("refs/heads/{base}");
+    let remote = format!("refs/remotes/origin/{base}");
+    let refs = git(wt, &["for-each-ref", "--format=%(refname)%09%(objectname)", "--", &local, &remote])?;
+    // for-each-ref also lists descendants of a prefix. Accept only an exact match.
+    for name in [local, remote] {
+        if let Some((_, oid)) = refs.lines().filter_map(|line| line.split_once('\t')).find(|(r, _)| *r == name) {
+            return Ok(oid.to_owned());
+        }
+    }
+    bail!("No local or origin branch for base {base:?}")
+}
+
 pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
-    let count = |range: &str| -> i64 { git(wt, &["rev-list", "--count", range]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) };
+    let count = |oid: &str| -> Result<i64> {
+        git(wt, &["rev-list", "--count", &format!("{oid}..HEAD"), "--"])?.trim().parse().context("Invalid commit count")
+    };
+    let base_oid = comparison_base(wt, base)?;
+    let commits = count(&base_oid)?;
     let remote = format!("refs/remotes/origin/{branch}");
-    let pushed = git(wt, &["rev-parse", "--verify", "-q", &remote]).is_ok();
-    let base_ref = [base.to_string(), format!("origin/{base}")].into_iter().find(|b| git(wt, &["rev-parse", "--verify", "-q", b]).is_ok()).unwrap_or_else(|| base.to_string());
-    let commits = count(&format!("{base_ref}..HEAD"));
-    let unpushed = if pushed { count(&format!("{remote}..HEAD")) } else { commits };
+    let (pushed, unpushed) = match git(wt, &["show-ref", "--verify", "--hash", &remote]) {
+        Ok(oid) => (true, count(oid.trim())?),
+        Err(_) => (false, commits),
+    };
     Ok(Delivery { uncommitted: is_dirty(wt)?, unpushed, pushed, commits })
 }
 
@@ -166,7 +186,8 @@ const MAX_PATCH: usize = 200_000;
 /// Everything this worker changed since it branched off `base`: commits plus uncommitted and untracked
 /// files, by file.
 pub fn changes(wt: &Path, base: &str) -> Result<Vec<FileChange>> {
-    let mb = git(wt, &["merge-base", base, "HEAD"])?.trim().to_string();
+    let base_oid = comparison_base(wt, base)?;
+    let mb = git(wt, &["merge-base", &base_oid, "HEAD"])?.trim().to_string();
     let mut out = vec![];
     let numstat = git(wt, &["diff", "--numstat", "-M", &mb])?;
     let names = git(wt, &["diff", "--name-status", "-M", &mb])?;
@@ -235,6 +256,32 @@ pub(crate) mod tests {
         let continued = repo.join("wts/continued");
         add_worktree(repo, &continued, "continued", "refs/remotes/origin/topic").unwrap();
         assert_eq!(git(&continued, &["rev-parse", "HEAD"]).unwrap(), git(repo, &["rev-parse", "refs/tags/main"]).unwrap());
+    }
+
+    #[test]
+    fn comparisons_require_exact_local_or_tracking_branches() {
+        let t = temp_repo();
+        let repo = t.path();
+        for tag in ["topic", "origin/topic", "refs/heads/topic", "refs/remotes/origin/topic", "refs/remotes/origin/worker"] {
+            git(repo, &["tag", tag]).unwrap();
+        }
+        git(repo, &["branch", "topic/child"]).unwrap();
+        assert!(delivery(repo, "worker", "topic").is_err());
+        assert!(changes(repo, "topic").is_err());
+
+        std::fs::write(repo.join("base.txt"), "upstream").unwrap();
+        git(repo, &["add", "base.txt"]).unwrap();
+        git(repo, &["commit", "-qm", "base"]).unwrap();
+        git(repo, &["update-ref", "refs/remotes/origin/topic", "HEAD"]).unwrap();
+        git(repo, &["switch", "-qc", "worker"]).unwrap();
+        std::fs::write(repo.join("worker.txt"), "work").unwrap();
+        git(repo, &["add", "worker.txt"]).unwrap();
+        git(repo, &["commit", "-qm", "work"]).unwrap();
+        let d = delivery(repo, "worker", "topic").unwrap();
+        assert_eq!((d.commits, d.unpushed, d.pushed), (1, 1, false));
+        let files = changes(repo, "topic").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "worker.txt");
     }
 
     #[test]
