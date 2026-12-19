@@ -735,6 +735,129 @@ mod tests {
         }
     }
 
+    fn claimant(s: &Store, p: &Project) -> String {
+        s.create_thread(&p.id, "Worker", "Task", "codex", "a", None, "edit_in_worktree", "user").unwrap().id
+    }
+
+    fn claim(s: &Store, p: &Project, id: &str, cloud: bool) -> Result<()> {
+        if cloud {
+            s.set_thread_cloud(id, p, "shared", "main")
+        } else {
+            s.reserve_worktree(id, p, "/worktree", "shared", "main")
+        }
+    }
+
+    fn assert_single_owner(s: &Store, p: &Project, winner: &str, loser: &str, cloud: bool) {
+        let other = s.thread(loser).unwrap();
+        assert!(other.branch.is_none() && other.worktree_path.is_none() && !other.cloud);
+        assert!(s.publication_repo(&other).is_err());
+        let count: i64 = s.conn().query_row("SELECT count(*) FROM worker_branch_claims", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        if cloud {
+            s.check_cloud_binding(&s.thread(winner).unwrap(), p, false).unwrap();
+        }
+        assert_eq!(s.publication_repo(&s.thread(winner).unwrap()).unwrap(), p.github_repo);
+    }
+
+    #[test]
+    fn branch_collision_preserves_first_owner_in_both_orders() {
+        for cloud_first in [true, false] {
+            for same_path in [true, false] {
+                let s = Store::in_memory().unwrap();
+                let mut a = input("First");
+                a.repo_path = Some("/first".into());
+                let first = s.create_project(&a).unwrap();
+                let mut b = input("Second");
+                b.short = "bb".into();
+                if same_path {
+                    b.github_repo = Some("other/repo".into());
+                    b.repo_path = a.repo_path.clone();
+                } else {
+                    b.github_repo = Some("indenex-studio/hearthwood".into());
+                    b.repo_path = Some("/second".into());
+                }
+                let second = s.create_project(&b).unwrap();
+                let winner = claimant(&s, &first);
+                let loser = claimant(&s, &second);
+                claim(&s, &first, &winner, cloud_first).unwrap();
+                if cloud_first {
+                    s.mark_codex_sent(&winner).unwrap();
+                    s.set_thread_session(&winner, Some("receipt")).unwrap();
+                }
+                let err = claim(&s, &second, &loser, !cloud_first).unwrap_err();
+                assert!(err.to_string().contains("already reserved"), "{err}");
+                assert_single_owner(&s, &first, &winner, &loser, cloud_first);
+
+                // Simulate a conflicting legacy thread without a reservation.
+                // Publication must recheck uniqueness even after a valid claim.
+                s.conn().execute("UPDATE threads SET branch='shared' WHERE id=?1", [&loser]).unwrap();
+                let pinned = s.thread(&winner).unwrap();
+                assert!(s.publication_repo(&pinned).is_err());
+                if cloud_first {
+                    assert!(s.check_cloud_binding(&pinned, &first, false).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_worktree_and_cloud_claims_serialize_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race.db");
+        let a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        let p = a.create_project(&input("Shared")).unwrap();
+        let local = claimant(&a, &p);
+        let cloud = claimant(&a, &p);
+        let ready = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                ready.wait();
+                claim(&a, &p, &local, false)
+            });
+            ready.wait();
+            let right = claim(&b, &p, &cloud, true);
+            (left.join().unwrap(), right)
+        });
+        let (winner, loser, err) = match (left, right) {
+            (Ok(()), Err(e)) => (&local, &cloud, e),
+            (Err(e), Ok(())) => (&cloud, &local, e),
+            results => panic!("expected exactly one owner: {results:?}"),
+        };
+        assert!(err.to_string().contains("already reserved"), "{err}");
+        if winner == &cloud {
+            a.mark_codex_sent(winner).unwrap();
+            a.set_thread_session(winner, Some("receipt")).unwrap();
+        }
+        assert_single_owner(&b, &p, winner, loser, winner == &cloud);
+    }
+
+    #[test]
+    fn moved_worktree_keeps_its_original_claim_and_legacy_conflicts_block_publication() {
+        let s = Store::in_memory().unwrap();
+        let mut settings = input("Local");
+        let local = s.create_project(&settings).unwrap();
+        let pinned = claimant(&s, &local);
+        claim(&s, &local, &pinned, false).unwrap();
+        settings.github_repo = Some("new/repo".into());
+        let moved = s.update_project(&local.id, &settings).unwrap();
+        assert!(s.publication_repo(&s.thread(&pinned).unwrap()).is_err());
+        let mut original = input("Original");
+        original.short = "bb".into();
+        let old = s.create_project(&original).unwrap();
+        assert!(claim(&s, &old, &claimant(&s, &old), true).is_err());
+        let fresh = claimant(&s, &moved);
+        claim(&s, &moved, &fresh, true).unwrap();
+        s.mark_codex_sent(&fresh).unwrap();
+        s.set_thread_session(&fresh, Some("receipt")).unwrap();
+        let t = s.thread(&fresh).unwrap();
+        s.check_cloud_binding(&t, &moved, false).unwrap();
+        let legacy = claimant(&s, &moved);
+        s.conn().execute("UPDATE threads SET branch='shared' WHERE id=?1", [&legacy]).unwrap();
+        assert!(s.check_cloud_binding(&t, &moved, false).is_err());
+        assert!(s.publication_repo(&t).is_err());
+    }
+
     #[test]
     fn cloud_binding_survives_reopen_and_rejects_retarget_or_legacy_identity() {
         let tmp = tempfile::tempdir().unwrap();
