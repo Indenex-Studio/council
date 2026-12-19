@@ -381,6 +381,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         }
         spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
+    crate::capabilities::wrap_required(&mut spec)?;
     Ok(spec)
 }
 

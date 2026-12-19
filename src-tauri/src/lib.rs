@@ -22,6 +22,7 @@ pub mod runners;
 pub mod devices;
 pub mod node;
 mod capabilities;
+pub use capabilities::checked_connector;
 pub mod parking;
 pub mod voice;
 pub mod updater;

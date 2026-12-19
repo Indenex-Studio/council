@@ -379,12 +379,17 @@ mod tests {
             s.mcp = Some(McpLaunch { command: "/device/council".into(), args: vec!["mcp".into()], env: vec![("COUNCIL_SOCKET".into(), "/device/fwd".into()), ("COUNCIL_TOKEN".into(), "fixture".into())] });
             s.remote = Some(RemoteTarget {
                 device: crate::devices::DeviceConfig { host: "fixture".into(), ..Default::default() },
-                servers: vec!["blender".into()],
+                servers: vec!["blender".into(), "firefox".into()],
                 cwd: "~/work".into(),
                 forwards: vec![("/device/fwd".into(), "/host/mcp".into())],
             });
+            s.required_probes = vec![("firefox".into(), "list_tabs".into()), ("council".into(), "share_media".into())];
+            crate::capabilities::wrap_required(&mut s).unwrap();
             let p = plan(&s);
             let request = p.preamble.unwrap();
+            assert!(request.contains("checked-mcp") && request.contains("list_tabs"));
+            assert_eq!(s.mcp_servers[0].command.as_deref(), Some("/device/council"));
+            assert_eq!(s.mcp_servers[0].args, ["checked-mcp", "firefox", "list_tabs"]);
             assert!(!request.contains("/host/"));
             assert!(request.contains("/device/council") && request.contains("/device/fwd"));
             let v: Value = serde_json::from_str(&request).unwrap();

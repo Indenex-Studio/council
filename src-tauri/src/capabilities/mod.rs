@@ -1,5 +1,6 @@
 //! Device-local MCP selection. Only names and probe outcomes cross the SSH boundary.
 mod probe;
+
 pub mod session;
 use crate::{
     backends::{claude, codex, BackendKind},
@@ -12,8 +13,69 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 
+/// Run only an enabled, device-local Shared tool. No command, URL or environment
+/// comes from the caller. Never print a connector response on the error channel.
+pub fn checked_connector() -> i32 {
+    let run = || -> Result<()> {
+        let mut args = std::env::args().skip(2);
+        let name = args.next().context("missing server")?;
+        let expected = args.next().context("missing probe")?;
+        let m = selected(settings()?, &[])?
+            .into_iter()
+            .find(|s| s.name == name)
+            .context("server unavailable")?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(probe::relay(m, expected))
+    };
+    if run().is_err() {
+        eprintln!("Required MCP connector unavailable or harmless probe failed");
+        return 2;
+    }
+    0
+}
+
+/// Route required connectors through a fresh checked connection for this launch.
+/// The CLI must still report the exact tool after applying its own filters.
+pub fn wrap_required(spec: &mut crate::backends::LaunchSpec) -> Result<()> {
+    let required: Vec<_> = spec
+        .required_probes
+        .iter()
+        .filter(|(n, _)| n != "council")
+        .collect();
+    if required.is_empty() {
+        return Ok(());
+    }
+    let helper = spec
+        .mcp
+        .as_ref()
+        .context("Missing Council connector helper")?
+        .command
+        .to_str()
+        .context("Invalid helper path")?;
+    for (name, probe) in required {
+        if let Some(r) = &mut spec.remote {
+            r.servers.retain(|s| s != name);
+        }
+        spec.mcp_servers.retain(|m| m.name != *name);
+        spec.mcp_servers.push(McpServer {
+            name: name.clone(),
+            command: Some(helper.into()),
+            url: None,
+            enabled: true,
+            args: vec!["checked-mcp".into(), name.clone(), probe.clone()],
+            env: Default::default(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct Inventory {
+    // Older nodes don't recognize the checked-mcp subcommand.
+    #[serde(default)]
+    checked_mcp: bool,
     pub home: PathBuf,
     pub helper: PathBuf,
     pub features: Vec<String>,
@@ -130,6 +192,7 @@ pub async fn device_inventory(
     let mut i = Inventory {
         home: crate::node::expand("~"),
         helper: std::env::current_exe()?,
+        checked_mcp: true,
         ..Default::default()
     };
     if kind == BackendKind::Codex {
@@ -194,7 +257,11 @@ pub async fn inspect(
     .with_context(|| {
         format!("Cannot verify MCP on {device}. Check the device and its Council version")
     })?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let inventory: Inventory = serde_json::from_slice(&bytes)?;
+    if !inventory.checked_mcp && required.as_ref().is_none_or(|names| !names.is_empty()) {
+        bail!("Update Council on {device} to verify injected MCP tools before assignment");
+    }
+    Ok(inventory)
 }
 
 pub fn inject(program: &str, args: &mut Vec<String>, names: &[String]) -> Result<()> {
@@ -217,7 +284,6 @@ fn merge(program: &str, args: &mut Vec<String>, servers: &[McpServer]) -> Result
         BackendKind::Codex => {
             for m in servers {
                 args.extend(codex::shared_overrides(m));
-                args.extend(["-c".into(), format!("mcp_servers.{}.enabled=true", m.name)]);
             }
         }
         BackendKind::Claude => {
@@ -253,12 +319,17 @@ pub fn verify_session(rows: &Value, expected: &[(String, String)]) -> Result<()>
             .find(|r| r["name"] == *server)
             .with_context(|| format!("MCP '{server}' was not injected into the worker session"))?;
         let tools = &row["tools"];
-        let present = tools.get(tool).is_some_and(Value::is_object)
+        let present = tools
+            .get(tool)
+            .is_some_and(|v| v.is_object() && !probe::unavailable(v))
             || tools.as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|v| v["name"] == *tool || v["name"] == format!("mcp__{server}__{tool}"))
+                a.iter().any(|v| {
+                    !probe::unavailable(v)
+                        && (v["name"] == *tool || v["name"] == format!("mcp__{server}__{tool}"))
+                })
             });
         if !present
+            || probe::unavailable(row)
             || row["status"]
                 .as_str()
                 .is_some_and(|s| s != "connected" && s != "ready")
@@ -316,6 +387,21 @@ mod tests {
             &need
         )
         .is_ok());
+    }
+
+    #[test]
+    fn paired_firefox_must_be_available_to_the_worker_after_injection() {
+        let need = vec![("firefox".into(), "list_tabs".into())];
+        for row in [
+            json!({"name":"firefox","paired":true,"tools":{}}),
+            json!({"name":"firefox","paired":true,"available":false,"tools":{"list_tabs":{}}}),
+            json!({"name":"firefox","paired":true,"tools":{"navigate":{}}}),
+            json!({"name":"firefox","status":"connected","tools":[{"name":"list_tabs","enabled":false}]}),
+            json!({"name":"firefox","paired":true,"tools":{"list_tabs":{"available":false}}}),
+        ] {
+            assert!(verify_session(&json!([row]), &need).is_err());
+        }
+        assert!(verify_session(&json!([{"name":"firefox","status":"connected","tools":[{"name":"mcp__firefox__list_tabs"}]}]),&need).is_ok());
     }
 
     #[test]

@@ -165,12 +165,26 @@ fn harmless(server: &str, tools: &[Value]) -> Option<&'static str> {
     })
 }
 
+pub(super) fn unavailable(v: &Value) -> bool {
+    [
+        "enabled",
+        "connected",
+        "available",
+        "paired",
+        "success",
+        "ok",
+    ]
+    .iter()
+    .any(|key| v[*key] == false)
+        || !v["error"].is_null()
+        || matches!(
+            v["status"].as_str(),
+            Some("failed" | "error" | "unavailable" | "disconnected")
+        )
+}
+
 fn successful(reply: &Value) -> bool {
-    if reply["isError"] == true
-        || reply["structuredContent"]["connected"] == false
-        || reply["structuredContent"]["success"] == false
-        || !reply["structuredContent"]["error"].is_null()
-    {
+    if reply["isError"] == true || unavailable(reply) || unavailable(&reply["structuredContent"]) {
         return false;
     }
     let Some(items) = reply["content"].as_array() else {
@@ -186,6 +200,13 @@ fn successful(reply: &Value) -> bool {
                 && ![
                     "error:",
                     "not available",
+                    "unavailable",
+                    "not reachable",
+                    "not responding",
+                    "not open",
+                    "no browser",
+                    "no firefox",
+                    "no active connection",
                     "not installed",
                     "unable to connect",
                     "failed to",
@@ -199,10 +220,87 @@ fn successful(reply: &Value) -> bool {
                 ]
                 .iter()
                 .any(|s| lower.contains(s))
-                && serde_json::from_str::<Value>(text).map_or(true, |v| {
-                    v["error"].is_null() && v["success"] != false && v["connected"] != false
-                })
+                && serde_json::from_str::<Value>(text)
+                    .map_or(true, |v| !unavailable(&v) && !v.is_null() && v != false)
         })
+}
+
+/// Only expose the real tools/list response if a call on this very connection
+/// succeeds. The expected name is matched against the same static allowlist as
+/// preflight, never treated as an arbitrary instruction to the connector.
+async fn checked_list(
+    io: &mut impl Rpc,
+    server: &str,
+    expected: &str,
+    params: Value,
+    id: u32,
+) -> Result<Value> {
+    let list = io.rpc(id, "tools/list", params).await?;
+    let tools = list["tools"].as_array().context("missing tools")?;
+    let tool = harmless(server, tools)
+        .filter(|name| *name == expected)
+        .context("required harmless tool absent")?;
+    let result = io
+        .rpc(id + 1, "tools/call", json!({"name":tool,"arguments":{}}))
+        .await?;
+    if !successful(&result) {
+        bail!("required probe failed");
+    }
+    Ok(list)
+}
+
+/// Serve the CLI's initialization and first inventory request in order. For
+/// stdio, hand both buffered streams through unchanged after that point.
+/// Loopback HTTP retains the negotiated session for subsequent requests.
+pub(super) async fn relay(m: McpServer, expected: String) -> Result<()> {
+    let mut io = Transport::open(&m)?;
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut ready = false;
+    let mut next = 2u32;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        let msg: Value = serde_json::from_str(&line)?;
+        let method = msg["method"].as_str().context("invalid request")?;
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        let Some(id) = msg.get("id") else {
+            if method.starts_with("notifications/") {
+                io.rpc(0, method, params).await?;
+            }
+            continue;
+        };
+        let rpc_id = if method == "initialize" { 1 } else { next };
+        next = next.checked_add(2).context("request limit")?;
+        let result = match method {
+            "tools/list" if !ready => {
+                let list = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    checked_list(&mut io, &m.name, &expected, params, rpc_id),
+                )
+                .await??;
+                ready = true;
+                list
+            }
+            "tools/call" if !ready => bail!("MCP not ready"),
+            _ => io.rpc(rpc_id, method, params).await?,
+        };
+        let response = json!({"jsonrpc":"2.0","id":id,"result":result});
+        output.write_all(format!("{response}\n").as_bytes()).await?;
+        output.flush().await?;
+        if ready {
+            if let Transport::Pipe(child, reader) = &mut io {
+                let writer = child.stdin.as_mut().context("missing stdin")?;
+                tokio::select! {
+                    r = tokio::io::copy(&mut input,writer) => { r?; }
+                    r = tokio::io::copy(reader,&mut output) => { r?; }
+                }
+                return Ok(());
+            }
+        }
+    }
 }
 
 async fn check(io: &mut impl Rpc, status: &mut Status) -> Result<()> {
@@ -318,6 +416,67 @@ mod tests {
             assert_eq!(s.error.is_some(), empty || fail);
             assert!(!serde_json::to_string(&s).unwrap().contains("private"));
         }
+    }
+
+    #[tokio::test]
+    async fn injected_firefox_does_not_publish_a_nonempty_list_when_the_call_fails() {
+        struct Firefox {
+            reply: Value,
+            calls: usize,
+        }
+        impl Rpc for Firefox {
+            async fn rpc(&mut self, _: u32, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "tools/list" => {
+                        Ok(json!({"tools":[{"name":"tabs_context_mcp"},{"name":"navigate"}]}))
+                    }
+                    "tools/call" => {
+                        self.calls += 1;
+                        assert_eq!(params, json!({"name":"tabs_context_mcp","arguments":{}}));
+                        if self.reply.is_null() {
+                            bail!("lost connection");
+                        }
+                        Ok(self.reply.clone())
+                    }
+                    _ => panic!("unexpected method"),
+                }
+            }
+        }
+        for reply in [
+            Value::Null,
+            json!({"isError":true,"content":[{"text":"paired"}]}),
+            json!({"content":[{"text":"Firefox is paired but unavailable"}]}),
+            json!({"content":[{"text":"{\"paired\":true,\"available\":false}"}]}),
+            json!({"structuredContent":{"available":false},"content":[{"text":"paired"}]}),
+        ] {
+            let mut firefox = Firefox { reply, calls: 0 };
+            assert!(checked_list(
+                &mut firefox,
+                "claude-in-firefox",
+                "tabs_context_mcp",
+                json!({}),
+                7
+            )
+            .await
+            .is_err());
+            assert_eq!(firefox.calls, 1);
+        }
+        let mut firefox = Firefox {
+            reply: json!({"content":[{"text":"private tabs"}]}),
+            calls: 0,
+        };
+        assert!(
+            checked_list(&mut firefox, "firefox", "navigate", json!({}), 7)
+                .await
+                .is_err()
+        );
+        assert_eq!(firefox.calls, 0);
+        let list = checked_list(&mut firefox, "firefox", "tabs_context_mcp", json!({}), 7)
+            .await
+            .unwrap();
+        assert_eq!(firefox.calls, 1);
+        assert_eq!(list["tools"].as_array().unwrap().len(), 2);
+        assert!(!list.to_string().contains("private tabs"));
     }
 
     #[test]
