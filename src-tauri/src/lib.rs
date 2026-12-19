@@ -96,7 +96,7 @@ pub fn run() {
                     eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
                 }
                 projects::start_supervisor(st.clone());
-                projects::heartbeat::start(st.clone());
+
                 // Codex accounts' usage %, now and every 10 minutes (Claude's arrives as it works).
                 let su = st.clone();
                 tauri::async_runtime::spawn(async move {
@@ -108,6 +108,7 @@ pub fn run() {
                 backup::start(st.clone());
                 backup::watch_changes(st.clone());
                 projects::resume_interrupted(&st).await;
+                projects::heartbeat::start(st.clone());
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;
@@ -116,6 +117,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::unattended_get,
+            commands::unattended_schedule,
+            commands::unattended_cancel,
             commands::settings_get,
             commands::settings_set,
             commands::accounts_list,

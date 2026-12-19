@@ -1578,3 +1578,22 @@ pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
     Ok(())
 }
+
+// Desktop owner only. Deliberately absent from the Remote and MCP dispatch tables.
+#[tauri::command]
+pub fn unattended_get(st: State<'_, Shared>) -> R<Option<crate::store::unattended::Window>> {
+    st.store.latest_window().map_err(err)
+}
+
+#[tauri::command]
+pub fn unattended_schedule(st: State<'_, Shared>, starts: Option<i64>, ends: i64) -> R<()> {
+    let now = crate::store::now_ms();
+    st.store.schedule_window(starts.unwrap_or(now), ends, now).map_err(err)
+}
+
+#[tauri::command]
+pub async fn unattended_cancel(st: State<'_, Shared>, id: String) -> R<()> {
+    st.store.cancel_window(&id, crate::store::now_ms()).map_err(err)?;
+    crate::projects::coordinator::start_queued(st.inner(), &st.sink()).await;
+    Ok(())
+}

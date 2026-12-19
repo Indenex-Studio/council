@@ -119,7 +119,7 @@ pub fn pick_account(st: &AppState, project: &Project, backend: &str, named: Opti
 }
 
 pub fn notify_desktop(st: &AppState, title: &str, body: &str) {
-    if !st.settings().notifications {
+    if !st.settings().notifications || super::unattended::active(st) {
         return;
     }
     let body: String = body.chars().take(200).collect();
@@ -318,6 +318,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             if was_running && !is_running {
                 start_queued(st, sink).await;
             }
+            // The monitor sees all open cards after the CLI event has been stored.
+            // A parked decision must not trigger another coordinator prompt.
+            if super::unattended::active(st) && (ch.new == "waiting_for_you" ||
+                st.store.open_decisions().is_ok_and(|ds| ds.iter().any(|d| d.thread_id == t.id || d.signoff_for.as_ref() == Some(&t.id)))) {
+                return;
+            }
             let what = match ch.new.as_str() {
                 "idle" if was_running => {
                     let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
@@ -381,7 +387,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         if running_workers(st, None) >= st.settings().max_workers as usize {
             return;
         }
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
+        let Ok(Some(t)) = super::unattended::next(st) else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await

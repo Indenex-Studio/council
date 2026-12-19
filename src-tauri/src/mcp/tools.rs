@@ -481,8 +481,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let (_, label) = author(st, g);
             let question = s(args, "question")?.chars().take(2000).collect::<String>();
-            let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
-            wait_decision(st, g, d, &question).await
+            let (d, parked) = st.store.request_decision(&g.project_id, &g.thread_id, &label, &question, &["Approve".into(), "Request changes".into()], Some(0), Some((&images, &t.id)))?;
+            wait_decision(st, g, d, &question, parked).await
         }
         "record_review" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -543,7 +543,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
-            let cmd = projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
+            let cmd = projects::unattended::delegated_command(st, &t, &it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
             projects::answer(st, &t.id, &it.id, allow, false).await?;
             let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
             projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
@@ -717,12 +717,18 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
     }
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
     let (_, label) = author(st, g);
-    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)?;
-    wait_decision(st, g, d, &question).await
+    let (d, parked) = st.store.request_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended, None)?;
+    wait_decision(st, g, d, &question, parked).await
 }
 
 /// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
-async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
+async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str, parked: bool) -> Result<String> {
+    if parked {
+        if st.store.record_finding(crate::store::now_ms(), &d.thread_id, &format!("decision:{}", d.id), "Owner decision")? {
+            st.sink()("decision", json!({"decision": d}));
+        }
+        return Ok("Parked for the owner. No permission was granted. Stop this task and do not repeat the request. The answer will arrive as a message.".into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();

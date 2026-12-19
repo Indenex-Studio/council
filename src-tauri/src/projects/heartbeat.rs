@@ -34,6 +34,10 @@ pub fn start(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut last = std::time::Instant::now();
         loop {
+            let sink = st.sink();
+            if let Err(e) = super::unattended::monitor(&st, &sink).await {
+                eprintln!("Council unattended monitor: {e:#}");
+            }
             tokio::time::sleep(Duration::from_secs(30)).await;
             let every = st.settings().heartbeat_minutes;
             // Follow-ups are checked every 30 s so they arrive on time; the rest on the heartbeat.
@@ -93,7 +97,12 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                 })
                 .collect();
             for (thread, key, text) in findings(&workers, now, s.stall_minutes) {
-                if first_time(&thread, &key) {
+                let fresh = if super::unattended::active(st) {
+                    st.store.record_finding(crate::store::now_ms(), &thread, &key, &text).unwrap_or(false)
+                } else {
+                    first_time(&thread, &key)
+                };
+                if fresh {
                     notes.push(text);
                 }
             }

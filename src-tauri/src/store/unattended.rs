@@ -75,7 +75,7 @@ impl Store {
             "SELECT p.name || ' #' || t.number || '  ' || t.title || ' — ' || t.status FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.kind='worker' AND (t.updated_at>=?2 AND t.updated_at<?3 OR EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=t.id AND i.created_at>=?2 AND i.created_at<?3) OR t.id IN (SELECT thread_id FROM unattended_findings WHERE window_id=?1)) ORDER BY p.name,t.number",
             "SELECT p.name || ' · ' || d.asked_by || ' — ' || d.question FROM decisions d JOIN projects p ON p.id=d.project_id WHERE d.answer IS NULL AND d.ts<?3 ORDER BY d.ts",
             "SELECT DISTINCT p.name || ' · ' || t.title || ' — approval pending · ' || i.text FROM thread_items i JOIN threads t ON t.id=i.thread_id JOIN projects p ON p.id=t.project_id WHERE i.kind='approval' AND i.status='open' AND i.created_at<?3",
-            "SELECT p.name || ' · ' || t.title || ' — ' || f.detail FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN projects p ON p.id=t.project_id WHERE f.window_id=?1 AND f.reason LIKE 'stall:%' AND ?3 IS NOT NULL"
+            "SELECT p.name || ' · ' || t.title || ' — ' || f.detail FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN projects p ON p.id=t.project_id WHERE f.window_id=?1 AND (f.reason LIKE 'stall:%' OR f.reason LIKE 'delivery:%' OR f.reason='interrupted') AND ?3 IS NOT NULL"
         ] {
             let mut q=tx.prepare(sql)?;
             for line in q.query_map(params![id,start,end],|r|r.get::<_,String>(0))? {lines.push(line?)}

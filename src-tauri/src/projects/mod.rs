@@ -5,6 +5,7 @@ pub mod coordinator;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
+pub mod unattended;
 pub mod routine;
 pub mod status;
 pub mod worker;
@@ -44,13 +45,11 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
 /// off, and tell their coordinators.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
     let ids = std::mem::take(&mut *st.interrupted.lock().unwrap_or_else(|p| p.into_inner()));
-    if !st.settings().resume_after_restart {
-        return;
-    }
+    let resume_enabled = st.settings().resume_after_restart;
     let sink = st.sink();
     for id in ids {
         let Ok(t) = st.store.thread(&id) else { continue };
-        if t.kind != "worker" {
+        if t.kind != "worker" || unattended::blocked_after_restart(st, &t) || !resume_enabled {
             continue;
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
