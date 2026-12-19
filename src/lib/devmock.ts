@@ -174,6 +174,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "account_rename": accounts = accounts.map((a) => (a.id === args.id ? { ...a, name: String(args.name) } : a)); return accounts.find((a) => a.id === args.id);
       case "account_remove": accounts = accounts.filter((a) => a.id !== args.id); return null;
       case "setup_status": return {
+        isolation_error: null,
         clis: [
           { kind: "claude", path: "/home/user/.local/bin/claude", version: "2.1.351 (Claude Code)", error: null, fix: null },
           { kind: "codex", path: "/home/user/.local/bin/codex", version: "codex-cli 0.178.0", error: null, fix: null },
@@ -209,7 +210,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "index_update": case "index_delete": return null;
       case "index_backfill": return 3;
       case "devices_set": case "devices_default": case "device_clone": { if (cmd === "devices_default") settings = { ...settings, default_device: String(args.device) }; if (cmd === "devices_set") settings = { ...settings, devices: args.devices as Settings["devices"], default_device: String(args.defaultDevice) }; return null; }
-      case "device_check": return { ok: true, version: "0.1.26", host: "laptop", home: "/home/ky", programs: { claude: "/home/ky/.local/bin/claude", codex: "/home/ky/.local/bin/codex", git: "/usr/bin/git", gh: null } };
+      case "device_check": return { ok: true, worker_isolation: true, isolation_error: null, version: "0.1.26", host: "laptop", home: "/home/ky", programs: { claude: "/home/ky/.local/bin/claude", codex: "/home/ky/.local/bin/codex", git: "/usr/bin/git", gh: null } };
       case "runners_overview": return [
         { device: "", label: "This computer (desktop)", error: null, runners: [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ unit: `hearthwood-d${n}.service`, state: "active", user: true })).concat([{ unit: "actions.runner.Indenex-Studio.gpu-2.service", state: "inactive", user: false }]) },
         { device: "laptop", label: "laptop", error: null, runners: [1, 2].map((n) => ({ unit: `hearthwood-l${n}.service`, state: "inactive", user: true })) },

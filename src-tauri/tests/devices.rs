@@ -116,6 +116,7 @@ async fn worker_runs_on_another_computer() {
 
     // What's there.
     let hello = devices::hello(laptop.clone()).await.unwrap();
+    assert_eq!(hello["worker_isolation"], true);
     assert_eq!(hello["home"].as_str().unwrap(), lap_home.to_str().unwrap());
     assert!(hello["programs"]["claude"].as_str().is_some() && hello["programs"]["git"].as_str().is_some());
     assert!(hello["programs"]["sh"].is_null());

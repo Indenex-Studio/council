@@ -28,6 +28,16 @@
 
   <h2>Programs</h2>
   <div class="list">
+    {#if app.isolationError !== undefined}
+      <div class="card">
+        <strong>Local worker isolation</strong>
+        {#if app.isolationError}
+          <div class="error-box small">{app.isolationError}</div>
+        {:else}
+          <span class="small">✓ Bubblewrap created a private writable temporary filesystem.</span>
+        {/if}
+      </div>
+    {/if}
     {#each app.clis as c (c.kind)}
       <div class="card row top">
         <BackendMark kind={c.kind} size={20} />

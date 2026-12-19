@@ -101,7 +101,8 @@ Categories=Utility;Development;
 StartupWMClass=council
 DESK
 hello="$(echo '{"op":"hello"}' | "$HOME/.local/bin/council" node 2>&1 || true)"
-echo "$hello" | jq -e .ok >/dev/null 2>&1 || die "Council's helper didn't start here: $hello"
+echo "$hello" | jq -e '.ok == true and .worker_isolation == true' >/dev/null 2>&1 ||
+  die "Worker isolation failed. Update Council and verify Bubblewrap supports --bind-fd, --perms, --tmpfs and namespaces here. $hello"
 ok "Council $(echo "$hello" | jq -r .version) at ~/.local/bin/council (it updates itself when you open it)"
 
 # ---- 4. Runner rule ----------------------------------------------------------------------------------------------------

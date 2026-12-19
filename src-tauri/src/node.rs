@@ -117,7 +117,9 @@ fn serve() -> Result<()> {
         Request::Hello => {
             let progs: serde_json::Map<String, serde_json::Value> = PROGRAMS.iter().map(|p| (p.to_string(), serde_json::json!(find(p).map(|x| x.to_string_lossy().into_owned())))).collect();
             let name = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
-            println!("{}", serde_json::json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "host": name, "home": home(), "programs": progs, "council": std::env::current_exe().ok()}));
+            let isolation = workspace::check_isolation(&home());
+            println!("{}", serde_json::json!({"ok": isolation.is_ok(), "worker_isolation": isolation.is_ok(),
+                "isolation_error": isolation.err().map(|e| e.to_string()), "version": env!("CARGO_PKG_VERSION"), "host": name, "home": home(), "programs": progs, "council": std::env::current_exe().ok()}));
             Ok(())
         }
         Request::ReadFile { path } => {

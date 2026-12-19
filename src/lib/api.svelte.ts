@@ -219,6 +219,7 @@ export interface TestResult {
 }
 
 export interface SetupReport {
+  isolation_error: string | null;
   clis: CliStatus[];
   accounts: AccountStatus[];
 }
@@ -641,7 +642,7 @@ export interface IndexTopic {
 export interface IndexData { items: IndexTopic[]; categories: [string, number][]; tags: [string, number][]; unindexed: number }
 
 export interface DeviceConfig { name: string; host: string; council: string; repos: Record<string, string> }
-export interface DeviceHello { ok: boolean; version: string; host: string; home: string; programs: Record<string, string | null> }
+export interface DeviceHello { ok: boolean; worker_isolation: boolean; isolation_error: string | null; version: string; host: string; home: string; programs: Record<string, string | null> }
 
 export interface RunnerUnit { unit: string; state: string; user: boolean }
 export interface ComputerRunners { device: string; label: string; runners: RunnerUnit[]; error: string | null }

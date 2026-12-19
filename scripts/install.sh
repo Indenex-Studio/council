@@ -17,6 +17,12 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 gh release download ${tag:+"$tag"} --repo "$repo" --pattern 'council-linux-x86_64' --pattern 'council.png' --dir "$tmp"
 chmod +x "$tmp/council-linux-x86_64"
+# Check the downloaded helper in this distrobox before replacing the installed binary.
+command -v jq >/dev/null || { echo "Council needs jq for the worker isolation check." >&2; exit 1; }
+if ! echo '{"op":"hello"}' | "$tmp/council-linux-x86_64" node | jq -e '.ok == true and .worker_isolation == true' >/dev/null; then
+  echo "Worker isolation failed. Check Council and Bubblewrap support for --bind-fd, --perms, --tmpfs and namespaces in this distrobox." >&2
+  exit 1
+fi
 mv -f "$tmp/council-linux-x86_64" "$dir/council"
 [ -f "$tmp/council.png" ] && cp -f "$tmp/council.png" "$HOME/.local/share/icons/hicolor/128x128/apps/council.png"
 

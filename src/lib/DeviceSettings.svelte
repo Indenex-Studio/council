@@ -122,7 +122,7 @@
       </div>
       {#if c && c !== "checking"}
         {#if typeof c === "string"}<div class="small bad">{c}</div>
-        {:else}<div class="small ok">✓ Connected to <b>{c.host || d.name}</b> (Council {c.version}) · {#each PROGS as p (p)}<span class="prog" class:miss={!c.programs[p]}>{c.programs[p] ? "✓" : "✗"} {p}</span>{/each}</div>{/if}
+        {:else}<div class="small ok">✓ Connected to <b>{c.host || d.name}</b> (Council {c.version}) · ✓ Worker isolation · {#each PROGS as p (p)}<span class="prog" class:miss={!c.programs[p]}>{c.programs[p] ? "✓" : "✗"} {p}</span>{/each}</div>{/if}
       {/if}
       <div class="small muted repos-h">Each project's repo on {d.name}</div>
       {#each projects.list as p (p.id)}

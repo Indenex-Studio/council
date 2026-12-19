@@ -28,6 +28,7 @@ class AppState {
 
   settings = $state<Settings | null>(null);
   accounts = $state<Account[]>([]);
+  isolationError = $state<string | null | undefined>(undefined);
   clis = $state<CliStatus[]>([]);
   accountStatus = $state<Record<string, AccountStatus>>({});
   tests = $state<Record<string, TestResult | "running">>({});
@@ -65,6 +66,7 @@ class AppState {
     this.checking = true;
     try {
       const r = await api.setupStatus();
+      this.isolationError = r.isolation_error;
       this.clis = r.clis;
       this.accountStatus = Object.fromEntries(r.accounts.map((a) => [a.id, a]));
     } catch (e) {

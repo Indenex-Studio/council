@@ -115,6 +115,23 @@ impl PinnedWorker {
     }
 }
 
+/// Exercise the real cwd descriptor, tmpfs, environment and namespace policy on
+/// this host. The probe file lives only until the command's namespace exits.
+pub(crate) fn check_isolation(home: &Path) -> Result<()> {
+    probe_isolation(home, Path::new(BWRAP))
+}
+
+fn probe_isolation(home: &Path, bwrap: &Path) -> Result<()> {
+    let cwd = home.canonicalize().context("Cannot resolve the worker home directory")?;
+    let worker = pin_worker(&cwd, identity(&cwd)?)?;
+    let mut cmd = worker.command(bwrap, Path::new("/usr/bin/mktemp"))?;
+    let output = cmd.args(["--tmpdir", "council-probe.XXXXXXXXXX"])
+        .stdin(std::process::Stdio::null()).output().context("Cannot start the Bubblewrap isolation check")?;
+    ensure!(output.status.success() && output.stdout.starts_with(b"/var/tmp/council-probe."),
+        "Worker isolation failed. Check /usr/bin/bwrap for --bind-fd, --perms and --tmpfs support, namespace availability and /usr/bin/mktemp on this computer.");
+    Ok(())
+}
+
 fn pin_worker(cwd: &Path, id: (u64, u64)) -> Result<PinnedWorker> {
     let (dir, _) = pinned(cwd)?;
     let m = dir.metadata()?;
@@ -310,6 +327,17 @@ pub(super) mod tests {
         git(&repo, &["branch", "feature/valid"])?;
         add_worktree(&repo, &dest, "new", "feature/valid")?;
         assert_eq!(git(&dest, &["rev-parse", "HEAD"])?, git(&repo, &["rev-parse", "refs/remotes/origin/feature/valid"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_probe_requires_a_successful_private_write() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        check_isolation(home.path())?;
+        for exe in ["/bin/false", "/bin/true", "/missing-bwrap"] {
+            assert!(probe_isolation(home.path(), Path::new(exe)).is_err());
+        }
+        assert!(fs::read_dir(home.path())?.next().is_none());
         Ok(())
     }
 

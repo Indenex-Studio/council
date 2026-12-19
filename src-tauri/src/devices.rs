@@ -192,10 +192,18 @@ pub fn git(device: &str, cwd: &str, args: &[&str]) -> Result<String> {
 }
 
 /// What's on the device: its name, home and which of claude/codex/git/gh it has.
+fn checked_hello(out: &[u8]) -> Result<Value> {
+    let info: Value = serde_json::from_slice(out).context("unexpected answer from the device")?;
+    if info["worker_isolation"] != true || info["ok"] != true {
+        bail!("{}", info["isolation_error"].as_str().unwrap_or("Update Council on the device to verify worker isolation."));
+    }
+    Ok(info)
+}
+
 pub async fn hello(d: DeviceConfig) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
         let out = run_blocking(&d, &json!({"op": "hello"}), Duration::from_secs(20))?;
-        serde_json::from_slice::<Value>(&out).context("unexpected answer from the device")
+        checked_hello(&out)
     })
     .await?
 }
@@ -255,6 +263,13 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn device_checks_reject_legacy_and_failed_isolation_reports() {
+        assert!(checked_hello(br#"{"ok":true}"#).is_err());
+        assert!(checked_hello(br#"{"ok":true,"worker_isolation":false}"#).is_err());
+        assert!(checked_hello(br#"{"ok":true,"worker_isolation":true}"#).is_ok());
     }
 
     #[test]

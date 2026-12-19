@@ -94,6 +94,7 @@ pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
 
 #[derive(Serialize)]
 pub struct SetupReport {
+    isolation_error: Option<String>,
     clis: Vec<setup::CliStatus>,
     accounts: Vec<setup::AccountStatus>,
 }
@@ -114,7 +115,10 @@ pub async fn setup_status(st: State<'_, Shared>) -> R<SetupReport> {
     for h in handles {
         out.push(h.await.map_err(err)?);
     }
-    Ok(SetupReport { clis: vec![clis.0, clis.1], accounts: out })
+    let home = st.paths.home.clone();
+    let isolation_error = tokio::task::spawn_blocking(move || projects::workspace::check_isolation(&home))
+        .await.map_err(err)?.err().map(|e| e.to_string());
+    Ok(SetupReport { isolation_error, clis: vec![clis.0, clis.1], accounts: out })
 }
 
 /// Sends one tiny prompt with this account (uses a little of its plan).
