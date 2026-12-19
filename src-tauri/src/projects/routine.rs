@@ -123,6 +123,15 @@ pub fn invalidate(st: &AppState, project: Option<&str>) -> Result<()> {
 
 static SAVE: Mutex<()> = Mutex::new(());
 
+/// Called under the workers lock at registration, then before every dispatch.
+/// A concurrent grant save either completes first, or sees a registered worker.
+pub(super) fn check_cloud(st: &AppState, id: &str) -> Result<()> {
+    let _lock = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let t = st.store.thread(id)?;
+    ensure!(t.cloud && !scoped(st, &t.project_id), "Cloud sessions cannot enforce local grants");
+    Ok(())
+}
+
 fn load(st: &AppState) -> Result<Vec<Grant>> {
     let file = st.paths.config.join("permissions.json");
     match fs::read(file) {
@@ -207,6 +216,12 @@ pub(crate) fn save(st: &AppState, before: Vec<Grant>, next: Vec<Grant>) -> Resul
                     .and_then(crate::devices::split)
                     .is_some()
             {
+                // Never await workers while holding SAVE. Registration holds
+                // workers while checking SAVE, so contention must fail closed.
+                ensure!(
+                    st.workers.try_lock().is_ok_and(|w| !w.contains_key(&t.id)),
+                    "Finish remote and cloud sessions before enabling local grants"
+                );
                 ensure!(
                     matches!(
                         t.status.as_str(),

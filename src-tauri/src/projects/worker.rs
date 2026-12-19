@@ -684,6 +684,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        routine::check_cloud(&st, &thread_id)?;
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {
@@ -864,6 +865,7 @@ async fn report_branch(ctx: &Ctx) {
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    routine::check_cloud(&ctx.st, &ctx.thread_id)?;
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();

@@ -1191,6 +1191,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_registration_and_first_grant_exclude_each_other() {
+        let (dir, st, sink, _, p) = setup(false);
+        let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = st.store.create_thread(&p.id, "Cloud", "-", "codex", &a.id, None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&t.id, None, "topic", "main").unwrap();
+        st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+        let grant = routine::Grant {
+            scope: routine::Scope { project: p.id.clone(), role: "worker".into(), device: "this".into(), workspace: "/fixture".into() },
+            tool: "Read".into(), operation: council_permissions::Operation::Read,
+            target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+        };
+        let launch = worker::CloudLaunch { program: dir.path().join("never-run"), account: a, cwd: dir.path().into(), env: None, model: None };
+        // Registration wins. Before the spawned task can update its stopped status,
+        // even a valid grant must fail. Failed turns can also remain registered.
+        worker::spawn_cloud(st.clone(), sink.clone(), t.id.clone(), launch.clone(), None).await.unwrap();
+        for status in ["stopped", "failed"] {
+            st.store.set_thread_status(&t.id, status, None).unwrap();
+            assert!(routine::save(&st, vec![], vec![grant.clone()]).is_err());
+        }
+        stop_and_wait(&st, &t.id).await;
+        assert!(!is_running(&st, &t.id).await);
+        // Activation wins while the launcher is being prepared.
+        routine::check_cloud(&st, &t.id).unwrap();
+        let (ready, prepared) = tokio::sync::oneshot::channel();
+        let startup = async {
+            prepared.await.unwrap();
+            worker::spawn_cloud(st.clone(), sink, t.id.clone(), launch, Some("never sent".into())).await
+        };
+        let activate = async {
+            routine::save(&st, vec![], vec![grant]).unwrap();
+            ready.send(()).unwrap();
+        };
+        let (result, _) = tokio::join!(startup, activate);
+        assert!(result.unwrap_err().to_string().contains("cannot enforce"));
+        assert!(!is_running(&st, &t.id).await);
+        assert!(routine::check_cloud(&st, &t.id).is_err());
+    }
+
+    #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, _ev, proj) = setup(false);
