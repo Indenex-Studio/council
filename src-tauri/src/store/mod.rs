@@ -3,6 +3,8 @@
 mod chats;
 mod projects;
 mod schema;
+#[cfg(test)]
+pub(crate) use schema::legacy_queue;
 mod visuals;
 mod devices;
 mod followups;

@@ -253,6 +253,17 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE threads ADD COLUMN start_sha TEXT;",
     // 17: Cloud retries need the original source branch as well as its commit.
     "ALTER TABLE threads ADD COLUMN start_branch TEXT;",
+    // 18: Older queues had a timestamp before launch. Elsewhere an old
+    // timestamp or session may represent a send, so never replay it blindly.
+    r#"
+    ALTER TABLE threads ADD COLUMN dispatch_attempted INTEGER NOT NULL DEFAULT 0;
+    UPDATE threads SET dispatch_attempted = 1
+      WHERE kind = 'worker' AND cloud = 0
+        AND ((status != 'queued' AND started_at IS NOT NULL) OR session_id IS NOT NULL);
+    UPDATE threads SET started_at = NULL
+      WHERE kind = 'worker' AND cloud = 0 AND (status = 'queued'
+        OR status IN ('starting', 'failed') OR (status = 'stopped' AND session_id IS NULL));
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -264,6 +275,22 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_queue() -> super::Store {
+    let c = Connection::open_in_memory().unwrap();
+    for sql in &MIGRATIONS[..15] {
+        c.execute_batch(sql).unwrap();
+    }
+    c.execute_batch("
+        PRAGMA user_version = 15;
+        INSERT INTO projects(id, name, created_at) VALUES ('p','Fixture',0);
+        INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,started_at,worktree_path,branch,base)
+        VALUES ('w','p','Fix','original task','codex','edit_in_worktree','queued','user',123,
+          '@fake:~/.local/share/council/device-worktrees/p/topic-worker','topic/worker','main');
+    ").unwrap();
+    super::Store::init(c).unwrap()
 }
 
 #[cfg(test)]

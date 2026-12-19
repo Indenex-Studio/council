@@ -107,6 +107,8 @@ pub struct Thread {
     pub base: Option<String>,
     pub start_sha: Option<String>,
     pub start_branch: Option<String>,
+    #[serde(skip)]
+    pub(crate) dispatch_attempted: bool,
     pub issue: Option<i64>,
     pub pr_url: Option<String>,
     pub started_at: Option<i64>,
@@ -199,9 +201,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud_env: r.get(26)?,
         start_sha: r.get(27)?,
         start_branch: r.get(28)?,
+        dispatch_attempted: r.get(29)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha, start_branch";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha, start_branch, dispatch_attempted";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -418,6 +421,23 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// Persist before writing any user payload. A failed write can still
+    /// have reached the remote process.
+    pub fn mark_dispatch_attempted(&self, id: &str) -> Result<()> {
+        let changed = self.conn().execute("UPDATE threads SET dispatch_attempted = 1 WHERE id = ?1", [id])?;
+        anyhow::ensure!(changed == 1, "Worker disappeared before dispatch");
+        Ok(())
+    }
+
+    pub fn confirm_worker_started(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE threads SET started_at = ?1 WHERE id = ?2 AND kind = 'worker' AND cloud = 0
+                AND started_at IS NULL AND dispatch_attempted = 1",
+            params![now_ms(), id],
+        )?;
+        Ok(())
+    }
+
     /// Only called during initial setup. Resuming must never advance the boundary.
     pub fn record_thread_start(&self, id: &str, sha: &str) -> Result<()> {
         self.conn().execute("UPDATE threads SET start_sha = ?1 WHERE id = ?2 AND start_sha IS NULL", params![sha, id])?;
