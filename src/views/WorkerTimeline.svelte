@@ -11,7 +11,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, workerStatus, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { projects, workerStatus, cloudProgressAge, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -214,7 +214,9 @@
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
-      {#if cloud}
+      {#if t.cloud && t.backend === "codex" && !cloud}
+        <div class="small muted">{cloudProgressAge(t, chat.now)}</div>
+      {:else if cloud}
         <div class="small muted">
           {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
           {#if outbox.length}
@@ -224,8 +226,9 @@
               {/if}
             </div>
           {/if}
-          Last Codex event {observed(cloud.last_event)} · Last progress {observed(cloud.last_activity)}
+          {cloudProgressAge(t, chat.now)}{#if cloud.last_activity} · {observed(cloud.last_activity)}{/if}
           {#if cloud.activity} ({cloud.activity}){/if}
+          · Last Codex event {observed(cloud.last_event)}
           {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
           {#if cloud.transport_error} · Last stream loss {observed(cloud.transport_error)}{/if}
           · Local CLI help checked {observed(cloud.last_check)}
@@ -384,7 +387,7 @@
         {/each}
         {#if (timeline.live[id] ?? "")}
           <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
-        {:else if t.status === "working" && !cloud}
+        {:else if t.status === "working" && !(t.cloud && t.backend === "codex")}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
         <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />

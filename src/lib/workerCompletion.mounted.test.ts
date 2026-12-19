@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { chat } from "./chat.svelte";
 import ThreadView from "../views/ThreadView.svelte";
 import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
 import { forgetHistory, PAGE } from "./historyCache";
@@ -83,6 +84,35 @@ it("offers recovery only for the oldest unsent cloud item and never retries unce
   [...target.querySelectorAll("button")].find(b => b.textContent.includes("Acknowledge without resending"))!.click();
   await settle();
   expect(recover).toHaveBeenCalledExactlyOnceWith("worker", 7, "old", "cloud_uncertain");
+});
+
+it("ages provider progress across restart independently of local checks and busy replies", async () => {
+  const { snapshot, deliver } = open(true);
+  const at = (hm: string) => Date.parse(`2026-01-01T${hm}:00Z`);
+  const previous = chat.now;
+  const monitor = { state: "stale" as const, since: at("22:05"), last_event: at("21:00"),
+    last_activity: at("21:00"), activity: "Command", last_check: at("22:05"),
+    last_busy: at("22:05"), transport_error: at("21:01"), disconnected: true, warned: true };
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  snapshot.thread.last_activity = "busy for 0 min";
+  chat.now = at("22:05");
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress unknown");
+  expect(target.textContent).not.toContain("busy for 0 min");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "fixture", monitor });
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress 65 min ago");
+  chat.now = at("22:53");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "fixture", monitor: {
+    ...monitor, last_check: chat.now, last_busy: chat.now,
+  } });
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress 113 min ago");
+  expect(target.textContent).toContain("Local CLI help checked");
+  expect(target.textContent).toContain("Busy confirmed");
+  chat.now = previous;
 });
 
 it("shows lost Codex progress on open and only drafts a recovery prompt", async () => {

@@ -619,6 +619,13 @@ export const statusInfo: Record<string, { label: string; dot: string }> = {
   usage_limit: { label: "Usage limit", dot: "warn" },
 };
 
+export function cloudProgressAge(t: Thread, now: number): string {
+  const at = t.cloud_monitor?.last_activity;
+  if (!at || at < 0 || at > now) return "Last Codex progress unknown";
+  const minutes = Math.floor((now - at) / 60_000);
+  return minutes ? `Last Codex progress ${minutes} min ago` : "Codex progress less than a minute ago";
+}
+
 export function workerStatus(t: Thread) {
   if (!t.cloud || t.backend !== "codex" || t.status !== "working") return statusInfo[t.status];
   switch (t.cloud_monitor?.state) {
