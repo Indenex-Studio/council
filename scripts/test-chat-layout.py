@@ -80,6 +80,81 @@ def check_stream(page, root):
     assert composer_geometry(page, root) == before
 
 
+def check_pane_and_attachments(page):
+    # Remount with a saved preference in this isolated browser context.
+    pane = page.locator(".shell > .pane")
+    handle = pane.get_by_role("separator", name="Resize side pane")
+
+    def check_width(expected):
+        page.wait_for_function("w => document.querySelector('.pane')?.offsetWidth === w", arg=expected)
+        assert handle.get_attribute("aria-valuenow") == str(expected)
+        assert page.locator(".centre").evaluate("e => e.clientWidth >= 400 && e.scrollWidth === e.clientWidth")
+        composer_geometry(page, ".chat")
+
+    def drag_to(width):
+        box = handle.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 30)
+        page.mouse.down()
+        page.mouse.move(page.viewport_size["width"] - width, box["y"] + 30, steps=12)
+        page.mouse.up()
+
+    for saved in (720, 900):
+        page.evaluate("state.rightOpen = false")
+        pane.wait_for(state="detached")
+        page.set_viewport_size({"width": 1024, "height": 600})
+        page.evaluate("""width => {
+            localStorage.setItem('council.rightWidth', width);
+            state.rightOpen = true;
+        }""", saved)
+        check_width(384)
+        check_menu(page, "left")
+        page.set_viewport_size({"width": 1920, "height": 1080})
+        check_width(saved)
+        assert page.evaluate("Number(localStorage.getItem('council.rightWidth'))") == saved
+
+    drag_to(280)
+    check_width(280)
+    drag_to(900)
+    check_width(900)
+    page.set_viewport_size({"width": 1024, "height": 600})
+    check_width(384)
+    drag_to(720)
+    check_width(384)
+    page.set_viewport_size({"width": 1920, "height": 1080})
+    check_width(900)
+
+    # Use the real file input and the dev mock's in-memory upload path.
+    files = [{"name": f"test{i}.svg", "mimeType": "image/svg+xml",
+              "buffer": b'<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"/>'}
+             for i in range(32)]
+    page.locator(".chat input[type=file]").set_input_files(files)
+    page.wait_for_selector(".pending .thumb:nth-child(32)", state="attached", timeout=15000)
+    for width, height in [(1920, 1080), (1024, 600), (900, 600), (390, 844), (320, 568)]:
+        page.set_viewport_size({"width": width, "height": height})
+        if width <= 760:
+            page.wait_for_function("document.querySelector('.sidebar').getBoundingClientRect().right <= 0")
+            assert not pane.count()
+        composer_geometry(page, ".chat")
+        assert page.locator(".chat .composer .primary").is_enabled()
+        assert page.locator(".pending").evaluate("""strip =>
+            strip.scrollWidth > strip.clientWidth && strip.scrollHeight <= strip.clientHeight + 1 &&
+            strip.clientHeight < 100 && strip.scrollLeft === 0""")
+        if width in (1024, 320):
+            check_menu(page, "left")
+
+    # Scroll only the strip, after the geometry assertions, and remove the final image.
+    page.locator(".pending").evaluate("strip => strip.scrollLeft = strip.scrollWidth")
+    last = page.get_by_role("button", name="Remove image").last
+    assert last.evaluate("""button => {
+        const r = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }""")
+    last.click()
+    assert page.locator(".pending .thumb").count() == 31
+    composer_geometry(page, ".chat")
+    page.evaluate("localStorage.removeItem('council.rightWidth')")
+
+
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=which("chromium"))
     page = browser.new_page()
@@ -175,6 +250,9 @@ with sync_playwright() as playwright:
             page.wait_for_selector(".centre .banner", state="hidden")
             composer_geometry(page, root)
             page.evaluate("updates.dismissed = null")
+
+        if view == "project":
+            check_pane_and_attachments(page)
 
         if view == "ask":
             page.evaluate("""() => {
