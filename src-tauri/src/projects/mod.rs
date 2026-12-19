@@ -1287,28 +1287,34 @@ mod tests {
             wait_status(&st, &th.id, &["waiting_for_you"]).await;
             let a = open_approval(&st, &th.id);
             let card = &a.data.as_ref().unwrap()["fileChange"];
-            assert_eq!(card["changes"][0]["diff"], "Expected contents\n");
-            assert_eq!(card["changes"][0]["path"], "docs/test.md");
-            assert!(!a.text.contains("other.txt"));
-            let note = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Some(note) = st.pending_notes.lock().unwrap().get_mut(&proj.id).and_then(Vec::pop) {
-                        break note;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await.unwrap();
-            assert!(note.contains("docs/test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
-            assert_eq!(note.contains(&a.id), profile != "read_only");
+            assert!(!json!(a).to_string().contains("other.txt"));
             assert!(answer(&st, &th.id, &a.id, true, true).await.is_err());
             if profile == "read_only" {
                 assert!(coordinator::approval_routine(&a).is_none());
+                assert_eq!(card, &json!({"verified":false,"changes":[]}));
+                assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+                let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
+                assert!(!timeline.contains("Expected contents") && !timeline.contains("docs/test.md"));
                 assert!(answer(&st, &th.id, &a.id, true, false).await.is_err());
                 answer(&st, &th.id, &a.id, false, false).await.unwrap();
             } else {
+                assert_eq!(card["changes"][0]["diff"], "Expected contents\n");
+                assert_eq!(card["changes"][0]["path"], "docs/test.md");
+                let note = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(note) = coordinator::take_notes(&st, &proj.id).pop() { break note; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                assert!(note.contains("docs/test.md") && note.contains("Expected contents") && !note.contains("other.txt"));
+                assert!(note.contains(&a.id));
                 assert!(coordinator::approval_routine(&a).unwrap().contains("docs/test.md"));
+                coordinator::file_request(&st, &sink, &a).await;
                 project.worker_tools.coordinator_approves = false;
                 st.store.update_project(&proj.id, &project).unwrap();
+                assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "revoked before delivery");
+                coordinator::file_request(&st, &sink, &a).await;
+                assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "disabled at enqueue");
                 assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
                 project.worker_tools.coordinator_approves = true;
                 st.store.update_project(&proj.id, &project).unwrap();

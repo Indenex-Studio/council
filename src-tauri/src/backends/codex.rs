@@ -397,6 +397,14 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
             model: p["thread"]["model"].as_str().map(String::from),
         }],
         "item/agentMessage/delta" => vec![BackendEvent::TextDelta { text: p["delta"].as_str().unwrap_or("").into() }],
+        // A pending patch has not passed the worker's scope checks. Only its
+        // verified approval card may expose the paths and contents.
+        "item/started" if matches!(p["item"]["type"].as_str(), Some("fileChange" | "file_change")) => {
+            vec![BackendEvent::ToolCall {
+                id: p["item"]["id"].as_str().unwrap_or_default().into(),
+                kind: ToolKind::Edit, title: "File change".into(), input: Value::Null,
+            }]
+        }
         "item/started" => item_events(&p["item"], false),
         "item/completed" => item_events(&p["item"], true),
         "turn/plan/updated" => vec![BackendEvent::Plan {

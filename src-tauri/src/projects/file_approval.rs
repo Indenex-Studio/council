@@ -242,6 +242,21 @@ pub struct Pending {
     items: HashMap<String, Option<Evidence>>,
 }
 
+/// Thread and turn responses can embed the same patches as item notifications.
+pub(super) fn contains_patch(v: &Value) -> bool {
+    match v {
+        Value::Array(values) => values.iter().any(contains_patch),
+        Value::Object(fields) => {
+            v["method"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("item/fileChange/") || m == "turn/diff/updated")
+                || matches!(v["type"].as_str(), Some("fileChange" | "file_change"))
+                || fields.values().any(contains_patch)
+        }
+        _ => false,
+    }
+}
+
 fn id(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
 }
@@ -405,6 +420,28 @@ mod tests {
         p.turn(Some("worker"), Some("turn"));
         p.observe(&event(changes));
         p
+    }
+
+    #[test]
+    fn out_of_scope_changes_never_enter_cards_or_raw_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let changes = json!([add("docs/ok"), add("../sensitive")]);
+        let mut p = pending(Some(dir.path()), changes.clone());
+        assert_eq!(
+            p.claim(&json!(1), &request()),
+            json!({"verified":false, "changes":[]})
+        );
+        let msg = event(changes);
+        assert!(contains_patch(&msg));
+        assert!(contains_patch(
+            &json!({"result":{"turn":{"items":[msg["params"]["item"]]}}})
+        ));
+        assert!(contains_patch(
+            &json!({"method":"item/fileChange/requestApproval"})
+        ));
+        assert!(!contains_patch(
+            &json!({"method":"item/started","params":{"item":{"type":"commandExecution"}}})
+        ));
     }
 
     #[test]

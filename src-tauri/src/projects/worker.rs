@@ -5,7 +5,7 @@
 //! * Codex: `codex app-server --listen stdio://` (JSON-RPC); `thread/start` or `thread/resume`, then
 //!   `turn/start` (idle) or `turn/steer` (mid-turn); approvals are server requests we answer.
 //!
-//! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
+//! The event log omits Codex file payloads. Only verified patches enter the timeline.
 
 use super::status;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
@@ -181,7 +181,7 @@ impl Ctx {
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
                 let file = self.kind == BackendKind::Codex && tool == "fileChange";
-                let mut data = json!({"tool": tool, "input": input});
+                let mut data = if file { json!({"tool": tool}) } else { json!({"tool": tool, "input": input}) };
                 let summary = if file {
                     data["fileChange"] = self.files.claim(&req_id, &input);
                     if data["fileChange"]["verified"] == true { "Review proposed file changes" } else { "File changes could not be verified. Only denial is available." }.to_owned()
@@ -189,7 +189,7 @@ impl Ctx {
                 if let Some(it) = self.add("approval", &tool, &summary, Some(data), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone(), file));
                     self.set_status("waiting_for_you", None);
-                    if file {
+                    if file && it.data.as_ref().is_some_and(|d| d["fileChange"]["verified"] == true) {
                         let (st, sink) = (self.st.clone(), self.sink.clone());
                         let card = it.clone();
                         tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card).await; });
@@ -366,14 +366,15 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
-                        ctx.raw.push(l.clone());
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
                             BackendKind::Claude => {
+                                ctx.raw.push(l.clone());
                                 for e in claude::parse_line(&l) { ctx.apply(e); }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                                if !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }

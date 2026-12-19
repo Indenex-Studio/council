@@ -1,14 +1,11 @@
 <script lang="ts">
   import type { Item } from "./api.svelte";
   let { item }: { item: Item } = $props();
-  let card = $derived(item.data?.fileChange);
+  let card = $derived(item.data?.fileChange?.verified === true ? item.data.fileChange : null);
   let changes = $derived(Array.isArray(card?.changes) ? card.changes : []);
 </script>
 
 {#if card?.root}<div class="small muted">Worktree <code>{card.root}</code></div>{/if}
-{#if item.data?.input?.grantRoot != null}
-  <div>Requested directory grant <code>{JSON.stringify(item.data.input.grantRoot)}</code></div>
-{/if}
 {#each changes as change}
   <div class="file">
     <strong>{change?.kind?.type ?? "Unknown operation"}</strong>
