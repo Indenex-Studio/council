@@ -96,7 +96,7 @@ fn normalize(st: &AppState, mut p: ProjectInput) -> Result<ProjectInput> {
         }
         let base = p.base_branch.clone().unwrap_or_default();
         workspace::check_branch(&base)?;
-        git::git(&root, &["rev-parse", "--verify", &format!("{base}^{{commit}}")]).with_context(|| format!("Base branch {base:?} doesn't exist in that repository"))?;
+        git::branch_commit(&root, &base)?;
         p.repo_path = Some(root.to_string_lossy().into_owned());
     } else {
         p.repo_path = None;
@@ -1126,6 +1126,19 @@ mod tests {
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+    }
+
+    #[test]
+    fn project_base_must_be_a_local_branch() {
+        let (_home, st, _sink, _events, project) = setup(true);
+        let repo = Path::new(project.repo_path.as_deref().unwrap());
+        git::git(repo, &["fetch", "-q", ".", "main"]).unwrap();
+        git::git(repo, &["tag", "tag-only"]).unwrap();
+        for base in ["FETCH_HEAD", "tag-only", "refs/remotes/origin/main"] {
+            let mut input = project_input(&project);
+            input.base_branch = Some(base.into());
+            assert!(normalize(&st, input).is_err(), "{base}");
+        }
     }
 
     #[tokio::test]

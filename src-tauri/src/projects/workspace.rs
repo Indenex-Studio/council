@@ -194,7 +194,9 @@ fn device_repo(repo: &Path) -> Result<(File, PathBuf)> {
 /// Check a literal short branch name. --branch alone expands @{-1} and
 /// accepts +name, which has a different meaning in a fetch refspec.
 pub(crate) fn check_branch(name: &str) -> Result<()> {
-    ensure!(!name.starts_with(['-', '+']) && !name.starts_with("refs/") && !matches!(name, "HEAD" | "@"),
+    ensure!(!name.starts_with(['-', '+']) && !name.starts_with("refs/") && !matches!(name,
+        "@" | "HEAD" | "FETCH_HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD"
+        | "REVERT_HEAD" | "BISECT_HEAD" | "AUTO_MERGE" | "MERGE_AUTOSTASH"),
         "expected a literal branch name");
     let result = std::process::Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{name}")])
@@ -318,7 +320,7 @@ pub(super) mod tests {
         git(&repo, &["remote", "add", "origin", repo.to_str().unwrap()])?;
         let before = git(&repo, &["show-ref"])?;
         let dest = home.path().join("new/worker");
-        for base in ["main:refs/heads/unrelated", "+main", "^main", "--all", "@{-1}", "@", "HEAD", "refs/tags/v1", "bad..name", ""] {
+        for base in ["main:refs/heads/unrelated", "+main", "^main", "--all", "@{-1}", "@", "HEAD", "FETCH_HEAD", "ORIG_HEAD", "refs/tags/v1", "bad..name", ""] {
             assert!(add_worktree(&repo, &dest, "new", base).is_err(), "{base}");
             assert_eq!(git(&repo, &["show-ref"])?, before);
             assert!(!repo.join(".git/FETCH_HEAD").exists());

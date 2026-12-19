@@ -72,10 +72,28 @@ pub fn valid_branch(repo: &Path, name: &str) -> Result<()> {
     git(repo, &["check-ref-format", "--branch", name]).map(|_| ()).with_context(|| format!("{name:?} is not a valid branch name"))
 }
 
+/// Resolve exactly one branch, never a tag, pseudoref or other revision that
+/// happens to have the same short name. Pin its commit through worktree creation.
+pub(super) fn branch_commit(repo: &Path, base: &str) -> Result<String> {
+    let reference = match base.strip_prefix("refs/remotes/origin/") {
+        Some(name) => {
+            super::workspace::check_branch(name)?;
+            base.to_owned()
+        }
+        None => {
+            super::workspace::check_branch(base)?;
+            format!("refs/heads/{base}")
+        }
+    };
+    let oid = git(repo, &["show-ref", "--verify", "--hash", &reference])
+        .with_context(|| format!("Base branch {base:?} doesn't exist in that repository"))?;
+    Ok(oid.trim().to_owned())
+}
+
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     valid_branch(repo, branch)?;
-    super::workspace::check_branch(base.strip_prefix("refs/remotes/origin/").unwrap_or(base))?;
+    let commit = branch_commit(repo, base)?;
     if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
         bail!("Branch {branch} already exists; pick another title or remove the old branch yourself");
     }
@@ -85,7 +103,7 @@ pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    git(repo, &["worktree", "add", &dir.to_string_lossy(), "-b", branch, base])?;
+    git(repo, &["worktree", "add", &dir.to_string_lossy(), "-b", branch, &commit])?;
     Ok(())
 }
 
@@ -208,6 +226,30 @@ pub(crate) mod tests {
         git(r, &["add", "."]).unwrap();
         git(r, &["commit", "-qm", "init"]).unwrap();
         t
+    }
+
+    #[test]
+    fn worktrees_require_exact_branches_even_when_a_revision_resolves() {
+        let t = temp_repo();
+        let repo = t.path();
+        git(repo, &["fetch", "-q", ".", "main"]).unwrap();
+        git(repo, &["tag", "tag-only"]).unwrap();
+        let wt = repo.join("wts/new");
+        for base in ["FETCH_HEAD", "tag-only"] {
+            assert!(git(repo, &["rev-parse", "--verify", base]).is_ok());
+            assert!(add_worktree(repo, &wt, "worker", base).is_err());
+            assert!(!wt.parent().unwrap().exists());
+            assert!(git(repo, &["show-ref", "--verify", "refs/heads/worker"]).is_err());
+        }
+        git(repo, &["tag", "main"]).unwrap();
+        git(repo, &["commit", "-q", "--allow-empty", "-m", "branch advances"]).unwrap();
+        add_worktree(repo, &wt, "worker", "main").unwrap();
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).unwrap(), git(repo, &["rev-parse", "refs/heads/main"]).unwrap());
+        assert_ne!(git(&wt, &["rev-parse", "HEAD"]).unwrap(), git(repo, &["rev-parse", "refs/tags/main"]).unwrap());
+        git(repo, &["update-ref", "refs/remotes/origin/topic", "refs/tags/main"]).unwrap();
+        let continued = repo.join("wts/continued");
+        add_worktree(repo, &continued, "continued", "refs/remotes/origin/topic").unwrap();
+        assert_eq!(git(&continued, &["rev-parse", "HEAD"]).unwrap(), git(repo, &["rev-parse", "refs/tags/main"]).unwrap());
     }
 
     #[test]
