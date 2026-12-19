@@ -9,6 +9,7 @@ mod followups;
 mod knowledge;
 mod parked;
 mod topics;
+pub mod unattended;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
 pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};

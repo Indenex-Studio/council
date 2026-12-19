@@ -562,19 +562,35 @@ impl Store {
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
-        let id = uuid::Uuid::new_v4().to_string();
-        self.conn().execute(
-            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, project_id, thread_id, asked_by, question, serde_json::to_string(options)?, recommended, now_ms()],
-        )?;
-        self.decision(&id)
+        Ok(self.request_decision(project_id, thread_id, asked_by, question, options, recommended, None)?.0)
     }
 
-    /// A sign-off question with images, for a worker's visuals.
     pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
-        let d = self.add_decision(project_id, thread_id, asked_by, question, &["Approve".to_string(), "Request changes".to_string()], Some(0))?;
-        self.conn().execute("UPDATE decisions SET images = ?1, signoff_for = ?2 WHERE id = ?3", params![serde_json::to_string(images)?, worker_id, d.id])?;
-        self.decision(&d.id)
+        Ok(self.request_decision(project_id, thread_id, asked_by, question, &["Approve".into(), "Request changes".into()], Some(0), Some((images, worker_id)))?.0)
+    }
+
+    /// Return the card and whether it was parked. Never replay an answer as authorization.
+    pub fn request_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>, signoff: Option<(&[String], &str)>) -> Result<(Decision, bool)> {
+        let options = serde_json::to_string(options)?;
+        let (images, worker) = signoff.map_or((&[][..], None), |(i,w)| (i,Some(w)));
+        let images = serde_json::to_string(images)?;
+        let c = self.conn();
+        let now = now_ms();
+        let parked = super::unattended::active(&c, now)?.is_some();
+        if parked {
+            let prior = c.query_row(
+                "SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions
+                 WHERE project_id=?1 AND thread_id=?2 AND question=?3 AND options=?4 AND images=?5 AND signoff_for IS ?6 AND answer IS NULL LIMIT 1",
+                params![project_id,thread_id,question,options,images,worker], decision_row).optional()?;
+            if let Some(d) = prior { return Ok((d, true)); }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        c.execute(
+            "INSERT INTO decisions(id, chat_id, project_id, thread_id, asked_by, question, options, recommended, ts, images, signoff_for) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, project_id, thread_id, asked_by, question, options, recommended, now, images, worker],
+        )?;
+        drop(c);
+        Ok((self.decision(&id)?, parked))
     }
 
     pub fn decision(&self, id: &str) -> Result<Decision> {

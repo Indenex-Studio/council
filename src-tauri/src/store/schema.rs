@@ -249,6 +249,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    include_str!("unattended.sql"),
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
