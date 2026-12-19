@@ -260,7 +260,8 @@ const BRANCH_OWNER: &str = "
     WHERE t.branch=?1 AND CASE
         WHEN t.reserved_repo IS NOT NULL THEN t.reserved_repo=?3 COLLATE NOCASE
             OR (?3 IS NULL AND t.reserved_path=?4)
-        ELSE p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR coalesce(t.reserved_path,p.repo_path)=?4
+        WHEN t.reserved_path IS NOT NULL THEN t.reserved_path=?4
+        ELSE p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?4
     END";
 
 impl Store {
@@ -820,6 +821,47 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn local_path_reservation_survives_retarget_without_claiming_the_new_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ownership.db");
+        let store = Store::open(&db).unwrap();
+        let editor = Store::open(&db).unwrap();
+        let mut first = input("Local");
+        first.github_repo = None;
+        first.repo_path = Some("/original".into());
+        let local = store.create_project(&first).unwrap();
+        let mut second = input("Cloud");
+        second.short = "bb".into();
+        second.repo_path = Some("/cloud".into());
+        let cloud = store.create_project(&second).unwrap();
+        let worker = |p: &Project, remote: bool| store.insert_thread(&p.id, "Task", "task", "codex", "a", None,
+            "edit_in_worktree", "user", "worker", remote).unwrap();
+        let original = worker(&local, false);
+        let legitimate = worker(&cloud, true);
+        store.reserve_branch(&original.id, &local, "shared", "main").unwrap();
+        store.reserve_branch(&legitimate.id, &cloud, "shared", "main").unwrap();
+        store.check_branch_owner(&cloud, &legitimate.id, "shared").unwrap();
+        first.github_repo = cloud.github_repo.clone();
+        first.repo_path = Some("/moved".into());
+        let moved = editor.update_project(&local.id, &first).unwrap();
+        store.check_branch_owner(&cloud, &legitimate.id, "shared").unwrap();
+        assert!(store.check_branch_owner(&moved, &original.id, "shared").is_err());
+        assert!(store.reserve_branch(&worker(&moved, true).id, &moved, "shared", "main").is_err());
+
+        let mut third = input("Same checkout");
+        third.short = "cc".into();
+        third.repo_path = local.repo_path.clone();
+        third.github_repo = None;
+        let same = editor.create_project(&third).unwrap();
+        assert!(store.reserve_branch(&worker(&same, false).id, &same, "shared", "main").is_err());
+
+        // Only an old record with neither pin may inherit its project's current identity.
+        let legacy = worker(&moved, false);
+        store.conn().execute("UPDATE threads SET branch='legacy' WHERE id=?1", [&legacy.id]).unwrap();
+        assert!(store.reserve_branch(&worker(&cloud, true).id, &cloud, "legacy", "main").is_err());
     }
 
     #[test]
