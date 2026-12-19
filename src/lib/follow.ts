@@ -19,7 +19,8 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   let previousEnd = 0;
   let newest: HTMLElement | undefined;
   let pinnedFinal: HTMLElement | undefined;
-  let knownItems = new Set<string>();
+  const knownItems = new Set<string>();
+  const liveSeats = new Set<string>();
   let anchor: HTMLElement | undefined;
   let offset = 0;
   let hasMine = false;
@@ -95,16 +96,27 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
         anchor = replacement(anchor);
         if (anchor?.dataset.item && !following) history?.save({ id: anchor.dataset.item, offset });
       }
-      // If the followed seat finishes first, its saved row can move above
-      // the other stream. Stay with it through that sibling's completion.
-      if (newest !== previous && previous?.matches(".live") && !s.contains(previous)) {
+      // Both streams may finish before this layout. The last row can be the
+      // sibling's saved reply even when no live nodes remain. Only pin across
+      // completions of previously visible streams, never across a new turn.
+      if (pinnedFinal && !s.contains(pinnedFinal)) pinnedFinal = replacement(pinnedFinal);
+      if (previous?.matches(".live") && !s.contains(previous)) {
         const final = replacement(previous);
-        if (following && !typing && newest?.matches(".live")) pinnedFinal = final;
-        else if (newest !== final) pinnedFinal = undefined;
-      } else if (newest !== previous) {
+        const seat = newest?.dataset.seat;
+        if (following && !typing && final && seat && seat !== previous.dataset.seat && liveSeats.has(seat)) {
+          pinnedFinal = final;
+        } else if (newest !== final) {
+          pinnedFinal = undefined;
+        }
+      } else if (newest !== previous && (!newest?.dataset.item || newest.dataset.item !== previous?.dataset.item)) {
         pinnedFinal = undefined;
       }
-      knownItems = new Set(rows.flatMap(el => el.dataset.item ? [el.dataset.item] : []));
+      knownItems.clear();
+      liveSeats.clear();
+      for (const row of rows) {
+        if (row.dataset.item) knownItems.add(row.dataset.item);
+        else if (row.dataset.seat) liveSeats.add(row.dataset.seat);
+      }
     }
     const end = max();
     // ResizeObserver can run before the queued scroll event in this frame.
