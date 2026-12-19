@@ -142,6 +142,9 @@ struct Ctx {
     stopping: bool,
     raw: Vec<String>,
     approvals: HashMap<String, Approval>,
+    // Claude repeats declined tool inputs in the turn result. Never recover
+    // this correlation from public history or carry it across turns.
+    claude_denials: Vec<(String, Value)>,
     // Only card IDs, never RPC handles, survive a failed persistence attempt.
     pending_expiry: HashSet<String>,
     // RPC IDs belong to this app-server connection, including across turns.
@@ -344,6 +347,10 @@ impl Ctx {
                 if matches!(kind, crate::backends::ToolKind::Todo) {
                     return Ok(()); // shown as the progress checklist instead
                 }
+                // Claude emits Bash arguments before it asks for permission.
+                let (title, input) = if self.kind == BackendKind::Claude && kind == crate::backends::ToolKind::Command {
+                    ("Run command".to_owned(), Value::Null)
+                } else { (title, input) };
                 // The coordinator may quote private review details in its rationale.
                 let input = if title.ends_with("approve_worker_request") { Value::Null } else { input };
                 self.activity(&title);
@@ -426,10 +433,7 @@ impl Ctx {
                 }
             }
             BackendEvent::Denied { tool, input } => {
-                // Skip denials the user made themselves in an approval card.
-                let mine = self.st.store.items(&self.thread_id, None).unwrap_or_default().iter().any(|i| {
-                    i.kind == "approval" && i.status.as_deref() == Some("denied") && i.data.as_ref().map(|d| d["input"] == input).unwrap_or(false)
-                });
+                let mine = self.claude_denials.iter().any(|(name, args)| name == &tool && args == &input);
                 if !mine {
                     let what = input["command"].as_str().map(String::from).unwrap_or_else(|| tool.clone());
                     self.add("denied", &tool, &what, Some(json!({"tool": tool, "input": input})), Some("denied"), None);
@@ -454,6 +458,7 @@ impl Ctx {
                 self.add("error", &self.label.clone(), text, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
+                self.claude_denials.clear();
                 if !ok && !self.interrupting {
                     let m = if self.kind == BackendKind::Codex {
                         failure_message(error.as_ref().unwrap_or(&BackendError::Other)).to_owned()
@@ -512,6 +517,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     && spec.profile != crate::backends::PermissionProfile::ReadOnly
                     && thread.worktree_path.as_deref() == spec.cwd.to_str())
                     .then_some(spec.cwd.as_path())),
+            claude_denials: vec![],
             approvals: HashMap::new(),
             pending_expiry: HashSet::new(),
             terminal_rpcs: HashSet::new(),
@@ -572,8 +578,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
                             BackendKind::Claude => {
-                                if thread.kind == "worker" && !l.contains("control_request") { ctx.raw.push(l.clone()); }
-                                for e in claude::parse_line(&l) { ctx.apply(e)?; }
+                                let events = claude::parse_line(&l);
+                                if thread.kind == "worker" && !events.iter().any(|e| matches!(e,
+                                    BackendEvent::ApprovalNeeded { .. } | BackendEvent::Denied { .. }
+                                    | BackendEvent::ToolCall { kind: crate::backends::ToolKind::Command, .. }
+                                )) && !l.contains("control_request") && !l.contains("permission_denials") {
+                                    ctx.raw.push(l);
+                                }
+                                for e in events { ctx.apply(e)?; }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
@@ -729,6 +741,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     // Delivery is irreversible. No fallible storage operation may leave
     // a second answer available, including a queued denial.
     ctx.consume(item_id);
+    if ctx.kind == BackendKind::Claude && !allow {
+        ctx.claude_denials.push((review.label, input.clone()));
+    }
     if ctx.kind == BackendKind::Claude && allow && remember {
         // Claude remembers exactly this command for this worker.
         if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
@@ -1029,6 +1044,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         stopping: false,
         raw: vec![],
         files: Default::default(),
+        claude_denials: vec![],
         approvals: HashMap::new(),
         pending_expiry: HashSet::new(),
         terminal_rpcs: HashSet::new(),

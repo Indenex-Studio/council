@@ -3,13 +3,25 @@
 # line, a Bash tool call that needs approval, then (after the control_response) a result.
 # A message containing "limit-me" ends with a usage-limit error instead.
 n=0
+private=no
 while IFS= read -r line; do
   case "$line" in
     *control_response*)
+      if [ "$private" = yes ]; then
+        private=no
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"Declined","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"private-denial-marker"}},{"tool_name":"Bash","tool_input":{"command":"private-denial-marker"}},{"tool_name":"Bash","tool_input":{"command":"other-profile-block"}}]}'
+        continue
+      fi
       case "$line" in *'"allow"'*) out="allowed" ;; *) out="denied" ;; esac
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_'$n'","content":"'$out'"}]}}'
       echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Finished: '$out'."}]}}'
       echo '{"type":"result","subtype":"success","is_error":false,"result":"Finished: '$out'.","permission_denials":[]}'
+      ;;
+    *private-denial-fixture*)
+      private=yes
+      echo '{"type":"system","subtype":"init","session_id":"sess-fake","model":"fake"}'
+      echo '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"denial-tool","name":"Bash","input":{"command":"private-denial-marker"}}]}}'
+      echo '{"type":"control_request","request_id":"denial-req","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"private-denial-marker"}}}'
       ;;
     *limit-me*)
       echo '{"type":"system","subtype":"init","session_id":"sess-fake","model":"fake"}'

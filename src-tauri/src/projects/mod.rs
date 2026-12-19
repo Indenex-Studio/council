@@ -1257,6 +1257,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_approval_denials_are_correlated_privately_for_the_current_turn() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        let mut launch = new(&proj, &st, BackendKind::Claude, "Private denial");
+        launch.task = "private-denial-fixture".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let card = open_approval(&st, &th.id);
+        assert_eq!(card.data.unwrap()["input"]["command"], "private-denial-marker");
+        answer(&st, &th.id, &card.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop_and_wait(&st, &th.id).await;
+        let items = st.store.items(&th.id, None).unwrap();
+        let denied: Vec<_> = items.iter().filter(|i| i.kind == "denied").collect();
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].text, "other-profile-block");
+        assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("denied"));
+        for value in [json!(items), json!(*events.lock().unwrap()), json!(persisted_events(&st, &th.id)), json!(st.store.thread(&th.id).unwrap())] {
+            assert!(!value.to_string().contains("private-denial-marker"));
+        }
+    }
+
+    #[tokio::test]
     async fn claude_worker_in_its_own_worktree_with_approvals() {
         let (_t, st, sink, ev, proj) = setup(true);
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Fix login")).await.unwrap();
