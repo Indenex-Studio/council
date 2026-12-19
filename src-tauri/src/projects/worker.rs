@@ -84,21 +84,18 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     let (ready, launched) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let prepared = tokio::select! {
-            biased;
-            _ = startup.cancelled() => None,
-            result = super::worker_spec(&st, &thread) => Some(result),
-        };
+        // Let discovery kill its group and reap the leader before unregistering.
+        let prepared = super::prepare_worker(&st, &thread, &startup).await;
         let mut ready = Some(ready);
         let r = match prepared {
-            None => {
+            _ if startup.is_cancelled() => {
                 let _ = st.store.set_thread_status(&thread_id, "stopped", None);
                 emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
                 super::status_changed(&st, &thread_id, "starting", "stopped");
                 Ok(())
             }
-            Some(Err(e)) => Err(e),
-            Some(Ok(spec)) => {
+            Err(e) => Err(e),
+            Ok(spec) => {
                 let _ = ready.take().unwrap().send(Ok(()));
                 run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, startup).await
             }

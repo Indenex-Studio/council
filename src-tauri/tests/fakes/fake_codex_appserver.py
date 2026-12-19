@@ -13,6 +13,18 @@ from pathlib import Path
 control = Path("discovery-mode")
 mode = control.read_text().strip() if control.is_file() else "normal"
 account = Path(os.environ["CODEX_HOME"]).name if "CODEX_HOME" in os.environ else "default"
+if mode.startswith("probe-tree-"):
+    import signal
+    leader = os.getpid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if not os.fork():
+        signal.alarm(15)
+        Path("tree").write_text(f"{leader} {os.getpid()} {os.getpgrp()} ready")
+        signal.pause()
+    # In the timeout case only the grandchild holds the output pipe open.
+    if mode == "probe-tree-timeout":
+        sys.exit(0)
+    signal.pause()
 if mode.startswith("block-probe-"):
     import signal
     phase = {"features": 1, "mcp": 2}.get(sys.argv[1])

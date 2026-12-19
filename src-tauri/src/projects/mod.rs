@@ -242,7 +242,12 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
 }
 
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
+#[cfg(test)]
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
+    prepare_worker(st, thread, &tokio_util::sync::CancellationToken::new()).await
+}
+
+async fn prepare_worker(st: &AppState, thread: &Thread, cancel: &tokio_util::sync::CancellationToken) -> Result<LaunchSpec> {
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -319,7 +324,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = codex_discovery::inventory(&spec).await?;
+            let (known, codex_servers) = codex_discovery::inventory(&spec, cancel).await?;
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -343,7 +348,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
-            spec.verified_native_mcp = codex_discovery::verify(&spec, &known, &codex_servers).await?;
+            spec.verified_native_mcp = codex_discovery::verify(&spec, &known, &codex_servers, cancel).await?;
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {

@@ -791,3 +791,84 @@ async fn t74_pending_interrupt_matches_delayed_started_event_only_once() {
 async fn t74_failed_start_drops_pending_interrupt_before_next_turn() {
     delayed_turn("session-delayed-error", "").await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() {
+    use crate::projects;
+    use std::time::Duration;
+    // Only the isolated test process adopts orphans. Never change the app's
+    // subreaper setting or collect an unrelated test's child.
+    if std::env::var_os("COUNCIL_TEST_PROBE_SUBREAPER").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("COUNCIL_TEST_PROBE_SUBREAPER", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    // SAFETY: process-local Linux setting with an integer argument.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0
+    );
+    for action in ["stop", "interrupt", "timeout"] {
+        let (folder, st, t) = discovery(&format!("probe-tree-{action}"));
+        let tree = folder.path().join("tree");
+        let launch =
+            projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()));
+        let cancel = async {
+            wait_for_file(&tree, "ready").await;
+            match action {
+                "stop" => projects::stop(&st, &t.id).await.unwrap(),
+                "interrupt" => projects::interrupt(&st, &t.id).await.unwrap(),
+                _ => {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(11)).await;
+                    tokio::time::resume();
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(launch, cancel);
+        if action == "timeout" {
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+        } else {
+            result.unwrap();
+        }
+        assert!(!projects::is_running(&st, &t.id).await);
+        let ids: Vec<i32> = std::fs::read_to_string(tree)
+            .unwrap()
+            .split_whitespace()
+            .take(3)
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(ids[0], ids[2]);
+        assert!(ids[0] > 1 && ids[1] > 1);
+        // The launcher must already have been reaped by discovery.
+        let mut status = 0;
+        // SAFETY: positive fixture PIDs only, valid status buffer.
+        assert_eq!(
+            unsafe { libc::waitpid(ids[0], &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while unsafe { libc::waitpid(ids[1], &mut status, libc::WNOHANG) } == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("grandchild survived discovery cleanup");
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        assert_eq!(unsafe { libc::killpg(ids[0], 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}

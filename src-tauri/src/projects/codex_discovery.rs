@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
 struct Native {
@@ -33,16 +34,41 @@ fn probe_plan(spec: &LaunchSpec, args: &[&str], verify: bool) -> CommandPlan {
     plan
 }
 
-async fn probe(plan: CommandPlan) -> Result<Vec<u8>> {
+// CommandPlan creates a private process group. Keep the unreaped leader
+// until after signalling so its process group number cannot be recycled.
+struct Probe(tokio::process::Child);
+
+impl Probe {
+    fn kill_group(&self) {
+        if let Some(pid) = self.0.id() {
+            // SAFETY: this is the positive PID of our own group leader.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        // Backstop for task abort. Tokio reaps the child on drop in that case.
+        self.kill_group();
+    }
+}
+
+async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>> {
     const LIMIT: u64 = 2 << 20;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut child = plan
-            .to_command()
+    ensure!(!cancel.is_cancelled(), "Discovery cancelled");
+    let mut group = Probe(
+        plan.to_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Cannot run Codex discovery")?;
+            .context("Cannot run Codex discovery")?,
+    );
+    let child = &mut group.0;
+    let read = async {
         if let Some(request) = plan.preamble {
             child
                 .stdin
@@ -69,9 +95,18 @@ async fn probe(plan: CommandPlan) -> Result<Vec<u8>> {
             "Codex discovery or isolation override failed"
         );
         Ok(bytes)
-    })
-    .await
-    .context("Codex discovery timed out")?
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("Discovery cancelled")),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => Err(anyhow::anyhow!("Codex discovery timed out")),
+        result = read => result,
+    };
+    if group.0.id().is_some() {
+        group.kill_group();
+        group.0.wait().await.context("Reaping Codex discovery")?;
+    }
+    result
 }
 
 fn valid_name(s: &str) -> bool {
@@ -80,8 +115,12 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
 }
 
-async fn native(spec: &LaunchSpec, verify: bool) -> Result<Vec<String>> {
-    let bytes = probe(probe_plan(spec, &["mcp", "list", "--json"], verify)).await?;
+async fn native(
+    spec: &LaunchSpec,
+    verify: bool,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>> {
+    let bytes = probe(probe_plan(spec, &["mcp", "list", "--json"], verify), cancel).await?;
     let rows: Vec<Native> = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Codex MCP inventory"))?;
     let mut seen = HashSet::new();
@@ -111,8 +150,12 @@ fn feature_row(line: &str) -> Result<(&str, bool)> {
     Ok((name, value.parse().context("Invalid Codex feature state")?))
 }
 
-async fn features(spec: &LaunchSpec, verify: bool) -> Result<HashMap<String, bool>> {
-    let bytes = probe(probe_plan(spec, &["features", "list"], verify)).await?;
+async fn features(
+    spec: &LaunchSpec,
+    verify: bool,
+    cancel: &CancellationToken,
+) -> Result<HashMap<String, bool>> {
+    let bytes = probe(probe_plan(spec, &["features", "list"], verify), cancel).await?;
     let text = std::str::from_utf8(&bytes).context("Invalid Codex feature list")?;
     let mut features = HashMap::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
@@ -126,9 +169,12 @@ async fn features(spec: &LaunchSpec, verify: bool) -> Result<HashMap<String, boo
     Ok(features)
 }
 
-pub(super) async fn inventory(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
-    let known = features(spec, false).await?.into_keys().collect();
-    Ok((known, native(spec, false).await?))
+pub(super) async fn inventory(
+    spec: &LaunchSpec,
+    cancel: &CancellationToken,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let known = features(spec, false, cancel).await?.into_keys().collect();
+    Ok((known, native(spec, false, cancel).await?))
 }
 
 /// A successful exit alone does not show that Codex honored the overrides.
@@ -137,8 +183,9 @@ pub(super) async fn verify(
     spec: &LaunchSpec,
     known: &[String],
     discovered: &[String],
+    cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
-    let states = features(spec, true).await?;
+    let states = features(spec, true, cancel).await?;
     ensure!(
         states.len() == known.len() && known.iter().all(|name| states.contains_key(name)),
         "Codex feature inventory changed during isolation checks"
@@ -149,7 +196,7 @@ pub(super) async fn verify(
             .all(|name| states.get(name) == Some(&false)),
         "Codex could not verify disabled worker features"
     );
-    let effective = native(spec, true).await?;
+    let effective = native(spec, true, cancel).await?;
     ensure!(
         effective.iter().all(|name| discovered.contains(name)
             && !spec.disable_mcp.contains(name)
