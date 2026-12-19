@@ -397,18 +397,121 @@ async fn worker_launch_routes_both_clis_through_council() {
         {
             let mut s = st.settings.write().unwrap();
             s.claude_path = "/usr/bin/true".into();
-            s.codex_path = "/usr/bin/true".into();
+            s.codex_path = fake_codex();
         }
-        *st.codex_worker_env.lock().await = Some((
-            "/usr/bin/true".into(),
-            vec![],
-            vec!["claude-in-firefox".into()],
-        ));
+        std::fs::write(folder.path().join("discovery-mode"), "firefox").unwrap();
         let spec = crate::projects::worker_spec(st, &t).await.unwrap();
         assert!(spec.mcp.is_some() && spec.mcp_servers.is_empty());
         assert!(spec.system_append.unwrap().contains("firefox_read"));
         if kind == BackendKind::Codex {
             assert!(spec.disable_mcp.contains(&"claude-in-firefox".into()));
         }
+    }
+}
+
+fn fake_codex() -> String {
+    format!(
+        "{}/tests/fakes/fake_codex_appserver.py",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn discovery(mode: &str) -> (tempfile::TempDir, Arc<AppState>, crate::store::Thread) {
+    let (st, _, g) = fixture("normal");
+    let folder = tempfile::tempdir().unwrap();
+    crate::projects::git::git(folder.path(), &["init", "-q"]).unwrap();
+    std::fs::write(folder.path().join("discovery-mode"), mode).unwrap();
+    st.settings.write().unwrap().codex_path = fake_codex();
+    st.store
+        .set_thread_worktree(&g.thread_id, folder.path().to_str().unwrap(), None, None)
+        .unwrap();
+    let t = st.store.thread(&g.thread_id).unwrap();
+    (folder, st, t)
+}
+
+#[tokio::test]
+async fn t74_account_scoped_discovery_same_executable_and_refresh() {
+    use crate::projects::worker_spec;
+    let (folder, st, mut t) = discovery("accounts");
+    let default = worker_spec(&st, &t).await.unwrap();
+    assert_eq!(default.disable_mcp, ["default-tool"]);
+    for name in ["first", "second"] {
+        let account = st
+            .store
+            .add_account(BackendKind::Codex, name, Some(&folder.path().join(name)))
+            .unwrap();
+        t.account_id = Some(account.id);
+        let spec = worker_spec(&st, &t).await.unwrap();
+        assert_eq!(spec.program, default.program);
+        if name == "first" {
+            assert_eq!(spec.disable_mcp, ["first-tool"]);
+            assert!(!spec.disable_features.contains(&"hooks".into()));
+        } else {
+            assert_eq!(spec.disable_mcp, ["claude-in-firefox", "second-tool"]);
+            assert!(spec.disable_features.contains(&"hooks".into()));
+            assert!(crate::backends::plan(&spec)
+                .args_str()
+                .contains(&"mcp_servers.claude-in-firefox.enabled=false".into()));
+        }
+    }
+    std::fs::write(folder.path().join("discovery-mode"), "normal").unwrap();
+    assert_eq!(
+        worker_spec(&st, &t).await.unwrap().disable_mcp,
+        ["rea", "other"]
+    );
+    std::fs::write(folder.path().join("discovery-mode"), "discovery-error").unwrap();
+    assert!(worker_spec(&st, &t).await.is_err());
+}
+
+#[tokio::test]
+async fn t74_failed_discovery_or_unverified_disables_block_launch() {
+    let (folder, st, t) = discovery("normal");
+    for mode in [
+        "feature-invalid",
+        "feature-error",
+        "discovery-error",
+        "invalid",
+        "missing",
+        "unsafe",
+        "duplicate",
+        "drift",
+        "override-error",
+        "override-ignored",
+    ] {
+        std::fs::write(folder.path().join("discovery-mode"), mode).unwrap();
+        let error = crate::projects::worker_spec(&st, &t)
+            .await
+            .err()
+            .expect(mode);
+        assert!(!format!("{error:#}").contains("private fixture detail"));
+    }
+}
+
+#[tokio::test]
+async fn t74_refused_override_never_retries_unprotected() {
+    for name in ["other", "claude-in-firefox"] {
+        let (folder, st, t) = discovery(&format!("refuse-{name}"));
+        let spec = crate::projects::worker_spec(&st, &t).await.unwrap();
+        crate::projects::worker::spawn(
+            st.clone(),
+            st.sink(),
+            t.id.clone(),
+            spec,
+            Some("fixture".into()),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while crate::projects::is_running(&st, &t.id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "failed");
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("attempts")).unwrap(),
+            "protected\n"
+        );
     }
 }

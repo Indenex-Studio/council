@@ -241,7 +241,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
 
 /// The same CLI, started on another computer through `council node` over SSH (see devices.rs). The
 /// device's own CLI and sign-ins are used: the account's config-folder variable is left unset there.
-fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPlan {
+pub(crate) fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPlan {
     let var = spec.account.kind.account_env().to_string();
     let env_set: Vec<(String, String)> = p.env_set.into_iter().filter(|(k, _)| *k != var).collect();
     let mut env_remove = p.env_remove;

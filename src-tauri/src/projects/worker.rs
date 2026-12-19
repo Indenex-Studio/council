@@ -273,11 +273,11 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for _attempt in 0..8 {
+    // Never retry a refused override with a weaker isolation plan.
+    {
         let mut ctx = Ctx {
             st: st.clone(),
             sink: sink.clone(),
@@ -375,25 +375,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
 
-        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
-            if let Some(name) = codex::refused_mcp_override(&err_text) {
-                if crate::mcp::managed::reserved(&name) { bail!("Codex could not isolate the Firefox bridge"); }
-                spec.disable_mcp.retain(|n| *n != name);
-                // Put back the messages that were waiting, then retry.
-                while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
-                    }
-                }
-                let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
-                }
-                if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
-                    *e = tx2;
-                }
-                rx = rx2;
-                continue;
+        if account.kind == BackendKind::Codex && !ctx.stopping {
+            if codex::refused_mcp_override(&err_text).is_some() {
+                bail!("Codex refused MCP isolation. Worker stopped without retrying.");
+            }
+            if !initialized {
+                bail!("Codex exited before initialization. Worker isolation could not be verified.");
             }
         }
 
@@ -409,9 +396,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             ctx.add("error", "Council", w, None, None, None);
         }
         ctx.set_status(final_status, why.as_deref());
-        return Ok(());
+        Ok(())
     }
-    bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
@@ -497,6 +483,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
             if id == ctx.init_id {
+                if v.get("error").is_some() || !v["result"].is_object() {
+                    bail!("Codex initialization failed. Worker stopped without retrying.");
+                }
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
                 ctx.thread_req_id = ctx.rpc_next;
@@ -510,6 +499,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
+                    if codex::refused_mcp_override(&err.to_string()).is_some() || err.to_string().contains("mcp_servers.") {
+                        bail!("Codex rejected MCP configuration. Worker stopped without retrying.");
+                    }
                     if ctx.resuming {
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;

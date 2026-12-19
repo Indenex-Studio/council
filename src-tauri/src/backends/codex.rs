@@ -98,19 +98,25 @@ fn shared_overrides(m: &crate::settings::McpServer) -> Vec<String> {
     v
 }
 
+pub(crate) fn isolation_args(spec: &LaunchSpec) -> Vec<String> {
+    let mut a = vec![];
+    for f in &spec.disable_features {
+        a.extend(["--disable".into(), f.clone()]);
+    }
+    for n in &spec.disable_mcp {
+        if n.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+            a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
+        }
+    }
+    a
+}
+
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     let mut a: Vec<String> = vec![];
     match spec.input {
         InputMode::Streaming => {
             a.extend(["app-server".into(), "--listen".into(), "stdio://".into()]);
-            for f in &spec.disable_features {
-                a.extend(["--disable".into(), f.clone()]);
-            }
-            for n in &spec.disable_mcp {
-                if n.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
-                    a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
-                }
-            }
+            a.extend(isolation_args(spec));
             if spec.web_research {
                 a.extend(["-c".into(), "web_search=\"live\"".into()]);
             }

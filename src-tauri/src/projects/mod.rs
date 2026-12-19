@@ -1,6 +1,7 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
 pub mod cloud;
+mod codex_discovery;
 pub mod coordinator;
 pub mod files;
 pub mod git;
@@ -245,9 +246,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
-    let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
     let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
+    let program = if remote.is_some() { PathBuf::from(account.kind.as_str()) } else { crate::setup::find_cli(account.kind, &s, &st.paths.home)? };
     if remote.is_none() && !cwd.is_dir() {
         bail!("The worker's folder {} is gone", cwd.display());
     }
@@ -274,7 +275,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         "reviewer" => crate::mcp::Owner::Reviewer,
         _ => crate::mcp::Owner::Worker,
     };
-    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
+    if let Some((dev, dir)) = &remote {
+        spec.remote = Some(crate::backends::RemoteTarget {
+            device: crate::devices::get(dev)?, cwd: dir.clone(), forwards: vec![],
+        });
+    }
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
@@ -291,7 +296,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let files_dir = files::dir(&st.paths.data, &project.id);
     // The user's own tools, as the project allows (workers only; the coordinator works through Council).
     if !seat {
-        spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
+        spec.mcp_servers = s.mcp_servers.iter().filter(|m| remote.is_none() && m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
         let firefox = |m: &crate::settings::McpServer| crate::mcp::managed::reserved(&m.name);
         if spec.mcp_servers.iter().any(firefox) && remote.is_none() {
             if let Some(prompt) = spec.system_append.as_mut() {
@@ -314,7 +319,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = codex_worker_env(st, &program).await;
+            let (known, codex_servers) = codex_discovery::inventory(&spec).await?;
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -329,7 +334,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             spec.disable_mcp = codex_servers
                 .iter()
                 .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                .filter(|n| tools.mcp_off.contains(*n) || !(tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
             spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
@@ -338,6 +343,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
+            codex_discovery::verify(&spec, &codex_servers).await?;
             // A worktree commits into the main repo's .git (objects, refs, its own index).
             if thread.branch.is_some() {
                 if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
@@ -358,8 +364,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
     }
-    if let Some((dev, dir)) = remote {
-        let d = crate::devices::get(&dev)?;
+    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
+    if let Some(target) = spec.remote.as_mut() {
+        let d = &target.device;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         if let Some(m) = spec.mcp.as_mut() {
@@ -373,35 +380,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
         spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        target.forwards.push((fwd, crate::mcp::socket_path(st)));
     }
     Ok(spec)
-}
-
-/// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
-async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
-    if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
-        if p == program {
-            return (f.clone(), m.clone());
-        }
-    }
-    let run = |args: &'static [&'static str]| {
-        let program = program.to_path_buf();
-        async move {
-            tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-        }
-    };
-    let features = codex::parse_feature_names(&run(&["features", "list"]).await);
-    let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
-        .filter_map(|x| x["name"].as_str().map(String::from))
-        .collect();
-    *st.codex_worker_env.lock().await = Some((program.to_path_buf(), features.clone(), mcp.clone()));
-    (features, mcp)
 }
 
 pub struct NewThread {
@@ -1289,12 +1270,9 @@ mod tests {
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
-        // The plugin server the fake refuses was dropped and the session still started; the others stay off.
-        let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
-        assert_eq!(mcp, ["rea", "refuse_me"]);
         let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
         assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
-        assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");
+        assert_eq!(spec.disable_mcp, ["rea", "other"], "not in the shared list, so off");
         let items = st.store.items(&th.id, None).unwrap();
         assert!(items.iter().any(|i| i.kind == "tool" && i.text == "echo hi" && i.status.as_deref() == Some("ok")));
         let a = open_approval(&st, &th.id);
@@ -1379,7 +1357,7 @@ mod tests {
         // Codex: rea exists in Codex's own config, so it is kept (not switched off, not added again).
         let cx = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Tools cx")).await.unwrap();
         let spec = worker_spec(&st, &st.store.thread(&cx.id).unwrap()).await.unwrap();
-        assert_eq!(spec.disable_mcp, ["refuse_me"]);
+        assert_eq!(spec.disable_mcp, ["other"]);
         assert!(spec.mcp_servers.is_empty());
         assert!(spec.disable_features.is_empty(), "connectors on: apps not disabled");
         stop(&st, &th.id).await.ok();

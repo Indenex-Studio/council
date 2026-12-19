@@ -6,14 +6,53 @@ the answer, reports it, and completes. `thread/resume` keeps the same thread id.
 "steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
 print fixed answers.
 """
-import json, sys
+import json, os, sys
+from pathlib import Path
 
+# Fixture controls live in the isolated worktree, never in an account directory.
+control = Path("discovery-mode")
+mode = control.read_text().strip() if control.is_file() else "normal"
+account = Path(os.environ["CODEX_HOME"]).name if "CODEX_HOME" in os.environ else "default"
 if sys.argv[1:3] == ["features", "list"]:
-    print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
-if sys.argv[1:3] == ["mcp", "list"]:
-    print(json.dumps([{"name": "rea", "enabled": True}, {"name": "refuse_me", "enabled": True}, {"name": "off", "enabled": False}])); sys.exit(0)
-if "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
-    sys.stderr.write("Error: invalid transport\nin `mcp_servers.refuse_me`\n"); sys.exit(1)
+    if mode == "feature-error":
+        sys.exit(1)
+    if mode == "feature-invalid":
+        print("not a feature")
+        sys.exit(0)
+    print("apps  stable  true\nshell_tool  stable  true")
+    if account == "second":
+        print("hooks stable true")
+    sys.exit(0)
+if sys.argv[1:4] == ["mcp", "list", "--json"]:
+    checking = len(sys.argv) > 4
+    if mode == "discovery-error" or (checking and mode == "override-error"):
+        sys.stderr.write("private fixture detail")
+        sys.exit(1)
+    invalid = {"invalid": "private fixture detail", "missing": '[{"name":"firefox"}]',
+               "unsafe": '[{"enabled":true,"name":"bad.name"}]',
+               "duplicate": '[{"enabled":false,"name":"x"},{"enabled":true,"name":"x"}]'}
+    if mode in invalid:
+        print(invalid[mode])
+        sys.exit(0)
+    names = ["rea", "other"]
+    if mode == "accounts":
+        names = {"default": ["default-tool"], "first": ["first-tool"],
+                 "second": ["claude-in-firefox", "second-tool"]}[account]
+    elif mode != "normal":
+        names = ["claude-in-firefox", "other"]
+    if mode == "drift" and checking:
+        names.append("firefox-bridge")
+    disabled = [] if mode == "override-ignored" else sys.argv[4:]
+    print(json.dumps([{"name": name, "enabled": f"mcp_servers.{name}.enabled=false" not in disabled}
+                      for name in names] + [{"name": "off", "enabled": False}]))
+    sys.exit(0)
+
+if mode.startswith("refuse-"):
+    with Path("attempts").open("a") as attempts:
+        print("protected" if "mcp_servers.claude-in-firefox.enabled=false" in sys.argv else "unprotected", file=attempts)
+    name = mode.removeprefix("refuse-")
+    sys.stderr.write(f"Error: invalid transport\nin `mcp_servers.{name}`\n")
+    sys.exit(1)
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def note(m, p): send({"jsonrpc": "2.0", "method": m, "params": p})
