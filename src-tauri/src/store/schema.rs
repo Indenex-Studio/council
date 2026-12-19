@@ -250,6 +250,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
     include_str!("unattended.sql"),
+    // 17: owner review survives the CLI request and the end of its window.
+    r#"
+    ALTER TABLE decisions ADD COLUMN owner_review INTEGER NOT NULL DEFAULT 0;
+    CREATE UNIQUE INDEX one_pending_review ON decisions(thread_id)
+        WHERE owner_review=1 AND answer IS NULL;
+    INSERT OR IGNORE INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,ts,owner_review)
+        SELECT lower(hex(randomblob(16))), t.project_id,t.project_id,t.id,'Council',
+            'Review ' || t.title || ' after an interrupted approval. Acknowledging releases related work without granting permission or resuming this worker.',
+            '["Reviewed"]',w.starts,1
+        FROM unattended_findings f JOIN threads t ON t.id=f.thread_id JOIN unattended w ON w.id=f.window_id
+        WHERE f.reason='interrupted' AND t.status='stopped';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

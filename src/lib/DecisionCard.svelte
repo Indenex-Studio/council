@@ -41,7 +41,7 @@
         {/each}
       </div>
     {/if}
-    {#if !d.signoff_for}<div class="row">
+    {#if !d.signoff_for && !d.owner_review}<div class="row">
       <input type="text" class="grow" placeholder={d.options.length ? "Or answer in your own words…" : "Your answer…"} bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other)} aria-label="Answer" />
       <button disabled={busy || !other.trim()} onclick={() => answer(other)}>Answer</button>
     </div>{/if}

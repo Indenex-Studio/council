@@ -72,6 +72,17 @@ pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minut
     out
 }
 
+fn take_finding(store: &crate::store::Store, thread: &str, key: &str, text: &str, now: i64) -> bool {
+    if !super::unattended::may_prompt(store, thread) {
+        return false;
+    }
+    match store.unattended_at(now) {
+        Ok(Some(_)) => store.record_finding(now, thread, key, text).unwrap_or(false),
+        Ok(None) => first_time(thread, key),
+        Err(_) => false,
+    }
+}
+
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     let s = st.settings();
     let Ok(projects) = st.store.projects() else { return };
@@ -97,12 +108,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                 })
                 .collect();
             for (thread, key, text) in findings(&workers, now, s.stall_minutes) {
-                let fresh = if super::unattended::active(st) {
-                    st.store.record_finding(crate::store::now_ms(), &thread, &key, &text).unwrap_or(false)
-                } else {
-                    first_time(&thread, &key)
-                };
-                if fresh {
+                if take_finding(&st.store, &thread, &key, &text, crate::store::now_ms()) {
                     notes.push(text);
                 }
             }
@@ -130,6 +136,32 @@ mod tests {
         t.status = status.into();
         t.cloud = cloud;
         t
+    }
+
+    #[test]
+    fn delivery_waits_for_owner_then_reports_once_across_restarts() {
+        use crate::store::{ProjectInput, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reminders.db");
+        let s = Store::open(&path).unwrap();
+        let p = s.create_project(&ProjectInput { name: "Demo".into(), short: "demo".into(), ..Default::default() }).unwrap();
+        let t = s.create_thread(&p.id, "Docs", "Write", "claude", "a", None, "read_only", "user").unwrap();
+        s.set_thread_status(&t.id, "idle", None).unwrap();
+        s.schedule_window(0, crate::store::unattended::MAX_DATE_MS, 0).unwrap();
+        let request = s.add_decision(&p.id, &t.id, "Worker", "Publish?", &[], None).unwrap();
+        let (id, key, msg) = findings(&[(s.thread(&t.id).unwrap(), Some("one commit".into()), 0)], 10, 20).pop().unwrap();
+        let take = |s: &Store| take_finding(s, &id, &key, &msg, 10);
+        assert!(!take(&s));
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(!super::super::unattended::may_prompt(&s, &id));
+        assert!(!take(&s));
+        s.answer_decision(&request.id, "Proceed").unwrap();
+        assert!(super::super::unattended::may_prompt(&s, &id));
+        assert!(take(&s));
+        assert!(!take(&s));
+        drop(s);
+        assert!(!take(&Store::open(&path).unwrap()));
     }
 
     #[test]

@@ -60,23 +60,41 @@ pub fn eligible(t: &Thread, blocked: &[Thread]) -> bool {
         })
 }
 
+/// Both automatic notice sources fail closed on a decision lookup error.
+/// Check before claiming a finding so it can be delivered after resolution.
+pub fn may_prompt(store: &Store, thread: &str) -> bool {
+    store
+        .open_decisions()
+        .is_ok_and(|ds| !ds.iter().any(|d| d.blocks_worker(thread)))
+}
+
 pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     let queue = store.queued_threads()?;
-    if queue.is_empty() || store.unattended_at(now_ms())?.is_none() {
+    if queue.is_empty() {
+        return Ok(None);
+    }
+    let active = store.unattended_at(now_ms())?.is_some();
+    let decisions = store.open_decisions()?;
+    if !active && !decisions.iter().any(|d| d.owner_review) {
         return Ok(queue.into_iter().next());
     }
-    let decisions = store.open_decisions()?;
     let blocked: Vec<_> = store
         .threads(None)?
         .into_iter()
         .filter(|t| {
-            t.status == "waiting_for_you"
+            (active && t.status == "waiting_for_you")
                 || decisions
                     .iter()
-                    .any(|d| d.thread_id == t.id || d.signoff_for.as_ref() == Some(&t.id))
+                    .any(|d| (active || d.owner_review) && d.blocks_worker(&t.id))
         })
         .collect();
-    Ok(queue.into_iter().find(|t| eligible(t, &blocked)))
+    Ok(queue.into_iter().find(|t| {
+        if active {
+            eligible(t, &blocked)
+        } else {
+            blocked.iter().all(|b| b.project_id != t.project_id)
+        }
+    }))
 }
 
 /// The scheduler derives its action from SQLite on every tick, including startup.
@@ -250,6 +268,15 @@ mod tests {
 
     #[test]
     fn restart_skips_a_blocked_project_without_mutating_or_reusing_its_queue() {
+        restart_queue(false);
+    }
+
+    #[test]
+    fn expired_cli_holds_project_until_review_across_restarts() {
+        restart_queue(true);
+    }
+
+    fn restart_queue(cli: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.db");
         let s = Store::open(&path).unwrap();
@@ -285,8 +312,20 @@ mod tests {
         s.schedule_window(0, MAX_DATE_MS, 0).unwrap();
         let blocked = task(&a.id, "blocked");
         s.set_thread_status(&blocked, "working", None).unwrap();
-        s.add_decision(&a.id, &blocked, "Worker", "Publish?", &[], None)
-            .unwrap();
+        let mut cards = vec![];
+        if cli {
+            s.set_thread_status(&blocked, "waiting_for_you", None)
+                .unwrap();
+            for cmd in ["Publish?", "Install?"] {
+                cards.push(
+                    s.add_item(&blocked, "approval", "Bash", cmd, None, Some("open"), None)
+                        .unwrap(),
+                );
+            }
+        } else {
+            s.add_decision(&a.id, &blocked, "Worker", "Publish?", &[], None)
+                .unwrap();
+        }
         let related = task(&a.id, "related");
         let independent = task(&b.id, "independent");
         drop(s);
@@ -296,6 +335,32 @@ mod tests {
         assert_eq!(poll(&s, 150).unwrap(), Tick::Monitor);
         assert_eq!(next(&s).unwrap().unwrap().id, independent);
         assert_eq!(s.thread(&related).unwrap().status, "queued");
+        if cli {
+            let review = s.open_decisions().unwrap().pop().unwrap();
+            assert!(review.owner_review && review.blocks_worker(&blocked));
+            assert!(s.answer_decision(&review.id, "Allow").is_err());
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            assert!(s.mark_threads_interrupted().unwrap().is_empty());
+            assert_eq!(s.open_decisions().unwrap(), [review.clone()]);
+            assert!(!may_prompt(&s, &blocked));
+            assert_eq!(next(&s).unwrap().unwrap().id, independent);
+            assert!(s.finish_window(MAX_DATE_MS).unwrap());
+            assert_eq!(next(&s).unwrap().unwrap().id, independent);
+            s.answer_decision(&review.id, "Reviewed").unwrap();
+            assert!(s.answer_decision(&review.id, "Reviewed").is_err());
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            assert!(s.mark_threads_interrupted().unwrap().is_empty());
+            assert!(s.open_decisions().unwrap().is_empty());
+            assert!(may_prompt(&s, &blocked));
+            assert_eq!(next(&s).unwrap().unwrap().id, related);
+            assert_eq!(s.thread(&blocked).unwrap().status, "stopped");
+            for card in cards {
+                assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+            }
+            return;
+        }
         s.set_thread_extra_allow(&independent, &["grant".into()])
             .unwrap();
         assert!(next(&s).unwrap().is_none());

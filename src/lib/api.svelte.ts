@@ -418,6 +418,7 @@ export interface Decision {
   ts: number;
   images: string[];
   signoff_for: string | null;
+  owner_review?: boolean;
 }
 
 export interface Visual {

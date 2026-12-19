@@ -534,6 +534,13 @@ pub struct Decision {
     pub images: Vec<String>,
     /// A visual sign-off for this worker thread: "Approve" approves its visuals.
     pub signoff_for: Option<String>,
+    pub owner_review: bool,
+}
+
+impl Decision {
+    pub fn blocks_worker(&self, id: &str) -> bool {
+        self.answer.is_none() && (self.thread_id == id || self.signoff_for.as_deref() == Some(id))
+    }
 }
 
 impl Store {
@@ -582,8 +589,8 @@ impl Store {
         let parked = super::unattended::active(&c, now)?.is_some();
         if parked {
             let prior = c.query_row(
-                "SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions
-                 WHERE project_id=?1 AND thread_id=?2 AND question=?3 AND options=?4 AND images=?5 AND signoff_for IS ?6 AND answer IS NULL LIMIT 1",
+                "SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions
+                 WHERE project_id=?1 AND thread_id=?2 AND question=?3 AND options=?4 AND images=?5 AND signoff_for IS ?6 AND owner_review=0 AND answer IS NULL LIMIT 1",
                 params![project_id,thread_id,question,options,images,worker], decision_row).optional()?;
             if let Some(d) = prior { return Ok((d, true)); }
         }
@@ -598,14 +605,14 @@ impl Store {
 
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -613,7 +620,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, owner_review FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -625,9 +632,9 @@ impl Store {
     }
 
     pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
-        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL", params![answer, id])?;
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND (owner_review=0 OR ?1='Reviewed')", params![answer, id])?;
         if n == 0 {
-            bail!("That question was already answered");
+            bail!("That question was already answered or requires an explicit review acknowledgment");
         }
         self.decision(id)
     }
@@ -647,6 +654,7 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         ts: r.get(8)?,
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         signoff_for: r.get(10)?,
+        owner_review: r.get(11)?,
     })
 }
 

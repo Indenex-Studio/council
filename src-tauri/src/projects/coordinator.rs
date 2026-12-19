@@ -320,8 +320,8 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             }
             // The monitor sees all open cards after the CLI event has been stored.
             // A parked decision must not trigger another coordinator prompt.
-            if super::unattended::active(st) && (ch.new == "waiting_for_you" ||
-                st.store.open_decisions().is_ok_and(|ds| ds.iter().any(|d| d.thread_id == t.id || d.signoff_for.as_ref() == Some(&t.id)))) {
+            if (super::unattended::active(st) && ch.new == "waiting_for_you")
+                || !super::unattended::may_prompt(&st.store, &t.id) {
                 return;
             }
             let what = match ch.new.as_str() {
@@ -466,6 +466,10 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     let d = st.store.answer_decision(id, answer)?;
     sink("decision", json!({"decision": d}));
+    if d.owner_review {
+        start_queued(&st, &sink).await;
+        return Ok(());
+    }
     crate::knowledge::decision_answered(&st, &d);
     if d.signoff_for.is_some() {
         apply_signoff(&st, &sink, &d, answer)?;

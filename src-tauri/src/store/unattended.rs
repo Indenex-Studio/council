@@ -23,13 +23,18 @@ pub(super) fn active(c: &Connection, now: i64) -> Result<Option<String>> {
 /// Called while marking interrupted sessions stopped, before any resume or report.
 /// Only CLI cards expire. Owner questions survive and remain answerable.
 pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result<()> {
+    let held = c
+        .prepare("SELECT thread_id FROM decisions WHERE owner_review=1 AND answer IS NULL")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
     let pending: Option<(String,i64)> = c.query_row(
         "SELECT id,ends FROM unattended WHERE starts<=?1 AND cancelled IS NULL AND report IS NULL",
         [now], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((window, end)) = pending else {
+        ids.retain(|id| !held.contains(id));
         return Ok(());
     };
-    let mut blocked = std::collections::HashSet::new();
+    let mut blocked = held;
     for id in ids.iter() {
         let expired = c.execute(
             "UPDATE thread_items SET status='expired'
@@ -37,6 +42,15 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
             params![id, end],
         )?;
         if expired > 0 {
+            // A dead CLI request cannot be answered. Hold the project with a separate
+            // acknowledgment, never a permission or a message to the dead session.
+            c.execute(
+                "INSERT OR IGNORE INTO decisions(id,chat_id,project_id,thread_id,asked_by,question,options,ts,owner_review)
+                 SELECT ?1,project_id,project_id,id,'Council',
+                    'Review ' || title || ' after an interrupted approval. Acknowledging releases related work without granting permission or resuming this worker.',
+                    ?2,?3,1 FROM threads WHERE id=?4",
+                params![uuid::Uuid::new_v4().to_string(), r#"["Reviewed"]"#, now, id],
+            )?;
             c.execute(
                 "INSERT OR IGNORE INTO unattended_findings VALUES (?1,?2,'interrupted',
                 'Approval expired on restart. Review before resuming.')",
@@ -119,7 +133,7 @@ impl Store {
         for (heading,sql) in [
             ("Needs your decision", "SELECT p.name || ' · ' || d.asked_by || ' — ' || d.question
                 FROM decisions d JOIN projects p ON p.id=d.project_id JOIN unattended w ON w.id=?1
-                WHERE d.answer IS NULL AND d.ts<w.ends ORDER BY d.ts"),
+                WHERE d.answer IS NULL AND (d.ts<w.ends OR d.owner_review=1) ORDER BY d.ts"),
             ("Pending approvals", "SELECT DISTINCT p.name || ' #' || t.number || ' · ' || t.title || ' — ' || i.text
                 FROM thread_items i JOIN threads t ON t.id=i.thread_id JOIN projects p ON p.id=t.project_id
                 JOIN unattended w ON w.id=?1 WHERE i.kind='approval' AND i.status='open' AND i.created_at<w.ends"),
@@ -214,7 +228,7 @@ mod tests {
         assert_eq!(s.item(&card.id).unwrap().status.as_deref(), Some("expired"));
         assert_eq!(s.thread(&t.id).unwrap().status, "stopped");
         assert_eq!(ask(&s).id, d.id);
-        assert_eq!(s.open_decisions().unwrap().len(), 1);
+        assert_eq!(s.open_decisions().unwrap().len(), 2);
         assert!(!s
             .record_finding(start, &t.id, "stall:1", "No progress")
             .unwrap());
@@ -233,7 +247,7 @@ mod tests {
         let report = s.latest_window().unwrap().unwrap().report.unwrap();
         assert!(report.contains("Approval expired"));
         assert!(report.contains("Publish?") && report.contains("No progress"));
-        assert_eq!(s.open_decisions().unwrap().len(), 2);
+        assert_eq!(s.open_decisions().unwrap().len(), 3);
         assert_eq!(report.matches("No progress").count(), 1);
         assert_eq!(report.matches("Approval expired").count(), 1);
     }
