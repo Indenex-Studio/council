@@ -12,6 +12,7 @@ pub(super) async fn prepare(
     project: &str,
     repo: Option<&str>,
     scratch: &Path,
+    owner: &str,
 ) -> Result<Option<DeviceConfig>> {
     let raw = spec.cwd.to_str().context("invalid worker path")?;
     let mut remote = None;
@@ -29,12 +30,12 @@ pub(super) async fn prepare(
             serde_json::from_slice(&bytes).context("invalid worker workspace from device")?
         } else {
             let repo = repo.context("worker repository missing")?;
-            workspace::prepare(&spec.cwd, Path::new(repo), branch)?
+            workspace::prepare_for(&spec.cwd, Path::new(repo), branch, Some(owner))?
         };
         apply(spec, ws)?;
     } else {
         ensure!(spec.cwd == scratch && scratch.is_absolute() && scratch.symlink_metadata()?.is_dir(), "invalid worker folder");
-        workspace::scratch(scratch)?;
+        workspace::scratch(scratch, Some(owner))?;
     }
     temp_env(spec)?;
     Ok(remote)
@@ -125,7 +126,7 @@ mod tests {
         let tmp = cwd.join(WORKER_TMP);
         for _ in 0..2 {
             let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
-            prepare(&mut spec, "fixture", None, cwd).await?;
+            prepare(&mut spec, "fixture", None, cwd, "worker").await?;
             let plan = backends::plan(&spec);
             let source = tmp.join("fixture.rs");
             std::fs::write(&source, r#"#[test] fn output() { std::fs::write(std::env::temp_dir().join("result"), "ok").unwrap(); }"#)?;

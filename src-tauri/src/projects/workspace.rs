@@ -59,7 +59,7 @@ fn metadata(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((lines[1].clone(), lines[2].clone()))
 }
 
-pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
+fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
     ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
     let cwd = cwd.canonicalize()?;
@@ -73,8 +73,18 @@ pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace
     ensure!(marker.symlink_metadata()?.is_file() && Path::new(fs::read_to_string(ws.own.join("gitdir"))?.trim_end_matches('\n')) == marker, "wrong worktree backlink");
     git(&ws.cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     ensure!(git(&ws.cwd, &["ls-files", "-z", "--", WORKER_TMP])?.is_empty(), "worker scratch path is tracked");
+    ensure!(git(&ws.cwd, &["ls-tree", "-z", "HEAD", "--", WORKER_TMP])?.is_empty(), "worker scratch path exists in HEAD");
+    Ok(ws)
+}
+
+pub(crate) fn prepare(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
+    prepare_for(cwd, repo, branch, None)
+}
+
+pub(super) fn prepare_for(cwd: &Path, repo: &Path, branch: &str, owner: Option<&str>) -> Result<Workspace> {
+    let ws = inspect(cwd, repo, branch)?;
     exclude(&ws.common)?;
-    scratch(&ws.cwd)?;
+    scratch(&ws.cwd, owner)?;
     Ok(ws)
 }
 
@@ -108,11 +118,20 @@ pub(super) fn pinned(tmp: &Path) -> Result<(File, PathBuf)> {
     Ok((dir, path))
 }
 
-pub(crate) fn scratch(cwd: &Path) -> Result<PathBuf> {
+pub(super) const OWNER: &str = ".council-owner";
+
+fn receipt(dir: &File, owner: &str) -> Result<String> {
+    let m = dir.metadata()?;
+    Ok(format!("{}:{}:{}", owner, m.dev(), m.ino()))
+}
+
+pub(super) fn scratch(cwd: &Path, owner: Option<&str>) -> Result<PathBuf> {
     let tmp = cwd.join(WORKER_TMP);
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&tmp) {
-        if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e.into()); }
-    }
+    let created = match fs::DirBuilder::new().mode(0o700).create(&tmp) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e.into()),
+    };
     let (dir, path) = pinned(&tmp).context("unsafe worker scratch directory")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     let probe = path.join(format!(".probe-{}", uuid::Uuid::new_v4()));
@@ -130,7 +149,40 @@ pub(crate) fn scratch(cwd: &Path) -> Result<PathBuf> {
     let current = tmp.symlink_metadata()?;
     ensure!(current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino()
         && current.mode() & 0o7777 == 0o700, "worker scratch changed during setup");
+    // Never claim a pre-existing folder (including legacy scratch) for recursive cleanup.
+    if let (true, Some(owner)) = (created, owner) {
+        File::create_new(path.join(OWNER))?.write_all(receipt(&dir, owner)?.as_bytes())?;
+    }
     Ok(tmp)
+}
+
+/// Cleanup is read-only until both the checkout and the exact directory we created are confirmed.
+/// Unlike preparation, this must never create, repair or adopt a folder.
+pub(super) fn clean(cwd: &Path, checkout: Option<(&Path, &str)>, owner: &str) -> Result<()> {
+    ensure!(cwd.is_absolute() && cwd.symlink_metadata()?.is_dir(), "unsafe worker folder");
+    let tmp = cwd.join(WORKER_TMP);
+    let (dir, path) = pinned(&tmp)?;
+    let mut marker = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(OWNER))?;
+    let expected = receipt(&dir, owner)?;
+    let meta = marker.metadata()?;
+    ensure!(meta.is_file() && meta.nlink() == 1 && meta.len() == expected.len() as u64, "invalid scratch owner");
+    let mut actual = String::new();
+    marker.read_to_string(&mut actual)?;
+    ensure!(actual == expected, "unmanaged scratch");
+    if let Some((repo, branch)) = checkout {
+        inspect(cwd, repo, branch)?;
+    } else {
+        // A folder-only project may have become a repository since launch.
+        for parent in cwd.ancestors() {
+            ensure!(!parent.join(".git").try_exists()?, "unexpected repository");
+        }
+    }
+    let current = tmp.symlink_metadata()?;
+    ensure!(current.is_dir() && current.dev() == dir.metadata()?.dev() && current.ino() == dir.metadata()?.ino(), "scratch replaced");
+    ensure!(!path.join(".git").try_exists()?, "scratch contains a repository");
+    super::empty_dir(&path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -193,6 +245,50 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_tracked_files_even_after_failed_prepare() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let branch = "test/topic";
+        let clean = || clean(&cwd, Some((&repo, branch)), "worker");
+        prepare_for(&cwd, &repo, branch, Some("worker"))?;
+        let tmp = cwd.join(WORKER_TMP);
+        let file = tmp.join("keep");
+        fs::write(&file, "keep")?;
+        git(&cwd, &["add", "-f", ".council-tmp/keep"])?;
+        assert!(prepare_for(&cwd, &repo, branch, Some("worker")).is_err());
+        assert!(clean().is_err());
+        assert_eq!(fs::read_to_string(&file)?, "keep");
+        git(&cwd, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "tracked"])?;
+        git(&cwd, &["rm", "--cached", ".council-tmp/keep"])?;
+        assert!(clean().is_err(), "still tracked by HEAD");
+        assert_eq!(fs::read_to_string(&file)?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_requires_managed_directory_and_original_checkout() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let tmp = cwd.join(WORKER_TMP);
+        let clean = |branch, id| clean(&cwd, Some((&repo, branch)), id);
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        fs::write(tmp.join("output"), "keep")?;
+        assert!(clean("other", "worker").is_err());
+        assert!(clean("test/topic", "other").is_err());
+        assert!(tmp.join("output").exists());
+        clean("test/topic", "worker")?;
+        assert!(!tmp.join("output").exists());
+        let old = cwd.join("old");
+        fs::rename(&tmp, &old)?;
+        fs::create_dir(&tmp)?;
+        fs::write(tmp.join("unmanaged"), "keep")?;
+        prepare_for(&cwd, &repo, "test/topic", Some("worker"))?;
+        assert!(clean("test/topic", "worker").is_err());
+        fs::copy(old.join(OWNER), tmp.join(OWNER))?;
+        assert!(clean("test/topic", "worker").is_err());
+        assert_eq!(fs::read_to_string(tmp.join("unmanaged"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
     fn scratch_refuses_links_files_and_tracked_entries() -> Result<()> {
         let (_home, repo, cwd) = fixture()?;
         let tmp = cwd.join(WORKER_TMP);
@@ -201,7 +297,7 @@ mod tests {
         assert!(pinned(&tmp).is_err());
         fs::remove_file(&tmp)?;
         fs::write(&tmp, b"keep")?;
-        assert!(scratch(&cwd).is_err());
+        assert!(scratch(&cwd, None).is_err());
         assert_eq!(fs::read(&tmp)?, b"keep");
         fs::remove_file(&tmp)?;
         fs::create_dir(&tmp)?;

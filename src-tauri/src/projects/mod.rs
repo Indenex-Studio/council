@@ -259,7 +259,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         None
     } else {
         let scratch = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
-        launch::prepare(&mut spec, &project.id, project.repo_path.as_deref(), &scratch).await?
+        launch::prepare(&mut spec, &project.id, project.repo_path.as_deref(), &scratch, &thread.id).await?
     };
     spec.input = InputMode::Streaming;
     spec.allowlist = s.command_allowlist.clone();
@@ -646,13 +646,20 @@ pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     let Ok(t) = st.store.thread(thread_id) else { return };
     if t.kind != "worker" { return; }
     let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
-    let tmp = Path::new(&wt).join(WORKER_TMP);
-    if let Ok((dir, pinned)) = workspace::pinned(&tmp) {
-        std::thread::spawn(move || {
-            empty_dir(&pinned);
-            drop(dir);
-        });
-    }
+    let Ok(project) = st.store.project(&t.project_id) else { return };
+    let expected = match &t.branch {
+        Some(branch) => worktree_dir(st, &project.id, branch),
+        None => st.paths.data.join("projects").join(&project.id).join("scratch").join(&t.id),
+    };
+    if expected != Path::new(&wt) { return; }
+    std::thread::spawn(move || {
+        let checkout = match (&t.branch, &project.repo_path) {
+            (Some(branch), Some(repo)) => Some((Path::new(repo), branch.as_str())),
+            (None, None) => None,
+            _ => return,
+        };
+        let _ = workspace::clean(&expected, checkout, &t.id);
+    });
 }
 
 fn empty_dir(d: &Path) {
@@ -660,7 +667,7 @@ fn empty_dir(d: &Path) {
     for e in entries.flatten() {
         let p = e.path();
         // Codex keeps its sandbox's mount targets here while a session runs.
-        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("codex-")) {
+        if p.file_name().is_some_and(|n| n == workspace::OWNER || n.to_string_lossy().starts_with("codex-")) {
             continue;
         }
         let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
@@ -1066,7 +1073,7 @@ mod tests {
         let repo = d.path();
         let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
         g(&["init", "-q", "-b", "main"]);
-        let tmp = workspace::scratch(repo).unwrap();
+        let tmp = workspace::scratch(repo, None).unwrap();
         workspace::exclude(&repo.join(".git")).unwrap();
         workspace::exclude(&repo.join(".git")).unwrap();
         std::fs::write(tmp.join("x"), "x").unwrap();
