@@ -562,3 +562,70 @@ it.each(["threadStop", "threadInterrupt"] as const)("limits %s to workers and ke
   }
   await expect(api[command]("t1")).resolves.toBeNull();
 });
+
+it.each(["before", "during", "after", "delayed relink"])("keeps a moved group live across A removal and B navigation (%s)", async timing => {
+  const id = "moved";
+  const route = (project: string) => {
+    app.view = { kind: "project", id: project, section: "group", chat: id };
+  };
+  const view = (project: string) => ({
+    chat: { id, title: id, kind: "group", project_id: project, association_generation: project === "A" ? 1 : 2 },
+    seats: [], messages: project === "A" ? [] : [
+      { id: "live", chat_id: id, speaker: "seat", label: "Seat", status: "running", text: "" },
+    ],
+  } as unknown as ChatView);
+  const pending = deferred<ChatView>();
+  vi.spyOn(api, "accountLimits").mockResolvedValue([]);
+  vi.spyOn(api, "chatsRecent").mockResolvedValue([]);
+  const get = vi.spyOn(api, "chatGet").mockResolvedValueOnce(view("A")).mockReturnValueOnce(pending.promise);
+  const start = vi.spyOn(dictation, "start").mockResolvedValue(undefined);
+  await chat.init();
+  const record = () => {
+    target.querySelector<HTMLButtonElement>(".mic")!.click();
+    return start.mock.calls.at(-1)![1];
+  };
+  const delta = (text: string, message_id = "live") =>
+    events.get("chat-event")!({ kind: "delta", chat_id: id, message_id, text });
+  const removeA = () => events.get("history-removed")!({ kind: "project", id: "A" });
+  route("A");
+  const component = mount(ProjectGroup, { target, props: { chatId: id } });
+  try {
+    await vi.waitFor(() => expect(chat.contextReady).toBe(true));
+    const old = groupDraft(id, "A");
+    old.text = "private A";
+    const delayed = record();
+    const delayedRelink = timing === "delayed relink";
+    const relink = () => events.get("chat-relinked")!({ chat_id: id, project_id: "B", association_generation: 2 });
+    delta("old", delayedRelink ? "live" : "previous");
+    if (delayedRelink) removeA();
+    else relink();
+    await tick();
+    if (!delayedRelink) expect(target.textContent).toContain("moved to another project");
+    const current = groupDraft(id, "B");
+    current.text = "newer B";
+    if (timing === "before") removeA();
+    route("B");
+    await tick();
+    expect(get).toHaveBeenCalledTimes(2);
+    delta("prefix");
+    if (timing === "during") removeA();
+    pending.resolve(view("B"));
+    await vi.waitFor(() => expect(chat.contextReady).toBe(true));
+    if (delayedRelink) relink();
+    const valid = record();
+    if (timing === "after") removeA();
+    delayed("secret");
+    valid("recording");
+    delta(" suffix");
+    await tick();
+    expect(target.textContent).toContain("prefix suffix");
+    expect(target.querySelector("textarea")!.value).toBe("newer B recording");
+    expect(old.text).toBe("private A");
+    expect(groupDraft(id, "A").text).toBe("");
+    expect(groupDraft(id, "B")).toBe(current);
+    events.get("history-removed")!({ kind: "chat", id });
+    delta("late");
+    expect(chat.live.live).toBeUndefined();
+    expect(groupDraft(id, "B").text).toBe("");
+  } finally { await unmount(component); }
+});
