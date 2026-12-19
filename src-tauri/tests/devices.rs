@@ -129,6 +129,19 @@ async fn worker_runs_on_another_computer() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    // Change the checked-out branch between the two SSH requests. The node must refuse exec,
+    // even though the folder and the Git metadata still exist.
+    let timeout = Duration::from_secs(10);
+    let prepared = devices::run_blocking(&laptop, &serde_json::json!({
+        "op": "prepare_worker", "cwd": devices::split(&wt).unwrap().1,
+        "repo": "~/Hearthwood/", "branch": th.branch,
+    }), timeout).unwrap();
+    let workspace: serde_json::Value = serde_json::from_slice(&prepared).unwrap();
+    git(&on_disk, &["switch", "-qc", "other"]);
+    let stale = serde_json::json!({"op": "run", "program": "claude", "cwd": on_disk, "workspace": workspace});
+    let error = devices::run_blocking(&laptop, &stale, timeout).unwrap_err();
+    assert!(error.to_string().contains("wrong branch"), "{error:#}");
+    git(&on_disk, &["switch", "-q", th.branch.as_deref().unwrap()]);
     let tmp = on_disk.join(projects::WORKER_TMP);
     std::fs::remove_dir(&tmp).unwrap();
     let mut malformed = st.store.thread(&th.id).unwrap();

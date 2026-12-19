@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 
 pub const WORKER_TMP: &str = ".council-tmp";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Workspace {
     pub cwd: PathBuf,
     pub common: PathBuf,
     pub own: PathBuf,
     pub branch: String,
+    pub repo: PathBuf,
+    // Detect a replacement even if Git reports the same paths and branch name.
+    pub directories: [(u64, u64); 3],
 }
 
 pub(crate) fn check_path(raw: &str) -> Result<()> {
@@ -34,9 +37,29 @@ pub(crate) fn target_path(raw: &str, home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let m = path.symlink_metadata()?;
+    ensure!(m.is_dir(), "expected directory at {}", path.display());
+    Ok((m.dev(), m.ino()))
+}
+
 impl Workspace {
+    /// Called by the executing node, after all arguments and environment are ready. Keep the
+    /// descriptor alive until exec so a rename cannot redirect the final chdir.
+    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<(File, PathBuf)> {
+        ensure!(cwd == self.cwd, "worker launch directory mismatch");
+        let (dir, path) = pinned(cwd)?;
+        let m = dir.metadata()?;
+        ensure!((m.dev(), m.ino()) == self.directories[0], "worker folder was replaced");
+        let current = inspect(cwd, &self.repo, &self.branch)?;
+        ensure!(&current == self, "worker workspace changed since preparation");
+        let (tmp, _) = pinned(&path.join(WORKER_TMP))?;
+        ensure!(tmp.metadata()?.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
+        Ok((dir, path))
+    }
+
     pub fn validate(&self, branch: &str) -> Result<()> {
-        for path in [&self.cwd, &self.common, &self.own] {
+        for path in [&self.cwd, &self.common, &self.own, &self.repo] {
             ensure!(path.is_absolute(), "relative worker path");
             check_path(path.to_str().context("invalid worker path")?)?;
         }
@@ -66,10 +89,12 @@ fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
     let cwd = cwd.canonicalize()?;
     let (common, own) = metadata(&cwd)?;
-    let (expected, _) = metadata(&repo.canonicalize()?)?;
+    let repo = repo.canonicalize()?;
+    let (expected, _) = metadata(&repo)?;
     ensure!(common == expected, "worker belongs to a different repository");
     let head = git(&cwd, &["symbolic-ref", "HEAD"])?;
-    let ws = Workspace { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own };
+    let directories = [identity(&cwd)?, identity(&common)?, identity(&own)?];
+    let ws = Workspace { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own, repo, directories };
     ws.validate(branch)?;
     let marker = ws.cwd.join(".git");
     ensure!(marker.symlink_metadata()?.is_file() && Path::new(fs::read_to_string(ws.own.join("gitdir"))?.trim_end_matches('\n')) == marker, "wrong worktree backlink");
@@ -232,6 +257,26 @@ mod tests {
         fs::write(tmp.join("output"), b"test")?;
         assert_eq!(git(&cwd, &["status", "--porcelain"])?, "");
         assert_eq!(fs::read_to_string(ws.common.join("info/exclude"))?.matches("/.council-tmp/").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn exec_rechecks_branch_and_rejects_replaced_worktrees() -> Result<()> {
+        let (home, repo, cwd) = fixture()?;
+        let ws = prepare(&cwd, &repo, "test/topic")?;
+        let (_guard, pinned) = ws.pin_for_exec(&cwd)?;
+        assert_eq!(pinned.canonicalize()?, cwd);
+        assert!(ws.pin_for_exec(&repo).is_err());
+        git(&cwd, &["switch", "-qc", "other"])?;
+        assert!(ws.pin_for_exec(&cwd).is_err());
+        git(&cwd, &["switch", "-q", "test/topic"])?;
+        let original = home.path().join("original");
+        fs::rename(&cwd, &original)?;
+        fs::create_dir(&cwd)?;
+        fs::copy(original.join(".git"), cwd.join(".git"))?;
+        scratch(&cwd, None)?;
+        assert_eq!(pinned.canonicalize()?, original);
+        assert!(ws.pin_for_exec(&cwd).is_err());
         Ok(())
     }
 

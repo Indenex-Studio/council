@@ -4,7 +4,7 @@
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
 //! * `prepare_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
-//! * `{"op": "run", "program": "claude", "args": [...], "cwd": "~/…", "env_set": [[k, v]], "env_remove": [k]}`
+//! * `{"op": "run", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);
 //!   (`systemctl` too, but only to list, start or stop services: the CI runners);
@@ -31,6 +31,7 @@ enum Request {
         #[serde(default)]
         args: Vec<String>,
         cwd: Option<String>,
+        workspace: Option<Box<crate::projects::workspace::Workspace>>,
         #[serde(default)]
         env_set: Vec<(String, String)>,
         #[serde(default)]
@@ -123,7 +124,7 @@ fn serve() -> Result<()> {
             out.flush()?;
             Ok(())
         }
-        Request::Run { program, args, cwd, env_set, env_remove } => {
+        Request::Run { program, args, cwd, workspace, env_set, env_remove } => {
             let exe = find(&program).with_context(|| format!("`{program}` isn't installed on this computer (or isn't one Council may start)"))?;
             // systemctl only lists, starts and stops services (the CI runners).
             if program == "systemctl" {
@@ -144,11 +145,6 @@ fn serve() -> Result<()> {
             } else {
                 c.args(&args);
             }
-            if let Some(d) = cwd {
-                let d = expand(&d);
-                anyhow::ensure!(d.is_absolute() && d.is_dir(), "missing or invalid working directory");
-                c.current_dir(d);
-            }
             for k in &env_remove {
                 c.env_remove(k);
             }
@@ -157,6 +153,18 @@ fn serve() -> Result<()> {
                 c.env(k, expand(v));
             }
             use std::os::unix::process::CommandExt;
+            let _worker_dir;
+            if matches!(program.as_str(), "claude" | "codex") {
+                let expected = workspace.context("worker launch requires a prepared workspace")?;
+                let cwd = cwd.context("worker launch requires a working directory")?;
+                let (dir, pinned) = expected.pin_for_exec(Path::new(&cwd))?;
+                _worker_dir = dir;
+                c.current_dir(pinned);
+            } else if let Some(d) = cwd {
+                let d = expand(&d);
+                anyhow::ensure!(d.is_absolute() && d.is_dir(), "missing or invalid working directory");
+                c.current_dir(d);
+            }
             // Become the program: its stdio is the SSH session's.
             let e = c.exec();
             Err(e).context("starting the program")

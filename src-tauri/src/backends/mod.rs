@@ -259,6 +259,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "cwd": spec.cwd,
+        "workspace": r.workspace,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -268,6 +269,7 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 /// Where a worker runs when it isn't this computer.
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
+    pub(crate) workspace: crate::projects::workspace::Workspace,
     pub device: crate::devices::DeviceConfig,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,

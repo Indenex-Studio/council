@@ -13,7 +13,7 @@ pub(super) async fn prepare(
     repo: Option<&str>,
     scratch: &Path,
     owner: &str,
-) -> Result<Option<DeviceConfig>> {
+) -> Result<Option<(DeviceConfig, Workspace)>> {
     let raw = spec.cwd.to_str().context("invalid worker path")?;
     let mut remote = None;
     if let Some(branch) = &spec.branch {
@@ -23,11 +23,13 @@ pub(super) async fn prepare(
             devices::validate(&d)?;
             let repo = devices::repo_on(&d, project)?;
             let request = json!({"op":"prepare_worker", "cwd":path, "repo":repo, "branch":branch});
-            remote = Some(d.clone());
+            let device = d.clone();
             let bytes = tokio::task::spawn_blocking(move || {
                 devices::run_blocking(&d, &request, Duration::from_secs(60))
             }).await??;
-            serde_json::from_slice(&bytes).context("invalid worker workspace from device")?
+            let ws: Workspace = serde_json::from_slice(&bytes).context("invalid worker workspace from device")?;
+            remote = Some((device, ws.clone()));
+            ws
         } else {
             let repo = repo.context("worker repository missing")?;
             workspace::prepare_for(&spec.cwd, Path::new(repo), branch, Some(owner))?
@@ -82,18 +84,21 @@ mod tests {
                 let mut s = worker(kind, profile, raw);
                 s.branch = Some("worker".into());
                 let ws = Workspace {
+                    repo: "/repo".into(), directories: [(1, 2); 3],
                     cwd: cwd.clone(), common: "/repo/.git".into(),
                     own: "/repo/.git/worktrees/worker".into(), branch: "worker".into(),
                 };
                 apply(&mut s, serde_json::from_value(json!(ws))?)?;
                 temp_env(&mut s)?;
                 s.remote = Some(RemoteTarget {
+                    workspace: ws.clone(),
                     device: DeviceConfig { name: device.into(), host: device.into(), ..Default::default() },
                     forwards: vec![],
                 });
                 assert_eq!(s.profile, profile);
                 let request: Value = serde_json::from_str(&backends::plan(&s).preamble.unwrap())?;
                 assert_eq!(request["cwd"], json!(cwd));
+                assert_eq!(request["workspace"], json!(ws));
                 assert!(request["env_remove"].as_array().unwrap().contains(&json!("GIT_DIR")));
                 assert!(!request.to_string().contains("@laptop:"));
                 for key in ["TMPDIR", "TMP", "TEMP"] {
