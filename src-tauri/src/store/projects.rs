@@ -253,6 +253,17 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
     Ok(())
 }
 
+// A project can move while an older worker still owns a branch in the original repo.
+// Use the same identity rule when claiming a branch and when verifying delivery.
+const BRANCH_OWNER: &str = "
+    SELECT t.id, t.project_id, t.reserved_repo, t.reserved_path
+    FROM threads t JOIN projects p ON t.project_id=p.id
+    WHERE t.branch=?1 AND (
+        t.reserved_path=?4 OR t.reserved_repo=?3 COLLATE NOCASE
+        OR (t.reserved_repo IS NULL AND t.reserved_path IS NULL
+            AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?4))
+    )";
+
 impl Store {
     // ---- projects ----
 
@@ -489,10 +500,43 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// SQLite serializes competing writes, including launches from another connection.
+    /// Reserve before touching Git or a device. Keep ownership until thread removal.
+    pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            &format!("UPDATE threads SET branch=?1, base=?5, reserved_repo=?3, reserved_path=?4
+             WHERE id=?6 AND project_id=?2 AND branch IS NULL AND status='starting'
+             AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 AND repo_path IS ?4)
+             AND NOT EXISTS ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, base, id],
+        )?;
+        if changed != 1 {
+            bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
+        }
+        Ok(())
+    }
+
+    /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
+    pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
+        let unique: bool = self.conn().query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND (reserved_repo IS NULL OR reserved_repo=?3 COLLATE NOCASE)
+                    AND (reserved_path IS NULL OR reserved_path=?4) THEN 1 END)=1
+                AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 COLLATE NOCASE AND repo_path IS ?4)
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, id], |r| r.get(0),
+        )?;
+        if !unique { bail!("Cannot verify exclusive ownership of branch {branch}"); }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
-        self.set_thread(id, "worktree_path", &path)?;
-        self.set_thread(id, "branch", &branch)?;
-        self.set_thread(id, "base", &base)
+        let n = self.conn().execute(
+            "UPDATE threads SET worktree_path=?2, updated_at=?5 WHERE id=?1 AND cloud=0 AND branch IS ?3 AND base IS ?4",
+            params![id, path, branch, base, now_ms()],
+        )?;
+        if n != 1 { bail!("Worker no longer owns its reserved branch"); }
+        Ok(())
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.conn().execute(
@@ -656,6 +700,8 @@ pub struct Decision {
     pub images: Vec<String>,
     /// A visual sign-off for this worker thread: "Approve" approves its visuals.
     pub signoff_for: Option<String>,
+    pub signoff_sha: Option<String>,
+    pub concept_only: bool,
 }
 
 impl Store {
@@ -695,16 +741,9 @@ impl Store {
         self.decision(&id)
     }
 
-    /// A sign-off question with images, for a worker's visuals.
-    pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
-        let d = self.add_decision(project_id, thread_id, asked_by, question, &["Approve".to_string(), "Request changes".to_string()], Some(0))?;
-        self.conn().execute("UPDATE decisions SET images = ?1, signoff_for = ?2 WHERE id = ?3", params![serde_json::to_string(images)?, worker_id, d.id])?;
-        self.decision(&d.id)
-    }
-
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
@@ -716,7 +755,7 @@ impl Store {
     pub fn project_decisions(&self, project_id: &str, pending: bool) -> Result<Vec<Decision>> {
         let c = self.conn();
         let filter = if pending { "AND answer IS NULL" } else { "" };
-        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
+        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -724,7 +763,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -736,7 +775,7 @@ impl Store {
     }
 
     pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
-        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL", params![answer, id])?;
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND signoff_for IS NULL", params![answer, id])?;
         if n == 0 {
             bail!("That question was already answered");
         }
@@ -758,6 +797,8 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         ts: r.get(8)?,
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         signoff_for: r.get(10)?,
+        signoff_sha: r.get(11)?,
+        concept_only: r.get(12)?,
     })
 }
 

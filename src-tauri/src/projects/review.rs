@@ -6,7 +6,8 @@ pub(super) const GITHUB_REVIEW: &str = "For GitHub reviews use Council tools ins
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     let head = current_head(st, t).await?;
-    let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
+    let items = st.store.items(&t.id, None)?;
+    let review = items.iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
     if d["passed"] != true {
@@ -21,17 +22,17 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
             bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
         }
     }
-    if t.visual {
-        let s = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "signoff");
-        let Some(s) = s else { bail!("This is graphical work: the user hasn't signed off its visuals yet. Share the final images and call request_visual_signoff") };
-        let d = s.data.clone().unwrap_or_default();
-        if d["approved"] != true {
-            bail!("The user asked for changes to the visuals: {}", s.text);
+    let signoff = items.iter().rev().find(|i| i.kind == "signoff");
+    if let Some(item) = signoff {
+        let data = item.data.as_ref().context("Missing visual approval details")?;
+        if item.status.as_deref() != Some("approved") || data["approved"] != true {
+            bail!("The user asked for changes to the visuals: {}", item.text);
         }
-        verify_review_sha(d["expected_sha"].as_str(), &head)?;
-    if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
-            bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
+        let branch = t.branch.as_deref().context("Missing visual worker branch")?;
+        st.store.check_branch_owner(&st.store.project(&t.project_id)?, &t.id, branch)?;
+        if data["branch"] != branch || data["commit"] != head {
+            bail!("The visual approval no longer matches this branch and commit. Share the latest and ask again.");
         }
     }
-    Ok(())
+    st.store.check_visual_signoff(t, &head, signoff)
 }

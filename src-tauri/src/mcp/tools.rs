@@ -472,20 +472,27 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
-            let mut images: Vec<String> = args["images"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            if images.is_empty() {
-                images = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new").map(|v| v.id).collect();
+            let scratch = !t.cloud && t.branch.is_none();
+            let images: Vec<String> = if let Some(ids) = args.get("images") {
+                serde_json::from_value(ids.clone()).context("Expected an array of visual IDs")?
+            } else {
+                let mut images: Vec<String> = st.store.visuals(&g.project_id, Some(&t.id))?.into_iter().filter(|v| v.status == "new" && (!scratch || v.kind == "concept")).map(|v| v.id).collect();
                 images.reverse();
-            }
+                images
+            };
             if images.is_empty() {
                 bail!("No images to sign off: share them with share_media first");
             }
-            if let Some(bad) = images.iter().find(|v| st.store.visual(v).map(|v| v.project_id != g.project_id).unwrap_or(true)) {
-                bail!("No image {bad} in this project");
-            }
             let (_, label) = author(st, g);
             let question = s(args, "question")?.chars().take(2000).collect::<String>();
-            let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
+            let d = if scratch {
+                let dir = projects::scratch_dir(st, &g.project_id, &t.id);
+                let workspace = dir.to_str().context("Invalid scratch workspace")?;
+                st.store.request_concept(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, workspace)?
+            } else {
+                let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
+                st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)?
+            };
             wait_decision(st, g, d, &question).await
         }
         "record_review" => {

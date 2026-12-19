@@ -265,3 +265,110 @@ async fn project_review_reads() {
         assert!(st.store.decisions(&p.id).unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn persisted_owner_visual_signoff_gates_publication() {
+    let (dir, st, sink, _, project) = super::tests::setup(true);
+    {
+        let mut settings = st.settings.write().unwrap();
+        settings.notifications = false;
+        settings.github_enabled = false;
+    }
+    let mut input = project_input(&project);
+    input.github_repo = Some("org/demo".into());
+    let project = update_project(&st, &project.id, input).unwrap();
+    let repo = dir.path().join("repo");
+    let wt = dir.path().join("worker");
+    let branch = "codex/art";
+    git::git(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+    git::add_worktree(&repo, &wt, branch, "main").unwrap();
+    let t = st
+        .store
+        .create_thread(&project.id, "Art", "Draw", "codex", "a", None, "edit_in_worktree", "user")
+        .unwrap();
+    st.store.reserve_branch(&t.id, &project, branch, "main").unwrap();
+    st.store
+        .set_thread_worktree(&t.id, wt.to_str().unwrap(), Some(branch), Some("main"))
+        .unwrap();
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    st.store
+        .add_visual(crate::store::NewVisual {
+            id: "preview",
+            project_id: &project.id,
+            thread_id: Some(&t.id),
+            kind: "final",
+            caption: "Final",
+            file: "preview",
+            mime: "image/png",
+            by_label: "Worker",
+            by_backend: "codex",
+        })
+        .unwrap();
+    let worker = mcp::Grant {
+        owner: mcp::Owner::Worker,
+        project_id: project.id.clone(),
+        thread_id: t.id.clone(),
+    };
+    let reviewer = mcp::Grant {
+        owner: mcp::Owner::Reviewer,
+        project_id: project.id.clone(),
+        thread_id: "reviewer".into(),
+    };
+    let record = || async {
+        let sha = current_head(&st, &t).await.unwrap();
+        mcp::tools::call(
+            &st,
+            &reviewer,
+            "record_review",
+            &json!({"id": t.id, "passed": true, "summary": "Checked", "expected_sha": sha}),
+        )
+        .await
+        .unwrap();
+    };
+    let args = json!({"question":"Approve this final?", "images":["preview"]});
+    let answer = |choice: &'static str, move_before_answer: bool| {
+        let request = mcp::tools::call(&st, &worker, "request_visual_signoff", &args);
+        let st = st.clone();
+        let sink = sink.clone();
+        let wt = &wt;
+        async move {
+            let owner = async {
+                let card = st.store.open_decisions().unwrap().pop().unwrap();
+                let head = git::git(wt, &["rev-parse", "HEAD"]).unwrap();
+                assert_eq!(card.signoff_sha.as_deref(), Some(head.trim()));
+                if move_before_answer {
+                    git::git(wt, &["commit", "--allow-empty", "-qm", "moved while waiting"]).unwrap();
+                }
+                coordinator::answer_decision(st.clone(), sink, &card.id, choice).await.unwrap();
+                st.store.decision(&card.id).unwrap()
+            };
+            let (reply, saved) = tokio::join!(biased; request, owner);
+            assert!(reply.unwrap().contains(saved.answer.as_deref().unwrap()));
+            saved
+        }
+    };
+    record().await;
+    assert!(review_gate(&st, &t).await.is_err());
+    let approved = answer("Approve", false).await;
+    assert_eq!(approved.answer.as_deref(), Some("Approve"));
+    assert_eq!(st.store.visual("preview").unwrap().status, "approved");
+    review_gate(&st, &t).await.unwrap();
+    review::review_gate(&st, &t).await.unwrap();
+
+    let rejected = answer("Request changes", false).await;
+    assert_eq!(rejected.answer.as_deref(), Some("Request changes"));
+    assert!(review_gate(&st, &t).await.is_err());
+
+    answer("Approve", false).await;
+    review_gate(&st, &t).await.unwrap();
+    git::git(&wt, &["commit", "--allow-empty", "-qm", "after approval"]).unwrap();
+    record().await; // Isolate the visual check from the code review.
+    assert!(review_gate(&st, &t).await.is_err());
+    let expired = answer("Approve", true).await;
+    assert!(expired.answer.unwrap().contains("Expired"));
+    record().await;
+    assert!(review_gate(&st, &t).await.is_err());
+    answer("Approve", false).await;
+    review_gate(&st, &t).await.unwrap();
+}

@@ -257,6 +257,10 @@ pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> 
     })
 }
 
+pub(crate) fn scratch_dir(st: &AppState, project: &str, thread: &str) -> PathBuf {
+    st.paths.projects().join(project).join("scratch").join(thread)
+}
+
 fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: &str) -> String {
     let mut s = format!("You are a worker in Council, on the project \"{}\".\n", project.name);
     s.push_str(rules);
@@ -519,27 +523,23 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
     let device = Some(device).filter(|d| !d.is_empty());
     let setup = (|| -> Result<()> {
+        let base = project.base_branch.as_deref().unwrap_or("main");
+        let pattern = match account.kind {
+            BackendKind::Claude => &s.claude_branch_pattern,
+            BackendKind::Codex => &s.codex_branch_pattern,
+        };
+        let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
+        if device.is_some() || (project.repo_path.is_some() && project.base_branch.is_some()) {
+            st.store.reserve_branch(&thread.id, &project, &branch, base)?;
+        }
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
-            let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
-            let s = st.settings();
-            let pattern = match account.kind {
-                BackendKind::Claude => &s.claude_branch_pattern,
-                BackendKind::Codex => &s.codex_branch_pattern,
-            };
-            let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
-                let s = st.settings();
-                let pattern = match account.kind {
-                    BackendKind::Claude => &s.claude_branch_pattern,
-                    BackendKind::Codex => &s.codex_branch_pattern,
-                };
-                let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
                 let start = match &n.start_from {
                     Some(b) => {
@@ -552,7 +552,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
-                let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
+                let dir = scratch_dir(&st, &project.id, &thread.id);
                 crate::paths::private_dir(&dir)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
             }
@@ -1167,6 +1167,7 @@ mod tests {
         std::fs::write(wt.join("sentinel"), b"retained").unwrap();
         std::fs::write(root.join("unknown"), b"unrecognized").unwrap();
         std::fs::create_dir(root.join("files")).unwrap();
+        st.store.reserve_branch(&t.id, &p, "fixture/nested", "main").unwrap();
         st.store.set_thread_worktree(&t.id, &wt.to_string_lossy(), Some("fixture/nested"), Some("main")).unwrap();
         // An ordinary directory with no Git metadata must never look clean.
         let meta = thread_view(&st, &t.id, Some(0), None, None).await.unwrap();
@@ -1306,6 +1307,7 @@ mod tests {
         let (_tmp, st, _sink, _events, project) = setup(true);
         let thread = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
         let path = project.repo_path.as_deref().unwrap();
+        st.store.reserve_branch(&thread.id, &project, "main", "main").unwrap();
         st.store.set_thread_worktree(&thread.id, path, Some("main"), Some("main")).unwrap();
         st.store.add_item(&thread.id, "assistant", "Worker", "finished", None, None, None).unwrap();
         let initial = thread_view(&st, &thread.id, None, None, None).await.unwrap();
