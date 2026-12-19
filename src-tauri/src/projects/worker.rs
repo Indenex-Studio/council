@@ -58,7 +58,7 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 }
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     let thread = {
@@ -66,10 +66,11 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        let thread = st.store.begin_run(&thread_id)?;
+        let thread = st.store.begin_run(&thread_id, &spec.account.id, expected_generation)?;
         w.insert(thread_id.clone(), tx.clone());
         thread
     };
+    super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     if let Some(m) = first {
@@ -81,8 +82,11 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
-        st.workers.lock().await.remove(&thread_id);
-        st.grants.revoke_thread(&thread_id);
+        {
+            let mut workers = st.workers.lock().await;
+            st.grants.revoke_thread(&thread_id);
+            workers.remove(&thread_id);
+        }
         if let Err(e) = r {
             let msg = format!("{e:#}");
             let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
@@ -641,14 +645,14 @@ impl CloudLaunch {
 
 /// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
 /// follow-up when resuming.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     let thread = {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        let thread = st.store.begin_run(&thread_id)?;
+        let thread = st.store.begin_run(&thread_id, &launch.account.id, expected_generation)?;
         w.insert(thread_id.clone(), tx.clone());
         thread
     };

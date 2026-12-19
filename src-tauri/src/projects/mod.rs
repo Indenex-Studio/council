@@ -277,12 +277,6 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
-    let owner = match thread.kind.as_str() {
-        "coordinator" => crate::mcp::Owner::Coordinator,
-        "reviewer" => crate::mcp::Owner::Reviewer,
-        _ => crate::mcp::Owner::Worker,
-    };
-    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
@@ -361,6 +355,25 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
+        // This computer's folders and tools aren't there.
+        spec.extra_dirs.clear();
+        spec.mcp_servers.clear();
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+    }
+    Ok(spec)
+}
+
+// Issue process-specific tools only after the launch identity has been claimed.
+fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
+    let owner = match thread.kind.as_str() {
+        "coordinator" => crate::mcp::Owner::Coordinator,
+        "reviewer" => crate::mcp::Owner::Reviewer,
+        _ => crate::mcp::Owner::Worker,
+    };
+    spec.mcp = crate::mcp::launch_for(st, owner, &thread.project_id, &thread.id);
+    if let Some(target) = &spec.remote {
+        let d = &target.device;
+        let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         if let Some(m) = spec.mcp.as_mut() {
             m.command = PathBuf::from(if d.council.trim().is_empty() { "council".to_string() } else { d.council.trim().to_string() });
             for (k, v) in m.env.iter_mut() {
@@ -369,12 +382,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 }
             }
         }
-        // This computer's folders and tools aren't there.
-        spec.extra_dirs.clear();
-        spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
-    Ok(spec)
 }
 
 /// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
@@ -530,7 +538,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -585,7 +593,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -773,7 +781,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+        worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(labelled)).await
     }
 }
 
@@ -843,7 +851,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -856,11 +864,17 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
-    st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
+    {
+        let workers = st.workers.lock().await;
+        if workers.contains_key(thread_id) || st.store.thread(thread_id)?.generation != thread.generation {
+            bail!("The worker changed during the switch. Retry with the current session.");
+        }
+        st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
+    }
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
@@ -1217,7 +1231,7 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
