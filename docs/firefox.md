@@ -40,10 +40,13 @@ verification, discarding queued prompts. Once verified, Council checks commands
 before each queued prompt. Interrupt clears pending prompts and leaves the
 verified session available.
 
-On cancellation or timeout Council kills the local discovery process group
-and waits for its launcher before unregistering the worker. This covers
-descendants that stay in the group. It cannot guarantee termination of
-detached processes or processes on a remote device.
+Discovery probes and worker launchers share a local process group guard.
+On Linux it observes launcher exit with `waitid(WNOWAIT)`, leaving the
+leader unreaped until after group teardown. This keeps the group number
+reserved even if a descendant closes every pipe. Council kills the group
+and reaps its launcher on normal exit, cancellation, timeout and isolation
+failure. This cannot guarantee termination of detached processes or
+processes on a remote device.
 
 Only one `turn/start` may be outstanding. An Interrupt during that request
 waits for its reply or the session's `turn/started` event. Council sends one
@@ -58,6 +61,12 @@ unknown method or invalid parameters) puts that message first in line for
 a new turn once the previous turn completes. Stop and Interrupt clear pending
 retries. An internal error, conflicting reply or missing confirmation after
 10 seconds produces a delivery warning without replaying the message.
+
+Council delays idle status, scratch cleanup and supervisor completion until
+the queue drains and outstanding turns and steer requests settle. If the
+output stream closes with work pending, the worker fails with a timeline
+warning. It counts unsent messages separately from uncertain deliveries.
+Check the thread before manually resending anything.
 
 ## Worker interface
 
@@ -163,6 +172,18 @@ T83 regressions also run with the T74 filter.
   checks cancellation on both sides of rejection.
 - `accepted_or_ambiguous_steer_never_replays` covers success, mixed replies,
   internal errors and timeout.
+
+T97 extends the process-tree test above with closed descriptors, failed
+initialization, invalid session inventory and a refused override. Two more
+T74 tests check the worker lifecycle.
+
+- `completion_then_eof_reports_unsent_and_uncertain_without_replay` checks
+  completion followed by EOF with a queued message and with an unanswered
+  steer. The fixture drains stdin and checks for zero replays.
+- `idle_scratch_and_supervisor_wait_for_queue_and_steer_reply` holds the
+  next turn or the steer acknowledgement. It checks the scratch file and
+  supervisor channel before releasing the fixture and verifies one final
+  idle event and scratch cleanup.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
