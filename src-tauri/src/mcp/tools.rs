@@ -123,7 +123,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
+            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). For cloud branches use github_compare, recheck github_branch_head and pass reviewed_sha. Call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
             json!({"id": id, "reviewed_sha": {"type":"string","description":"Full SHA reviewed, required for cloud branches"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
             &["id", "passed", "summary"],
         ));

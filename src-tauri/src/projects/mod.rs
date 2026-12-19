@@ -5,6 +5,8 @@ pub mod coordinator;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
+#[cfg(test)]
+mod review_tests;
 pub mod routine;
 pub mod status;
 pub mod worker;

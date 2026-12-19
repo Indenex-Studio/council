@@ -19,31 +19,13 @@ async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
         "Invalid project repository"
     );
     let endpoint = format!("repos/{repo}/{route}");
-    let mut cmd = gh_command(
-        st,
-        &a(&[
-            "api",
-            &endpoint,
-            "--hostname",
-            "github.com",
-            "--method",
-            "GET",
-        ]),
-    )?;
+    let mut cmd = gh_command(st, &a(&["api", &endpoint, "--hostname", "github.com", "--method", "GET"]))?;
     // Don't expose CLI diagnostics or buffer an unlimited diff. kill_on_drop also covers timeout.
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_remove("GH_DEBUG");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).env_remove("GH_DEBUG");
     tokio::time::timeout(Duration::from_secs(90), async {
         let mut child = cmd.spawn()?;
         let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take(MAX_RESPONSE + 1)
-            .read_to_end(&mut bytes)
-            .await?;
+        child.stdout.take().unwrap().take(MAX_RESPONSE + 1).read_to_end(&mut bytes).await?;
         ensure!(
             bytes.len() <= MAX_RESPONSE as usize,
             "GitHub response exceeds 8 MiB; review incomplete"
@@ -79,20 +61,14 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
                 && !s.starts_with('.')
                 && !s.ends_with('.')
                 && !s.ends_with(".lock")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
         "Invalid branch name"
     );
     let Some(v) = get(st, repo, &format!("branches/{branch}")).await? else {
         return Ok(None);
     };
-    ensure!(
-        v["name"] == branch,
-        "Branch was renamed; check the current name"
-    );
-    Ok(Some(
-        sha(v["commit"]["sha"].as_str().context("Missing branch SHA")?)?.into(),
-    ))
+    ensure!(v["name"] == branch, "Branch was renamed; check the current name");
+    Ok(Some(sha(v["commit"]["sha"].as_str().context("Missing branch SHA")?)?.into()))
 }
 
 #[derive(Deserialize)]
@@ -124,27 +100,22 @@ struct File {
 }
 
 pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result<String> {
-    ensure!(args.is_object(), "Expected an object");
+    ensure!(
+        args.is_object() && args.to_string().len() <= 4096,
+        "Expected a review request up to 4 KiB"
+    );
     let result = match name {
         "github_branch_head" => {
             let Branch { branch } = serde_json::from_value(args.clone())?;
-            let head = branch_head(st, repo, &branch)
-                .await?
-                .context("Branch not found")?;
+            let head = branch_head(st, repo, &branch).await?.context("Branch not found")?;
             json!({"branch": branch, "sha": head})
         }
         "github_compare" => {
             let Compare { base, head, page } = serde_json::from_value(args.clone())?;
             ensure!((1..=60).contains(&page), "Expected page 1–60");
             // GitHub only sends files on commit page one, up to 300. Page those files locally.
-            let route = format!(
-                "compare/{}...{}?per_page=1&page=1",
-                sha(&base)?,
-                sha(&head)?
-            );
-            let v = get(st, repo, &route)
-                .await?
-                .context("Comparison not found")?;
+            let route = format!("compare/{}...{}?per_page=1&page=1", sha(&base)?, sha(&head)?);
+            let v = get(st, repo, &route).await?.context("Comparison not found")?;
             let files = v["files"].as_array().context("Missing comparison files")?;
             let start = (page - 1) * PAGE_SIZE;
             ensure!(start == 0 || start < files.len(), "No such file page");
@@ -165,35 +136,19 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
                 "possibly_truncated_at_github_limit":files.len() >= 300})
         }
         "github_file_at_commit" => {
-            let File {
-                commit,
-                path,
-                offset,
-            } = serde_json::from_value(args.clone())?;
+            let File { commit, path, offset } = serde_json::from_value(args.clone())?;
             ensure!(
                 offset <= 1_048_576
                     && path.len() <= 1024
                     && !path.starts_with('-')
                     && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
-                    && path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/-_. ".contains(&b)),
+                    && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_. ".contains(&b)),
                 "Invalid file path or offset"
             );
-            let route = format!(
-                "contents/{}?ref={}",
-                path.replace(' ', "%20"),
-                sha(&commit)?
-            );
+            let route = format!("contents/{}?ref={}", path.replace(' ', "%20"), sha(&commit)?);
             let v = get(st, repo, &route).await?.context("File not found")?;
-            ensure!(
-                v["type"] == "file" && v["encoding"] == "base64",
-                "Expected a text file up to 1 MiB"
-            );
-            let raw = v["content"]
-                .as_str()
-                .context("Missing file content")?
-                .replace(['\r', '\n'], "");
+            ensure!(v["type"] == "file" && v["encoding"] == "base64", "Expected a text file up to 1 MiB");
+            let raw = v["content"].as_str().context("Missing file content")?.replace(['\r', '\n'], "");
             let bytes = base64::engine::general_purpose::STANDARD.decode(raw)?;
             ensure!(
                 bytes.len() <= 1_048_576 && v["size"] == bytes.len() && !bytes.contains(&0),
@@ -211,9 +166,6 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
         _ => bail!("Unknown review read"),
     };
     let out = result.to_string();
-    ensure!(
-        out.len() <= 32_768,
-        "Encoded page exceeds 32 KiB; review incomplete"
-    );
+    ensure!(out.len() <= 32_768, "Encoded page exceeds 32 KiB; review incomplete");
     Ok(out)
 }
