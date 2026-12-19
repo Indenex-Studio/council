@@ -716,12 +716,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !confirm(st, g, &format!("Move {repo}#{n} “{}” to {status} on board {}", card.title, key.board)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }
-            let fresh = board_of(st, &key, true).await?;
-            if fresh.project_id != b.project_id || fresh.issue_card(&repo, n)?.id != card.id || repo_of(st, g)? != repo {
-                bail!("The board or issue changed during confirmation");
-            }
-            key.current(&st.store.conn())?;
-            crate::github::board::set_status(st, &fresh, &card.id, status).await?;
+            finish_board_move(st, g, &key, &repo, &b, n, status, board_of(st, &key, true)).await?;
             let _ = board_of(st, &key, true).await;
             Ok(format!("Moved #{n} to {status}."))
         }
@@ -789,6 +784,28 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
 
 fn repo_of(st: &AppState, g: &Grant) -> Result<String> {
     st.store.project(&g.project_id)?.github_repo.context("This project has no GitHub repo set (Project → Settings)")
+}
+
+/// Confirmation applies only to the original session, board and issue. The
+/// refresh may outlive the worker or a grant, so check again after it resolves.
+async fn finish_board_move(
+    st: &AppState, g: &Grant, key: &crate::store::BoardKey, repo: &str,
+    original: &crate::github::board::Board, number: i64, status: &str,
+    refresh: impl std::future::Future<Output = Result<crate::github::board::Board>>,
+) -> Result<()> {
+    let fresh = refresh.await?;
+    let card = fresh.issue_card(repo, number)?;
+    if fresh.project_id != original.project_id || card.id != original.issue_card(repo, number)?.id || repo_of(st, g)? != repo {
+        bail!("The board or issue changed during confirmation");
+    }
+    key.current(&st.store.conn())?;
+    let caller = st.store.thread(&g.thread_id)?;
+    if g.owner != Owner::Coordinator || caller.kind != "coordinator" || caller.project_id != g.project_id
+        || key.project != g.project_id || !st.settings().github_enabled
+        || !routine::current(st, &g.thread_id, &g.policy) || !st.grants.active(g) {
+        bail!("Board authorization expired during refresh");
+    }
+    crate::github::board::set_status(st, &fresh, &card.id, status).await
 }
 
 async fn board_of(st: &AppState, key: &crate::store::BoardKey, refresh: bool) -> Result<crate::github::board::Board> {
@@ -926,6 +943,57 @@ mod github_tool_tests {
             assert!(error.to_string().contains("did not approve"), "{error}");
             h.await.unwrap();
             assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn board_move_rechecks_session_and_policy_after_refresh() {
+        let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        for transition in ["session", "grant", "policy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(dir.path());
+            let p = st.store.create_project(&ProjectInput {
+                name: "Test".into(), short: "fx".into(), github_repo: Some("X/H".into()), board: Some("X/1".into()), ..Default::default()
+            }).unwrap();
+            let scope = routine::coordinator_scope(&st, &p).unwrap();
+            let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+            st.store.set_thread_worktree(&c.id, &scope.workspace, None, None).unwrap();
+            let grant = routine::Grant {
+                scope, tool: "board_list".into(), operation: council_permissions::Operation::Github,
+                target: "X/1".into(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+            };
+            routine::save(&st, vec![], vec![grant]).unwrap();
+            let g = Grant {
+                policy: routine::stamp(&st, &st.store.thread(&c.id).unwrap()).unwrap(), session: "original".into(),
+                owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone(),
+            };
+            st.grants.issue(g.clone());
+            let key = crate::github::board::key(&st, &p.id).unwrap();
+            let board = board_of(&st, &key, true).await.unwrap();
+            assert!(routine::current(&st, &c.id, &g.policy) && st.grants.active(&g));
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (complete, resume) = tokio::sync::oneshot::channel();
+            let refresh = async {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                Ok(board.clone())
+            };
+            let pending = finish_board_move(&st, &g, &key, "X/H", &board, 5671, "In Progress", refresh);
+            let change = async {
+                waiting.await.unwrap();
+                match transition {
+                    "session" => {
+                        st.grants.revoke_thread(&c.id);
+                        st.grants.issue(Grant { session: "replacement".into(), ..g.clone() });
+                    }
+                    "grant" => routine::invalidate(&st, Some(&p.id)).unwrap(),
+                    _ => st.settings.write().unwrap().worker_rules.push_str("changed"),
+                }
+                complete.send(()).unwrap();
+            };
+            let (result, _) = tokio::join!(pending, change);
+            assert!(result.unwrap_err().to_string().contains("authorization expired"), "{transition}");
+            assert!(!std::fs::read_to_string(log).unwrap().contains("item-edit"));
         }
     }
 
