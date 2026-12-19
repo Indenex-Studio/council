@@ -8,22 +8,22 @@
   import { artifacts } from "./artifacts.svelte";
   import { parkMessage, saveMessage } from "./knowledge";
 
-  let { m, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
+  let { m, kind, account, compact = false, retry = true, ready = true, projectId = null, chatId = null, generation = 0 }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; ready?: boolean; projectId?: string | null; chatId?: string | null; generation?: number } = $props();
   let saved = $state(false);
   let parked = $state(false);
   async function park() {
-    if (!projectId || !chatId) return;
+    if (!ready || !projectId || !chatId) return;
     try {
-      await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id });
+      await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id }, generation);
       parked = true;
     } catch (e) {
       chat.error = String(e);
     }
   }
   async function save() {
-    if (!projectId) return;
+    if (!ready || !projectId) return;
     try {
-      await saveMessage(projectId, text, m.speaker === "summary" ? "summary" : "note", "chat", chatId);
+      await saveMessage(projectId, text, m.speaker === "summary" ? "summary" : "note", "chat", chatId, generation);
       saved = true;
     } catch (e) {
       chat.error = String(e);
@@ -35,7 +35,7 @@
   const elapsed = $derived(running ? chat.now - m.created_at : (m.elapsed_ms ?? 0));
   let copied = $state(false);
   let menu = $state(false);
-  const blocks = $derived(running ? [] : codeBlocks(text));
+  const blocks = $derived(running || !/(?:```|~~~)/.test(text) ? [] : codeBlocks(text));
 
   const kindOf = (lang: string): { kind: "html" | "md" | "code" | "svg" | "mermaid" | "csv"; lang: string | null } => {
     const l = lang.toLowerCase();
@@ -86,7 +86,7 @@
 
   <div class="body">
     {#if text}
-      <Markdown {text} />
+      <Markdown streaming={running} {text} />
     {:else if running}
       <p class="muted small">{chat.activity[m.id] ? `Working: ${chat.activity[m.id]}` : "Thinking…"}</p>
     {/if}
@@ -101,13 +101,13 @@
 
   <footer class="row small">
     {#if running}
-      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id))}>Stop</button>
+      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id, projectId, generation))} disabled={!ready}>Stop</button>
     {:else}
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
-      {#if retry}<button class="ghost" onclick={() => chat.run(() => api.replyRetry(m.id))}>Retry</button>{/if}
-      {#if projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}
-      {#if projectId && chatId && text}<button class="ghost" onclick={park} disabled={parked} title="Put this on the project's parking lot">{parked ? "Parked" : "Park"}</button>{/if}
-      {#if text}
+      {#if ready && retry}<button class="ghost" onclick={() => chat.retry(m.id)}>Retry</button>{/if}
+      {#if ready && projectId && text}<button class="ghost" onclick={save} disabled={saved} title="Save this reply to the project's Knowledge">{saved ? "Saved to Knowledge" : "Save to Knowledge"}</button>{/if}
+      {#if ready && projectId && chatId && text}<button class="ghost" onclick={park} disabled={parked} title="Put this on the project's parking lot">{parked ? "Parked" : "Park"}</button>{/if}
+      {#if ready && text}
         <span class="menu-wrap">
           <button class="ghost" onclick={() => (blocks.length ? (menu = !menu) : openAs(null))} aria-expanded={menu}>Open as artifact{blocks.length ? " ▾" : ""}</button>
           {#if menu}

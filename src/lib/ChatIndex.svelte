@@ -11,10 +11,12 @@
 
   $effect(() => {
     const ids = seatIds;
+    let active = true;
     void api
       .indexList({ project_id: projectId, limit: 2000 })
-      .then((d) => (topics = d.items.filter((t) => t.source_kind === "thread" && ids.includes(t.source_id))))
-      .catch(() => (topics = []));
+      .then((d) => { if (active) topics = d.items.filter((t) => t.source_kind === "thread" && ids.includes(t.source_id)); })
+      .catch(() => { if (active) topics = []; });
+    return () => { active = false; };
   });
   $effect(() => {
     input?.focus();
@@ -25,10 +27,16 @@
   const byId = $derived(new Map(items.map((i) => [i.id, i])));
 
   // The question each topic came from (its item, else the nearest of your messages before it).
+  const mine = $derived(items.filter(i => i.kind === "user"));
   function itemFor(t: IndexTopic): string | null {
     if (t.item_id && byId.has(t.item_id)) return t.item_id;
-    const mine = items.filter((i) => i.kind === "user" && i.created_at <= t.created_at);
-    return mine.length ? mine[mine.length - 1].id : null;
+    let lo = 0, hi = mine.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (mine[mid].created_at <= t.created_at) lo = mid + 1;
+      else hi = mid;
+    }
+    return mine[lo - 1]?.id ?? null;
   }
 
   const shownTopics = $derived(topics.filter((t) => !words.length || has(`${t.title} ${t.category} ${t.tags.join(" ")}`)));

@@ -672,15 +672,55 @@ pub struct ChatView {
     pub seats: Vec<Seat>,
     pub messages: Vec<Message>,
     pub running_group: bool,
+    pub has_older: bool,
+    pub has_newer: bool,
+    pub running_after: Option<String>,
+    pub revision: String,
+    pub unchanged: bool,
+    pub latest_summary: Option<String>,
+    pub has_answer: bool,
 }
 
-pub async fn chat_view(st: &AppState, id: &str) -> Result<ChatView> {
-    Ok(ChatView {
-        chat: st.store.chat(id)?,
-        seats: st.store.seats(id)?,
-        messages: st.store.messages(id)?,
+pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>, after: Option<&str>, refresh: &[String], running_after: Option<&str>) -> Result<ChatView> {
+    let chat = st.store.chat(id)?;
+    let seats = st.store.seats(id)?;
+    let sessions: Vec<_> = seats.iter().map(|s| (&s.id, &s.session_id)).collect();
+    let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, chat.association_generation, sessions, limit, st.store.chat_revision(id)?))?;
+    let unchanged = after.is_none() && known == Some(revision.as_str());
+    let mut next_running = None;
+    let (messages, has_older, has_newer) = if let Some(cursor) = after {
+        let (changes, more, next) = st.store.message_changes(id, cursor, refresh, limit.unwrap_or(40), running_after)?;
+        next_running = next;
+        (changes, false, more)
+    } else if unchanged {
+        (Vec::new(), false, false)
+    } else if let Some(n) = limit {
+        let (rows, more) = st.store.recent_messages(id, n, chat.kind == "ask")?;
+        (rows, more, false)
+    } else {
+        (st.store.messages(id)?, false, false)
+    };
+    checked_snapshot(&st.store, ChatView {
+        chat,
+        seats,
+        revision,
+        unchanged,
+        messages,
+        has_older,
+        has_newer,
+        running_after: next_running,
+        latest_summary: st.store.latest_summary(id)?,
+        has_answer: st.store.has_answer(id)?,
         running_group: st.engines.lock().await.contains_key(id),
     })
+}
+
+// Both desktop and Remote assemble the view across several reads. Check
+// after the last one, including the engine await, to catch A -> B -> A.
+fn checked_snapshot(store: &crate::store::Store, view: ChatView) -> Result<ChatView> {
+    let chat = &view.chat;
+    store.check_chat_project(&chat.id, chat.project_id.as_deref(), chat.association_generation)?;
+    Ok(view)
 }
 
 pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
@@ -704,6 +744,27 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn relink_between_metadata_and_messages_rejects_mixed_snapshot() {
+        let store = Store::in_memory().unwrap();
+        store.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'First', 1), ('B', 'Second', 1)", []).unwrap();
+        let id = store.create_chat("group", "Synthetic").unwrap().id;
+        store.set_chat_project(&id, "A").unwrap();
+        let metadata = store.chat(&id).unwrap();
+        let generation = metadata.association_generation;
+        let finish_read = |chat| checked_snapshot(&store, ChatView {
+            chat, seats: vec![], messages: store.messages(&id).unwrap(),
+            running_group: false, has_older: false, has_newer: false, running_after: None,
+            revision: String::new(), unchanged: false, latest_summary: None, has_answer: false,
+        });
+        store.set_chat_project_opt(&id, Some("B"), Some("A"), generation).unwrap();
+        store.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "user", label: "", text: "B only", status: "done", exchange: 0 }).unwrap();
+        assert!(finish_read(metadata.clone()).is_err());
+        assert_eq!(finish_read(store.chat(&id).unwrap()).unwrap().messages.len(), 1);
+        store.set_chat_project_opt(&id, Some("A"), Some("B"), generation + 1).unwrap();
+        assert!(finish_read(metadata).is_err());
+    }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
 

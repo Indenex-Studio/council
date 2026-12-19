@@ -139,9 +139,15 @@ pub fn chats_recent(st: State<'_, Shared>) -> R<Vec<crate::store::Chat>> {
     st.store.recent_chats(30).map_err(err)
 }
 
+/// Resolve an artifact's source after a possible relink without reading its history.
 #[tauri::command]
-pub async fn chat_get(st: State<'_, Shared>, id: String) -> R<chats::ChatView> {
-    chats::chat_view(&st, &id).await.map_err(err)
+pub fn chat_info(st: State<'_, Shared>, id: String) -> R<crate::store::Chat> {
+    st.store.chat(&id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn chat_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>, after: Option<String>, refresh: Option<Vec<String>>, running_after: Option<String>) -> R<chats::ChatView> {
+    chats::chat_view(&st, &id, limit, known.as_deref(), after.as_deref(), refresh.as_deref().unwrap_or_default(), running_after.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -150,12 +156,16 @@ pub fn chat_rename(st: State<'_, Shared>, id: String, title: String) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn chat_delete(st: State<'_, Shared>, id: String) -> R<()> {
-    let running = st.store.messages(&id).map_err(err)?.iter().any(|m| m.status == "running") || chats::running_groups(&st).await.contains(&id);
+pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.write().await;
+    st.store.check_chat_project(&id, expected_project.as_deref(), expected_generation).map_err(err)?;
+    let running = st.store.has_running_message(&id).map_err(err)? || chats::running_groups(&st).await.contains(&id);
     if running {
         return Err("Stop the running replies first".into());
     }
-    st.store.delete_chat(&id).map_err(err)
+    st.store.delete_chat(&id, expected_project.as_deref(), expected_generation).map_err(err)?;
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": id}));
+    Ok(())
 }
 
 #[tauri::command]
@@ -164,7 +174,9 @@ pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<Str
 }
 
 #[tauri::command]
-pub async fn reply_stop(st: State<'_, Shared>, message_id: String) -> R<()> {
+pub async fn reply_stop(st: State<'_, Shared>, message_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_project(&st.store.message(&message_id).map_err(err)?.chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::stop_reply(&st, &message_id).await.map_err(err)
 }
 
@@ -178,23 +190,36 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
     chats::group_start(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
 }
 
+// A relink must not slip between the association check and starting a group
+// action. Concurrent sends can share this lock. Running engines and summaries
+// protect the association after the launch command returns.
+static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String) -> R<()> {
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_post(st.inner().clone(), chats::tauri_sink(app), chat_id, text).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>) -> R<()> {
+pub async fn group_run(st: State<'_, Shared>, app: AppHandle, chat_id: String, rounds: u32, only: Option<String>, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_run(st.inner().clone(), chats::tauri_sink(app), chat_id, rounds, only).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_stop(st: State<'_, Shared>, chat_id: String) -> R<()> {
+pub async fn group_stop(st: State<'_, Shared>, chat_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_stop(&st, &chat_id).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String) -> R<()> {
+pub async fn group_summarize(st: State<'_, Shared>, app: AppHandle, chat_id: String, account_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::group_summarize(st.inner().clone(), chats::tauri_sink(app), chat_id, account_id).await.map_err(err)
 }
 
@@ -431,8 +456,14 @@ pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) 
 }
 
 #[tauri::command]
-pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::delete_project(&st, &id).await.map_err(err)
+pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<projects::ProjectDeletion> {
+    let _link = GROUP_LINK.write().await;
+    let removed = projects::delete_project(&st, &id).await.map_err(err)?;
+    for group in &removed.groups {
+        chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group}));
+    }
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id, "threads": removed.threads}));
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -528,8 +559,9 @@ pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>>
 }
 
 #[tauri::command]
-pub async fn thread_get(st: State<'_, Shared>, id: String) -> R<projects::ThreadView> {
-    projects::thread_view(&st, &id).await.map_err(err)
+pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>, message_id: Option<String>, message_ids: Option<Vec<String>>) -> R<projects::ThreadView> {
+    let ids = message_ids.or_else(|| message_id.map(|value| vec![value]));
+    projects::thread_view(&st, &id, limit, known.as_deref(), ids.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -544,13 +576,31 @@ pub async fn thread_answer(st: State<'_, Shared>, id: String, item_id: String, a
 }
 
 #[tauri::command]
+pub async fn thread_allow_site(st: State<'_, Shared>, id: String, item_id: String, generation: i64, site: String) -> R<()> {
+    let (result, response) = tokio::sync::oneshot::channel();
+    projects::command(&st, &id, projects::worker::Cmd::AllowSite { item_id, generation, site, result }).await.map_err(err)?;
+    response.await.map_err(|_| "The worker stopped before answering".to_string())?.map_err(err)
+}
+
+// Desktop and Remote share these ID-only commands. Project seats must go
+// through control_seat with the displayed account and generation.
+async fn control_worker(st: &AppState, id: &str, cmd: projects::worker::Cmd) -> R<()> {
+    let workers = st.workers.lock().await;
+    let thread = st.store.thread(id).map_err(err)?;
+    if thread.kind != "worker" {
+        return Err("Use the project seat controls for this thread".into());
+    }
+    workers.get(id).ok_or("This worker isn't running")?.send_for_generation(thread.generation, cmd).map_err(err)
+}
+
+#[tauri::command]
 pub async fn thread_interrupt(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::interrupt(&st, &id).await.map_err(err)
+    control_worker(&st, &id, projects::worker::Cmd::Interrupt).await
 }
 
 #[tauri::command]
 pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
-    projects::stop(&st, &id).await.map_err(err)
+    control_worker(&st, &id, projects::worker::Cmd::Stop).await
 }
 
 #[tauri::command]
@@ -575,12 +625,20 @@ pub async fn thread_rerun_denied(st: State<'_, Shared>, app: AppHandle, id: Stri
 
 #[tauri::command]
 pub async fn thread_remove(st: State<'_, Shared>, id: String, delete_worktree: bool, force: bool) -> R<()> {
-    projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)
+    projects::remove_thread(&st, &id, delete_worktree, force).await.map_err(err)?;
+    chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "thread", "id": id}));
+    Ok(())
 }
 
 #[tauri::command]
 pub fn thread_changes(st: State<'_, Shared>, id: String) -> R<Vec<projects::git::FileChange>> {
     projects::changes(&st, &id).map_err(err)
+}
+
+/// Check only the process registry, without loading the timeline or Git state.
+#[tauri::command]
+pub async fn thread_running(st: State<'_, Shared>, id: String) -> R<bool> {
+    Ok(projects::is_running(&st, &id).await)
 }
 
 #[tauri::command]
@@ -665,6 +723,40 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn generic_controls_cannot_address_project_seats() {
+        use crate::projects::worker::Cmd;
+        use crate::store::{ProjectInput, Store};
+        let store = Store::in_memory().unwrap();
+        let project = store.create_project(&ProjectInput {
+            name: "Fixture".into(), short: "fx".into(),
+            coordinator_account_id: Some("c".into()), reviewer_account_id: Some("r".into()),
+            ..Default::default()
+        }).unwrap();
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = super::AppState::new(crate::paths::Paths::under(root), store, Default::default());
+        for (kind, account) in [("worker", "w"), ("coordinator", "c"), ("reviewer", "r")] {
+            let t = st.store.create_thread_kind(&project.id, kind, "test", "claude", account, None, "read_only", "user", kind).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(), crate::projects::worker::Registration::fixture(t.generation, tx));
+            if kind == "worker" {
+                super::control_worker(&st, &t.id, Cmd::Stop).await.unwrap();
+                super::control_worker(&st, &t.id, Cmd::Interrupt).await.unwrap();
+            } else {
+                assert!(super::control_worker(&st, &t.id, Cmd::Stop).await.is_err());
+                assert!(super::control_worker(&st, &t.id, Cmd::Interrupt).await.is_err());
+                assert!(super::control_seat(&st, &project.id, kind, &t.id, account, t.generation + 1, Cmd::Stop).await.is_err());
+                assert!(super::control_seat(&st, &project.id, kind, &t.id, "wrong", t.generation, Cmd::Interrupt).await.is_err());
+                assert!(rx.try_recv().is_err());
+                super::control_seat(&st, &project.id, kind, &t.id, account, t.generation, Cmd::Stop).await.unwrap();
+                super::control_seat(&st, &project.id, kind, &t.id, account, t.generation, Cmd::Interrupt).await.unwrap();
+            }
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn base64_round_trip() {
         for s in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0, 255, 128, 7, 9]] {
@@ -779,9 +871,9 @@ mod real_tools {
 // ---- project chat ---------------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn project_chat(st: State<'_, Shared>, project_id: String) -> R<projects::coordinator::ChatView> {
+pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Option<u32>, known: Option<String>) -> R<projects::coordinator::ChatView> {
     st.store.project(&project_id).map_err(err)?;
-    projects::coordinator::chat_view(&st, &project_id).await.map_err(err)
+    projects::coordinator::chat_view(&st, &project_id, limit, known.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -810,17 +902,21 @@ pub fn decisions_open(st: State<'_, Shared>) -> R<Vec<crate::store::Decision>> {
     st.store.open_decisions().map_err(err)
 }
 
-/// Stop the coordinator or reviewer process (kind = "coordinator" | "reviewer").
-#[tauri::command]
-pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
-    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to stop")?;
-    projects::stop(&st, &t.id).await.map_err(err)
+async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, account: &str, generation: i64, cmd: projects::worker::Cmd) -> R<()> {
+    let workers = st.workers.lock().await;
+    let stopping = matches!(&cmd, projects::worker::Cmd::Stop);
+    st.store.check_seat(project, kind, id, account, generation, stopping).map_err(err)?;
+    workers.get(id).ok_or("This seat is no longer running")?.send_for_generation(generation, cmd).map_err(err)
 }
 
 #[tauri::command]
-pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String) -> R<()> {
-    let t = st.store.seat_thread(&project_id, &kind).map_err(err)?.ok_or("Nothing to interrupt")?;
-    projects::interrupt(&st, &t.id).await.map_err(err)
+pub async fn seat_stop(st: State<'_, Shared>, project_id: String, kind: String, id: String, account_id: String, generation: i64) -> R<()> {
+    control_seat(&st, &project_id, &kind, &id, &account_id, generation, projects::worker::Cmd::Stop).await
+}
+
+#[tauri::command]
+pub async fn seat_interrupt(st: State<'_, Shared>, project_id: String, kind: String, id: String, account_id: String, generation: i64) -> R<()> {
+    control_seat(&st, &project_id, &kind, &id, &account_id, generation, projects::worker::Cmd::Interrupt).await
 }
 
 // ---- GitHub ---------------------------------------------------------------------------------------
@@ -983,6 +1079,7 @@ pub async fn update_install(st: State<'_, Shared>, app: AppHandle) -> R<()> {
 
 #[tauri::command]
 pub async fn project_group_start(st: State<'_, Shared>, app: AppHandle, project_id: String, account_ids: Vec<String>) -> R<String> {
+    let _link = GROUP_LINK.read().await;
     chats::project_group_start(st.inner().clone(), chats::tauri_sink(app), project_id, account_ids).await.map_err(err)
 }
 
@@ -992,7 +1089,9 @@ pub fn project_group_chats(st: State<'_, Shared>, project_id: String) -> R<Vec<c
 }
 
 #[tauri::command]
-pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String) -> R<()> {
+pub async fn project_group_to_coordinator(st: State<'_, Shared>, app: AppHandle, chat_id: String, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
     chats::project_group_to_coordinator(st.inner().clone(), chats::tauri_sink(app), chat_id).await.map_err(err)
 }
 
@@ -1114,10 +1213,12 @@ pub struct NewKnowledge {
 
 /// A note, decision or design choice the user writes, or a chat message / summary they save.
 #[tauri::command]
-pub fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge) -> R<crate::store::Entry> {
+pub async fn knowledge_save(st: State<'_, Shared>, entry: NewKnowledge, expected_generation: Option<i64>) -> R<crate::store::Entry> {
     if !["decision", "design", "note", "summary"].contains(&entry.kind.as_str()) {
         return Err("kind must be decision, design, note or summary".into());
     }
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_source(entry.source_kind.as_deref(), entry.source_id.as_deref(), &entry.project_id, expected_generation).map_err(err)?;
     let by = st.settings().user_name;
     let auto = entry.auto_title || entry.title.trim().is_empty();
     let placeholder;
@@ -1255,15 +1356,19 @@ pub fn remote_revoke(st: State<'_, Shared>, id: String) -> R<()> {
 /// Link a group chat to a project (or unlink it): its seats then get the project's instructions and
 /// files, and read its repo.
 #[tauri::command]
-pub fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>) -> R<()> {
-    let chat = st.store.chat(&chat_id).map_err(err)?;
-    if chat.kind != "group" {
-        return Err("Only group chats can belong to a project".into());
+pub async fn chat_set_project(st: State<'_, Shared>, chat_id: String, project_id: Option<String>, expected_project: Option<String>, expected_generation: i64) -> R<()> {
+    let _link = GROUP_LINK.write().await;
+    st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
+    if st.engines.lock().await.contains_key(&chat_id) || st.store.has_running_message(&chat_id).map_err(err)? {
+        return Err("Wait for the group chat to finish before changing projects.".into());
     }
     if let Some(p) = &project_id {
         st.store.project(p).map_err(err)?;
     }
-    st.store.set_chat_project_opt(&chat_id, project_id.as_deref()).map_err(err)
+    st.store.set_chat_project_opt(&chat_id, project_id.as_deref(), expected_project.as_deref(), expected_generation).map_err(err)?;
+    let generation = st.store.chat(&chat_id).map_err(err)?.association_generation;
+    chats::emit_raw(&st, "chat-relinked", serde_json::json!({"chat_id": chat_id, "previous_project_id": expected_project, "project_id": project_id, "association_generation": generation}));
+    Ok(())
 }
 
 // ---- Backup to GitHub ---------------------------------------------------------------------------
@@ -1367,7 +1472,9 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 
 /// Park something by hand (a card, or "Park this" on a message).
 #[tauri::command]
-pub fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>) -> R<Option<crate::store::Parked>> {
+pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>, expected_generation: Option<i64>) -> R<Option<crate::store::Parked>> {
+    let _link = GROUP_LINK.read().await;
+    st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id, expected_generation).map_err(err)?;
     let by = st.settings().user_name;
     let p = st
         .store

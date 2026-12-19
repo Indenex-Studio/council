@@ -249,7 +249,7 @@ pub(crate) async fn publish_reviewed(
             .check(st, t, Some((&url, &text)))?
             .context("Publication was not recorded")?;
         emit_item(sink, &item);
-        emit(sink, &t.id, "status", json!({"status": t.status}));
+        emit(sink, &t.id, "pr", json!({"url": url}));
         Ok(url)
     }
     .await;

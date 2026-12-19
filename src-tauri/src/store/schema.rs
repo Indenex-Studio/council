@@ -249,7 +249,51 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
-    // 16: Snapshot branch ownership independently of editable project settings.
+    // Recent seat timelines, mirrored user prompts and outstanding actions.
+    r#"
+    CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
+    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(CASE WHEN json_valid(data) THEN data END, '$.chat')) WHERE kind = 'user';
+    CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
+    CREATE INDEX messages_running ON messages(chat_id) WHERE status = 'running';
+    CREATE INDEX messages_summary ON messages(chat_id) WHERE speaker = 'summary' AND status = 'done';
+    CREATE INDEX messages_answered ON messages(chat_id) WHERE speaker = 'seat' AND status = 'done';
+    CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
+    "#,
+    // Per-conversation validators. In-place changes (including answered approvals and
+    // finished replies) count even when neither the last row nor its timestamp changes.
+    r#"
+    ALTER TABLE threads ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER thread_items_rev_insert AFTER INSERT ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = new.thread_id;
+    END;
+    CREATE TRIGGER thread_items_rev_update AFTER UPDATE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id IN (old.thread_id, new.thread_id);
+    END;
+    CREATE TRIGGER thread_items_rev_delete AFTER DELETE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = old.thread_id;
+    END;
+    ALTER TABLE chats ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_rev_insert AFTER INSERT ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = new.chat_id;
+    END;
+    CREATE TRIGGER messages_rev_update AFTER UPDATE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id IN (old.chat_id, new.chat_id);
+    END;
+    CREATE TRIGGER messages_rev_delete AFTER DELETE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = old.chat_id;
+    END;
+    "#,
+    // A thread ID survives worker restarts and project seat account changes.
+    "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    // A chat can move away and back while the client is awaiting a post.
+    r#"
+    ALTER TABLE chats ADD COLUMN association_generation INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER chat_association_changed AFTER UPDATE OF project_id ON chats
+    WHEN old.project_id IS NOT new.project_id BEGIN
+        UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
+    END;
+    "#,
+    // 20: Snapshot branch ownership independently of editable project settings.
     r#"
     ALTER TABLE threads ADD COLUMN reserved_repo TEXT COLLATE NOCASE;
     ALTER TABLE threads ADD COLUMN reserved_path TEXT;
@@ -268,9 +312,9 @@ const MIGRATIONS: &[&str] = &[
         OR NEW.reserved_repo IS NOT OLD.reserved_repo OR NEW.reserved_path IS NOT OLD.reserved_path)
     BEGIN SELECT RAISE(ABORT,'Cannot change a reserved worker branch'); END;
     "#,
-    // 17: Existing unpinned visual requests expire without granting approval.
+    // 21: Existing unpinned visual requests expire without granting approval.
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
-    // 18: Only explicitly scoped scratch requests may lack a commit.
+    // 22: Only explicitly scoped scratch requests may lack a commit.
     "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
 ];
 
@@ -287,6 +331,71 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upgrade_from_0_1_45_preserves_history_and_tracks_in_place_edits() {
+        const PREVIOUS: usize = 15;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..PREVIOUS] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", PREVIOUS as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at) VALUES ('p', 'Project', 1);
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'read_only', 'working', 'user');
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'approval', 'open', 'Review', 1);
+            INSERT INTO chats(id, project_id, kind, created_at) VALUES ('c', 'p', 'group', 1);
+            INSERT INTO messages(id, chat_id, speaker, text, status, created_at)
+                VALUES ('m', 'c', 'seat', 'Partial', 'running', 1);
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        let revisions = || c.query_row(
+            "SELECT t.history_rev, c.history_rev FROM threads t, chats c WHERE t.id='t' AND c.id='c'",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(revisions(), (0, 0));
+        assert_eq!(c.execute("UPDATE thread_items SET status='approved' WHERE id='a' AND status='open' AND text='Review'", []).unwrap(), 1);
+        assert_eq!(revisions(), (1, 0));
+        assert_eq!(c.execute("UPDATE messages SET status='done' WHERE id='m' AND status='running' AND text='Partial'", []).unwrap(), 1);
+        super::migrate(&c).unwrap();
+        assert_eq!(revisions(), (1, 1));
+    }
+
+    #[test]
+    fn upgrade_from_0_1_46_keeps_performance_state_and_pins_existing_workers() {
+        const RELEASE: usize = 19;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..RELEASE] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", RELEASE as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at, repo_path, github_repo)
+                VALUES ('p', 'Project', 1, '/original', 'org/repo');
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by,
+                                branch, base, cloud, session_id, generation)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'edit_in_worktree', 'idle', 'user',
+                        'topic', 'main', 1, 'cloud-id', 9);
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'review', 'passed', 'Review', 1);
+            INSERT INTO decisions(id, chat_id, project_id, thread_id, question, options, ts, signoff_for)
+                VALUES ('d', 'c', 'p', 't', 'Approve?', '[]', 1, 't');
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch("
+            UPDATE projects SET repo_path='/new', github_repo='org/other' WHERE id='p';
+            UPDATE thread_items SET status='stale' WHERE id='a';
+        ").unwrap();
+        assert!(c.query_row("SELECT generation=9 AND history_rev=2 AND reserved_repo='org/repo'
+            AND reserved_path='/original' AND cloud_phase='sent' AND session_id='cloud-id'
+            FROM threads WHERE id='t'", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(c.execute("UPDATE threads SET branch='changed' WHERE id='t'", []).is_err());
+        assert!(c.query_row("SELECT signoff_sha IS NULL AND concept_workspace IS NULL
+            FROM decisions WHERE id='d'", [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
     #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

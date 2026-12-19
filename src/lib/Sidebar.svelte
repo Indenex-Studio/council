@@ -11,7 +11,7 @@
 
   // Load the open project's group chats.
   $effect(() => {
-    if (openProject && !projects.groupChats[openProject]) void projects.loadGroupChats(openProject);
+    if (openProject) void projects.loadGroupChats(openProject, true);
   });
 
   let indexQ = $state("");

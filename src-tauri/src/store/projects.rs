@@ -104,6 +104,7 @@ pub struct Thread {
     pub profile: String,
     pub status: String,
     pub session_id: Option<String>,
+    pub generation: i64,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
@@ -197,9 +198,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         visual: r.get(24)?,
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
+        generation: r.get(27)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -398,6 +400,23 @@ impl Store {
             .with_context(|| format!("no thread with id {id}"))
     }
 
+    // Caller holds the runner registry lock through dispatch.
+    pub fn check_seat(&self, project: &str, kind: &str, id: &str, account: &str, generation: i64, stopping: bool) -> Result<()> {
+        let current: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
+             WHERE t.project_id=?1 AND t.kind=?2 AND t.id=?3 AND t.account_id=?4 AND t.generation=?5
+             AND t.kind IN ('coordinator','reviewer')
+             AND (?6 OR CASE t.kind WHEN 'coordinator' THEN p.coordinator_account_id
+                                    WHEN 'reviewer' THEN p.reviewer_account_id END = ?4)
+             AND t.rowid=(SELECT max(rowid) FROM threads WHERE project_id=?1 AND kind=?2))",
+            params![project, kind, id, account, generation, stopping], |row| row.get(0),
+        )?;
+        if !current {
+            bail!("That project seat changed. Refresh before trying again.");
+        }
+        Ok(())
+    }
+
     /// The project's coordinator or reviewer thread, if it has one.
     pub fn seat_thread(&self, project_id: &str, kind: &str) -> Result<Option<Thread>> {
         Ok(self
@@ -426,7 +445,11 @@ impl Store {
     /// Consume the only permission to create a cloud session. A crash after this
     /// update is ambiguous, so recovery always requires an existing session ID.
     pub(crate) fn begin_cloud_dispatch(&self, id: &str) -> Result<()> {
-        let n = self.conn().execute(
+        Self::consume_dispatch(&self.conn(), id)
+    }
+
+    fn consume_dispatch(c: &rusqlite::Connection, id: &str) -> Result<()> {
+        let n = c.execute(
             "UPDATE threads SET cloud_phase='sent'
              WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
                AND profile IN ('edit_in_worktree','edit_and_push')
@@ -471,14 +494,14 @@ impl Store {
         self.check_worker_target(t, None)?;
         let valid: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
-             WHERE t.id=?1 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
+             WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
                AND t.profile IN ('edit_in_worktree','edit_and_push')
                AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
                AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
                AND t.cloud_env IS ?4 AND p.repo_path IS t.reserved_path AND p.github_repo=t.reserved_repo COLLATE NOCASE
                AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
-            params![t.id, t.backend, t.session_id, t.cloud_env, initial], |r| r.get(0),
+            params![t.id, t.backend, t.session_id, t.cloud_env, initial, t.generation], |r| r.get(0),
         )?;
         if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
         Ok(())
@@ -508,24 +531,32 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn mark_worker_done(&self, id: &str) -> Result<()> {
+    pub(crate) fn restore_cloud_pending(&self, t: &Thread) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='cloud_pending',error=NULL,last_activity=NULL,updated_at=?4
+             WHERE id=?1 AND generation=?2 AND session_id=?3 AND status='stopped' AND cloud=1 AND backend='claude'",
+            params![t.id, t.generation, t.session_id, now_ms()],
+        )? == 1)
+    }
+
+    pub(crate) fn mark_worker_done(&self, id: &str, generation: i64) -> Result<()> {
         let n = self.conn().execute(
-            "UPDATE threads SET status='done', error=NULL, updated_at=?2
-             WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
-            params![id, now_ms()],
+            "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
+             WHERE id=?1 AND generation=?3 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
+            params![id, now_ms(), generation],
         )?;
-        if n != 1 { bail!("Thread missing or Claude cloud launch still in progress"); }
+        if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
         Ok(())
     }
 
     /// A second identity invalidates the stream, including the first event after reconnect.
     /// Commit the quarantine before returning an error so restart cannot reuse either ID.
-    pub(crate) fn pin_codex_session(&self, id: &str, reported: &str) -> Result<()> {
+    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved: Option<String> = tx.query_row(
-            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'",
-            [id], |r| r.get(0),
+            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND generation=?2",
+            params![id, generation], |r| r.get(0),
         )?;
         let valid = !reported.is_empty() && reported.len() <= 256 && !reported.starts_with('-')
             && reported.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -545,6 +576,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
         let n = self.conn().execute(
             "UPDATE threads SET session_id=?2,updated_at=?3 WHERE id=?1 AND NOT (cloud=1 AND backend='codex')",
@@ -553,10 +585,83 @@ impl Store {
         if n != 1 { bail!("Missing thread or protected Codex cloud identity"); }
         Ok(())
     }
-    pub fn set_thread_activity(&self, id: &str, text: &str) -> Result<()> {
-        let t: String = text.chars().take(200).collect();
-        self.set_thread(id, "last_activity", &t)
+    /// Publish a new generation only if the single-use dispatch claim succeeds.
+    pub(crate) fn begin_codex_run(&self, id: &str, account: &str, generation: i64, create: bool) -> Result<Thread> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let t = Self::claim_run(&tx, id, account, generation)?;
+        if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+        if create {
+            Self::consume_dispatch(&tx, id)?;
+        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(coalesce(session_id,''))>0 FROM threads WHERE id=?1",
+            [id], |r| r.get::<_, bool>(0))? {
+            bail!("Unconfirmed Codex cloud session");
+        }
+        tx.commit()?;
+        Ok(t)
     }
+
+    #[cfg(test)]
+    pub fn begin_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        Self::claim_run(&self.conn(), id, account, generation)
+    }
+
+    // Return the pre-start status for notifications. Commit both writes before
+    // publishing a sender or issuing any tool grants. Failure rolls back both.
+    pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let thread = Self::claim_run(&tx, id, account, generation)?;
+        if thread.cloud { bail!("Cloud workers cannot run locally"); }
+        if tx.execute(
+            "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",
+            params![id, thread.generation, now_ms()],
+        )? != 1 {
+            bail!("The worker changed before startup");
+        }
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        // Discovery can await external programs. Claim only the exact runner
+        // and project seat for which the launch was prepared, including A-B-A.
+        if c.execute(
+            "UPDATE threads SET generation=generation+1, last_activity=NULL
+             WHERE id=?1 AND account_id=?2 AND generation=?3 AND
+             (kind='worker' OR EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id AND
+               CASE threads.kind WHEN 'coordinator' THEN p.coordinator_account_id
+                                 WHEN 'reviewer' THEN p.reviewer_account_id END = ?2))",
+            params![id, account, generation],
+        )? != 1 {
+            bail!("The runner changed while preparing the launch. Retry with the current account.");
+        }
+        Ok(c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [id], thread_row)?)
+    }
+
+    // A late process must never write progress into its successor's snapshot.
+    pub fn set_run_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status=?3, error=?4, updated_at=?5,
+             last_activity=CASE WHEN ?3 IN ('working','waiting_for_you') THEN last_activity ELSE NULL END
+             WHERE id=?1 AND generation=?2",
+            params![id, generation, status, error, now_ms()],
+        )? == 1)
+    }
+
+    pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
+        let col = match field {
+            "session_id" => "session_id",
+            "plan" => "plan",
+            "last_activity" => "last_activity",
+            _ => bail!("Unknown run field"),
+        };
+        Ok(self.conn().execute(
+            &format!("UPDATE threads SET {col}=?3, updated_at=?4 WHERE id=?1 AND generation=?2 AND (cloud=0 OR '{col}' != 'session_id')"),
+            params![id, generation, value, now_ms()],
+        )? == 1)
+    }
+    #[cfg(test)]
     pub fn set_thread_plan(&self, id: &str, plan: &serde_json::Value) -> Result<()> {
         self.set_thread(id, "plan", &plan.to_string())
     }
@@ -602,9 +707,12 @@ impl Store {
         Ok(())
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
-        self.set_thread(id, "backend", &backend)?;
-        self.set_thread(id, "account_id", &account_id)?;
-        self.set_thread(id, "model", &model)
+        self.conn().execute(
+            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=NULL, last_activity=NULL,
+             plan=NULL, error=NULL, status='idle', generation=generation+1, updated_at=?5 WHERE id=?1",
+            params![id, backend, account_id, model, now_ms()],
+        )?;
+        Ok(())
     }
     pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
         self.set_thread(id, "issue", &issue)
@@ -660,11 +768,23 @@ impl Store {
 
     pub fn add_item(&self, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         let id = uuid::Uuid::new_v4().to_string();
+        self.add_item_with_id(&id, thread_id, kind, label, text, data, status, ref_)
+    }
+
+    /// Streamed assistant messages reserve their timeline ID before the first delta.
+    pub(crate) fn add_item_with_id(&self, id: &str, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         self.conn().execute(
             &format!("INSERT INTO thread_items({ITEM_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
             params![id, thread_id, kind, label, text, data.map(|d| d.to_string()), status, ref_, now_ms()],
         )?;
-        self.item(&id)
+        self.item(id)
+    }
+
+    pub fn assistant_item(&self, thread_id: &str, id: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE id = ?1 AND thread_id = ?2 AND kind = 'assistant'"),
+            params![id, thread_id], item_row,
+        ).optional()?)
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
@@ -702,6 +822,41 @@ impl Store {
         let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id = ?1 AND created_at >= ?2 ORDER BY rowid"))?;
         let rows = st.query_map(params![thread_id, since.unwrap_or(0)], item_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Latest items plus any earlier unanswered approvals. Worker timelines use insertion
+    /// order. Seats use time, then insertion order, with coordinator copies taking precedence.
+    pub fn timeline(&self, id: &str, limit: u32, seat: bool, coordinator: Option<&str>) -> Result<(Vec<Item>, bool)> {
+        let c = self.conn();
+        let order = if seat { "created_at DESC, rowid DESC" } else { "rowid DESC" };
+        let index = if seat { "timeline_time" } else { "thread_items_thread" };
+        let sql = format!("SELECT {ITEM_COLS} FROM thread_items AS t INDEXED BY {index}
+            WHERE thread_id = ?1 AND created_at >= 0
+            AND (?3 IS NULL OR kind != 'user' OR NOT EXISTS (
+                SELECT 1 FROM thread_items AS other WHERE other.thread_id = ?3 AND other.kind = 'user'
+                AND json_extract(CASE WHEN json_valid(other.data) THEN other.data END, '$.chat')
+                    = json_extract(CASE WHEN json_valid(t.data) THEN t.data END, '$.chat')
+            )) ORDER BY {order} LIMIT ?2");
+        let mut st = c.prepare(&sql)?;
+        let mut items = st.query_map(params![id, i64::from(limit) + 1, coordinator], item_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        items.reverse();
+        if more {
+            let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
+                WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open' ORDER BY rowid"))?;
+            let mut earlier = Vec::new();
+            for row in pending.query_map(params![id], item_row)? {
+                let approval = row?;
+                if !items.iter().any(|i| i.id == approval.id) {
+                    earlier.push(approval);
+                }
+            }
+            earlier.append(&mut items);
+            items = earlier;
+        }
+        Ok((items, more))
     }
 
     /// Open approvals left over when a process died can't be answered any more.
@@ -776,7 +931,7 @@ impl Store {
         )?;
         let now = tx.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&t.id], thread_row)?;
         if !unique || project.github_repo.as_deref() != Some(repo) || t.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main"))
-            || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
+            || now.generation != t.generation || now.account_id != t.account_id || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
             || now.issue != t.issue || now.visual != t.visual || now.profile != t.profile || now.worktree_path != t.worktree_path || now.pr_url != t.pr_url
             || now.backend != t.backend || now.cloud != t.cloud || now.session_id != t.session_id || now.cloud_env != t.cloud_env {
             bail!("The publication target or branch reservation changed. Review again.");
@@ -822,8 +977,13 @@ impl Store {
     }
 
     pub fn decisions(&self, project_id: &str) -> Result<Vec<Decision>> {
+        self.project_decisions(project_id, false)
+    }
+
+    pub fn project_decisions(&self, project_id: &str, pending: bool) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 ORDER BY ts")?;
+        let filter = if pending { "AND answer IS NULL" } else { "" };
+        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1027,6 +1187,80 @@ mod tests {
     }
 
     #[test]
+    fn timeline_preserves_pending_and_excludes_mirrored_prompts() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let a = s.create_thread(&p.id, "A", "-", "codex", "a1", None, "read_only", "user").unwrap();
+        let b = s.create_thread(&p.id, "B", "-", "codex", "a2", None, "read_only", "user").unwrap();
+        let shared = serde_json::json!({"chat": "shared"});
+        s.add_item(&b.id, "approval", "", "allow?", None, Some("open"), None).unwrap();
+        for text in ["one", "two", "three"] {
+            s.add_item(&b.id, "assistant", "", text, None, None, None).unwrap();
+        }
+        for t in [&a, &b] {
+            s.add_item(&t.id, "user", "", "both", Some(&shared), None, None).unwrap();
+        }
+        let before = s.thread_revision(&b.id).unwrap();
+        s.close_open_approvals(&b.id).unwrap();
+        assert_eq!(s.thread_revision(&b.id).unwrap(), before + 1);
+        assert_eq!(s.thread_revision(&a.id).unwrap(), 1);
+        s.conn().execute("UPDATE thread_items SET status = 'open' WHERE kind = 'approval'", []).unwrap();
+        s.conn().execute("UPDATE thread_items SET created_at = 1", []).unwrap();
+        let (tail, more) = s.timeline(&b.id, 2, true, Some(&a.id)).unwrap();
+        assert!(more);
+        assert_eq!(tail.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["allow?", "two", "three"]);
+        let (worker, more) = s.timeline(&b.id, 5, false, None).unwrap();
+        assert!(!more);
+        assert_eq!(worker.len(), 5);
+        assert_eq!(worker.last().unwrap().text, "both");
+    }
+
+    #[test]
+    fn stale_run_cannot_change_a_reassigned_seat() {
+        let s = Store::in_memory().unwrap();
+        let mut config = input("P");
+        config.coordinator_account_id = Some("a1".into());
+        let p = s.create_project(&config).unwrap();
+        let id = s.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap().id;
+        s.check_seat(&p.id, "coordinator", &id, "a1", 0, false).unwrap();
+        assert!(s.check_seat(&p.id, "reviewer", &id, "a1", 0, false).is_err());
+        config.coordinator_account_id = Some("a2".into());
+        s.update_project(&p.id, &config).unwrap();
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0, false).is_err());
+        // Only Stop can target the still-attached previous account.
+        s.check_seat(&p.id, "coordinator", &id, "a1", 0, true).unwrap();
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a2", 0, true).is_err());
+        assert!(s.begin_run(&id, "a1", 0).is_err());
+        config.coordinator_account_id = None;
+        s.update_project(&p.id, &config).unwrap();
+        s.check_seat(&p.id, "coordinator", &id, "a1", 0, true).unwrap();
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0, false).is_err());
+        config.coordinator_account_id = Some("a1".into());
+        s.update_project(&p.id, &config).unwrap();
+        assert!(s.begin_run(&id, "a2", 0).is_err());
+        let old = s.begin_run(&id, "a1", 0).unwrap().generation;
+        assert_eq!(old, 1);
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0, true).is_err());
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0, false).is_err());
+        s.check_seat(&p.id, "coordinator", &id, "a1", old, false).unwrap();
+        assert!(s.set_run_field(&id, old, "last_activity", "old").unwrap());
+        s.set_thread_runner(&id, "codex", "a2", None).unwrap();
+        s.set_thread_runner(&id, "claude", "a1", None).unwrap();
+        assert!(s.begin_run(&id, "a1", old).is_err());
+        let latest = s.thread(&id).unwrap().generation;
+        assert_eq!(latest, old + 2);
+        let current = s.begin_run(&id, "a1", latest).unwrap().generation;
+        assert!(current > old);
+        assert!(!s.set_run_field(&id, old, "session_id", "obsolete").unwrap());
+        assert!(!s.set_run_status(&id, old, "failed", None).unwrap());
+        assert!(s.set_run_field(&id, current, "last_activity", "current").unwrap());
+        assert!(!s.set_run_field(&id, old, "last_activity", "late").unwrap());
+        assert_eq!(s.thread(&id).unwrap().last_activity.as_deref(), Some("current"));
+        assert!(s.set_run_status(&id, current, "idle", None).unwrap());
+        assert!(s.thread(&id).unwrap().last_activity.is_none());
+    }
+
+    #[test]
     fn decisions_and_seat_threads() {
         let s = Store::in_memory().unwrap();
         let p = s.create_project(&input("P")).unwrap();
@@ -1042,6 +1276,23 @@ mod tests {
         assert!(s.answer_decision(&d.id, "Tabs").is_err(), "answered once");
         s.set_thread_kind_status_queued(&w.id).unwrap();
         assert_eq!(s.queued_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn streamed_messages_keep_their_reserved_ids_even_with_identical_text() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let t = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "read_only", "user").unwrap();
+        for id in ["first", "second"] {
+            let item = s.add_item_with_id(id, &t.id, "assistant", "Worker", "same", None, None, None).unwrap();
+            assert_eq!(item.id, id);
+        }
+        assert_eq!(s.items(&t.id, None).unwrap().len(), 2);
+        assert_eq!(s.assistant_item(&t.id, "second").unwrap().unwrap().id, "second");
+        assert!(s.assistant_item("other", "second").unwrap().is_none());
+        assert!(s.assistant_item(&t.id, "missing").unwrap().is_none());
+        let note = s.add_item(&t.id, "note", "Worker", "private", None, None, None).unwrap();
+        assert!(s.assistant_item(&t.id, &note.id).unwrap().is_none());
     }
 
     #[test]

@@ -1,4 +1,6 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
+import { forgetHistory } from "./historyCache";
+import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
@@ -23,6 +25,7 @@ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Pro
   remoteState.offline = false;
   if (r.status === 401) {
     remoteState.unpaired = true;
+    forgetHistory(null);
     throw "This device isn't paired with Council.";
   }
   const j = await r.json().catch(() => ({ error: `Council answered ${r.status}` }));
@@ -43,9 +46,9 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let source: EventSource | null = null;
+let lostAt = 0;
 function ensureSource() {
   if (source) return;
-  let lostAt = 0;
   source = new EventSource("/api/events");
   source.onmessage = (e) => {
     try {
@@ -59,6 +62,7 @@ function ensureSource() {
     remoteState.offline = false;
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
+    else if (lostAt) listeners.get("remote-reconnected")?.forEach(cb => cb(null));
     lostAt = 0;
   };
   source.addEventListener("resync", () => location.reload());
@@ -232,6 +236,7 @@ export interface AppInfo {
 
 export interface Chat {
   id: string;
+  association_generation: number;
   project_id: string | null;
   kind: "ask" | "group" | "project";
   title: string;
@@ -266,6 +271,13 @@ export interface Message {
 }
 
 export interface ChatView {
+  revision: string;
+  unchanged: boolean;
+  has_older: boolean;
+  has_newer?: boolean;
+  running_after?: string | null;
+  latest_summary: string | null;
+  has_answer: boolean;
   chat: Chat;
   seats: Seat[];
   messages: Message[];
@@ -376,6 +388,7 @@ export interface Thread {
   model: string | null;
   profile: Profile;
   status: ThreadStatus;
+  generation?: number;
   session_id: string | null;
   worktree_path: string | null;
   branch: string | null;
@@ -448,6 +461,9 @@ export function visualUrl(id: string): string {
 }
 
 export interface ProjectChat {
+  revision: string;
+  unchanged: boolean;
+  has_older: boolean;
   coordinator: Thread | null;
   reviewer: Thread | null;
   coordinator_running: boolean;
@@ -504,10 +520,15 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  decisions: Decision[];
+  revision: string;
+  unchanged: boolean;
+  has_older: boolean;
   thread: Thread;
   items: Item[];
   running: boolean;
   dirty: boolean | null;
+  git_error: string | null;
   /** Where a local worker's commits stand. */
   delivery: { uncommitted: boolean; unpushed: number; pushed: boolean; commits: number } | null;
 }
@@ -545,11 +566,13 @@ export interface WorkerRow {
   running: boolean;
 }
 
-export type ThreadEvent =
+export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
+  | { thread_id: string; kind: "pr"; url: string }
+  | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
-  | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null }
-  | { thread_id: string; kind: "delta" | "activity"; text: string }
-  | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] };
+  | { thread_id: string; kind: "status"; status: ThreadStatus; session_id?: string | null; error?: string | null; turn_id?: string }
+  | { thread_id: string; kind: "delta" | "activity"; text: string; turn_id?: string; message_id?: string }
+  | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] });
 
 export type KnowledgeKind = "decision" | "design" | "work" | "review" | "signoff" | "note" | "summary" | "doc";
 
@@ -661,23 +684,24 @@ export const api = {
   setupStatus: () => invoke<SetupReport>("setup_status"),
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
-  chatGet: (id: string) => invoke<ChatView>("chat_get", { id }),
+  chatInfo: (id: string) => invoke<Chat>("chat_info", { id }),
+  chatGet: (id: string, limit?: number, known?: string, after?: string, refresh?: string[], runningAfter?: string) => invoke<ChatView>("chat_get", { id, limit, known, after, refresh, runningAfter }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
-  chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
+  chatDelete: (id: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_delete", { id, expectedProject, expectedGeneration }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>
     invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds }),
-  replyStop: (messageId: string) => invoke<void>("reply_stop", { messageId }),
+  replyStop: (messageId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("reply_stop", { messageId, expectedProject, expectedGeneration }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
-  groupPost: (chatId: string, text: string) => invoke<void>("group_post", { chatId, text }),
-  groupRun: (chatId: string, rounds: number, only: string | null = null) => invoke<void>("group_run", { chatId, rounds, only }),
-  groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
-  groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),
+  groupPost: (chatId: string, text: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_post", { chatId, text, expectedProject, expectedGeneration }),
+  groupRun: (chatId: string, rounds: number, only: string | null, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_run", { chatId, rounds, only, expectedProject, expectedGeneration }),
+  groupStop: (chatId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_stop", { chatId, expectedProject, expectedGeneration }),
+  groupSummarize: (chatId: string, accountId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("group_summarize", { chatId, accountId, expectedProject, expectedGeneration }),
   projectGroupStart: (projectId: string, accountIds: string[] = []) => invoke<string>("project_group_start", { projectId, accountIds }),
   threadInstructions: (id: string) => invoke<{ instructions: string; task: string; cloud: boolean }>("thread_instructions", { id }),
-  chatSetProject: (chatId: string, projectId: string | null) => invoke<void>("chat_set_project", { chatId, projectId }),
-  projectGroupChats: (projectId: string) => invoke<Chat[]>("project_group_chats", { projectId }),
-  projectGroupToCoordinator: (chatId: string) => invoke<void>("project_group_to_coordinator", { chatId }),
+  chatSetProject: (chatId: string, projectId: string | null, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_set_project", { chatId, projectId, expectedProject, expectedGeneration }),
+  projectGroupChats: (projectId: string) => readGroupList(projectId, () => invoke<Chat[]>("project_group_chats", { projectId })),
+  projectGroupToCoordinator: (chatId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("project_group_to_coordinator", { chatId, expectedProject, expectedGeneration }),
   visualsList: (projectId: string, threadId: string | null = null) => invoke<Visual[]>("visuals_list", { projectId, threadId }),
   visualDelete: (id: string) => invoke<void>("visual_delete", { id }),
   visualGet: (id: string) => invoke<Visual>("visual_get", { id }),
@@ -714,16 +738,23 @@ export const api = {
   projectGet: (id: string) => invoke<Project>("project_get", { id }),
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
-  projectDelete: (id: string) => invoke<void>("project_delete", { id }),
+  projectDelete: async (id: string) => {
+    const removed = await invoke<{ groups: string[]; threads: string[]; cleanup_warning: string | null }>("project_delete", { id });
+    for (const group of removed.groups) forgetHistory({ kind: "chat", id: group });
+    forgetHistory({ kind: "project", id, threads: removed.threads });
+    return removed.cleanup_warning;
+  },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
-  projectChat: (projectId: string) => invoke<ProjectChat>("project_chat", { projectId }),
+  projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
   projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
   /** Save a pasted image (a data: URL); returns its id for the message. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
-  seatStop: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_stop", { projectId, kind }),
-  seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_interrupt", { projectId, kind }),
+  seatStop: (projectId: string, kind: "coordinator" | "reviewer", seat: Thread) =>
+    invoke<void>("seat_stop", { projectId, kind, id: seat.id, accountId: seat.account_id, generation: seat.generation }),
+  seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer", seat: Thread) =>
+    invoke<void>("seat_interrupt", { projectId, kind, id: seat.id, accountId: seat.account_id, generation: seat.generation }),
   githubIssues: (projectId: string, search: string | null = null) => invoke<Issue[]>("github_issues", { projectId, search }),
   githubIssue: (projectId: string, number: number) => invoke<Issue>("github_issue", { projectId, number }),
   githubIssueUpdate: (projectId: string, number: number, change: IssueChange) => invoke<void>("github_issue_update", { projectId, number, change }),
@@ -769,8 +800,12 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),
+  // Header reads may target a reserved assistant ID. Page reads validate a revision.
+  threadGet: (id: string, limit?: number, key?: string | string[]) => invoke<ThreadView>("thread_get",
+    Array.isArray(key) ? { id, limit, messageIds: key } : limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
+  threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
+    invoke<void>("thread_allow_site", { id, itemId, generation, site }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
   threadStop: (id: string) => invoke<void>("thread_stop", { id }),
@@ -778,8 +813,9 @@ export const api = {
   threadSwitch: (id: string, accountId: string, model: string | null) => invoke<void>("thread_switch", { id, accountId, model }),
   threadMarkDone: (id: string) => invoke<void>("thread_mark_done", { id }),
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
-  threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }),
+  threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
+  threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),
   workersList: () => invoke<WorkerRow[]>("workers_list"),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
@@ -788,8 +824,8 @@ export const api = {
   knowledgeList: (projectId: string, kind: string | null, file: string | null = null) => invoke<KnowledgeEntry[]>("knowledge_list", { projectId, kind, file }),
   knowledgeSearch: (projectId: string, query: string) => invoke<KnowledgeHit[]>("knowledge_search", { projectId, query }),
   knowledgeGet: (id: string) => invoke<KnowledgeEntry>("knowledge_get", { id }),
-  knowledgeSave: (entry: { project_id: string; kind: "decision" | "design" | "note" | "summary"; title: string; body: string; tags?: string[]; source_kind?: string | null; source_id?: string | null; auto_title?: boolean }) =>
-    invoke<KnowledgeEntry>("knowledge_save", { entry }),
+  knowledgeSave: (entry: { project_id: string; kind: "decision" | "design" | "note" | "summary"; title: string; body: string; tags?: string[]; source_kind?: string | null; source_id?: string | null; auto_title?: boolean }, expectedGeneration?: number) =>
+    invoke<KnowledgeEntry>("knowledge_save", { entry, expectedGeneration }),
   knowledgeUpdate: (id: string, title: string, body: string, tags: string[], pinned: boolean) => invoke<KnowledgeEntry>("knowledge_update", { id, title, body, tags, pinned }),
   knowledgeDelete: (id: string) => invoke<void>("knowledge_delete", { id }),
   knowledgeAsk: (projectId: string, question: string) => invoke<KnowledgeAnswer>("knowledge_ask", { projectId, question }),
@@ -817,8 +853,8 @@ export const api = {
     return tauriInvoke<string>("voice_transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers });
   },
   parkedList: (projectId: string) => invoke<Parked[]>("parked_list", { projectId }),
-  parkedAdd: (projectId: string, title: string, detail: string, source: { kind: "thread" | "chat"; id: string; item?: string | null } | null = null, autoTitle = false) =>
-    invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle }),
+  parkedAdd: (projectId: string, title: string, detail: string, source: { kind: "thread" | "chat"; id: string; item?: string | null } | null = null, autoTitle = false, expectedGeneration?: number) =>
+    invoke<Parked | null>("parked_add", { projectId, title, detail, sourceKind: source?.kind ?? null, sourceId: source?.id ?? null, sourceItem: source?.item ?? null, autoTitle, expectedGeneration }),
   parkedUpdate: (id: string, title: string, detail: string, status: ParkStatus) => invoke<Parked>("parked_update", { id, title, detail, status }),
   parkedDelete: (id: string) => invoke<void>("parked_delete", { id }),
   parkedScan: (projectId: string) => invoke<number>("parked_scan", { projectId }),

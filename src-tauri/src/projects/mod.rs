@@ -152,10 +152,47 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
     st.store.update_project(id, &p)
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProjectDeletion {
+    pub groups: Vec<String>,
+    pub threads: Vec<String>,
+    pub cleanup_warning: Option<String>,
+}
+
 /// Delete a project's record and its Council folder (files, scratch folders, artifacts). Refuses while
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
-pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
+pub async fn delete_project(st: &AppState, id: &str) -> Result<ProjectDeletion> {
+    delete_project_with_cleanup(st, id, cleanup_project_folder).await
+}
+
+// A removed thread can leave an explicitly retained worktree with no DB row.
+// Never recurse through the project root or worktrees, even after a scan:
+// remove_dir itself refuses new, retained or unrecognized contents.
+fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "unexpected project folder type"));
+    }
+    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher"] {
+        let child = dir.join(name);
+        match fs::symlink_metadata(&child) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(child)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            _ => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
+        }
+    }
+    if let Err(e) = fs::remove_dir(dir.join("worktrees")) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(Error::new(e.kind(), format!("worktrees preserved ({e})")));
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+async fn delete_project_with_cleanup(st: &AppState, id: &str, cleanup: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<ProjectDeletion> {
     let threads = st.store.threads(Some(id))?;
     if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| (crate::devices::split(w).is_some() || Path::new(w).exists()) && t.branch.is_some()).unwrap_or(false)) {
         bail!("Remove this project's threads first (their worktrees still exist)");
@@ -163,12 +200,30 @@ pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
     if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
         bail!("Stop this project's workers first");
     }
-    st.store.delete_project(id)?;
-    let dir = st.paths.data.join("projects").join(id);
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+    // The command holds GROUP_LINK exclusively until deletion finishes.
+    // A round can be between speakers and a summary has no round engine.
+    let groups = st.store.project_group_chats(id)?;
+    let engines = st.engines.lock().await;
+    for group in &groups {
+        if engines.contains_key(&group.id) || st.store.has_running_message(&group.id)? {
+            bail!("Stop this project's running group replies first");
+        }
     }
-    Ok(())
+    st.store.delete_project(id)?;
+    drop(engines);
+    let dir = st.paths.data.join("projects").join(id);
+    // SQLite has committed. Always return the removed IDs so every client
+    // can invalidate history, even if the Council folder could not be removed.
+    let cleanup_warning = match cleanup(&dir) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("Project deleted. Council could not remove {}: {e}", dir.display())),
+    };
+    Ok(ProjectDeletion {
+        groups: groups.into_iter().map(|g| g.id).collect(),
+        threads: threads.into_iter().map(|t| t.id).collect(),
+        cleanup_warning,
+    })
 }
 
 // ---- threads ----------------------------------------------------------------------------------
@@ -294,12 +349,6 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
-    let owner = match thread.kind.as_str() {
-        "coordinator" => crate::mcp::Owner::Coordinator,
-        "reviewer" => crate::mcp::Owner::Reviewer,
-        _ => crate::mcp::Owner::Worker,
-    };
-    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     spec.repo_settings = project.worker_tools.repo_settings;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
@@ -378,6 +427,25 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
+        // This computer's folders and tools aren't there.
+        spec.extra_dirs.clear();
+        spec.mcp_servers.clear();
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+    }
+    Ok(spec)
+}
+
+// Issue process-specific tools only after the launch identity has been claimed.
+fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
+    let owner = match thread.kind.as_str() {
+        "coordinator" => crate::mcp::Owner::Coordinator,
+        "reviewer" => crate::mcp::Owner::Reviewer,
+        _ => crate::mcp::Owner::Worker,
+    };
+    spec.mcp = crate::mcp::launch_for(st, owner, &thread.project_id, &thread.id);
+    if let Some(target) = &spec.remote {
+        let d = &target.device;
+        let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         if let Some(m) = spec.mcp.as_mut() {
             m.command = PathBuf::from(if d.council.trim().is_empty() { "council".to_string() } else { d.council.trim().to_string() });
             for (k, v) in m.env.iter_mut() {
@@ -386,12 +454,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 }
             }
         }
-        // This computer's folders and tools aren't there.
-        spec.extra_dirs.clear();
-        spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
-    Ok(spec)
 }
 
 /// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
@@ -551,11 +614,11 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         note(&st, &sink, &thread.id, &format!("Queued: {} workers are already running (the limit in Settings).", st.settings().max_workers));
-        emit(&sink, &thread.id, "status", json!({"status": "queued"}));
+        emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -596,7 +659,11 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         let status = if result.is_ok() { "cloud_pending" } else { "failed" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         st.store.finish_cloud_launch(&thread.id, result.as_ref().ok().map(String::as_str), error.as_deref())?;
-        emit(&sink, &thread.id, "status", json!({"status": status, "error": error}));
+        emit(&sink, &thread.id, "status", json!({
+            "status": status, "error": error, "generation": thread.generation,
+            "project_id": thread.project_id, "account_id": thread.account_id,
+            "session_id": result.as_ref().ok()
+        }));
         status_changed(&st, &thread.id, "starting", status);
         let id = result?;
         note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
@@ -646,7 +713,7 @@ async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, create).await
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, create).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -739,8 +806,8 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
         bail!("Stop or interrupt Claude manually at https://claude.ai/code. Council cannot cancel web sessions.");
     }
     let w = st.workers.lock().await;
-    let tx = w.get(thread_id).context("This worker isn't running")?;
-    tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
+    let entry = w.get(thread_id).context("This worker isn't running")?;
+    entry.tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
@@ -759,13 +826,14 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
-    if is_running(&st, thread_id).await {
-        command(&st, thread_id, Cmd::Send(labelled)).await
-    } else if thread.cloud {
+    if let Some(entry) = st.workers.lock().await.get(thread_id) {
+        return entry.send_for_generation(thread.generation, Cmd::Send(labelled));
+    }
+    if thread.cloud {
         start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+        worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(labelled)).await
     }
 }
 
@@ -838,7 +906,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -851,12 +919,17 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
-    st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
-    st.store.set_thread_session(thread_id, None)?;
+    {
+        let workers = st.workers.lock().await;
+        if workers.contains_key(thread_id) || st.store.thread(thread_id)?.generation != thread.generation {
+            bail!("The worker changed during the switch. Retry with the current session.");
+        }
+        st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
+    }
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
@@ -893,10 +966,10 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
-    let old = st.store.thread(thread_id)?.status;
-    st.store.mark_worker_done(thread_id)?;
-    emit(sink, thread_id, "status", json!({"status": "done"}));
-    status_changed(st, thread_id, &old, "done");
+    let t = st.store.thread(thread_id)?;
+    st.store.mark_worker_done(thread_id, t.generation)?;
+    emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
+    status_changed(st, thread_id, &t.status, "done");
     Ok(())
 }
 
@@ -932,20 +1005,32 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
+    if thread.kind != "worker" {
+        bail!("Only worker threads can be removed");
+    }
     let project = st.store.project(&thread.project_id)?;
-    // A worker on another computer: remove its worktree there.
-    if let (Some((dev, dir)), Some(_)) = (thread.worktree_path.as_deref().and_then(crate::devices::split), &thread.branch) {
-        if delete_worktree {
+    // A force confirmation covers known changes, never a failed Git lookup.
+    if delete_worktree && !thread.cloud && thread.branch.is_some() {
+        let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        if git::is_dirty(Path::new(path)).context("Cannot verify worktree state")? && !force {
+            bail!("The worktree has uncommitted changes");
+        }
+    }
+    stop_and_wait(st, thread_id).await;
+    if thread.branch.is_some() && !thread.cloud && delete_worktree {
+        let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        if let Some((dev, dir)) = crate::devices::split(path) {
             let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
             tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+        } else {
+            let repo = project.repo_path.as_deref().context("Missing project repository")?;
+            git::remove_worktree(Path::new(repo), Path::new(path), force)?;
         }
-    } else if let Some(wt) = thread.worktree_path.as_deref().map(PathBuf::from).filter(|w| w.exists()) {
-        match (&thread.branch, &project.repo_path) {
-            (Some(_), Some(repo)) if delete_worktree => git::remove_worktree(Path::new(repo), &wt, force)?,
-            (Some(_), Some(_)) => {}
-            _ => std::fs::remove_dir_all(&wt)?, // scratch folder
+    } else if thread.branch.is_none() && thread.kind == "worker" {
+        let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
+        if thread.worktree_path.as_deref().map(Path::new) == Some(scratch.as_path()) && scratch.try_exists()? {
+            std::fs::remove_dir_all(scratch)?;
         }
     }
     st.store.delete_thread(thread_id)
@@ -955,31 +1040,71 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
 pub struct ThreadView {
     pub thread: Thread,
     pub items: Vec<Item>,
+    pub has_older: bool,
+    pub revision: String,
+    pub unchanged: bool,
+    pub decisions: Vec<crate::store::Decision>,
     pub running: bool,
     pub dirty: Option<bool>,
+    pub git_error: Option<String>,
     /// Where its commits stand (local workers with a branch).
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, known: Option<&str>, message_ids: Option<&[String]>) -> Result<ThreadView> {
+    if message_ids.is_some_and(|ids| ids.len() > 16) {
+        bail!("Too many assistant messages requested");
+    }
     let thread = st.store.thread(thread_id)?;
-    let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
-    let delivery = delivery_of(&thread);
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    // A positive limit requests the fast timeline. Zero asks for Git metadata only.
+    let revision = serde_json::to_string(&(thread_id, &thread.session_id, limit, st.store.thread_revision(thread_id)?))?;
+    let unchanged = message_ids.is_none() && known == Some(revision.as_str());
+    let (items, has_older) = match limit {
+        _ if message_ids.is_some() => {
+            let mut rows = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in message_ids.unwrap() {
+                if seen.insert(id) {
+                    rows.extend(st.store.assistant_item(thread_id, id)?);
+                }
+            }
+            (rows, false)
+        },
+        _ if unchanged => (Vec::new(), false),
+        Some(0) => (Vec::new(), false),
+        Some(n) => st.store.timeline(thread_id, n, false, None)?,
+        None => (st.store.items(thread_id, None)?, false),
+    };
+    let metadata = limit.unwrap_or(0) == 0;
+    let (delivery, git_error) = if metadata {
+        match checked_delivery(&thread) {
+            Ok(info) => (info, None),
+            Err(e) => (None, Some(format!("Cannot verify Git worktree: {e:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+    let dirty = delivery.as_ref().map(|d| d.uncommitted);
+    let decisions = if limit == Some(0) {
+        Vec::new()
+    } else {
+        st.store.project_decisions(&thread.project_id, true)?.into_iter().filter(|d| d.thread_id == thread_id).collect()
+    };
+    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery, git_error })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
 pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
-    if t.cloud || t.kind != "worker" {
-        return None;
+    checked_delivery(t).ok().flatten()
+}
+
+fn checked_delivery(t: &Thread) -> Result<Option<git::Delivery>> {
+    if t.cloud || t.kind != "worker" || t.branch.is_none() {
+        return Ok(None);
     }
-    let (wt, branch) = (t.worktree_path.as_deref()?, t.branch.as_deref()?);
-    let remote = crate::devices::split(wt).is_some();
-    let wt = Path::new(wt);
-    if !remote && !wt.is_dir() {
-        return None;
-    }
-    git::delivery(wt, branch, t.base.as_deref().unwrap_or("main")).ok()
+    let wt = t.worktree_path.as_deref().context("Missing worktree path")?;
+    let branch = t.branch.as_deref().context("Missing worktree branch")?;
+    git::delivery(Path::new(wt), branch, t.base.as_deref().unwrap_or("main")).map(Some)
 }
 
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
@@ -1039,13 +1164,71 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn keeping_worktree_survives_thread_then_project_deletion() {
+        // This fixture never starts a CLI or accesses a repository.
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::new(Paths::under(tmp.path()), Store::in_memory().unwrap(), Settings::default());
+        let p = st.store.create_project(&ProjectInput { name: "Fixture".into(), short: "fx".into(), ..Default::default() }).unwrap();
+        let t = st.store.create_thread(&p.id, "Test", "test", "claude", "fixture", None, "edit_in_worktree", "user").unwrap();
+        let root = st.paths.projects().join(&p.id);
+        let wt = worktree_dir(&st, &p.id, "fixture/nested");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("sentinel"), b"retained").unwrap();
+        std::fs::write(root.join("unknown"), b"unrecognized").unwrap();
+        std::fs::create_dir(root.join("files")).unwrap();
+        st.store.reserve_branch(&t.id, &p, "fixture/nested", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, &wt.to_string_lossy(), Some("fixture/nested"), Some("main")).unwrap();
+        // An ordinary directory with no Git metadata must never look clean.
+        let meta = thread_view(&st, &t.id, Some(0), None, None).await.unwrap();
+        assert!(meta.git_error.is_some());
+        assert!(meta.dirty.is_none() && meta.delivery.is_none());
+        assert!(remove_thread(&st, &t.id, true, true).await.is_err());
+        assert!(st.store.thread(&t.id).is_ok());
+        remove_thread(&st, &t.id, false, false).await.unwrap();
+        assert!(st.store.thread(&t.id).is_err());
+        let deleted = delete_project(&st, &p.id).await.unwrap();
+        assert!(deleted.cleanup_warning.unwrap().contains("worktrees preserved"));
+        assert_eq!(std::fs::read(wt.join("sentinel")).unwrap(), b"retained");
+        assert_eq!(std::fs::read(root.join("unknown")).unwrap(), b"unrecognized");
+        assert!(!root.join("files").exists());
+    }
+
+    #[tokio::test]
+    async fn project_deletion_refuses_active_rounds_and_standalone_summaries() {
+        let paths = Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+        let st = AppState::new(paths, Store::in_memory().unwrap(), Settings::default());
+        let p = st.store.create_project(&ProjectInput { name: "Isolation".into(), short: "iso".into(), ..Default::default() }).unwrap();
+        let group = st.store.create_chat("group", "test").unwrap();
+        st.store.set_chat_project(&group.id, &p.id).unwrap();
+        st.engines.lock().await.insert(group.id.clone(), tokio_util::sync::CancellationToken::new());
+        assert!(delete_project(&st, &p.id).await.unwrap_err().to_string().contains("group replies"));
+        st.engines.lock().await.remove(&group.id);
+        let m = st.store.add_message(crate::store::NewMessage {
+            chat_id: &group.id, seat_id: None, speaker: "summary", label: "test",
+            text: "", status: "running", exchange: 0,
+        }).unwrap();
+        assert!(delete_project(&st, &p.id).await.unwrap_err().to_string().contains("group replies"));
+        assert_eq!(st.store.message(&m.id).unwrap().status, "running");
+        assert!(st.store.project(&p.id).is_ok());
+
+        st.store.finish_message(&m.id, "done", "done", None, None).unwrap();
+        let worker = st.store.create_thread(&p.id, "test", "task", "claude", "a", None, "read_only", "user").unwrap();
+        let removed = delete_project_with_cleanup(&st, &p.id, |_| Err(std::io::ErrorKind::PermissionDenied.into())).await.unwrap();
+        assert_eq!(removed.threads, vec![worker.id]);
+        assert_eq!(removed.groups, vec![group.id.clone()]);
+        assert!(removed.cleanup_warning.unwrap().contains("Project deleted"));
+        assert!(st.store.project(&p.id).is_err());
+        assert!(st.store.chat(&group.id).is_err());
+    }
+
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
 
     fn fake(name: &str) -> String {
         format!("{}/tests/fakes/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
-    fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
+    pub(super) fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());
         p.ensure().unwrap();
@@ -1115,6 +1298,33 @@ mod tests {
         assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
     }
 
+    #[tokio::test]
+    async fn zero_limit_refreshes_git_state_without_history() {
+        let (_tmp, st, _sink, _events, project) = setup(true);
+        let thread = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let path = project.repo_path.as_deref().unwrap();
+        st.store.reserve_branch(&thread.id, &project, "main", "main").unwrap();
+        st.store.set_thread_worktree(&thread.id, path, Some("main"), Some("main")).unwrap();
+        st.store.add_item(&thread.id, "assistant", "Worker", "finished", None, None, None).unwrap();
+        let initial = thread_view(&st, &thread.id, None, None, None).await.unwrap();
+        assert_eq!(initial.items.len(), 1);
+        assert_eq!(initial.dirty, Some(false));
+        let answer = &initial.items[0].id;
+        let later = st.store.add_item(&thread.id, "assistant", "Worker", "later", None, None, None).unwrap();
+        let batch = vec![answer.clone(), later.id, answer.clone()];
+        let targeted = thread_view(&st, &thread.id, Some(0), None, Some(&batch)).await.unwrap();
+        assert_eq!(targeted.items.len(), 2);
+        assert!(thread_view(&st, &thread.id, Some(0), None, Some(&vec![answer.clone(); 17])).await.is_err());
+        assert_eq!(&targeted.items[0].id, answer);
+        assert!(thread_view(&st, &thread.id, None, None, Some(&["missing".to_string()])).await.unwrap().items.is_empty());
+
+        std::fs::write(Path::new(path).join("a.txt"), "changed").unwrap();
+        let refreshed = thread_view(&st, &thread.id, Some(0), None, None).await.unwrap();
+        assert!(refreshed.items.is_empty());
+        assert_eq!(refreshed.dirty, Some(true));
+        assert!(refreshed.delivery.unwrap().uncommitted);
+    }
+
     #[test]
     fn house_rules_by_role() {
         let (_t, st, _sink, _ev, proj) = setup(false);
@@ -1180,7 +1390,7 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into()), true).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch.clone(), Some("drop-me: build the thing".into()), true).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
@@ -1313,8 +1523,8 @@ mod tests {
             st.store.set_thread_started(&t.id).unwrap();
             let msg = if reconnect {
                 st.store.begin_cloud_dispatch(&t.id).unwrap();
-                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
-                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+                st.store.pin_codex_session(&t.id, t.generation, "cloud-thread-1").unwrap();
+                st.store.pin_codex_session(&t.id, t.generation, "cloud-thread-1").unwrap();
                 st.store.mark_threads_interrupted().unwrap();
                 "conflict-resume"
             } else {
@@ -1323,7 +1533,7 @@ mod tests {
             let launch = worker::CloudLaunch {
                 program: fake("fake_codex_cloud.sh").into(), account, cwd: d.path().to_owned(), env: None, model: None,
             };
-            worker::spawn_cloud(st.clone(), sink.clone(), t.id.clone(), launch.clone(), Some(msg.into()), !reconnect).await.unwrap();
+            worker::spawn_cloud(st.clone(), sink.clone(), t.id.clone(), t.generation, launch.clone(), Some(msg.into()), !reconnect).await.unwrap();
             wait_status(&st, &t.id, &["failed"]).await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 while st.workers.lock().await.contains_key(&t.id) {
@@ -1338,8 +1548,35 @@ mod tests {
             assert!(st.store.require_cloud_session(&saved).is_err());
             assert!(st.store.set_thread_session(&t.id, None).is_err());
             assert!(st.store.begin_cloud_dispatch(&t.id).is_err());
-            assert!(worker::spawn_cloud(st, sink, t.id, launch, Some("follow-up".into()), false).await.is_err());
+            assert!(worker::spawn_cloud(st, sink, t.id, t.generation, launch, Some("follow-up".into()), false).await.is_err());
         }
+    }
+
+    #[test]
+    fn codex_generation_and_cloud_dispatch_are_claimed_together() {
+        let (_d, st, _, project) = web_fixture();
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+        let claim = |generation, create| st.store.begin_codex_run(&t.id, &account.id, generation, create);
+        assert!(claim(0, true).is_err());
+        assert!(st.store.begin_local_run(&t.id, &account.id, 0).is_err());
+        assert_eq!(st.store.thread(&t.id).unwrap().generation, 0);
+        st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+        st.store.set_thread_cloud(&t.id, Some("env"), "codex/work", "main").unwrap();
+        st.store.set_thread_started(&t.id).unwrap();
+        assert!(claim(1, true).is_err());
+        let first = claim(0, true).unwrap();
+        assert_eq!(first.generation, 1);
+        assert!(claim(1, true).is_err());
+        assert!(!st.store.set_run_field(&t.id, 1, "session_id", "unverified").unwrap());
+        st.store.pin_codex_session(&t.id, 1, "confirmed").unwrap();
+        let old = st.store.thread(&t.id).unwrap();
+        let current = claim(1, false).unwrap();
+        assert!(st.store.require_cloud_session(&old).is_err());
+        assert!(st.store.pin_codex_session(&t.id, 1, "late").is_err());
+        assert!(st.store.mark_worker_done(&t.id, 1).is_err());
+        st.store.require_cloud_session(&current).unwrap();
+        assert_eq!(current.session_id.as_deref(), Some("confirmed"));
     }
 
     #[test]
@@ -1351,7 +1588,7 @@ mod tests {
         st.store.set_thread_cloud(&t.id, Some("env_original"), "codex/work", "main").unwrap();
         st.store.set_thread_started(&t.id).unwrap();
         st.store.begin_cloud_dispatch(&t.id).unwrap();
-        st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+        st.store.pin_codex_session(&t.id, t.generation, "cloud-thread-1").unwrap();
         assert_eq!(st.store.mark_threads_interrupted().unwrap(), [t.id.clone()]);
         let recovered = st.store.thread(&t.id).unwrap();
         assert_eq!(recovered.cloud_env.as_deref(), Some("env_original"));
@@ -1421,7 +1658,7 @@ mod tests {
             st.store.set_thread_cloud(&t.id, None, "codex/work", "main").unwrap();
             st.store.set_thread_started(&t.id).unwrap();
             st.store.begin_cloud_dispatch(&t.id).unwrap();
-            st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+            st.store.pin_codex_session(&t.id, t.generation, "cloud-thread-1").unwrap();
             st.store.thread(&t.id).unwrap()
         };
         (d, st, sink, t)

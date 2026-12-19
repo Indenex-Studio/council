@@ -32,9 +32,8 @@
   import LiveCaption from "./lib/LiveCaption.svelte";
   import SyncBanner from "./lib/SyncBanner.svelte";
 
-  const currentProject = $derived(
-    app.view.kind === "project" ? projects.list.find((p) => p.id === (app.view as { id: string }).id) ?? null : null,
-  );
+  const byId = $derived(new Map(projects.list.map(p => [p.id, p])));
+  const currentProject = $derived(app.view.kind === "project" ? byId.get(app.view.id) : undefined);
 
   // A pop-out window shows only one artifact.
   const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
@@ -113,7 +112,9 @@
     {:else if app.view.kind === "project_new"}
       <ProjectForm />
     {:else if app.view.kind === "thread"}
-      <ThreadView id={app.view.id} />
+      {#key app.view.id}
+        <ThreadView id={app.view.id} />
+      {/key}
     {:else if app.view.kind === "project" && currentProject}
       {#key currentProject.id + app.view.section}
         {#if app.view.section === "settings"}<ProjectForm project={currentProject} />

@@ -314,13 +314,12 @@ pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
         Some(head) => format!("Verified {} at {head} on GitHub. This may be a checkpoint. Confirm completion in Claude before review.",t.branch.as_deref().unwrap_or_default()),
         None => "No pushed branch yet. Check the Claude web session for progress or pending prompts.".into()
     };
-    if t.status == "stopped" && st.store.thread(&t.id)?.status == "stopped" {
-        st.store.set_thread_status(&t.id, "cloud_pending", None)?;
+    if t.status == "stopped" && st.store.restore_cloud_pending(t)? {
         super::emit(
             sink,
             &t.id,
             "status",
-            serde_json::json!({"status":"cloud_pending"}),
+            serde_json::json!({"status":"cloud_pending", "generation":t.generation, "project_id":t.project_id}),
         );
     }
     note(st, sink, &t.id, &text);

@@ -690,7 +690,10 @@ async fn draft_confirmation_refuses_conditions_and_replaced_question() {
 
 #[tokio::test]
 async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_check() {
-    let (d, st, sink, t, _) = local_fixture();
+    let (d, st, _, t, _) = local_fixture();
+    let events: Events = Default::default();
+    let copy = events.clone();
+    let sink: Sink = Arc::new(move |name, payload| copy.lock().unwrap().push((name.into(), payload)));
     st.settings.write().unwrap().github_enabled = true;
     let wt = d.path().join("worker");
     let bare = st.paths.runtime.join("test-origin.git");
@@ -711,6 +714,7 @@ async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_
         let before = delivery();
         assert!(before.1 > 0);
         let approved = review_gate(&st, &t).await.unwrap();
+        events.lock().unwrap().clear();
         let result = publish_reviewed(
             &st,
             &sink,
@@ -721,6 +725,18 @@ async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_
             t.pr_url.as_deref(),
         )
         .await;
+        // PR updates refresh delivery without overwriting the current turn status.
+        {
+            let recorded = events.lock().unwrap();
+            assert!(!recorded.iter().any(|(_, e)| e["kind"] == "status"));
+            let prs: Vec<_> = recorded.iter().filter(|(_,e)| e["kind"] == "pr").collect();
+            if matches!(phase, "create" | "update") {
+                assert_eq!(prs.len(), 1);
+                assert_eq!(prs[0].1, json!({"thread_id":t.id,"kind":"pr","url":URL}));
+            } else {
+                assert!(prs.is_empty());
+            }
+        }
         if phase == "refused" {
             assert!(result.unwrap_err().to_string().contains("Git refused"));
             assert_eq!(delivery(), (false, 1));

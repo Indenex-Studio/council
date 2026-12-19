@@ -3,12 +3,12 @@
   import { projects } from "./projects.svelte";
   import VisualThumb from "./VisualThumb.svelte";
 
-  let { d }: { d: Decision } = $props();
+  let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
   let other = $state("");
   let busy = $state(false);
 
   async function answer(a: string) {
-    if (!a.trim()) return;
+    if (!canAnswer() || !a.trim()) return;
     busy = true;
     await projects.run(() => api.decisionAnswer(d.id, a));
     busy = false;

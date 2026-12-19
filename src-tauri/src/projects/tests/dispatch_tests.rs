@@ -35,6 +35,7 @@ async fn running_codex_rechecks_queued_turn_busy_retry_and_detached_check_in() {
             st.clone(),
             sink.clone(),
             t.id.clone(),
+            t.generation,
             launch,
             Some(mode.into()),
             false,

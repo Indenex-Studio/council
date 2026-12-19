@@ -317,6 +317,7 @@ pub enum BackendEvent {
     UserEcho { text: String },
     ToolCall { id: String, kind: ToolKind, title: String, input: Value },
     ToolResult { id: String, output: String, is_error: bool },
+    ApprovalCancelled { id: String },
     ApprovalNeeded { id: String, tool: String, summary: String, input: Value },
     Denied { tool: String, input: Value },
     Plan { items: Vec<TodoItem> },

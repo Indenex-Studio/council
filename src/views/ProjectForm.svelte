@@ -106,7 +106,8 @@
   async function remove() {
     if (!start || !confirm(`Delete the project “${start.name}”? Its files folder and artifacts in Council are deleted. Your repository and branches are not touched.`)) return;
     try {
-      await api.projectDelete(start.id);
+      const warning = await api.projectDelete(start.id);
+      if (warning) app.error = warning;
       await projects.load();
       app.view = { kind: "ask" };
     } catch (e) {

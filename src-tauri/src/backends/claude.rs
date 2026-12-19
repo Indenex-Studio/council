@@ -300,6 +300,11 @@ pub fn parse_line(line: &str) -> Vec<BackendEvent> {
             }
             _ => {}
         },
+        ("control_cancel_request", _) => {
+            if let Some(id) = v["request_id"].as_str().filter(|id| !id.is_empty()) {
+                out.push(BackendEvent::ApprovalCancelled { id: id.into() });
+            }
+        }
         ("control_request", _) => {
             let r = &v["request"];
             if r["subtype"] == "can_use_tool" {
