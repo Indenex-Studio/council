@@ -301,7 +301,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
-        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        let mut child = plan.spawn_checked(|| {
+            let t = st.store.thread(&thread_id)?;
+            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
+            Ok(())
+        }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -415,6 +419,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+    let t = ctx.st.store.thread(&ctx.thread_id)?;
+    if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
@@ -575,7 +581,7 @@ pub struct CloudLaunch {
 pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, reply with a short summary: what changed, how you checked it, the branch you pushed and its last commit.";
 /// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
 fn cloud_retry() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
+    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(test) { 200 } else { 120_000 });
     std::time::Duration::from_millis(ms)
 }
 
@@ -635,7 +641,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
+        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
         st.workers.lock().await.remove(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -651,8 +657,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
-    let thread = st.store.thread(&thread_id)?;
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: crate::store::Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+    let thread_id = thread.id.clone();
     let mut ctx = Ctx {
         st: st.clone(),
         sink: sink.clone(),
@@ -814,11 +820,20 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
-    // Also guard automatic busy retries and detached check-ins.
-    super::cloud::check_profile(&ctx.st.store.thread(&ctx.thread_id)?.profile)?;
+
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    let mut child = plan.spawn_checked(|| {
+        // Recheck on every invocation, including queued messages, stream recovery,
+        // busy retries and ETXTBSY retries. Bind to the actual argv session.
+        let t = ctx.st.store.thread(&ctx.thread_id)?;
+        super::cloud::check_profile(&t.profile)?;
+        if t.backend != "codex" || t.account_id.as_ref() != Some(&launch.account.id)
+            || t.cloud_env != launch.env || t.session_id != ctx.codex_thread {
+            bail!("Codex cloud session or account changed before dispatch");
+        }
+        ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
+    }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");

@@ -434,23 +434,51 @@ impl Store {
                AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
                AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
                AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
-                 AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)",
+                 AND p.repo_path IS threads.reserved_path AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)",
             [id],
         )?;
         if n != 1 { bail!("Incomplete or previously dispatched cloud launch. Check the provider before retrying."); }
         Ok(())
     }
 
+    /// Match the saved reservation, including absent fields, and reject collisions
+    /// in the same SQLite snapshot. Never infer a worker's destination from edits.
+    pub(crate) fn check_worker_target(&self, t: &Thread, repo: Option<&str>) -> Result<()> {
+        let project = self.project(&t.project_id)?;
+        if repo.is_some() && repo != project.github_repo.as_deref() {
+            bail!("Worker repository changed");
+        }
+        let valid: bool = self.conn().query_row(
+            &format!("SELECT (SELECT count(*) FROM ({BRANCH_OWNER}))=1 AND EXISTS(
+                SELECT 1 FROM threads w JOIN projects p ON p.id=w.project_id
+                WHERE w.id=?5 AND w.project_id=?2 AND w.kind='worker' AND w.branch=?1
+                AND w.reserved_repo IS ?3 COLLATE NOCASE AND w.reserved_path IS ?4
+                AND p.github_repo IS ?3 COLLATE NOCASE AND p.repo_path IS ?4
+                AND w.base=?6 AND coalesce(p.base_branch,'main')=w.base
+                AND w.backend=?7 AND w.issue IS ?8 AND w.cloud=?9 AND w.account_id IS ?10)"),
+            params![t.branch, t.project_id, project.github_repo, project.repo_path, t.id,
+                t.base, t.backend, t.issue, t.cloud, t.account_id], |r| r.get(0),
+        )?;
+        if !valid { bail!("Worker reservation no longer matches this destination"); }
+        Ok(())
+    }
+
     pub(crate) fn require_cloud_session(&self, t: &Thread) -> Result<()> {
+        self.check_cloud_turn(t, false)
+    }
+
+    pub(crate) fn check_cloud_turn(&self, t: &Thread, initial: bool) -> Result<()> {
+        self.check_worker_target(t, None)?;
         let valid: bool = self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
-             WHERE t.id=?1 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id=?3
+             WHERE t.id=?1 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
                AND t.profile IN ('edit_in_worktree','edit_and_push')
-               AND length(trim(t.session_id))>0 AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
+               AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
+               AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
                AND t.cloud_env IS ?4 AND p.github_repo=t.reserved_repo COLLATE NOCASE
                AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
-            params![t.id, t.backend, t.session_id, t.cloud_env], |r| r.get(0),
+            params![t.id, t.backend, t.session_id, t.cloud_env, initial], |r| r.get(0),
         )?;
         if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
         Ok(())
@@ -720,7 +748,7 @@ impl Store {
             WHERE id=?4 AND status='starting' AND branch=?2 AND base=?3 AND session_id IS NULL
             AND cloud=1 AND cloud_phase='' AND length(reserved_repo)>0
             AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
-                AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)
+                AND p.repo_path IS threads.reserved_path AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)
             AND (backend='codex' OR (backend='claude' AND substr(?1,1,instr(?1,'@')-1)=reserved_repo COLLATE NOCASE))", params![env, branch, base, id])?;
         if n != 1 { bail!("Cloud launch no longer owns this thread"); }
         Ok(())

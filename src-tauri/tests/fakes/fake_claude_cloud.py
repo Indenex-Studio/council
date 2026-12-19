@@ -2,6 +2,9 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
+if a[:2]==['exec','resume']:
+    with (root/'calls').open('a') as log:
+        print(a[-1],file=log)
 # Deterministic barriers for replacing an approval during a provider operation.
 if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
     import time
@@ -13,7 +16,15 @@ if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
     else:
         sys.exit('test barrier timed out')
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
-if a[:2]==['repo','clone']:
+if a[:2]==['exec','resume']:
+    assert a[-2]=='cloud-thread-1'
+    if a[-1]=='busy':
+        sys.exit('Error: remote thread already has an active turn')
+    print('{"type":"thread.started","thread_id":"cloud-thread-1"}')
+    if a[-1]=='drop':
+        sys.exit('Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.')
+    print('{"type":"turn.completed","usage":{}}')
+elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
 elif a[:2]==['label','list']:

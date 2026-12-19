@@ -254,6 +254,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     if thread.cloud { bail!("Cloud workers cannot run locally"); }
+    if thread.branch.is_some() { st.store.check_worker_target(thread, None)?; }
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -730,6 +731,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
     if thread.cloud { cloud::check_profile(&thread.profile)?; }
+    if thread.cloud || (thread.kind == "worker" && thread.branch.is_some()) { st.store.check_worker_target(&thread, None)?; }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -1012,6 +1014,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod dispatch_tests;
     use super::*;
     use crate::paths::Paths;
     use crate::settings::Settings;
@@ -1144,7 +1147,6 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
-        std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, _ev, proj) = setup(false);
         let mut input = project_input(&proj);
         input.github_repo = Some("org/demo".into());

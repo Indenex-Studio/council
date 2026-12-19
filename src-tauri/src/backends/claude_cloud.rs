@@ -62,6 +62,7 @@ pub struct Client<'a> {
     pub program: &'a Path,
     pub account: &'a Account,
     pub cwd: &'a Path,
+    pub before_dispatch: &'a (dyn Fn() -> Result<()> + Sync),
 }
 
 impl Client<'_> {
@@ -124,6 +125,7 @@ impl Client<'_> {
             "Missing or invalid Claude session. Check claude.ai/code manually."
         );
         self.check().await?;
+        (self.before_dispatch)()?;
         let out = self
             .output(&[
                 "--strict-mcp-config",
@@ -193,6 +195,7 @@ impl Client<'_> {
                 "Cannot configure Claude launch terminal"
             );
         }
+        (self.before_dispatch)()?;
         let mut child = self
             .command()
             .args([
@@ -308,6 +311,7 @@ else:
             program: &program,
             account: &account,
             cwd: d.path(),
+            before_dispatch: &|| Ok(()),
         };
         for mode in ["old", "login", "denied"] {
             std::fs::write(d.path().join("mode"), mode).unwrap();

@@ -142,12 +142,15 @@ pub async fn create(
     // Pin the repository and commit before crossing the launch boundary.
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
-    st.store.begin_cloud_dispatch(&t.id)?;
     let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR.\n{brief}");
     Client {
         program: &program,
         account,
         cwd: &cwd,
+        before_dispatch: &|| {
+            st.store.check_worker_target(t, Some(repo))?;
+            st.store.begin_cloud_dispatch(&t.id)
+        },
     }
     .launch(
         &task,
@@ -174,6 +177,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         program: &program,
         account: &account,
         cwd: dir.path(),
+        before_dispatch: &|| st.store.require_cloud_session(t),
     }
     .send(session(t)?, message)
     .await
