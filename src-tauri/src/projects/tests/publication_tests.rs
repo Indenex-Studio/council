@@ -687,3 +687,66 @@ async fn draft_confirmation_refuses_conditions_and_replaced_question() {
         assert!(!st.paths.runtime.join("push.trace").exists());
     }
 }
+
+#[tokio::test]
+async fn verified_local_delivery_tracks_first_push_and_update_only_after_remote_check() {
+    let (d, st, sink, t, _) = local_fixture();
+    st.settings.write().unwrap().github_enabled = true;
+    let wt = d.path().join("worker");
+    let bare = st.paths.runtime.join("test-origin.git");
+    let delivery = || {
+        let state = git::delivery(&wt, "codex/task", "main").unwrap();
+        (state.pushed, state.unpushed)
+    };
+    for phase in ["refused", "create", "update", "after-view"] {
+        if phase == "create" {
+            git::git(&wt, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        }
+        let t = st.store.thread(&t.id).unwrap();
+        git::git(&wt, &["commit", "--allow-empty", "-qm", phase]).unwrap();
+        let sha = publication::local_head(&t).unwrap();
+        verdict(&st, &t, &sha, true);
+        fs::write(d.path().join("race"), phase).unwrap();
+        fs::write(d.path().join("head"), &sha).unwrap();
+        let before = delivery();
+        assert!(before.1 > 0);
+        let approved = review_gate(&st, &t).await.unwrap();
+        let result = publish_reviewed(
+            &st,
+            &sink,
+            &t,
+            &approved,
+            "Work",
+            false,
+            t.pr_url.as_deref(),
+        )
+        .await;
+        if phase == "refused" {
+            assert!(result.unwrap_err().to_string().contains("Git refused"));
+            assert_eq!(delivery(), (false, 1));
+            continue;
+        }
+        assert_eq!(
+            git::git(&bare, &["rev-parse", "refs/heads/codex/task"])
+                .unwrap()
+                .trim(),
+            sha
+        );
+        if phase == "after-view" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Remote branch changed"));
+            assert_eq!(delivery(), before);
+        } else {
+            assert_eq!(result.unwrap(), URL);
+            assert_eq!(delivery(), (true, 0));
+            assert_eq!(
+                git::git(&wt, &["rev-parse", "refs/remotes/origin/codex/task"])
+                    .unwrap()
+                    .trim(),
+                sha
+            );
+        }
+    }
+}

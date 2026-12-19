@@ -136,6 +136,60 @@ pub(crate) async fn check_open_prs(
     }
 }
 
+/// The isolated push cannot update origin/* in the worker checkout. Remember
+/// the old value before pushing so a concurrent fetch always wins.
+pub(crate) struct Tracking {
+    reference: String,
+    previous: String,
+}
+
+impl Tracking {
+    fn capture(worktree: &Path, branch: &str) -> Result<Self> {
+        let reference = format!("refs/remotes/origin/{branch}");
+        let refs = crate::projects::git::git(
+            worktree,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+                &reference,
+            ],
+        )?;
+        let previous = if refs.is_empty() {
+            "0".repeat(40)
+        } else {
+            let fields: Vec<_> = refs.split_whitespace().collect();
+            ensure!(
+                fields.len() == 2 && fields[0] == reference,
+                "Ambiguous or symbolic tracking ref"
+            );
+            fields[1].to_owned()
+        };
+        Ok(Self {
+            reference,
+            previous,
+        })
+    }
+
+    /// Caller rechecks the reserved checkout, destination and reviewed SHA
+    /// after verifying the remote. Never follow a symbolic ref or run hooks.
+    pub(crate) fn verified(self, worktree: &Path, sha: &str) -> Result<()> {
+        crate::projects::git::git(
+            worktree,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                "--no-deref",
+                &self.reference,
+                sha,
+                &self.previous,
+            ],
+        )
+        .context("Tracking ref changed or unavailable after push. Fetch origin to reconcile")?;
+        Ok(())
+    }
+}
+
 pub(crate) async fn push_branch(
     st: &AppState,
     repo: &str,
@@ -145,7 +199,7 @@ pub(crate) async fn push_branch(
     existing: Option<&str>,
     approved: &str,
     check: impl Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<Tracking> {
     enabled(st)?;
     check_repo(repo)?;
     if !worktree.is_absolute() {
@@ -204,11 +258,24 @@ pub(crate) async fn push_branch(
     // Last network read before push. Revalidate local state after that await.
     check_open_prs(st, repo, branch, base, existing).await?;
     let plan = prepare(repo, branch, approved, git)?;
+    let tracking = Tracking::capture(worktree, branch)?;
     check()?;
     let mut push = isolated();
-    // Unit tests record the real argv boundary and refuse every transport.
+    // Unit tests can only reach an isolated, local bare fixture.
     #[cfg(test)]
-    push.env("GIT_ALLOW_PROTOCOL", "")
+    let plan = {
+        let remote = st.paths.runtime.join("test-origin.git");
+        if remote.is_dir() {
+            Push {
+                url: remote.display().to_string(),
+                ..plan
+            }
+        } else {
+            plan
+        }
+    };
+    #[cfg(test)]
+    push.env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_TRACE", st.paths.runtime.join("push.trace"));
     let out = push
         .env("GIT_OBJECT_DIRECTORY", objects)
@@ -231,5 +298,5 @@ pub(crate) async fn push_branch(
     if !out.status.success() {
         bail!("Git refused to push the approved commit")
     }
-    Ok(())
+    Ok(tracking)
 }

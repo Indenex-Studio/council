@@ -200,12 +200,16 @@ pub(crate) async fn publish_reviewed(
             );
             check()?;
         }
-        if !t.cloud {
+        let tracking = if !t.cloud {
             let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
-            github::publication::push_branch(st, repo, wt, branch, base, existing, sha, &check)
-                .await?;
+            let tracking =
+                github::publication::push_branch(st, repo, wt, branch, base, existing, sha, &check)
+                    .await?;
             check()?;
-        }
+            Some((wt, tracking))
+        } else {
+            None
+        };
         let url = if let Some(url) = existing {
             github::publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
             github::verify_pr(st, repo, branch, base, url, sha).await?;
@@ -234,6 +238,10 @@ pub(crate) async fn publish_reviewed(
             github::branch_head(st, repo, branch).await?.as_ref() == Some(sha),
             "Remote branch changed after review"
         );
+        if let Some((wt, tracking)) = tracking {
+            check()?;
+            tracking.verified(wt, sha)?;
+        }
         let text = format!(
             "Verified draft {url} at {sha}. Check its current head again before marking ready."
         );

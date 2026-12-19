@@ -50,6 +50,8 @@ elif a[:2]==['pr','view']:
     print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready',
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))
+    if (root/'race').read_text()=='after-view':
+        (root/'head').write_text('b'*40)
 elif a[:2]==['api','repos/org/demo/pulls']:
     assert a[2:7]==['--method','GET','-f','state=open','-f']
     assert a[7].startswith('head=org:') and a[8:]==['-f','per_page=2']
