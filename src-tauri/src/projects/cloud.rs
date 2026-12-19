@@ -21,6 +21,16 @@ fn gh_helper(st: &AppState) -> Result<String> {
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
+// Strip Git's repository-local environment from both preparation and every
+// Codex invocation. Keep normal global configuration (including URL rewrites).
+pub(super) const GIT_ROUTING_ENV: &[&str] = &[
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+];
+
 // Each launch owns one exclusive directory for its entire lifetime. Never scan,
 // reuse, move or clean up another attempt: its Git child may outlive Council.
 fn allocate_attempt(project_dir: &Path) -> Result<PathBuf> {
@@ -60,10 +70,7 @@ impl<'a> LauncherGit<'a> {
                 .env("GIT_ALLOW_PROTOCOL", "file")
                 .env("GIT_TRACE", home.join("git.trace"));
         }
-        // Inherited Git paths must not redirect the index, refs or objects
-        // into a caller's working tree or a previous attempt.
-        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH"] {
+        for key in GIT_ROUTING_ENV {
             cmd.env_remove(key);
         }
         if !matches!(args[0], "fetch" | "checkout") {

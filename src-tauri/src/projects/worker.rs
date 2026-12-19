@@ -589,6 +589,20 @@ enum CloudTurn {
 }
 
 impl CloudLaunch {
+    fn plan(&self, remote: Option<&str>, msg: &str) -> crate::backends::CommandPlan {
+        let (mut env_set, mut env_remove) = crate::backends::account_env(&self.account);
+        env_remove.extend(super::cloud::GIT_ROUTING_ENV.iter().map(|k| k.to_string()));
+        env_set.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+        crate::backends::CommandPlan {
+            program: self.program.clone(),
+            args: self.args(remote, msg).into_iter().map(Into::into).collect(),
+            env_set,
+            env_remove,
+            cwd: self.cwd.clone(),
+            preamble: None,
+        }
+    }
+
     pub fn args(&self, remote: Option<&str>, msg: &str) -> Vec<String> {
         let mut a: Vec<String> = vec!["exec".into()];
         if let Some(id) = remote {
@@ -798,8 +812,7 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
-    let (env_set, env_remove) = crate::backends::account_env(&launch.account);
-    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    let plan = launch.plan(ctx.codex_thread.as_deref(), msg);
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
@@ -884,4 +897,41 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
     Ok(CloudTurn::Failed(tail))
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    // Run the inherited-environment case in another test process. Never set
+    // Git variables in the shared test runner.
+    #[tokio::test]
+    async fn cloud_cli_uses_launcher_on_start_and_resume() {
+        let Some(dir) = std::env::var_os("COUNCIL_TEST_CLOUD_CWD") else {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            test.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env("COUNCIL_TEST_CLOUD_CWD", tmp.path());
+            for key in super::super::cloud::GIT_ROUTING_ENV {
+                test.env(key, "foreign");
+            }
+            assert!(test.status().unwrap().success());
+            return;
+        };
+        let cwd = PathBuf::from(dir);
+        let launch = CloudLaunch {
+            program: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/check_cloud_env.py").into(),
+            account: crate::backends::Account {
+                id: "test".into(), name: "test".into(), kind: BackendKind::Codex, folder: Some(cwd.join("account")),
+            },
+            cwd, env: None, model: None,
+        };
+        for remote in [None, Some("cloud-thread-1")] {
+            let plan = launch.plan(remote, "check");
+            let output = plan.spawn_piped().await.unwrap().wait_with_output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout, if remote.is_some() { &b"resume\n"[..] } else { &b"start\n"[..] });
+        }
+    }
 }
