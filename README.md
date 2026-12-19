@@ -29,6 +29,42 @@ To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actio
 releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the
 `TAURI_SIGNING_PRIVATE_KEY` repo secret.
 
+### Upgrading to isolated workers
+
+**Before opening an older auto-updating client**, run this check from a trusted copy of
+the new scripts inside the same distrobox that runs Council. Repeat it separately on
+each worker computer, in the environment used by its Council helper.
+
+```bash
+bash scripts/setup-device.sh --check-worker-host
+```
+
+This check needs no installed Council. It tests the directory descriptor, private
+temporary filesystem and a temporary write without installing anything or connecting
+to a device. Use your distribution's signed Bubblewrap 0.10.0 or newer package or a
+compatible backport providing `/usr/bin/bwrap` with `--bind-fd`, `--perms` and `--tmpfs`.
+If namespaces are blocked, use a supported environment. Keep the isolation policy in place.
+
+The **running** client checks for a release, downloads and verifies the signed binary,
+then replaces the installed copy. It can restart immediately at launch. Older clients
+can therefore install this migration without a compatibility check. A downloaded binary
+cannot guard its own installation or undo an already staged update. Clients containing
+the new check test local worker isolation before downloading subsequent updates, both
+automatic and manual. A failure pauses installation and appears in Settings → Updates.
+If already upgraded, fix the host prerequisites and rerun **Check setup** before resuming work.
+
+Upgrade the desktop and device helpers together. After upgrading, run
+`bash scripts/setup-device.sh --check-isolation` on each device to check the installed
+helper. The local updater cannot test other computers. Older helpers cannot create
+worktrees through the new two-branch protocol.
+
+For workers started from origin, delivery counts and Changes compare against the
+project base verified at creation. A continuation retains its source commit separately,
+so it includes work inherited from that branch. Later tracking updates alone do not
+prove a merge. Older device or continuation worktrees without a verified comparison
+base may show unavailable counts or an error. Review those branches against the
+intended base manually before marking work done.
+
 ### Videos
 
 WebM plays as is. For MP4/MOV (H.264), install the decoder once in the distrobox:

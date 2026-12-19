@@ -19,7 +19,7 @@
         <b>Council {version} is available</b> (you have {s.current}).
       {/if}
       {#if running}Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
-      {#if updates.error}<span class="err">{updates.error}</span>{/if}
+      {#if updates.error || s.error}<span class="err">{updates.error ?? s.error}</span>{/if}
     </span>
     <button class="primary" disabled={updates.busy || s.installing} onclick={() => updates.install()}>{updates.busy ? "Restarting…" : s.ready ? "Restart now" : "Update and restart"}</button>
     <button class="ghost" disabled={updates.busy} onclick={() => (updates.dismissed = version)}>Later</button>

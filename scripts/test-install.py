@@ -41,7 +41,7 @@ def test_device_probe():
     with tempfile.TemporaryDirectory() as root:
         # Substitute the absolute executable only in the fixture copy.
         probe = Path(root) / "setup-device.sh"
-        probe.write_text(setup.read_text().replace("/usr/bin/bwrap --help", '"$HOME/bwrap" --help'))
+        probe.write_text(setup.read_text().replace("/usr/bin/bwrap", '"$HOME/bwrap"'))
         bwrap = Path(root) / "bwrap"
         shutil.copyfile(__file__, bwrap)
         bwrap.chmod(0o700)
@@ -82,12 +82,39 @@ def test_device_probe():
             assert (result.returncode == 0) == expected, (output, status, result)
         print("Nine device isolation probe cases passed")
 
+        # Older clients cannot check their replacements. No helper is needed here.
+        helper.chmod(0o600)
+        valid = "/var/tmp/council-probe.0123456789"
+        for output, status, expected in [
+            (valid, 0, True), (valid, 1, False), ("", 0, False),
+            ("/tmp/council-probe.0123456789", 0, False), (valid + "\n" + valid, 0, False),
+        ]:
+            result = subprocess.run(["bash", probe, "--check-worker-host"], cwd=root,
+                                    env={**env, "PROBE": output, "STATUS": str(status)},
+                                    capture_output=True, timeout=5)
+            assert (result.returncode == 0) == expected, result
+            if not expected:
+                assert b"namespaces" in result.stderr
+        print("Five standalone migration checks passed")
+
 
 if __name__ == "__main__":
     # Use this fixture itself for all tools that could contact a service or desktop.
     name = Path(sys.argv[0]).name
     if name == "bwrap":
-        assert sys.argv[1:] == ["--help"]
+        if sys.argv[1:] != ["--help"]:
+            fd = sys.argv[sys.argv.index("--bind-fd") + 1]
+            home = os.environ["HOME"]
+            assert os.path.samestat(os.stat(home), os.fstat(int(fd)))
+            assert sys.argv[1:] == [
+                "--die-with-parent", "--dev-bind", "/", "/", "--bind-fd", fd, home,
+                "--perms", "0700", "--tmpfs", "/var/tmp", "--chdir", home,
+                "--setenv", "TMPDIR", "/var/tmp", "--setenv", "TMP", "/var/tmp",
+                "--setenv", "TEMP", "/var/tmp", "--", "/usr/bin/mktemp",
+                "--tmpdir", "council-probe.XXXXXXXXXX",
+            ]
+            print(os.environ["PROBE"])
+            sys.exit(int(os.environ["STATUS"]))
         print(os.environ["HELP"])
         sys.exit(int(os.environ.get("HELP_STATUS", "0")))
     elif name == "gh":

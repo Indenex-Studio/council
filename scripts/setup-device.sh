@@ -6,6 +6,7 @@
 #   bash setup-device.sh                 # Tailscale SSH, Council, the runner rule
 #   bash setup-device.sh --runners       # …and install the Hearthwood CI runners (tools/laptop-runners.sh)
 #   bash setup-device.sh --check-isolation  # check /usr/bin/bwrap and the installed Council helper
+#   bash setup-device.sh --check-worker-host  # before upgrading, independent of the installed client
 #   bash setup-device.sh --clis          # …and install the claude and codex CLIs (to run workers there)
 #
 # It never signs in for you: Tailscale, GitHub and the CLIs each show you their own sign-in.
@@ -43,6 +44,23 @@ check_device_isolation() {
     }
 }
 
+# Standalone migration check for old clients. No Council, sudo, device or
+# network access. Exercise the worker mounts in the caller's actual environment.
+if [[ $# == 1 && $1 == --check-worker-host ]]; then
+  require_bubblewrap
+  home="$(realpath -e -- "$HOME")"
+  exec {cwd_fd}<"$home"
+  if ! result="$(/usr/bin/bwrap --die-with-parent --dev-bind / / --bind-fd "$cwd_fd" "$home" \
+      --perms 0700 --tmpfs /var/tmp --chdir "$home" --setenv TMPDIR /var/tmp \
+      --setenv TMP /var/tmp --setenv TEMP /var/tmp -- /usr/bin/mktemp --tmpdir council-probe.XXXXXXXXXX 2>/dev/null)" ||
+      [[ ! $result =~ ^/var/tmp/council-probe\.[[:alnum:]]{10}$ ]]; then
+    echo "Worker isolation failed. Check /usr/bin/mktemp and /var/tmp. If unprivileged namespaces are blocked, use a supported host before upgrading." >&2
+    exit 1
+  fi
+  echo "Worker isolation passed in this environment."
+  exit 0
+fi
+
 if [[ $# == 1 && $1 == --check-isolation ]]; then
   require_bubblewrap
   check_device_isolation >/dev/null
@@ -54,7 +72,7 @@ for a in "$@"; do
   case "$a" in
     --runners) RUNNERS=1 ;;
     --clis) CLIS=1 ;;
-    -h|--help) sed -n 2,10p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
     *) echo "Unknown option $a (--runners, --clis)" >&2; exit 1 ;;
   esac
 done

@@ -101,18 +101,29 @@ pub async fn check(app: &AppHandle, st: &Shared) -> Status {
     announce(app, st)
 }
 
+// Only clients already running this code can guard a replacement. Do not
+// poll the signed installer until the local worker namespace probe succeeds.
+async fn install_if_compatible(
+    probe: impl FnOnce() -> Result<()> + Send + 'static,
+    install: impl std::future::Future<Output = Result<String>>,
+) -> Result<String> {
+    tokio::task::spawn_blocking(probe).await.context("Worker compatibility check could not run")?
+        .context("Update paused. Install a signed Bubblewrap 0.10.0+ or compatible backport in Council's environment and run Check setup. If unprivileged namespaces are blocked, use a supported host")?;
+    install.await
+}
+
 /// Download, verify and put the new version in place of the installed binary. Doesn't restart.
 pub async fn install(app: &AppHandle, st: &Shared) -> Result<()> {
     anyhow::ensure!(supported(), "Updates install into the installed Council; this copy was run from a source build");
     with(|s| s.installing = true);
     announce(app, st);
-    let r: Result<String> = async {
+    let home = st.paths.home.clone();
+    let r = install_if_compatible(move || crate::projects::workspace::check_isolation(&home), async {
         let u = app.updater()?.check().await?.context("No update available")?;
         let v = u.version.clone();
         u.download_and_install(|_, _| {}, || {}).await.context("Download or signature check failed")?;
         Ok(v)
-    }
-    .await;
+    }).await;
     with(|s| {
         s.installing = false;
         match &r {
@@ -168,4 +179,22 @@ pub fn start(app: AppHandle, st: Shared) {
             auto(&app, &st, false).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_worker_probe_never_polls_the_installer() {
+        let blocked = install_if_compatible(
+            || anyhow::bail!("namespace unavailable"),
+            async { panic!("installation attempted after a failed check") },
+        ).await.unwrap_err();
+        assert!(blocked.to_string().contains("Check setup"));
+        assert!(format!("{blocked:#}").contains("namespace unavailable"));
+
+        let version = install_if_compatible(|| Ok(()), async { Ok("fixture".to_owned()) }).await.unwrap();
+        assert_eq!(version, "fixture");
+    }
 }
