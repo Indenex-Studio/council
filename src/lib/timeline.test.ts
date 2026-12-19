@@ -758,3 +758,73 @@ it.each(["active", "away", "snapshot"])("cancels a pending round on a confirmed 
     vi.useRealTimers();
   }
 });
+
+it.each(["reject", "accept", "finish"])("preserves intervening stream events on retry %s", async outcome => {
+  vi.useFakeTimers();
+  try {
+    await chat.init();
+    const emit = listeners.get("chat-event")!;
+    const event = { chat_id: "ask", message_id: "running" };
+    emit({ ...event, kind: "delta", text: "prefix" });
+    emit({ ...event, kind: "activity", text: "reading" });
+    const pending = deferred<void>();
+    vi.mocked(api.replyRetry).mockReturnValueOnce(pending.promise.then(() => {
+      if (outcome === "reject") throw new Error("still running");
+    }));
+    const retry = chat.retry("running");
+    await chat.retry("running");
+    expect(api.replyRetry).toHaveBeenCalledTimes(1);
+    expect(chat.live.running).toBe("prefix");
+    expect(chat.activity.running).toBe("reading");
+    emit({ ...event, kind: "delta", text: " suffix" });
+    emit({ ...event, kind: "activity", text: "writing" });
+    if (outcome === "finish") {
+      emit({ ...event, kind: "finished" });
+      emit({ ...event, kind: "delta", text: "new attempt" });
+    }
+    pending.resolve();
+    await retry;
+    expect(chat.live.running).toBe(outcome === "reject" ? "prefix suffix" : outcome === "finish" ? "new attempt" : " suffix");
+    expect(chat.activity.running).toBe(outcome === "finish" ? undefined : "writing");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["chat", "project"] as const)("removing one %s preserves other active and offscreen replies", async kind => {
+  vi.useFakeTimers();
+  try {
+    await chat.init();
+    const emit = listeners.get("chat-event")!;
+    const stream = (id: string) => {
+      const event = { chat_id: id, message_id: id };
+      emit({ ...event, kind: "delta", text: id });
+      emit({ ...event, kind: "activity", text: "reading " + id });
+    };
+    const pending = deferred<ReturnType<typeof groupView>>();
+    vi.mocked(api.chatGet).mockResolvedValueOnce(linkedView("A")).mockReturnValueOnce(pending.promise);
+    await chat.open("G", "A");
+    stream("G");
+    stream("offscreen");
+    const opening = chat.open("other");
+    stream("other");
+    forgetHistory({ kind, id: kind === "chat" ? "G" : "A" });
+    pending.resolve(groupView("other"));
+    await opening;
+    expect(chat.view?.chat.id).toBe("other");
+    expect(chat.live.G).toBeUndefined();
+    expect(chat.activity.G).toBeUndefined();
+    expect(chat.live.other).toBe("other");
+    expect(chat.activity.other).toBe("reading other");
+    forgetHistory({ kind: "chat", id: "other" });
+    expect(chat.view).toBeNull();
+    expect(chat.live.other).toBeUndefined();
+    expect(chat.live.offscreen).toBe("offscreen");
+    expect(chat.activity.offscreen).toBe("reading offscreen");
+    forgetHistory(null);
+    expect(chat.live).toEqual({});
+    expect(chat.activity).toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+});
