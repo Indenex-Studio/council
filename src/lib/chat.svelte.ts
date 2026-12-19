@@ -48,7 +48,7 @@ class ChatStore {
   private limit = PAGE;
   // Only the mounted full history owns this index. Never cache it or keep
   // the scroller alive after its component unmounts.
-  private expanded?: { positions: Map<string, number>; scroller?: WeakRef<HTMLElement> };
+  private expanded?: { positions: Map<string, number>; runningAfter?: string; rescan?: boolean; scroller?: WeakRef<HTMLElement> };
   private followup = false;
   private finished = new Set<string>();
   // A queued Remote event can arrive after the removal notification. Chat
@@ -235,7 +235,7 @@ class ChatStore {
     const limit = expansion ? expansion.limit : this.limit;
     this.loading = true;
     try {
-      const response = after ? await api.chatGet(id, PAGE, undefined, after, finished)
+      const response = after ? await api.chatGet(id, PAGE, undefined, after, finished, expanded?.runningAfter)
         : cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
       if (response.chat.id === id) this.observeProject(id, response.chat.project_id ?? null, response.chat.association_generation);
@@ -264,7 +264,12 @@ class ChatStore {
         }
         if (patched) restore = anchor(expanded.scroller?.deref());
         v = { ...v, messages, revision: "", has_older: false };
-        this.followup ||= !!response.has_newer || this.finished.size > finished.length;
+        // Finish each scan before restarting for changes behind its cursor.
+        // Without this extra pass a new retry on an earlier page could be lost.
+        expanded.rescan ||= this.followup;
+        expanded.runningAfter = response.running_after ?? undefined;
+        this.followup ||= !!expanded.runningAfter || !!expanded.rescan || !!response.has_newer || this.finished.size > finished.length;
+        if (!expanded.runningAfter) expanded.rescan = false;
       } else if (limit === undefined || expanded) {
         this.expanded = {
           positions: new Map(received.map((m, i) => [m.id, i])),
@@ -302,6 +307,7 @@ class ChatStore {
     } catch (e) {
       if (request === this.request) {
         this.expansion = undefined;
+        if (expanded) expanded.runningAfter = undefined;
         this.error = String(e);
         if (/no chat with id|mismatched chat|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
           this.followup = false;

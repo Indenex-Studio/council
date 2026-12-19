@@ -272,6 +272,7 @@ export interface ChatView {
   unchanged: boolean;
   has_older: boolean;
   has_newer?: boolean;
+  running_after?: string | null;
   latest_summary: string | null;
   has_answer: boolean;
   chat: Chat;
@@ -677,7 +678,7 @@ export const api = {
   setupTestPrompt: (id: string) => invoke<TestResult>("setup_test_prompt", { id }),
   chatsRecent: () => invoke<Chat[]>("chats_recent"),
   chatInfo: (id: string) => invoke<Chat>("chat_info", { id }),
-  chatGet: (id: string, limit?: number, known?: string, after?: string, refresh?: string[]) => invoke<ChatView>("chat_get", { id, limit, known, after, refresh }),
+  chatGet: (id: string, limit?: number, known?: string, after?: string, refresh?: string[], runningAfter?: string) => invoke<ChatView>("chat_get", { id, limit, known, after, refresh, runningAfter }),
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_delete", { id, expectedProject, expectedGeneration }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[]) =>
