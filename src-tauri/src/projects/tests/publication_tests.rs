@@ -18,6 +18,16 @@ fn verdict(st: &AppState, t: &Thread, sha: &str, passed: bool) -> Item {
 }
 
 fn signoff(st: &AppState, t: &Thread, sha: &str) {
+    let id = request_final(st, t, sha);
+    assert!(st
+        .store
+        .resolve_signoff(&id, "Approve", Some(sha))
+        .unwrap()
+        .1
+        .is_some());
+}
+
+fn request_final(st: &AppState, t: &Thread, sha: &str) -> String {
     let image = uuid::Uuid::new_v4().to_string();
     st.store
         .add_visual(crate::store::NewVisual {
@@ -44,12 +54,7 @@ fn signoff(st: &AppState, t: &Thread, sha: &str) {
             sha,
         )
         .unwrap();
-    assert!(st
-        .store
-        .resolve_signoff(&d.id, "Approve", Some(sha))
-        .unwrap()
-        .1
-        .is_some());
+    d.id
 }
 
 #[tokio::test]
@@ -510,4 +515,47 @@ async fn git_worker_with_unresolved_head_cannot_request_an_unpinned_concept() {
         .to_string()
         .contains("known commit"));
     assert!(st.store.open_decisions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn nonvisual_worker_cannot_ignore_rejection_or_pending_signoff() {
+    let (_d, st, sink, t, sha) = local_fixture();
+    assert!(!t.visual);
+    let prior = review_gate(&st, &t).await.unwrap();
+    let id = request_final(&st, &t, &sha);
+    assert!(review_gate(&st, &t).await.is_err());
+    st.store
+        .resolve_signoff(&id, "Change the lighting", Some(&sha))
+        .unwrap();
+    let error = review_gate(&st, &t).await.err().unwrap();
+    assert!(error.to_string().contains("Change the lighting"));
+    // A previously captured approval cannot bypass the new rejection either.
+    let error = publish_reviewed(&st, &sink, &t, &prior, "", false, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("sign-off changed"), "{error}");
+    verdict(&st, &t, &sha, true);
+    assert!(review_gate(&st, &t).await.is_err());
+    signoff(&st, &t, &sha);
+    review_gate(&st, &t).await.unwrap();
+    request_final(&st, &t, &sha);
+    assert!(review_gate(&st, &t).await.is_err());
+}
+
+#[tokio::test]
+async fn legacy_rejection_without_decision_still_blocks_publication() {
+    let (_d, st, sink, t, _) = local_fixture();
+    st.store
+        .add_item(
+            &t.id,
+            "signoff",
+            "You",
+            "Revise the design",
+            Some(&json!({"approved":false})),
+            Some("changes"),
+            None,
+        )
+        .unwrap();
+    let error = open_pr(&st, &sink, &t.id, "", false).await.unwrap_err();
+    assert!(error.to_string().contains("Revise the design"), "{error}");
 }

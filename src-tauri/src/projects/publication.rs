@@ -65,7 +65,9 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
         invalidate(st, sink, review)?;
         bail!("The review does not identify the current branch and commit. Review it again.");
     }
-    let signoff = if t.visual {
+    // Older workers can have visual decisions without the graphical-work flag.
+    // Their latest sign-off is just as binding as a graphical worker's.
+    let signoff = if t.visual || latest("signoff").is_some() {
         let item = latest("signoff").context("The user hasn't signed off the visuals yet")?;
         let data = item.data.as_ref().context("Missing visual decision data")?;
         ensure!(

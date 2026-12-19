@@ -784,8 +784,10 @@ impl Store {
         let latest = |kind: &str| tx.query_row(
             &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
             params![t.id, kind], item_row).optional();
-        if latest("review")?.as_ref() != Some(review) || t.visual != signoff.is_some()
-            || (t.visual && latest("signoff")?.as_ref() != signoff) {
+        // A pending first request has no timeline verdict yet. Check both
+        // sources, including on workers created before visual flags existed.
+        if latest("review")?.as_ref() != Some(review) || latest("signoff")?.as_ref() != signoff
+            || (signoff.is_none() && (now.visual || super::signoff::latest(&tx, &t.id)?.is_some())) {
             bail!("Review or visual sign-off changed during publication. Confirm again.");
         }
         if let Some(item) = signoff {

@@ -87,7 +87,7 @@ fn check_concept(
     check_images(c, project, worker, images, true)
 }
 
-fn latest(c: &Connection, worker: &str) -> Result<Option<String>> {
+pub(super) fn latest(c: &Connection, worker: &str) -> Result<Option<String>> {
     Ok(c.query_row(
         "SELECT id FROM decisions WHERE signoff_for=?1 ORDER BY rowid DESC LIMIT 1",
         [worker],
