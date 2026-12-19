@@ -114,10 +114,16 @@
   });
 
   async function send() {
-    if (!draft.text.trim()) return;
+    if (!timeline.canAct || draft.posting || !draft.text.trim() || !t || t.status === "done") return;
     const m = draft.text;
-    const ok = await timeline.mutate(() => api.threadSend(id, m));
-    if (ok !== undefined && draft.text === m) draft.text = "";
+    const revision = draft.revision;
+    draft.posting = true;
+    try {
+      const ok = await timeline.mutate(() => api.threadSend(id, m));
+      if (ok !== undefined && draft.revision === revision) draft.text = "";
+    } finally {
+      draft.posting = false;
+    }
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -355,7 +361,7 @@
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card">
       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || !draft.text.trim() || t.status === "done"}>Send</button></div>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

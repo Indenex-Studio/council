@@ -6,6 +6,7 @@ import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
+
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
   // and history item add dependencies on each navigation.
@@ -388,7 +389,7 @@ class ProjectStore {
         void this.refreshHeader(v, "header");
         break;
       case "delta":
-        this.live += e.text;
+        this.live = this.streams.get(id)!.text;
         break;
       case "activity":
         this.activityRevision++;

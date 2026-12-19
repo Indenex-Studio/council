@@ -563,8 +563,8 @@ export interface WorkerRow {
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
-  | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null }
-  | { thread_id: string; kind: "delta" | "activity"; text: string }
+  | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null; turn_id?: string }
+  | { thread_id: string; kind: "delta" | "activity"; text: string; turn_id?: string }
   | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] });
 
 export type KnowledgeKind = "decision" | "design" | "work" | "review" | "signoff" | "note" | "summary" | "doc";
