@@ -456,14 +456,14 @@ pub fn project_update(st: State<'_, Shared>, id: String, project: ProjectInput) 
 }
 
 #[tauri::command]
-pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<Vec<String>> {
+pub async fn project_delete(st: State<'_, Shared>, id: String) -> R<projects::ProjectDeletion> {
     let _link = GROUP_LINK.write().await;
-    let groups = projects::delete_project(&st, &id).await.map_err(err)?;
-    for group in &groups {
+    let removed = projects::delete_project(&st, &id).await.map_err(err)?;
+    for group in &removed.groups {
         chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "chat", "id": group}));
     }
     chats::emit_raw(&st, "history-removed", serde_json::json!({"kind": "project", "id": id}));
-    Ok(groups)
+    Ok(removed)
 }
 
 #[tauri::command]

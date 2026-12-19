@@ -741,9 +741,10 @@ export const api = {
   projectCreate: (project: ProjectInput) => invoke<Project>("project_create", { project }),
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: async (id: string) => {
-    const groups = await invoke<string[]>("project_delete", { id });
-    for (const group of groups ?? []) forgetHistory({ kind: "chat", id: group });
+    const removed = await invoke<{ groups: string[]; cleanup_warning: string | null }>("project_delete", { id });
+    for (const group of removed.groups) forgetHistory({ kind: "chat", id: group });
     forgetHistory({ kind: "project", id });
+    return removed.cleanup_warning;
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
