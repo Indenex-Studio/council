@@ -6,6 +6,7 @@ pub mod files;
 pub mod git;
 pub mod heartbeat;
 pub mod routine;
+pub mod file_approval;
 pub mod status;
 pub mod worker;
 
