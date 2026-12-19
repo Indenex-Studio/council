@@ -463,13 +463,13 @@ impl Store {
     /// Reserve before touching Git or a device. Keep ownership until thread removal.
     pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
         let changed = self.conn().execute(
-            "UPDATE threads SET branch=?1, base=?2
+            "UPDATE threads SET branch=?1, base=?2, reserved_repo=?5, reserved_path=?6
              WHERE id=?3 AND project_id=?4 AND branch IS NULL AND status='starting'
              AND EXISTS (SELECT 1 FROM projects WHERE id=?4 AND github_repo IS ?5 AND repo_path IS ?6)
              AND NOT EXISTS (
                 SELECT 1 FROM threads t JOIN projects p ON t.project_id=p.id
                 WHERE t.branch=?1 AND (p.id=?4 OR p.github_repo=?5 COLLATE NOCASE OR p.repo_path=?6
-                    OR (t.cloud=1 AND t.backend='claude' AND substr(t.cloud_env,1,instr(t.cloud_env,'@')-1)=?5 COLLATE NOCASE))
+                    OR t.reserved_repo=?5 OR t.reserved_path=?6)
              )",
             params![branch, base, id, project.id, project.github_repo, project.repo_path],
         )?;
@@ -482,10 +482,10 @@ impl Store {
     /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
     pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
         let unique: bool = self.conn().query_row(
-            "SELECT count(*)=1 AND count(CASE WHEN t.id=?1 AND p.id=?2 AND p.github_repo IS ?3 THEN 1 END)=1
+            "SELECT count(*)=1 AND count(CASE WHEN t.id=?1 AND p.id=?2 AND p.github_repo IS ?3 AND t.reserved_repo IS ?3 THEN 1 END)=1
              FROM threads t JOIN projects p ON t.project_id=p.id
              WHERE t.branch=?4 AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?5
-                OR (t.cloud=1 AND t.backend='claude' AND substr(t.cloud_env,1,instr(t.cloud_env,'@')-1)=?3 COLLATE NOCASE))",
+                OR t.reserved_repo=?3 OR t.reserved_path=?5)",
             params![id, project.id, project.github_repo, branch, project.repo_path], |r| r.get(0),
         )?;
         if !unique { bail!("Cannot verify exclusive ownership of branch {branch}"); }
@@ -637,8 +637,12 @@ impl Store {
 
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
     pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
-        let n = self.conn().execute("UPDATE threads SET cloud=1, cloud_env=?1, branch=?2, base=?3, worktree_path=NULL
-            WHERE id=?4 AND status='starting' AND branch=?2 AND base=?3 AND session_id IS NULL", params![env, branch, base, id])?;
+        let n = self.conn().execute("UPDATE threads SET cloud_env=?1, cloud_phase='configured'
+            WHERE id=?4 AND status='starting' AND branch=?2 AND base=?3 AND session_id IS NULL
+            AND cloud=1 AND cloud_phase='' AND length(reserved_repo)>0
+            AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
+                AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)
+            AND (backend='codex' OR (backend='claude' AND substr(?1,1,instr(?1,'@')-1)=reserved_repo COLLATE NOCASE))", params![env, branch, base, id])?;
         if n != 1 { bail!("Cloud launch no longer owns this thread"); }
         Ok(())
     }
@@ -743,6 +747,36 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn branch_claim_survives_retarget_between_check_and_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("race.db");
+        let a = Store::open(&db).unwrap();
+        let b = Store::open(&db).unwrap();
+        let mut first = input("A");
+        let p = a.create_project(&first).unwrap();
+        let mut second = input("B");
+        second.short = "bb".into();
+        second.github_repo = Some("indenex-studio/hearthwood".into());
+        let q = b.create_project(&second).unwrap();
+        let worker = a.insert_thread(&p.id, "A", "task", "claude", "a", None, "edit_in_worktree", "user", "worker", true).unwrap();
+        let other = b.insert_thread(&q.id, "B", "task", "codex", "b", None, "edit_in_worktree", "user", "worker", true).unwrap();
+        let branch = "shared/ticket";
+        a.reserve_branch(&worker.id, &p, branch, "main").unwrap();
+        a.check_branch_owner(&p, &worker.id, branch).unwrap();
+        first.github_repo = Some("other/project".into());
+        b.update_project(&p.id, &first).unwrap();
+        assert!(b.reserve_branch(&other.id, &q, branch, "main").is_err());
+        assert!(a.check_branch_owner(&p, &worker.id, branch).is_err());
+        let pin = format!("{}@{}", p.github_repo.as_ref().unwrap(), "a".repeat(40));
+        assert!(a.set_thread_cloud(&worker.id, Some(&pin), branch, "main").is_err());
+        assert!(a.conn().execute("UPDATE threads SET reserved_repo='new/repo' WHERE id=?1", [&worker.id]).is_err());
+        first.github_repo = p.github_repo.clone();
+        b.update_project(&p.id, &first).unwrap();
+        a.set_thread_cloud(&worker.id, Some(&pin), branch, "main").unwrap();
+        assert!(b.reserve_branch(&other.id, &q, branch, "main").is_err());
     }
 
     #[test]

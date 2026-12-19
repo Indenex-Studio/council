@@ -558,8 +558,10 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     if let Err(e) = st.store.reserve_branch(&thread.id, project, &branch, &base) {
         return fail(e);
     }
-    let env = (!claude).then(|| project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
-    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
+    if !claude {
+        let env = project.worker_tools.codex_cloud_env.trim();
+        st.store.set_thread_cloud(&thread.id, (!env.is_empty()).then_some(env), &branch, &base)?;
+    }
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
@@ -1231,10 +1233,13 @@ mod tests {
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, _ev, proj) = setup(false);
+        let mut input = project_input(&proj);
+        input.github_repo = Some("org/demo".into());
+        let proj = update_project(&st, &proj.id, input).unwrap();
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
-        let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
+        let th = st.store.insert_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
         st.store.reserve_branch(&th.id, &proj, "codex/dm-1-cloud-fix", "main").unwrap();
-        st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
+        st.store.set_thread_cloud(&th.id, Some("env_1"), "codex/dm-1-cloud-fix", "main").unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);

@@ -249,6 +249,25 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // 16: Snapshot branch ownership independently of editable project settings.
+    r#"
+    ALTER TABLE threads ADD COLUMN reserved_repo TEXT COLLATE NOCASE;
+    ALTER TABLE threads ADD COLUMN reserved_path TEXT;
+    ALTER TABLE threads ADD COLUMN cloud_phase TEXT NOT NULL DEFAULT '';
+    UPDATE threads SET
+        reserved_repo=CASE WHEN cloud=1 AND backend='claude' AND instr(cloud_env,'@')>1
+            THEN substr(cloud_env,1,instr(cloud_env,'@')-1)
+            ELSE (SELECT github_repo FROM projects WHERE id=threads.project_id) END,
+        reserved_path=(SELECT repo_path FROM projects WHERE id=threads.project_id),
+        cloud_phase=CASE WHEN cloud=1 AND length(session_id)>0 AND length(base)>0
+            THEN 'sent' ELSE '' END
+        WHERE branch IS NOT NULL;
+    CREATE INDEX threads_branch_owner ON threads(branch, reserved_repo);
+    CREATE TRIGGER immutable_worker_branch BEFORE UPDATE OF branch, base, reserved_repo, reserved_path ON threads
+    WHEN OLD.branch IS NOT NULL AND (NEW.branch IS NOT OLD.branch OR NEW.base IS NOT OLD.base
+        OR NEW.reserved_repo IS NOT OLD.reserved_repo OR NEW.reserved_path IS NOT OLD.reserved_path)
+    BEGIN SELECT RAISE(ABORT,'Cannot change a reserved worker branch'); END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
