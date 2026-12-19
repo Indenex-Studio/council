@@ -302,6 +302,16 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
 pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
+    push_branch(st, worktree, branch).await?;
+    let lane = lane_label(backend);
+    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    Ok(url.lines().last().unwrap_or("").trim().to_string())
+}
+
+/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
+pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
+    enabled(st)?;
     let gh_path = gh_program(st)?;
     let helper = format!("!{} auth git-credential", gh_path.display());
     let out = tokio::process::Command::new("git")
@@ -315,10 +325,7 @@ pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, b
     if !out.status.success() {
         bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]

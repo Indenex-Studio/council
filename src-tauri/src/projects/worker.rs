@@ -644,6 +644,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
     };
     // When the live stream ended mid-turn: check back later.
     let mut detached = false;
+    // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
+    let mut quiet_since: Option<std::time::Instant> = None;
+    let mut warned = false;
     if ctx.queued.is_empty() {
         ctx.set_status("idle", None);
     }
@@ -671,6 +674,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
             CloudTurn::Done => {
                 detached = false;
+                quiet_since = None;
+                warned = false;
                 if ctx.status == "working" {
                     ctx.set_status("idle", None);
                 }
@@ -680,7 +685,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 if !is_check_in {
                     ctx.queued.insert(0, msg);
                 }
-                ctx.activity("Still working in the cloud; Council will check back in a couple of minutes.");
+                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
                 if !wait_or_cmd(&mut ctx, &mut rx).await {
                     break;
                 }
@@ -693,7 +698,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     ctx.add("system", "Council", "The live stream from the cloud ended, but the task keeps running there. Council checks back every couple of minutes and shows the result here.", None, None, None);
                 }
                 detached = true;
-                ctx.activity("Working in the cloud (no live view)");
+                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Working in the cloud (no live view)").await;
                 if !wait_or_cmd(&mut ctx, &mut rx).await {
                     break;
                 }
@@ -703,6 +708,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 ctx.add("error", &ctx.label.clone(), &m, None, None, None);
                 ctx.set_status("failed", Some(&m));
                 detached = false;
+                quiet_since = None;
+                warned = false;
             }
         }
     }
@@ -712,6 +719,30 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         ctx.add("system", "Council", "Council stopped following this cloud task. If a turn was still running, it may finish in the cloud (see chatgpt.com/codex); Resume reconnects.", None, None, None);
     }
     Ok(())
+}
+
+/// How long a cloud task may stay busy without news before Council says so (tests shorten it).
+fn cloud_quiet_warn() -> std::time::Duration {
+    let ms = std::env::var("COUNCIL_CLOUD_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(45 * 60_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// A busy or detached cloud task: show how long it's been quiet and when Council last checked; after a
+/// long silence, tell the timeline and the coordinator once (Codex offers no way to ask a running cloud
+/// turn how it's doing, only "busy" until it ends).
+async fn cloud_quiet(ctx: &Ctx, since: &mut Option<std::time::Instant>, warned: &mut bool, what: &str) {
+    let start = *since.get_or_insert_with(std::time::Instant::now);
+    let mins = start.elapsed().as_secs() / 60;
+    ctx.activity(&format!("{what}: busy for {mins} min with no news; Council checks again every couple of minutes."));
+    if !*warned && start.elapsed() >= cloud_quiet_warn() {
+        *warned = true;
+        let task = ctx.codex_thread.clone().unwrap_or_default();
+        let text = format!("The cloud task has been busy for {mins} minutes with no news. Council can't see inside a running cloud turn; it may still be building (see chatgpt.com/codex, task {task}). Messages sent now wait until that turn ends. Council keeps checking.");
+        ctx.add("system", "Council", &text, Some(json!({"cloud_task": task, "quiet_minutes": mins})), None, None);
+        if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
+            super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker thread {} \"{}\" has been busy for {mins} min with no news (task {task}). It may still be running; don't restart it unless the user agrees (that would redo the work).", t.number, t.title)).await;
+        }
+    }
 }
 
 /// Wait before checking back, still taking commands. false = stop.

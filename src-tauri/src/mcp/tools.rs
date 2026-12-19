@@ -131,7 +131,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -265,7 +265,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
                 })
                 .collect();
@@ -290,6 +290,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
+            if t.cloud && t.status == "working" {
+                return Ok(format!("Queued for thread {} ({}): its cloud task is mid-turn, and Council can't reach a running cloud turn, so it gets this when that turn ends.", t.number, t.title));
+            }
             Ok(format!("Sent to thread {} ({}).", t.number, t.title))
         }
         "search_knowledge" => {
@@ -493,8 +496,18 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
-            if let Some(url) = &t.pr_url {
-                bail!("This worker already has a pull request: {url}");
+            // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
+            // merged or closed one gets a new PR.
+            if let Some(url) = t.pr_url.clone() {
+                let state = crate::github::pr_state(st, &url).await?.state;
+                if state == "OPEN" {
+                    projects::review_gate(st, &t).await?;
+                    if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
+                        bail!("The user declined");
+                    }
+                    projects::update_pr(st, &sink, &t.id, &url).await?;
+                    return Ok(format!("Pushed the reviewed commits to {url}"));
+                }
             }
             projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");

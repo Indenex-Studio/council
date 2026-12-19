@@ -620,6 +620,25 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     Ok(url)
 }
 
+/// Push a worker's newly reviewed commits to its open pull request (the caller checked the review gate).
+pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
+    let t = st.store.thread(thread_id)?;
+    if t.cloud {
+        // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
+        note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
+        return Ok(());
+    }
+    let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
+    if crate::devices::split(wt).is_some() {
+        git::git(Path::new(wt), &["push", "origin", branch])?;
+    } else {
+        crate::github::push_branch(st, Path::new(wt), branch).await?;
+    }
+    let head = current_head(st, &t).await.unwrap_or_default();
+    note(st, sink, thread_id, &format!("Pushed reviewed commits (now at {}) to {url}", &head[..head.len().min(8)]));
+    Ok(())
+}
+
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
@@ -725,6 +744,22 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     if is_running(&st, thread_id).await {
         bail!("This worker is already running");
     }
+    // One resume at a time per worker (the restart, the coordinator and the user can ask at once).
+    static RESUMING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RESUMING.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| x != &self.0);
+        }
+    }
+    {
+        let mut r = RESUMING.lock().unwrap_or_else(|p| p.into_inner());
+        if r.iter().any(|x| x == thread_id) {
+            bail!("This worker is already being resumed");
+        }
+        r.push(thread_id.to_string());
+    }
+    let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
