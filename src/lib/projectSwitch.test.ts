@@ -307,7 +307,9 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
 
 it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
   ["match", "already saved", "next before lookup", "next during lookup", "terminal then next",
-    "leave before lookup", "leave during lookup", "two gaps", "late failure", "batch", "cancel batch"].map(order => ({ role, order }))))(
+    "leave before lookup", "leave during lookup", "two gaps", "late failure", "batch", "cancel batch",
+    "in-flight missing B", "in-flight returned B", "in-flight cancel", "in-flight burst",
+    "in-flight no reconnect"].map(order => ({ role, order }))))(
   "binds delayed $role recovery to the visit and requested message ($order)", async ({ role, order }) => {
     HTMLElement.prototype.scrollTo = vi.fn();
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
@@ -325,11 +327,19 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
     const opening = new Promise<void>(resolve => { open = resolve; });
     const recovery = new Promise<void>(resolve => { finish = resolve; });
     const count = order.includes("batch") ? 33 : order === "two gaps" ? 2 : 1;
-    const keys = Array.from({ length: count }, (_, i) => i === 0 ? "A" : "reply-" + i);
+    const overlapping = order.startsWith("in-flight");
+    const keys = overlapping ? ["A", "B"] : Array.from({ length: count }, (_, i) => i === 0 ? "A" : "reply-" + i);
+    const stillWorking = order === "in-flight burst" || order === "in-flight no reconnect";
     const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit, requested) => {
       if (limit === 0) {
         await recovery;
         const ids = Array.isArray(requested) ? requested : requested ? [requested] : [];
+        if (overlapping && Array.isArray(requested) && order !== "in-flight returned B")
+          return { thread, items: [item], running: true, dirty: null, delivery: null };
+        if (order === "in-flight burst" && requested === "B") {
+          for (let i = 0; i < 10; i++) reconnect();
+          return { thread, items: [], running: true, dirty: null, delivery: null };
+        }
         const answers = ids.map(key => ({ ...item, id: key, created_at: keys.indexOf(key) }));
         return { thread: { ...thread, status: "idle" }, items: answers, running: false, dirty: null, delivery: null };
       }
@@ -368,6 +378,13 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       if (order === "leave before lookup") leave();
       open();
       await vi.advanceTimersByTimeAsync(0);
+      if (overlapping) {
+        expect(get).toHaveBeenLastCalledWith(id, 0, ["A", "B"]);
+        if (order !== "in-flight no reconnect") {
+          for (let i = 0; i < 10; i++) reconnect();
+        }
+        if (order === "in-flight cancel") leave();
+      }
       if (order === "next during lookup") next();
       if (order === "late failure") {
         next();
@@ -386,17 +403,20 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
         }
       }
       if (worker && order === "late failure") reads.push([id, 0]);
+      if (order === "in-flight missing B" || order === "in-flight burst") reads.push([id, 0, "B"]);
       expect(get.mock.calls).toEqual(reads);
       expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
-      const left = order.startsWith("leave") || order === "cancel batch";
-      for (const key of keys) expect(document.querySelectorAll('[data-item="' + key + '"]')).toHaveLength(left ? 0 : 1);
+      const left = order.startsWith("leave") || order === "cancel batch" || order === "in-flight cancel";
+      for (const key of keys) expect(document.querySelectorAll('[data-item="' + key + '"]'))
+        .toHaveLength(left || (key === "B" && stillWorking) ? 0 : 1);
       if (order === "late failure") {
         const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
         expect(worker ? projects.view?.thread : seat).toMatchObject({ status: "failed", error: "new failure" });
         expect((worker ? projects.view : projects.chat)?.items.map(i => i.id)).toEqual(["A", "B"]);
       }
       const newer = order.includes("next");
-      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(newer ? "reply B" : "");
+      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "")
+        .toBe(stillWorking ? "partial B" : newer ? "reply B" : "");
       if (newer) {
         const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
         expect((worker ? projects.view?.thread : seat)?.status).toBe("working");

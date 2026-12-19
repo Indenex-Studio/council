@@ -6,7 +6,9 @@ export class ReplyRecovery {
   revision = 0;
 
   add(id?: string) {
-    if (id && !this.active.has(id)) this.pending.set(id, this.revision);
+    // A reconnect can happen after the current read took its snapshot.
+    // Coalesce signals by ID and recheck known rows after that read merges.
+    if (id) this.pending.set(id, this.revision);
   }
 
   async drain(
@@ -15,11 +17,16 @@ export class ReplyRecovery {
     read: (ids: string[], revision: number) => Promise<void>,
   ) {
     if (this.active.size) return;
+    // Allow one follow-up per ID in this burst. A later independent
+    // reconnect starts a new drain with a fresh budget.
+    const attempts = new Map<string, number>();
     while (current() && this.pending.size) {
       let revision = -1;
       for (const [id, at] of this.pending) {
         this.pending.delete(id);
-        if (known(id)) continue;
+        const count = attempts.get(id) ?? 0;
+        if (count >= 2 || known(id)) continue;
+        attempts.set(id, count + 1);
         this.active.add(id);
         revision = Math.max(revision, at);
         if (this.active.size === 16) break;
