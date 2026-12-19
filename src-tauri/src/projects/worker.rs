@@ -135,6 +135,29 @@ impl Ctx {
         }
     }
 
+    /// A server resolution is terminal even if Codex keeps the turn running.
+    /// Never send a reply to a request the server has already withdrawn.
+    fn server_resolved(&mut self, params: &Value) -> Result<()> {
+        if params.get("threadId").is_some() && params["threadId"].as_str() != self.codex_thread.as_deref() {
+            return Ok(());
+        }
+        let Some(req) = params.get("requestId") else { return Ok(()) };
+        let Some(key) = self.approvals.iter().find_map(|(key, (rpc, input, _))| {
+            let same_scope = ["turnId", "itemId"].iter().all(|&k| params.get(k).is_none() || params[k] == input[k]);
+            (rpc == req && same_scope).then(|| key.clone())
+        }) else { return Ok(()) };
+
+        self.files.resolve(req);
+        self.approvals.remove(&key);
+        let it = self.st.store.update_item(&key, None, None, Some("expired"))?;
+        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        if self.approvals.is_empty() && self.status == "waiting_for_you" {
+            self.activity("Codex resolved the request");
+            self.set_status("working", None);
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, e: BackendEvent) {
         // Publish approval status only after the card exists for the supervisor.
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting).filter(|_| !matches!(&e, BackendEvent::ApprovalNeeded { .. })) {
@@ -600,7 +623,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             }
             if !has_id && m == "serverRequest/resolved" {
-                ctx.files.resolve(&v["params"]["requestId"]);
+                ctx.server_resolved(&v["params"])?;
             }
             ctx.files.observe(&v);
             let events = codex::parse_appserver(&v);

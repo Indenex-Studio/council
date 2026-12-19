@@ -1272,6 +1272,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_resolution_expires_only_the_matching_card_before_turn_end() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        let mut launch = new(&proj, &st, BackendKind::Codex, "Resolve file requests");
+        launch.task = "resolve-file-fixture".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        let cards = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cards: Vec<_> = st.store.items(&th.id, None).unwrap().into_iter().filter(|i| i.kind == "approval").collect();
+                if cards.len() == 2 && cards[0].status.as_deref() == Some("expired") { break cards; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(cards[1].status.as_deref(), Some("open"));
+        assert_eq!(st.store.thread(&th.id).unwrap().status, "waiting_for_you");
+        assert!(answer(&st, &th.id, &cards[0].id, false, false).await.is_err());
+        send(st.clone(), sink.clone(), &th.id, "Resolve second", "User").await.unwrap();
+        wait_status(&st, &th.id, &["working"]).await;
+        assert_eq!(st.store.thread(&th.id).unwrap().last_activity.as_deref(), Some("Codex resolved the request"));
+        for card in &cards {
+            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+            assert!(events.lock().unwrap().iter().any(|(_, e)| e["kind"] == "item_updated"
+                && e["item"]["id"] == card.id && e["item"]["status"] == "expired"));
+            assert!(answer(&st, &th.id, &card.id, true, false).await.is_err());
+            assert!(answer(&st, &th.id, &card.id, false, false).await.is_err());
+        }
+        send(st.clone(), sink.clone(), &th.id, "Finish turn", "User").await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_checks_live_policy_and_worker_scope() {
         let (_dir, st, sink, _ev, proj) = setup(true);
         let mut project: ProjectInput = serde_json::from_value(serde_json::to_value(&proj).unwrap()).unwrap();

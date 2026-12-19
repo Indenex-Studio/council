@@ -55,6 +55,23 @@ while True:
             else:
                 pass
             if s.get("method") == "turn/interrupt": continue
+        if "resolve-file-fixture" in text:
+            scope = {"threadId": TID, "turnId": tid}
+            for key, rpc in [("first", 42), ("second", "42")]:
+                changes = [{"kind": {"type": "add"}, "path": key, "diff": "pending content"}]
+                note("item/started", {**scope, "item": {"type": "fileChange", "id": key, "status": "inProgress", "changes": changes}})
+                send({"jsonrpc": "2.0", "id": rpc, "method": "item/fileChange/requestApproval",
+                      "params": {**scope, "itemId": key, "startedAtMs": 1770073200123}})
+            note("serverRequest/resolved", {"threadId": "another-thread", "requestId": "42"})
+            note("serverRequest/resolved", {"threadId": TID, "requestId": 42})
+            for rpc in ["42", None]:
+                steer = read()
+                assert steer.get("method") == "turn/steer", "unexpected reply after resolution"
+                send({"jsonrpc": "2.0", "id": steer["id"], "result": {"turnId": tid}})
+                if rpc is not None:
+                    note("serverRequest/resolved", {"threadId": TID, "requestId": rpc})
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+            continue
         if "file-approval-fixture" in text:
             scope = {"threadId": TID, "turnId": tid}
             changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "pathUri": (Path.cwd() / "docs/test.md").as_uri(), "diff": "Expected contents\n"}]
