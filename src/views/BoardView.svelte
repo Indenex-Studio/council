@@ -3,6 +3,7 @@
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Project } from "../lib/api.svelte";
+  import { boardSelection, projectIssue } from "../lib/boardSelection";
   import IssuePanel from "./IssuePanel.svelte";
 
   let { project }: { project: Project } = $props();
@@ -25,35 +26,37 @@
     if (open) app.rightOpen = false;
   });
 
-  let generation = 0;
+  const selection = boardSelection();
   async function load(refresh: boolean) {
-    const current = generation;
+    const current = selection.capture();
     loading = true;
     err = null;
     try {
       const result = await api.boardGet(project.id, refresh);
-      if (generation !== current) return;
+      if (!current()) return;
       board = result;
       if (open) open = board.cards.find((c) => c.id === open!.id) ?? null;
     } catch (e) {
-      if (generation !== current) return;
+      if (!current()) return;
       err = String(e);
     } finally {
-      if (generation === current) loading = false;
+      if (current()) loading = false;
     }
   }
   // Instant from the cache, then fresh from GitHub; refresh every 2 minutes while open.
   $effect(() => {
     void project.id;
     void project.board;
-    const current = ++generation;
+    void project.github_repo;
+    selection.reset();
+    const current = selection.capture();
     board = open = null;
     dragging = over = null;
     void load(false).then(() => {
-      if (generation === current) void load(true);
+      if (current()) void load(true);
     });
     const h = setInterval(() => load(true), 120_000);
-    return () => { generation++; clearInterval(h); };
+    return () => { selection.reset(); clearInterval(h); };
   });
 
   const threadsByIssue = $derived(new Map((projects.threads[project.id] ?? []).filter((t) => t.issue).map((t) => [t.issue!, t])));
@@ -73,33 +76,38 @@
   );
 
   async function drop(col: string) {
-    const current = generation;
     const id = dragging;
     dragging = over = null;
     if (!id || !board || col === "No status") return;
     const card = board.cards.find((c) => c.id === id);
     if (!card || card.status === col) return;
     card.status = col; // optimistic
+    await move(id, col);
+  }
+  async function move(id: string, col: string) {
+    const current = selection.capture();
     try {
-      const result = await api.boardSetStatus(project.id, id, col);
-      if (generation === current) board = result;
+      await selection.update(() => api.boardSetStatus(project.id, id, col), (result) => {
+        board = result;
+        if (open) open = result.cards.find((c) => c.id === open?.id) ?? null;
+      });
     } catch (e) {
-      if (generation !== current) return;
+      if (!current()) return;
       err = String(e);
       await load(true);
     }
   }
   async function create() {
-    const current = generation;
+    const current = selection.capture();
     err = null;
     try {
       await api.githubIssueCreate(project.id, newTitle, newBody, newStatus || null);
-      if (generation !== current) return;
+      if (!current()) return;
       creating = false;
       newTitle = newBody = newStatus = "";
       await load(true);
     } catch (e) {
-      if (generation !== current) return;
+      if (!current()) return;
       err = String(e);
     }
   }
@@ -150,7 +158,7 @@
             <div class="colhead row"><strong class="grow">{col}</strong><span class="small muted">{cards.length}</span></div>
             <div class="cards">
               {#each cards as c (c.id)}
-                {@const th = c.number ? threadsByIssue.get(c.number) : undefined}
+                {@const th = c.number && projectIssue(c, project.github_repo) ? threadsByIssue.get(c.number) : undefined}
                 <button class="cardbtn" class:sel={open?.id === c.id} draggable="true" ondragstart={() => (dragging = c.id)} onclick={() => (open = c)}>
                   <div class="small muted row"><span>{c.kind === "pull_request" ? "PR" : c.kind === "draft" ? "Draft" : "#"}{c.number ?? ""}</span><span class="grow"></span>{#if th}<span class="dot {statusInfo[th.status]?.dot}" title="Council: {statusInfo[th.status]?.label}"></span>{/if}</div>
                   <div class="ctitle">{c.title}</div>
@@ -188,7 +196,11 @@
     {/if}
   </div>
   {#if open}
-    <div class="side"><IssuePanel {project} card={open} {board} onclose={() => (open = null)} onchanged={(b) => (b ? (board = b, open = b.cards.find((c) => c.id === open?.id) ?? open) : load(true))} /></div>
+    <div class="side">
+      {#key open.id}
+        <IssuePanel {project} card={open} {board} onclose={() => (open = null)} onmove={move} onchanged={() => load(true)} />
+      {/key}
+    </div>
   {/if}
 </div>
 

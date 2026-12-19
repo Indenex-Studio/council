@@ -67,8 +67,8 @@ fn exact_scope_lifetime_and_revocation() {
             writable: false,
             now_ms: 1
         },
-        "Bash",
-        &json!({"command":"cargo test"})
+        "commandExecution",
+        &json!({"command":"cargo test","cwd":scope().workspace})
     ));
 }
 #[test]

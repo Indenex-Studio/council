@@ -887,6 +887,7 @@ pub async fn board_get(st: State<'_, Shared>, project_id: String, refresh: bool)
 pub async fn board_set_status(st: State<'_, Shared>, project_id: String, item_id: String, column: String) -> R<github::board::Board> {
     let key = github::board::key(&st, &project_id).map_err(err)?;
     let b = github::board::cached(&st, &key).map_err(err)?.ok_or("Load the board first")?;
+    if !b.cards.iter().any(|card| card.id == item_id) { return Err("Card is no longer on the selected board".into()); }
     github::board::set_status(&st, &b, &item_id, &column).await.map_err(err)?;
     github::board::fetch(&st, &key).await.map_err(err)
 }

@@ -3,9 +3,10 @@
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Issue, type Project } from "../lib/api.svelte";
+  import { projectIssue } from "../lib/boardSelection";
   import Markdown from "../lib/Markdown.svelte";
 
-  let { project, card, board, onclose, onchanged }: { project: Project; card: Card; board: Board | null; onclose: () => void; onchanged: (b?: Board) => void } = $props();
+  let { project, card, board, onclose, onmove, onchanged }: { project: Project; card: Card; board: Board | null; onclose: () => void; onmove: (id: string, col: string) => Promise<void>; onchanged: () => void } = $props();
 
   let issue = $state<Issue | null>(null);
   let err = $state<string | null>(null);
@@ -14,8 +15,8 @@
   let comment = $state("");
   let label = $state("");
   let note = $state("");
-  const sameRepo = $derived(!card.repo || card.repo === project.github_repo);
-  const threads = $derived((projects.threads[project.id] ?? []).filter((t) => t.issue === card.number));
+  const sameRepo = $derived(projectIssue(card, project.github_repo));
+  const threads = $derived((projects.threads[project.id] ?? []).filter((t) => sameRepo && !!card.number && t.issue === card.number));
 
   $effect(() => {
     issue = null;
@@ -41,7 +42,7 @@
   async function move(col: string) {
     busy = "move";
     try {
-      onchanged(await api.boardSetStatus(project.id, card.id, col));
+      await onmove(card.id, col);
     } catch (e) {
       err = String(e);
     } finally {
@@ -107,7 +108,7 @@
   {:else if card.kind === "draft"}
     <p class="small muted">A draft item on the board (no issue yet).</p>
   {:else if !sameRepo}
-    <p class="small muted">This item is in {card.repo}, not this project's repo; open it on GitHub to see more.</p>
+    <p class="small muted">Open this item on GitHub to see its details.</p>
   {:else if !err}
     <p class="small muted">Loading…</p>
   {/if}

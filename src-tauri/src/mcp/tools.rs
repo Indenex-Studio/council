@@ -123,7 +123,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
         t.push(tool("github_issue_create", "Create an issue in the project's repo (and put it on the board, optionally in a Status column). The user confirms first.", json!({"title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}}), &["title"]));
         t.push(tool("board_list", "List the project's GitHub board: columns, and the cards (number, title, status, assignees, labels). Optionally only one Status column.", json!({"status": {"type": "string"}}), &[]));
-        t.push(tool("board_set_status", "Move an issue's card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
+        t.push(tool("board_set_status", "Move the configured repository's unique issue card to a Status column on the board (e.g. 'In Progress'). The user confirms first.", json!({"number": {"type": "integer"}, "status": {"type": "string"}}), &["number", "status"]));
     }
     if owner != Owner::Coordinator {
         t.push(tool(
@@ -719,13 +719,18 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let n = args["number"].as_i64().context("`number` is required")?;
             let status = s(args, "status")?;
             let key = board_key.context("No board")?;
+            let repo = repo_of(st, g)?;
             let b = board_of(st, &key, false).await?;
-            let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
-            if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
+            let card = b.issue_card(&repo, n)?;
+            if !confirm(st, g, &format!("Move {repo}#{n} “{}” to {status} on board {}", card.title, key.board)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }
+            let fresh = board_of(st, &key, true).await?;
+            if fresh.project_id != b.project_id || fresh.issue_card(&repo, n)?.id != card.id || repo_of(st, g)? != repo {
+                bail!("The board or issue changed during confirmation");
+            }
             key.current(&st.store.conn())?;
-            crate::github::board::set_status(st, &b, &card.id, status).await?;
+            crate::github::board::set_status(st, &fresh, &card.id, status).await?;
             let _ = board_of(st, &key, true).await;
             Ok(format!("Moved #{n} to {status}."))
         }
@@ -864,6 +869,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_schema_requires_the_snapshot_from_each_reviewer() {
+        for owner in [Owner::Worker, Owner::Reviewer] {
+            let tool = list(owner).into_iter().find(|t| t["name"] == "record_review").unwrap();
+            let schema = &tool["inputSchema"];
+            assert!(schema["required"].as_array().unwrap().iter().any(|key| key == "expected_sha"));
+            assert_eq!(schema["properties"]["expected_sha"]["pattern"], "^[a-f0-9]{40}$");
+        }
+    }
+
+    #[test]
     fn tool_sets_per_owner() {
         let names = |o| list(o).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let c = names(Owner::Coordinator);
@@ -972,7 +987,9 @@ mod github_tool_tests {
         let out = call(&st, &g, "board_set_status", &json!({"number": 5671, "status": "In Progress"})).await.unwrap();
         h.await.unwrap();
         assert!(out.contains("Moved #5671"), "{out}");
-        assert!(std::fs::read_to_string(&log).unwrap().contains("--single-select-option-id|o2"));
+        let moves = std::fs::read_to_string(&log).unwrap();
+        assert!(moves.contains("--single-select-option-id|o2"));
+        assert!(moves.contains("--id|PVTI_a|--project-id|PVT_1"));
 
         // Never `cleared`, whatever the user says.
         st.settings.write().unwrap().github_confirm_writes = false;

@@ -68,6 +68,20 @@ pub struct Board {
     pub fetched_at: i64,
 }
 
+impl Board {
+    pub fn issue_card(&self, repo: &str, number: i64) -> Result<&Card> {
+        super::check_repo(repo)?;
+        if number <= 0 { bail!("Expected a positive issue number"); }
+        let mut matches = self.cards.iter().filter(|c| c.kind == "issue"
+            && c.number == Some(number) && c.repo.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(repo)));
+        let card = matches.next().with_context(|| format!("Issue {repo}#{number} isn't on the board"))?;
+        if matches.next().is_some() || !card.id.starts_with("PVTI_") {
+            bail!("No unique board item for {repo}#{number}");
+        }
+        Ok(card)
+    }
+}
+
 pub fn parse_ref(board: &str) -> Result<(String, u32)> {
     let (o, n) = board.split_once('/').context("Board must look like owner/number")?;
     Ok((o.to_string(), n.parse().context("Board number must be a number")?))
@@ -216,6 +230,21 @@ mod tests {
         assert_eq!(b.cards[0].labels, ["art"]);
         assert_eq!(b.cards[1].kind, "draft");
         assert!(b.cards[1].status.is_none());
+    }
+
+    #[test]
+    fn status_requires_one_issue_in_the_configured_repository() {
+        let (mut board, _) = parse_page("X", 1, &serde_json::from_str(PAGE).unwrap()).unwrap();
+        let issue = board.cards.remove(0);
+        for (kind, repo) in [("issue", Some("Other/H")), ("issue", None), ("pull_request", Some("X/H"))] {
+            board.cards.push(Card { id: "PVTI_other".into(), kind: kind.into(), repo: repo.map(String::from), ..issue.clone() });
+        }
+        assert!(board.issue_card("X/H", 5671).is_err());
+        board.cards.push(issue.clone());
+        assert_eq!(board.issue_card("x/h", 5671).unwrap().id, "PVTI_a");
+        assert!(board.issue_card("X/H", 12).is_err());
+        board.cards.push(Card { id: "PVTI_duplicate".into(), ..issue });
+        assert!(board.issue_card("X/H", 5671).is_err());
     }
 
     #[test]
