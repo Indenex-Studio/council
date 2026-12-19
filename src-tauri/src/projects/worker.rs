@@ -54,7 +54,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        st.store.require_owner_clear(&thread_id)?;
+        st.store.require_dispatch_clear(&thread_id)?;
         let t = st.store.thread(&thread_id)?;
         if t.kind == "worker" && matches!(t.status.as_str(), "starting" | "queued") {
             st.store.require_spawn_clear(&t.project_id, &t.created_by)?;
@@ -711,7 +711,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        st.store.require_owner_clear(&thread_id)?;
+        st.store.require_dispatch_clear(&thread_id)?;
         let t = st.store.thread(&thread_id)?;
         if t.kind == "worker" && matches!(t.status.as_str(), "starting" | "queued") {
             st.store.require_spawn_clear(&t.project_id, &t.created_by)?;

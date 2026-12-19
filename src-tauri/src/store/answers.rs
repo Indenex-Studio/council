@@ -32,7 +32,7 @@ impl Store {
     }
 
     pub fn answer_batch(&self, recipient: &str) -> Result<Vec<Item>> {
-        if self.pending_owner(recipient)? {
+        if self.pending_owner(recipient)? || self.delivery_paused(recipient)? {
             return Ok(vec![]);
         }
         let ids = {

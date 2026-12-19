@@ -165,6 +165,10 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+    if item_kind == "user" {
+        st.store.require_owner_clear(thread_id)?;
+        st.store.set_delivery_paused(thread_id, false)?;
+    }
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
     if super::is_running(st, thread_id).await {
@@ -245,7 +249,7 @@ pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: Strin
 /// with them if it isn't running, provided the user has used it before (it has a session), the
 /// heartbeat is on, and it isn't at a usage limit.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
-    if st.store.pending_owner(&c.id).unwrap_or(true) { return; }
+    if st.store.require_dispatch_clear(&c.id).is_err() { return; }
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
             if t.status == "idle" {
@@ -284,7 +288,7 @@ fn has_heartbeat(st: &AppState, id: &str) -> bool {
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
-    if st.store.pending_owner(&coordinator.id).unwrap_or(true) { return; }
+    if st.store.require_dispatch_clear(&coordinator.id).is_err() { return; }
     let notes = take_notes(st, &coordinator.project_id);
     if notes.is_empty() {
         if has_heartbeat(st, &coordinator.id) {
@@ -493,6 +497,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
         crate::knowledge::decision_answered(&st, &d);
     }
     start_queued(&st, &sink).await;
+    if d.owner_review { return Ok(()); }
     // Recheck both parties: a sign-off can release answers for its target
     // as well as the original asker. Each batch belongs only to its recipient.
     for recipient in std::iter::once(&d.thread_id).chain(d.signoff_for.iter().filter(|id| *id != &d.thread_id)) {

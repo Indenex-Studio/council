@@ -281,6 +281,10 @@ const MIGRATIONS: &[&str] = &[
         FROM threads t WHERE t.id=NEW.thread_id AND t.project_id=NEW.project_id;
     END;
     "#,
+    // 21: an acknowledgment releases the project, never the dead session.
+    "ALTER TABLE threads ADD COLUMN manual_resume INTEGER NOT NULL DEFAULT 0;
+     UPDATE threads SET manual_resume=1 WHERE id IN
+        (SELECT thread_id FROM decisions WHERE owner_review=1 AND answer IS NULL);",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

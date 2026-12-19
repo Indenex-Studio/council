@@ -53,12 +53,12 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
     let sink = st.sink();
     for id in ids {
         let Ok(t) = st.store.thread(&id) else { continue };
-        if t.kind != "worker" || st.store.pending_owner(&id).unwrap_or(true)
+        if t.kind != "worker" || st.store.require_dispatch_clear(&id).is_err()
             || !st.store.answer_batch(&id).is_ok_and(|batch| batch.is_empty()) {
             continue;
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
-        let what = match resume(st.clone(), sink.clone(), &id, msg).await {
+        let what = match resume_session(st.clone(), sink.clone(), &id, msg).await {
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -748,7 +748,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
     if from == "Coordinator" || from == "Council" {
-        st.store.require_owner_clear(thread_id)?;
+        st.store.require_dispatch_clear(thread_id)?;
         if thread.status == "queued" {
             bail!("This worker must start through the queue");
         }
@@ -802,10 +802,16 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
+    st.store.require_owner_clear(thread_id)?;
     if is_running(&st, thread_id).await {
         bail!("This worker is already running");
     }
-    st.store.require_owner_clear(thread_id)?;
+    st.store.set_delivery_paused(thread_id, false)?;
+    resume_session(st, sink, thread_id, message).await
+}
+
+async fn resume_session(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
+    st.store.require_dispatch_clear(thread_id)?;
     // One resume at a time per worker (the restart, the coordinator and the user can ask at once).
     static RESUMING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     struct Guard(String);
@@ -1057,6 +1063,29 @@ mod tests {
             assert!(err.to_string().contains("owner review"));
             assert_eq!(st.store.thread(&t.id).unwrap().status, "stopped");
             assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "user"));
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledgment_cannot_wake_stopped_or_failed_recipient() {
+        let (_dir, st, sink, _, p) = setup(false);
+        for status in ["stopped", "failed"] {
+            let t = st.store.create_thread(&p.id, "Held", "Task", "codex", "a", None, "read_only", "user").unwrap();
+            let q = st.store.add_decision(&p.id, &t.id, "Worker", "Which?", &[], None).unwrap();
+            st.store.add_item(&t.id, "approval", "Bash", "Run?", None, Some("open"), None).unwrap();
+            let review = st.store.close_open_approvals(&t.id).unwrap().unwrap();
+            st.store.set_thread_status(&t.id, status, None).unwrap();
+            st.store.answer_decision(&q.id, "Red").unwrap();
+            st.store.route_answer(&t.id, &q.id, false).unwrap();
+            st.store.answer_decision(&review.id, "Reviewed").unwrap();
+            for _ in 0..2 {
+                assert!(st.store.mark_threads_interrupted().unwrap().is_empty());
+                coordinator::wake_answers(&st, &sink, &t.id, true).await.unwrap();
+                assert!(st.store.require_dispatch_clear(&t.id).is_err());
+                assert_eq!(st.store.thread(&t.id).unwrap().status, status);
+            }
+            st.store.set_delivery_paused(&t.id, false).unwrap();
+            assert!(st.store.answer_batch(&t.id).unwrap()[0].text.ends_with("Red"));
         }
     }
 

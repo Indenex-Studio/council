@@ -26,6 +26,7 @@ pub(super) fn hold_for_review(
     id: &str,
     now: i64,
 ) -> Result<Option<String>> {
+    c.execute("UPDATE threads SET manual_resume=1 WHERE id=?1", [id])?;
     let review = uuid::Uuid::new_v4().to_string();
     // A dead CLI request cannot be answered. Hold the project with a separate
     // acknowledgment, never a permission or a message to the dead session.
@@ -74,12 +75,16 @@ pub(super) fn recover(c: &Connection, ids: &mut Vec<String>, now: i64) -> Result
         }
     }
     for id in ids.iter() {
-        if pending_owner(c, id)? {
+        if pending_owner(c, id)? || paused(c, id)? {
             blocked.insert(id.clone());
         }
     }
     ids.retain(|id| !blocked.contains(id));
     Ok(())
+}
+
+fn paused(c: &Connection, thread: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT NOT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND manual_resume=0)", [thread], |r| r.get(0))?)
 }
 
 fn pending_owner(c: &Connection, thread: &str) -> Result<bool> {
@@ -93,6 +98,23 @@ fn pending_owner(c: &Connection, thread: &str) -> Result<bool> {
 }
 
 impl Store {
+    pub fn delivery_paused(&self, thread: &str) -> Result<bool> {
+        paused(&self.conn(), thread)
+    }
+
+    pub fn set_delivery_paused(&self, thread: &str, value: bool) -> Result<()> {
+        self.conn().execute("UPDATE threads SET manual_resume=?2 WHERE id=?1", params![thread,value])?;
+        Ok(())
+    }
+
+    pub fn require_dispatch_clear(&self, thread: &str) -> Result<()> {
+        self.require_owner_clear(thread)?;
+        if self.delivery_paused(thread)? {
+            bail!("Resume this thread explicitly before continuing");
+        }
+        Ok(())
+    }
+
     pub fn pending_owner(&self, thread: &str) -> Result<bool> {
         pending_owner(&self.conn(), thread)
     }
@@ -437,7 +459,8 @@ mod tests {
                 s.require_owner_clear(id).unwrap();
             }
             let resumed = s.mark_threads_interrupted().unwrap();
-            assert!(resumed.contains(&cli) && resumed.contains(&ask));
+            assert!(!resumed.contains(&cli) && resumed.contains(&ask));
+            assert!(s.delivery_paused(&cli).unwrap());
             assert!(!s.finish_window(MAX_DATE_MS + 1).unwrap());
         }
     }

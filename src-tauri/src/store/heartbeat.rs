@@ -75,7 +75,7 @@ impl Store {
     /// Peek only. A failed spawn, channel send or interrupted turn leaves the
     /// same IDs pending. Recheck blockers at dispatch, including after restart.
     pub fn heartbeat_batch(&self, coord: &str, now: i64) -> Result<Vec<Item>> {
-        if self.pending_owner(coord)? {
+        if self.pending_owner(coord)? || self.delivery_paused(coord)? {
             return Ok(vec![]);
         }
         let ids = {
