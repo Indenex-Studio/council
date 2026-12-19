@@ -59,6 +59,22 @@ export class HistoryCache {
     }
   }
 
+  // Keep the warm preview current even while its worker is offscreen. Account
+  // for the changed fields without serializing the message history per event.
+  progress(event: ThreadEvent) {
+    if (event.kind !== "activity" && event.kind !== "plan") return;
+    const entry = this.entries.get("thread:" + event.thread_id);
+    if (!entry || !("thread" in entry.view)) return;
+    const thread = entry.view.thread;
+    const patch = event.kind === "plan" ? { plan: event.plan } : { last_activity: event.text };
+    const previous = event.kind === "plan" ? { plan: thread.plan } : { last_activity: thread.last_activity };
+    const change = 2 * (JSON.stringify(patch).length - JSON.stringify(previous).length);
+    entry.bytes += change;
+    this.bytes += change;
+    if (this.bytes > this.budget) this.remove(entry.key);
+    else entry.view = { ...entry.view, thread: { ...thread, ...patch } };
+  }
+
   // Final text replaces a stream even when its owner is offscreen. A patched
   // snapshot is provisional until the next authoritative merge from SQLite.
   item(event: ThreadEvent) {

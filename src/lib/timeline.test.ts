@@ -383,3 +383,27 @@ it("keeps failed posts retryable and never runs a deleted group's pending round"
   expect(api.groupPost).toHaveBeenCalledTimes(2);
   expect(api.groupRun).not.toHaveBeenCalled();
 });
+
+it.each(["cold", "warm"])("merges newer plan and activity over a delayed %s worker snapshot", async mode => {
+  const worker = {
+    thread: { id: "W", project_id: "P", last_activity: "stale", plan: [] },
+    items: [], decisions: [], revision: "r", has_older: false,
+  } as unknown as ThreadView;
+  if (mode === "warm") historyCache.put("W", worker);
+  const pending = deferred<ThreadView>();
+  const get = vi.mocked(api.threadGet).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(worker);
+  const t = new Timeline<ThreadView>("W", true, () => undefined);
+  const read = t.refresh();
+  const plan = [{ text: "test", status: "done" }];
+  t.event({ kind: "activity", thread_id: "W", text: "first" });
+  t.event({ kind: "plan", thread_id: "W", plan });
+  t.event({ kind: "activity", thread_id: "W", text: "latest" });
+  t.event({ kind: "activity", thread_id: "other", text: "foreign" });
+  pending.resolve({ ...worker, unchanged: mode === "warm" });
+  await read;
+  expect(t.view?.thread).toMatchObject({ last_activity: "latest", plan });
+  expect(historyCache.get<ThreadView>("thread", "W")?.thread).toMatchObject({ last_activity: "latest", plan });
+  get.mockResolvedValueOnce({ ...worker, thread: { ...worker.thread, last_activity: "later snapshot" } });
+  await t.refresh();
+  expect(t.view?.thread).toMatchObject({ last_activity: "later snapshot", plan: [] });
+});
