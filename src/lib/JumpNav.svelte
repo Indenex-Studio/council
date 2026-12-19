@@ -1,3 +1,7 @@
+<script module lang="ts">
+  import type { ReadingPosition } from "./follow";
+  const askPositions = new Map<string, ReadingPosition>();
+</script>
 <script lang="ts">
   import { follow } from "./follow";
   import { untrack } from "svelte";
@@ -12,14 +16,21 @@
   const bottom = () => scroller?.dispatchEvent(new Event("latest"));
 
   $effect(() => {
-    void conversation;
+    const id = conversation;
     if (!scroller) return;
     const focus = untrack(() => app.focusItem);
     if (focus) app.focusItem = null;
     return follow(scroller, mine, focus, (bottom, any) => {
       atBottom = bottom;
       hasMine = any;
-    });
+    }, mine === ".prompt" && id ? {
+      saved: askPositions.get(id),
+      save(position) {
+        askPositions.delete(id);
+        if (position) askPositions.set(id, position);
+        if (askPositions.size > 64) askPositions.delete(askPositions.keys().next().value!);
+      },
+    } : undefined);
   });
 
   /** Your messages above (dir -1) or below (dir 1) the top of the view. */

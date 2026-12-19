@@ -292,7 +292,7 @@
       {#if i.kind === "user"}
         <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
-        <div class="assistant" data-item={i.id}>
+        <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
           {@render replyHeader(i.thread_id, i)}
           <Markdown text={i.text} />
           {#if i.id === lastReply}
@@ -327,7 +327,7 @@
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
       {#if th && projects.chatLive[th.id]}
-        <div class="assistant live">
+        <div class="assistant live" data-seat={th.id}>
           {@render replyHeader(th.id)}
           <Markdown text={projects.chatLive[th.id]} />
         </div>

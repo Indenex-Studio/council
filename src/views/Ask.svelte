@@ -102,7 +102,7 @@
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
-              <Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
+              <Reply {m} anchorId={m.id} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} />
             {/each}
           </div>
         {/each}

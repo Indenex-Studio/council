@@ -18,6 +18,8 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   let expected = s.scrollTop;
   let previousEnd = 0;
   let newest: HTMLElement | undefined;
+  let pinnedFinal: HTMLElement | undefined;
+  let knownItems = new Set<string>();
   let anchor: HTMLElement | undefined;
   let offset = 0;
   let hasMine = false;
@@ -32,14 +34,25 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     const edge = s.getBoundingClientRect().top;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (rows[mid].getBoundingClientRect().bottom <= edge) lo = mid + 1;
+      if (rows[mid].getBoundingClientRect().bottom <= edge + 6) lo = mid + 1;
       else hi = mid;
     }
     anchor = rows[lo] as HTMLElement | undefined;
+    // Ask lays replies side by side. Save the visible reply ID, not the
+    // anonymous grid or the preceding prompt (which can be screens away).
+    if (anchor?.classList.contains("panels")) {
+      const pane = anchor.getBoundingClientRect();
+      const replies = anchor.querySelectorAll<HTMLElement>(":scope > [data-item]");
+      anchor = Array.from(replies).find(reply => {
+        const box = reply.getBoundingClientRect();
+        return box.right > pane.left && box.left < pane.right && box.bottom > edge;
+      }) ?? anchor;
+    }
     if (anchor) offset = top(anchor);
   }
 
   function pause() {
+    pinnedFinal = undefined;
     typing = opening = following = false;
     focus = null;
     remember();
@@ -62,15 +75,40 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
 
   function layout() {
     if (!s.isConnected) return;
-    const previous = newest;
     if (dirty) {
       dirty = false;
-      newest = Array.from(s.querySelectorAll<HTMLElement>(":scope > [data-item], :scope > .live")).at(-1);
+      const rows = Array.from(s.querySelectorAll<HTMLElement>(":scope > [data-item], :scope > .live"));
+      const previous = newest;
+      newest = rows.at(-1);
       hasMine = !!s.querySelector(mine);
+
+      // A seat can finish above another seat that is still streaming. Only
+      // hand off to a newly persisted reply for that seat, never its history.
+      function replacement(row: HTMLElement) {
+        const { item, seat } = row.dataset;
+        if (item) return s.querySelector<HTMLElement>(`[data-item="${CSS.escape(item)}"]`) ?? undefined;
+        if (!seat) return;
+        return rows.find(el => el.dataset.seat === seat && el.dataset.item &&
+          !knownItems.has(el.dataset.item));
+      }
+      if (anchor && !s.contains(anchor)) {
+        anchor = replacement(anchor);
+        if (anchor?.dataset.item && !following) history?.save({ id: anchor.dataset.item, offset });
+      }
+      // If the followed seat finishes first, its saved row can move above
+      // the other stream. Stay with it through that sibling's completion.
+      if (newest !== previous && previous?.matches(".live") && !s.contains(previous)) {
+        const final = replacement(previous);
+        if (following && !typing && newest?.matches(".live")) pinnedFinal = final;
+        else if (newest !== final) pinnedFinal = undefined;
+      } else if (newest !== previous) {
+        pinnedFinal = undefined;
+      }
+      knownItems = new Set(rows.flatMap(el => el.dataset.item ? [el.dataset.item] : []));
     }
     const end = max();
     // ResizeObserver can run before the queued scroll event in this frame.
-    if (end >= previousEnd && Math.abs(s.scrollTop - expected) > 0.5) scroll();
+    if (!focus && end >= previousEnd && Math.abs(s.scrollTop - expected) > 0.5) scroll();
     previousEnd = end;
     let target = s.scrollTop;
     if (focus) {
@@ -95,11 +133,9 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       target = newest.matches(".live") ? target + top(newest) - 12 : end;
     } else if (following && newest && !typing) {
       // Catch up only as far as the start of this reply, even on a large first delta.
-      target += Math.max(0, top(newest) - 12);
-    } else if (anchor) {
-      // A final row can replace the live node while the reader is inside it.
-      if (!anchor.isConnected && anchor === previous && previous.matches(".live")) anchor = newest;
-      if (anchor?.isConnected) target += top(anchor) - offset;
+      target += pinnedFinal?.isConnected ? top(pinnedFinal) - 12 : Math.max(0, top(newest) - 12);
+    } else if (anchor?.isConnected) {
+      target += top(anchor) - offset;
     }
     target = Math.max(0, Math.min(end, target));
     if (Math.abs(target - s.scrollTop) > 0.5) s.scrollTop = target;
@@ -132,6 +168,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   s.addEventListener("touchmove", pause, options);
   s.addEventListener("latest", () => {
     focus = null;
+    pinnedFinal = undefined;
     typing = opening = false;
     following = true;
     s.scrollTop = expected = max();
@@ -144,6 +181,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     typing = !!e.target.value;
   }, options);
   s.addEventListener("sent", () => {
+    pinnedFinal = undefined;
     typing = opening = false;
     // A send can resolve after its own message was already rendered.
     if (following) {

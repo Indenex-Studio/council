@@ -248,13 +248,14 @@ async def measure(browser, width):
         for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"idle"});
         await settle();
         const samples = [];
-        for (const first of ["c1","r1"]) for (const reading of ["c1","r1"]) {
+        for (const first of ["c1","r1"]) for (const reading of ["c1","r1","auto"]) {
             const round = samples.length;
             const replies = {};
             s.dispatchEvent(new Event("latest"));
             await frame();
             input.focus();
-            await typeDraft("compose", 3);
+            const auto = reading==="auto";
+            if (!auto) await typeDraft("compose", 3);
             const held = s.scrollTop;
             for (const thread_id of ["c1","r1"]) {
                 const id = thread_id+"-reply-"+round;
@@ -263,14 +264,14 @@ async def measure(browser, width):
                 emit({kind:"delta", thread_id, text});
                 await frame();
             }
-            const typingDrift = s.scrollTop-held;
-            const marker = replies[reading].id;
+            const typingDrift = auto ? 0 : s.scrollTop-held;
+            const marker = replies[auto ? "r1" : reading].id;
             const y = () => {
                 const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.includes(marker));
                 if (rows.length!==1) throw Error("Expected one copy of "+marker);
                 return rows[0].getBoundingClientRect().top;
             };
-            s.scrollTop += y()-s.getBoundingClientRect().top+510;
+            if (!auto) s.scrollTop += y()-s.getBoundingClientRect().top+510;
             await frame();
             const before = y();
             let drift = 0;
@@ -284,7 +285,7 @@ async def measure(browser, width):
                 drift = Math.max(drift, Math.abs(y()-before));
             }
             samples.push({first,reading,drift,typingDrift,focus:document.activeElement===input &&
-                input.selectionStart===3 && input.value==="compose"});
+                (auto || (input.selectionStart===3 && input.value==="compose"))});
         }
         return samples;
     }""")

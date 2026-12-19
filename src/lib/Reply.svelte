@@ -8,7 +8,7 @@
   import { artifacts } from "./artifacts.svelte";
   import { parkMessage, saveMessage } from "./knowledge";
 
-  let { m, kind, account, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
+  let { m, kind, account, anchorId, compact = false, retry = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; anchorId?: string; compact?: boolean; retry?: boolean; projectId?: string | null; chatId?: string | null } = $props();
   let saved = $state(false);
   let parked = $state(false);
   async function park() {
@@ -69,7 +69,7 @@
   }
 </script>
 
-<article class="reply" class:compact class:bad={!running && m.status !== "done"}>
+<article class="reply" data-item={anchorId} class:compact class:bad={!running && m.status !== "done"}>
   <header class="row">
     <BackendMark {kind} size={16} />
     <strong class="name">{m.label}</strong>
