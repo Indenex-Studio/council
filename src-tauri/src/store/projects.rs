@@ -25,6 +25,8 @@ pub struct WorkerTools {
     pub repo_settings: bool,
     /// New Codex workers run in the cloud (Codex cloud tasks) unless told otherwise.
     pub cloud_default: bool,
+    /// Independent opt-in for Claude Code web sessions.
+    pub claude_cloud_default: bool,
     /// Codex cloud environment id for this project (empty = the CLI's default for the repo).
     pub codex_cloud_env: String,
     /// Repo folders (besides the root's .md files, docs/ and wiki/) whose Markdown goes into Knowledge.
@@ -33,7 +35,7 @@ pub struct WorkerTools {
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
     }
 }
 

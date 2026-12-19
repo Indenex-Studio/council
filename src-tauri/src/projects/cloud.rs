@@ -1,4 +1,5 @@
-//! Cloud workers: Codex cloud tasks. They run in OpenAI's cloud environment for the repo (its CPU and
+//! Shared cloud brief and delivery. Claude Code uses a fresh launcher in claude_cloud.
+//! Codex cloud tasks. They run in OpenAI's cloud environment for the repo (its CPU and
 //! memory, not this computer's), push their branch to GitHub, and Council reviews and opens the PR
 //! from that branch.
 //!
@@ -76,6 +77,9 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
 
 /// The branch's latest commit on GitHub (None if it isn't there yet).
 pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> Result<Option<String>> {
+    if super::claude_cloud::applies(thread) {
+        return super::claude_cloud::delivery(st, project, thread).await;
+    }
     let repo = project.github_repo.clone().context("No GitHub repo")?;
     let branch = thread.branch.clone().context("No branch")?;
     crate::github::branch_head(st, &repo, &branch).await
