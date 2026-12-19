@@ -131,6 +131,12 @@ class ProjectStore {
   private streams = new Map<string, string>();
   private changedWhileOpening = new Set<string>();
 
+  private clearStream(id: string) {
+    this.streams.delete(id);
+    delete this.chatLive[id];
+    if (this.view?.thread.id === id) this.live = "";
+  }
+
   async openChat(projectId: string | null) {
     // A send can finish after its component was destroyed. Don't let its
     // refresh take ownership of a different route or subscribe the mount effect.
@@ -168,6 +174,8 @@ class ProjectStore {
           if (seat === chat.coordinator) chat.coordinator_running = process.running;
           else chat.reviewer_running = process.running;
         }
+        const running = seat === chat.coordinator ? chat.coordinator_running : chat.reviewer_running;
+        if (!running) this.clearStream(seat.id);
         const text = this.streams.get(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -207,6 +215,7 @@ class ProjectStore {
   private opening: OpeningThread | null = null;
   private itemPositions = new Map<string, number>();
   private headerRequest = 0;
+  private runningRequest = 0;
   private activityRevision = 0;
   private planRevision = 0;
   private processRevision = 0;
@@ -224,6 +233,9 @@ class ProjectStore {
       if (this.opening !== opening) return;
       this.itemPositions = opening.merge(view);
       this.view = view;
+      // A reconnect can miss the final assistant item and process exit.
+      // Use the merged result so a newer registration wins over a stale read.
+      if (view.running === false) this.clearStream(id);
       this.live = this.streams.get(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
     } catch (e) {
@@ -233,13 +245,43 @@ class ProjectStore {
     }
   }
 
+  private applyRunning(view: ThreadView, request: number, running: boolean) {
+    if (this.view !== view || request !== this.runningRequest) return;
+    view.running = running;
+    if (!running) this.clearStream(view.thread.id);
+  }
+
   private async refreshLiveness(view: ThreadView) {
-    // The view identity protects A-B-A navigation. A later status refresh
-    // on the same view also supersedes this read.
-    const request = ++this.headerRequest;
+    const request = ++this.runningRequest;
     try {
       const running = await api.threadRunning(view.thread.id);
-      if (this.view === view && request === this.headerRequest) view.running = running;
+      this.applyRunning(view, request, running);
+    } catch (e) {
+      if (this.view === view && request === this.runningRequest) this.error = String(e);
+    }
+  }
+
+  private async refreshHeader(view: ThreadView) {
+    const request = ++this.headerRequest;
+    const running = ++this.runningRequest;
+    const activity = this.activityRevision;
+    const plan = this.planRevision;
+    try {
+      const fresh = await api.threadGet(view.thread.id);
+      if (this.view !== view || request !== this.headerRequest) return;
+      // An exit supersedes liveness, but the worktree check still matters
+      // for the removal prompt. A new registration supersedes both reads.
+      view.dirty = fresh.dirty;
+      view.delivery = fresh.delivery;
+      this.applyRunning(view, running, fresh.running);
+      const current = view.thread;
+      view.thread = {
+        ...fresh.thread,
+        status: current.status,
+        error: current.error,
+        last_activity: activity === this.activityRevision ? fresh.thread.last_activity : current.last_activity,
+        plan: plan === this.planRevision ? fresh.thread.plan : current.plan,
+      };
     } catch (e) {
       if (this.view === view && request === this.headerRequest) this.error = String(e);
     }
@@ -259,10 +301,8 @@ class ProjectStore {
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
     if (e.kind === "process") {
-      if (!e.running) {
-        this.streams.delete(id);
-        if (seat) delete this.chatLive[id];
-      }
+      // A new generation also ends the previous stream when its exit was missed.
+      this.clearStream(id);
       // Registry changes carry all the liveness data. No history read needed.
       if (c?.coordinator?.id === id) this.chat = { ...c, coordinator_running: e.running };
       else if (c?.reviewer?.id === id) this.chat = { ...c, reviewer_running: e.running };
@@ -284,9 +324,9 @@ class ProjectStore {
     if (!v || v.thread.id !== e.thread_id) return;
     switch (e.kind) {
       case "process":
-        ++this.headerRequest;
+        ++this.runningRequest;
+        if (e.running) ++this.headerRequest;
         v.running = e.running;
-        if (!e.running) this.live = "";
         break;
       case "item":
         // The snapshot can already contain this reply before its event
@@ -302,26 +342,12 @@ class ProjectStore {
         if (i !== undefined) v.items[i] = e.item;
         break;
       }
-      case "status": {
-        const request = ++this.headerRequest;
-        const activity = this.activityRevision;
-        const plan = this.planRevision;
+      case "status":
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
-        // Running state may have changed (process ended): reload the header data.
-        void api.threadGet(v.thread.id).then((nv) => {
-          if (this.view === v && request === this.headerRequest) {
-            this.view.running = nv.running;
-            this.view.dirty = nv.dirty;
-            // Only merge fields whose events did not overtake this read.
-            if (activity !== this.activityRevision) nv.thread.last_activity = v.thread.last_activity;
-            if (plan !== this.planRevision) nv.thread.plan = v.thread.plan;
-            this.view.thread = nv.thread;
-          }
-        });
+        void this.refreshHeader(v);
         break;
-      }
       case "delta":
         this.live += e.text;
         break;
