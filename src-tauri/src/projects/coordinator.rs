@@ -404,16 +404,24 @@ pub struct ChatView {
     /// Both seats' timelines merged in time order; a user message sent to both appears once.
     pub items: Vec<Item>,
     pub has_older: bool,
+    pub revision: String,
+    pub unchanged: bool,
     pub decisions: Vec<crate::store::Decision>,
 }
 
-pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
     let coordinator = st.store.seat_thread(project_id, "coordinator")?;
     let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+    let mut versions = Vec::new();
+    for t in [&coordinator, &reviewer].into_iter().flatten() {
+        versions.push((&t.kind, &t.id, &t.session_id, st.store.thread_revision(&t.id)?));
+    }
+    let revision = serde_json::to_string(&(project_id, versions, limit))?;
+    let unchanged = known == Some(revision.as_str());
     let mut items: Vec<Item> = vec![];
     let mut seen = std::collections::HashSet::new();
     let mut has_older = false;
-    for t in [&coordinator, &reviewer].into_iter().flatten() {
+    for t in [&coordinator, &reviewer].into_iter().flatten().filter(|_| !unchanged) {
         let rows = if let Some(n) = limit {
             let primary = coordinator.as_ref().filter(|c| c.id != t.id).map(|c| c.id.as_str());
             let (rows, more) = st.store.timeline(&t.id, n, true, primary)?;
@@ -442,6 +450,8 @@ pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>) -> R
         });
     }
     Ok(ChatView {
+        revision,
+        unchanged,
         has_older,
         coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
         reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },

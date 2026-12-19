@@ -259,6 +259,30 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_answered ON messages(chat_id) WHERE speaker = 'seat' AND status = 'done';
     CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
     "#,
+    // Per-conversation validators. In-place changes (including answered approvals and
+    // finished replies) count even when neither the last row nor its timestamp changes.
+    r#"
+    ALTER TABLE threads ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER thread_items_rev_insert AFTER INSERT ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = new.thread_id;
+    END;
+    CREATE TRIGGER thread_items_rev_update AFTER UPDATE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id IN (old.thread_id, new.thread_id);
+    END;
+    CREATE TRIGGER thread_items_rev_delete AFTER DELETE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = old.thread_id;
+    END;
+    ALTER TABLE chats ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_rev_insert AFTER INSERT ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = new.chat_id;
+    END;
+    CREATE TRIGGER messages_rev_update AFTER UPDATE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id IN (old.chat_id, new.chat_id);
+    END;
+    CREATE TRIGGER messages_rev_delete AFTER DELETE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = old.chat_id;
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

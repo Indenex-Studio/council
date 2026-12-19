@@ -383,5 +383,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();
+  if (cmd === "project_chat" || cmd === "thread_get" || cmd === "chat_get") {
+    const view = r as Record<string, unknown>;
+    const rows = cmd === "chat_get" ? "messages" : "items";
+    // Mock project rows are generated with a fresh timestamp on every call.
+    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, view[rows]],
+      (key, value) => cmd === "project_chat" && key === "created_at" ? undefined : value);
+    const unchanged = args.known === revision;
+    return { ...view, revision, unchanged, [rows]: unchanged ? [] : view[rows] } as T;
+  }
   return r as T;
 }

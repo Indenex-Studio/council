@@ -673,19 +673,28 @@ pub struct ChatView {
     pub messages: Vec<Message>,
     pub running_group: bool,
     pub has_older: bool,
+    pub revision: String,
+    pub unchanged: bool,
     pub latest_summary: Option<String>,
     pub has_answer: bool,
 }
 
-pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
     let chat = st.store.chat(id)?;
+    let seats = st.store.seats(id)?;
+    let sessions: Vec<_> = seats.iter().map(|s| (&s.id, &s.session_id)).collect();
+    let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, sessions, limit, st.store.chat_revision(id)?))?;
+    let unchanged = known == Some(revision.as_str());
     let (messages, has_older) = match limit {
+        _ if unchanged => (Vec::new(), false),
         Some(n) => st.store.recent_messages(id, n, chat.kind == "ask")?,
         None => (st.store.messages(id)?, false),
     };
     Ok(ChatView {
         chat,
-        seats: st.store.seats(id)?,
+        seats,
+        revision,
+        unchanged,
         messages,
         has_older,
         latest_summary: st.store.latest_summary(id)?,
