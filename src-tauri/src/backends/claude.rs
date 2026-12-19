@@ -1,4 +1,6 @@
-//! Claude Code (`claude`) command plans and stream-json parsing.
+#[path = "claude_cloud.rs"]
+pub mod cloud;
+// Claude Code (`claude`) command plans and stream-json parsing.
 
 use super::*;
 use serde_json::json;

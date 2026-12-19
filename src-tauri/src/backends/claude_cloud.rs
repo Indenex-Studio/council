@@ -1,0 +1,244 @@
+//! Claude Code web sessions. A launch receipt is never a turn result.
+use super::{account_env, Account, BackendKind};
+use anyhow::{bail, ensure, Context, Result};
+use std::{fs::File, io::Read, os::fd::FromRawFd, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
+
+const URL: &str = "https://claude.ai/code/";
+pub fn valid_id(id: &str) -> bool {
+    id.strip_prefix("session_")
+        .or_else(|| id.strip_prefix("cse_"))
+        .is_some_and(|s| {
+            (8..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+}
+
+fn receipt(output: &str) -> Option<String> {
+    let mut lines = output
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("View:")?.trim().strip_prefix(URL));
+    let id = lines.next()?;
+    (valid_id(id) && lines.next().is_none()).then(|| id.to_owned())
+}
+
+pub struct Client<'a> {
+    pub program: &'a Path,
+    pub account: &'a Account,
+    pub cwd: &'a Path,
+}
+
+impl Client<'_> {
+    fn command(&self) -> Command {
+        let mut c = Command::new(self.program);
+        let (set, remove) = account_env(self.account);
+        c.current_dir(self.cwd)
+            .envs(set)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        for k in remove {
+            c.env_remove(k);
+        }
+        for k in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDECODE",
+        ] {
+            c.env_remove(k);
+        }
+        c.env("NO_COLOR", "1");
+        c
+    }
+    async fn output(&self, args: &[&str]) -> Result<String> {
+        let out = timeout(Duration::from_secs(30), self.command().args(args).output())
+            .await
+            .context("Claude CLI timed out")??;
+        ensure!(
+            out.status.success(),
+            "Claude CLI refused the request. Check sign-in, trust and cloud access manually."
+        );
+        Ok(String::from_utf8(out.stdout)?)
+    }
+    pub async fn check(&self) -> Result<()> {
+        ensure!(
+            self.account.kind == BackendKind::Claude,
+            "Expected a Claude account"
+        );
+        let help = self.output(&["--help"]).await?;
+        ensure!(help.lines().any(|l|l.trim_start().starts_with("--cloud ") && l.contains("description") && l.contains("session_id")) &&
+            ["--print","--strict-mcp-config","--setting-sources","--output-format"].iter().all(|s|help.contains(s)),
+            "This Claude Code version doesn't advertise cloud launch and session messaging. Update it first.");
+        let auth = self.output(&["auth", "status", "--json"]).await?;
+        let v: serde_json::Value =
+            serde_json::from_str(&auth).context("Cannot verify Claude account")?;
+        ensure!(
+            v["loggedIn"] == true && v["authMethod"] == "claude.ai",
+            "Sign in to Claude Code with a Claude subscription first"
+        );
+        Ok(())
+    }
+    pub async fn send(&self, id: &str, msg: &str) -> Result<()> {
+        ensure!(
+            valid_id(id),
+            "Missing or invalid Claude session. Check claude.ai/code manually."
+        );
+        self.check().await?;
+        let out = self
+            .output(&[
+                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+                "--output-format",
+                "json",
+                "-p",
+                &format!("Council follow-up:\n{msg}"),
+                "--cloud",
+                id,
+            ])
+            .await?;
+        let v: serde_json::Value = serde_json::from_str(&out)?;
+        ensure!(
+            v["ok"] == true && v["session_id"] == id,
+            "Unconfirmed follow-up. Check the web session before retrying."
+        );
+        Ok(())
+    }
+    // Creation requires a terminal. Read only, never answer onboarding, permission or trust prompts.
+    pub async fn launch(&self, brief: &str) -> Result<String> {
+        self.check().await?;
+        let (mut master, mut slave) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: 40,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty initializes two distinct owned descriptors on success.
+        let (mut reader, terminal) = unsafe {
+            ensure!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size
+                ) == 0,
+                "Cannot open Claude launch terminal"
+            );
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        // SAFETY: both descriptors are alive until after spawn. Don't leak the master into the child.
+        unsafe {
+            ensure!(
+                libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                    && libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                    && libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK) == 0,
+                "Cannot configure Claude launch terminal"
+            );
+        }
+        let mut child = self
+            .command()
+            .args([
+                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+                "--cloud",
+                brief,
+            ])
+            .stdin(terminal.try_clone()?)
+            .stdout(terminal.try_clone()?)
+            .stderr(terminal)
+            .spawn()?;
+        let result=timeout(Duration::from_secs(60),async{
+            let mut bytes=Vec::new();
+            let mut buf=[0;4096];
+            loop{
+                match reader.read(&mut buf){
+                    Ok(0)=>break,
+                    Ok(n)=>bytes.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{sleep(Duration::from_millis(50)).await;continue;}
+                    Err(_)=>break
+                }
+                ensure!(bytes.len()<256*1024,"Unexpected Claude terminal output");
+                let text=String::from_utf8_lossy(&bytes);
+                if let Some((lines,_))=text.rsplit_once('\n'){
+                    if let Some(id)=receipt(lines){return Ok(id)}
+                }
+            }
+            bail!("Claude launch unconfirmed. Check version, permissions, sign-in and claude.ai/code before creating another worker.")
+        }).await;
+        let _ = child.kill().await;
+        result.context("Claude launch timed out. Check claude.ai/code for a session or a pending trust prompt. No automatic retry.")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn fake_cli_cloud_only() {
+        let d = tempfile::tempdir().unwrap();
+        let program = d.path().join("claude");
+        std::fs::write(&program,r#"#!/usr/bin/python3
+import sys, os, pathlib
+args=sys.argv[1:]
+assert os.environ['CLAUDE_CONFIG_DIR']==os.getcwd()
+mode=pathlib.Path('mode').read_text()
+if args==['--help']:
+    print('--print --strict-mcp-config --setting-sources --output-format')
+    if mode!='old': print('--cloud [description|session_id|url]')
+elif args==['auth','status','--json']:
+    print('{"loggedIn":false}' if mode=='login' else '{"loggedIn":true,"authMethod":"claude.ai"}')
+else:
+    pathlib.Path('called').write_text(str(args))
+    assert args[:3]==['--strict-mcp-config','--setting-sources','']
+    if mode=='denied': sys.exit(1)
+    if '-p' in args:
+        assert args[3:]==['--output-format','json','-p','Council follow-up:\n--local','--cloud','session_12345678']
+        print('{"ok":true,"session_id":"session_12345678"}')
+    else:
+        assert args[3:]==['--cloud','Council task'] and sys.stdin.isatty()
+        print('View: https://claude.ai/code/session_12345678')
+"#).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let account = Account {
+            id: "a".into(),
+            name: "A".into(),
+            folder: Some(d.path().into()),
+            kind: BackendKind::Claude,
+        };
+        let client = Client {
+            program: &program,
+            account: &account,
+            cwd: d.path(),
+        };
+        for mode in ["old", "login", "denied"] {
+            std::fs::write(d.path().join("mode"), mode).unwrap();
+            assert!(client.launch("Council task").await.is_err());
+            assert_eq!(d.path().join("called").exists(), mode == "denied");
+        }
+        std::fs::write(d.path().join("mode"), "ok").unwrap();
+        let id = client.launch("Council task").await.unwrap();
+        assert_eq!(id, "session_12345678");
+        client.send(&id, "--local").await.unwrap();
+        assert!(client.send("--cloud", "oops").await.is_err());
+        for bad in [
+            "View: https://evil.net/code/session_12345678",
+            "View: https://claude.ai/code/session_12345678/../x",
+            "session_12345678",
+        ] {
+            assert!(receipt(bad).is_none());
+        }
+    }
+}
