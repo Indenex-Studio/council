@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -75,7 +76,7 @@
     }
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    if (isSend(e)) {
       e.preventDefault();
       void send();
     }
@@ -259,7 +260,7 @@
 
   <div class="composer card">
     <textarea rows="3" bind:value={text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done?" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Ctrl+Enter to send{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 

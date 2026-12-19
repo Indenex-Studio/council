@@ -3,6 +3,8 @@
   import AccountStrip from "./AccountStrip.svelte";
   import { chat } from "./chat.svelte";
   import { projects, statusInfo } from "./projects.svelte";
+  import { groupThreads } from "./threadGroups";
+  import type { Thread } from "./api.svelte";
 
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
   const sec = $derived(app.view.kind === "project" ? app.view.section : app.view.kind === "thread" ? "thread" : null);
@@ -13,6 +15,13 @@
   });
 
   let indexQ = $state("");
+
+  // Which thread groups are open (remembered on this computer).
+  let open = $state<Record<string, boolean>>((() => { try { return JSON.parse(localStorage.getItem("council.threadGroups") ?? "{}"); } catch { return {}; } })());
+  function toggle(k: string, was: boolean) {
+    open[k] = !was;
+    try { localStorage.setItem("council.threadGroups", JSON.stringify(open)); } catch { /* not kept */ }
+  }
   function openChat(id: string | null) {
     app.view = { kind: "ask" };
     void chat.open(id);
@@ -57,10 +66,22 @@
       <div class="recent">
         <button class="item sub" class:active={sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}><span class="icon small">💬</span> Project chat</button>
         <div class="subhead row small muted"><span class="grow">Threads</span><button class="ghost tiny" onclick={() => (app.view = { kind: "project", id: p.id, section: "new_thread" })} title="New thread">+</button></div>
-        {#each projects.threads[p.id] ?? [] as t (t.id)}
-          <button class="item sub thr" class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {statusInfo[t.status]?.label}">
-            <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{t.title}</span>
+        {#snippet thr(t: Thread, inner: boolean, prefix = "")}
+          <button class="item sub thr" class:inner class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {statusInfo[t.status]?.label}">
+            <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{prefix && t.title.toLowerCase().startsWith(prefix.toLowerCase() + " ") ? t.title.slice(prefix.length + 1) : t.title}</span>
           </button>
+        {/snippet}
+        {#each [groupThreads(projects.threads[p.id] ?? [])] as tg}
+        {#each tg.active as t (t.id)}{@render thr(t, false)}{/each}
+        {#each tg.groups as g (g.key)}
+          {@const k = p.id + "/" + g.key}
+          {@const holdsOpen = app.view.kind === "thread" && g.threads.some((t) => app.view.kind === "thread" && t.id === app.view.id)}
+          {@const isOpen = open[k] ?? holdsOpen}
+          <button class="item sub grp" onclick={() => toggle(k, isOpen)} aria-expanded={isOpen} title="{g.threads.length} threads">
+            <span class="chev">{isOpen ? "▾" : "▸"}</span><span class="t grow">{g.label}</span><span class="count small">{g.threads.length}</span>
+          </button>
+          {#if isOpen}{#each g.threads as t (t.id)}{@render thr(t, true, g.key.startsWith("p:") ? g.label : "")}{/each}{/if}
+        {/each}
         {/each}
         {#each projects.groupChats[p.id] ?? [] as g (g.id)}
           <button class="item sub" class:active={app.view.kind === "project" && app.view.section === "group" && app.view.chat === g.id} onclick={() => (app.view = { kind: "project", id: p.id, section: "group", chat: g.id })} title={g.title}><span class="icon small">⁂</span> <span class="t">{g.title.replace(/^.*?: /, "") || "Group chat"}</span></button>
@@ -126,6 +147,9 @@
   .sub { font-size: 13px; padding: 4px 10px 4px 14px; }
   .thr { padding-left: 24px; gap: 7px; }
   .subhead { padding: 4px 10px 0 14px; }
+  .grp { gap: 6px; }
+  .grp .chev { width: 10px; font-size: 10px; opacity: 0.7; }
+  .thr.inner { padding-left: 30px; }
   .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .section { padding: 14px 10px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
   .tiny { padding: 0 6px; font-size: 12px; text-transform: none; letter-spacing: 0; }

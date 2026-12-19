@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -55,7 +56,7 @@
     }
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    if (isSend(e)) {
       e.preventDefault();
       void send();
     }
@@ -124,7 +125,7 @@
       </div>
       <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} bind:value={prompt} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
-        <span class="grow small muted">Ctrl+Enter to send · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
+        <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
         <MicButton onText={(t) => (prompt = joinText(prompt, t))} />
         <button class="primary" onclick={send} disabled={!prompt.trim() || chosen.length === 0 || sending}>Send</button>
       </div>

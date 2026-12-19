@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -58,7 +59,7 @@
     if (!running) await chat.run(() => api.groupRun(v.chat.id, 1, only));
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    if (isSend(e)) {
       e.preventDefault();
       void post();
     }
@@ -159,7 +160,7 @@
     </div>
     <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
-      <span class="grow small muted">Ctrl+Enter to send · @name for one model</span>
+      <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
       <MicButton onText={(t) => (text = joinText(text, t))} />
       <select bind:value={to} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
         <option value="">Everyone answers</option>
