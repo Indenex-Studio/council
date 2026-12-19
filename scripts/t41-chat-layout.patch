@@ -1,7 +1,7 @@
 From: Indenex <15364122+Indenex@users.noreply.github.com>
 Subject: [PATCH] Keep chat text and composers stable through streaming and snapshot replacement
 
-Adapt Council T46 to the performance integration at cc76cc9. Keep its history
+Adapt Council T46 to the performance integration at 53a90c8. Keep its history
 cache, draft ownership, pagination and approval gating. Run the browser test
 with python scripts/chat-layout.py against the Vite devmock on port 1420.
 
@@ -9,10 +9,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/scripts/chat-layout.py b/scripts/chat-layout.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d18811605992f904
+index 0000000000000000000000000000000000000000..263c6e55bf16dcfdc773cdd8935cd059a96ce4bc
 --- /dev/null
 +++ b/scripts/chat-layout.py
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,227 @@
 +"""Run with Python Playwright and system Chromium against npx vite --port 1420."""
 +from shutil import which
 +from playwright.sync_api import sync_playwright
@@ -52,6 +52,8 @@ index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d1881160
 +        const scroll = $(".chat .scroll"), input = $(".composer textarea");
 +        const geometry = () => [input, $(".composer"), $(".sidebar")].flatMap(el => {
 +            const {x,y,width,height} = el.getBoundingClientRect();
++            if (el === input && document.elementFromPoint(x+width/2, y+height/2) !== input)
++                throw Error("Composer input obscured");
 +            return [x,y,width,height];
 +        });
 +        const event = e => emit({thread_id:"c1", ...e});
@@ -63,6 +65,11 @@ index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d1881160
 +            await frame();
 +            scroll.dispatchEvent(new Event("latest"));
 +        }
++        // Scroll events run after this task. The first delta can extend the
++        // transcript before the event for reaching its old bottom is delivered.
++        scroll.scrollTop -= 90;
++        await frame();
++        scroll.scrollTop = scroll.scrollHeight;
 +        event({kind:"delta", text:"MARKER\n\n" + "Streaming paragraph.\n\n".repeat(60)});
 +        await frame();
 +        const anchor = () => [...scroll.querySelectorAll(".assistant .md")].at(-1)
@@ -125,8 +132,16 @@ index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d1881160
 +        $(".jump [title='Latest']").click();
 +        await frame();
 +        const latest = scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop;
++        const arrived = new Promise((resolve, reject) => {
++            const timeout = setTimeout(() => reject(Error("Jump did not settle")), 4000);
++            scroll.addEventListener("scrollend", () => {
++                clearTimeout(timeout);
++                resolve();
++            }, {once:true});
++        });
 +        $(".jump [title='Your previous message']").click();
-+        await new Promise(resolve => setTimeout(resolve, 750));
++        await arrived;
++        await frame();
 +        const jumped = scroll.scrollTop;
 +        event({kind:"delta", text:"more\n\n".repeat(20)});
 +        await frame();
@@ -225,32 +240,11 @@ index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d1881160
 +        assert r["pending"] == r["final"] == 1 and abs(r["reading"]) <= 1
 +        assert abs(r["reflow"]) <= 1 and abs(r["latest"]) <= 1 and r["clipped"] == 0
 +        assert r["restored"] and r["jumped"] and abs(r["navigation"]) <= 1
-diff --git a/src/lib/UpdateBanner.svelte b/src/lib/UpdateBanner.svelte
-index 7819dfbc69569d15213d3717ae195d0bb9512b84..5616a715502065d196531eab40c5cb6e9abb9b48 100644
---- a/src/lib/UpdateBanner.svelte
-+++ b/src/lib/UpdateBanner.svelte
-@@ -18,7 +18,8 @@
-       {:else}
-         <b>Council {version} is available</b> (you have {s.current}).
-       {/if}
--      {#if running}Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
-+      <!-- Reserve the warning's line breaks while the worker list loads or changes. -->
-+      <span class:reserved={!running}>Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.</span>
-       {#if updates.error}<span class="err">{updates.error}</span>{/if}
-     </span>
-     <button class="primary" disabled={updates.busy || s.installing} onclick={() => updates.install()}>{updates.busy ? "Restarting…" : s.ready ? "Restart now" : "Update and restart"}</button>
-@@ -28,5 +29,6 @@
-
- <style>
-   .banner { gap: 8px; padding: 8px 12px; margin: 8px 12px 0; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); }
-+  .reserved { visibility: hidden; }
-   .err { color: var(--danger, #c33); margin-left: 6px; }
- </style>
 diff --git a/src/app.css b/src/app.css
-index a3fafe26bc9c1926329f5734ad88e07add5fab33..b28f940dd4be39255eef86258b86cb48274c3d6e 100644
+index a3fafe26bc9c1926329f5734ad88e07add5fab33..bd148e2805f5c27f7a16ba50fbc6b7507504e500 100644
 --- a/src/app.css
 +++ b/src/app.css
-@@ -117,3 +117,18 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
+@@ -117,3 +117,17 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
  /* A message the Index jumped to. */
  .flash { animation: council-flash 2.2s ease-out; border-radius: 6px; }
  @keyframes council-flash { 0%, 30% { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); } 100% { background: transparent; box-shadow: none; } }
@@ -262,13 +256,12 @@ index a3fafe26bc9c1926329f5734ad88e07add5fab33..b28f940dd4be39255eef86258b86cb48
 +  overflow: clip;
 +}
 +.centre > :is(.chat, .thread, .ask, .group) { flex: 1; min-height: 0; }
-+:is(.chat, .thread, .ask, .group) > .scroll {
++:where(.chat, .thread, .ask, .group) > .scroll {
 +  min-height: 0;
 +  scrollbar-gutter: stable;
 +  overflow-anchor: none;
 +}
 +:is(.chat, .thread, .ask, .group) > .scroll > * { flex-shrink: 0; min-width: 0; }
-+:is(.chat, .thread, .ask, .group) > :is(.composer, .controls) { flex: none; }
 diff --git a/src/lib/JumpNav.svelte b/src/lib/JumpNav.svelte
 index 07c8395c82e4eb6ec225f7e5ea4ccca380fb997a..892c57def94bbc876979d46290af1bd281238da2 100644
 --- a/src/lib/JumpNav.svelte
@@ -439,6 +432,20 @@ index 07c8395c82e4eb6ec225f7e5ea4ccca380fb997a..892c57def94bbc876979d46290af1bd2
    .jump:hover { opacity: 1; }
    .jump button { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 12px; line-height: 1; }
  </style>
+diff --git a/src/lib/UpdateBanner.svelte b/src/lib/UpdateBanner.svelte
+index 7819dfbc69569d15213d3717ae195d0bb9512b84..18746b4286ee5b91faa5066d81be0b95da037a0c 100644
+--- a/src/lib/UpdateBanner.svelte
++++ b/src/lib/UpdateBanner.svelte
+@@ -18,7 +18,8 @@
+       {:else}
+         <b>Council {version} is available</b> (you have {s.current}).
+       {/if}
+-      {#if running}Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
++      <!-- Reserve the warning's line breaks while the worker list loads or changes. -->
++      <span style:visibility={running ? undefined : "hidden"}>Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.</span>
+       {#if updates.error}<span class="err">{updates.error}</span>{/if}
+     </span>
+     <button class="primary" disabled={updates.busy || s.installing} onclick={() => updates.install()}>{updates.busy ? "Restarting…" : s.ready ? "Restart now" : "Update and restart"}</button>
 diff --git a/src/lib/devmock.ts b/src/lib/devmock.ts
 index 6b61ca8f5f953538d5a03fdd51f82043a4029930..2c42ffaae089ee31da19a5f26318c50f904bb046 100644
 --- a/src/lib/devmock.ts
@@ -453,10 +460,10 @@ index 6b61ca8f5f953538d5a03fdd51f82043a4029930..2c42ffaae089ee31da19a5f26318c50f
  }
  let chats: Chat[] = [];
 diff --git a/src/lib/follow.ts b/src/lib/follow.ts
-index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..93cae16835518bfdc0bd537e2ad2c996748bf31b 100644
+index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..477ea6e163ee6286c3baf16d8c8aa461d154eff5 100644
 --- a/src/lib/follow.ts
 +++ b/src/lib/follow.ts
-@@ -1,22 +1,151 @@
+@@ -1,22 +1,159 @@
 -// Chats: when something new arrives, bring the start of the newest message into view (near the top)
 -// and stay there while its text streams in below, instead of dragging the view down line by line. Only
 -// while you're following along: if you scrolled up to read, nothing moves.
@@ -479,6 +486,7 @@ index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..93cae16835518bfdc0bd537e2ad2c996
 +  let following = !focus;
 +  let typing = false;
 +  let expected = s.scrollTop;
++  let previousEnd = 0;
 +  let newest: HTMLElement | undefined;
 +  let anchor: HTMLElement | undefined;
 +  let offset = 0;
@@ -524,7 +532,11 @@ index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..93cae16835518bfdc0bd537e2ad2c996
 +  function scroll() {
 +    if (Math.abs(s.scrollTop - expected) > 0.5) {
 +      pause();
-+      following = max() - s.scrollTop <= 1;
++      // A scroll to the bottom and a new delta can land in the same frame.
++      // The scroll event sees the new height even though the user reached
++      // the previous end. Only resume on downward movement in that case.
++      following = max() - s.scrollTop <= 1 ||
++        (s.scrollTop > expected && Math.abs(previousEnd - s.scrollTop) <= 1);
 +      expected = s.scrollTop;
 +      if (following) history?.save();
 +      else if (anchor?.dataset.item) history?.save({ id: anchor.dataset.item, offset });
@@ -541,6 +553,9 @@ index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..93cae16835518bfdc0bd537e2ad2c996
 +      hasMine = !!s.querySelector(mine);
 +    }
 +    const end = max();
++    // ResizeObserver can run before the queued scroll event in this frame.
++    if (end >= previousEnd && Math.abs(s.scrollTop - expected) > 0.5) scroll();
++    previousEnd = end;
 +    let target = s.scrollTop;
 +    if (focus) {
 +      const el = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(focus)}"]`);
@@ -640,10 +655,10 @@ index 7857a2cf247c6dc875afd57bd49db147b157734f..390cfc1fa26f98b6a835ab6d9a586f35
    vi.spyOn(app, "load").mockResolvedValue();
    app.view = { kind: "project_new" };
 diff --git a/src/lib/timeline.svelte.ts b/src/lib/timeline.svelte.ts
-index 951dde8a675aabe7ee81b25fc2acd37ca934d76c..77ce41527181e4b7e2ac2635772808eb41366030 100644
+index e76b781a7e14168643ef2e1a693083f1c4b977e8..03a9678db2c9df4e3b178e8c4413521fe3ef3fa9 100644
 --- a/src/lib/timeline.svelte.ts
 +++ b/src/lib/timeline.svelte.ts
-@@ -210,6 +210,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
+@@ -243,6 +243,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
      if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
        const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
        if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
@@ -657,12 +672,12 @@ index 951dde8a675aabe7ee81b25fc2acd37ca934d76c..77ce41527181e4b7e2ac2635772808eb
      // Keep the first visible row when new items arrive while reading older history.
      if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
 diff --git a/src/lib/timeline.test.ts b/src/lib/timeline.test.ts
-index 6dc0b75825bd6d3d754090b48fb48e83e855d486..dac6d98fb19a17787a4d1f530b76bc68f0ec5674 100644
+index b341e2018f9d935e1efb2ca5e4500d54fd560d9c..80a253750aaf6797404eddbc77055f5e89de8283 100644
 --- a/src/lib/timeline.test.ts
 +++ b/src/lib/timeline.test.ts
-@@ -595,3 +595,18 @@ it("keeps a pending post and its round scoped to A when switching to another cha
-   expect(draft.text).toBe("next");
-   expect(chat.view?.chat.id).toBe("other");
+@@ -735,3 +735,18 @@ it.each(["active", "away", "snapshot"])("cancels a pending round on a confirmed
+     vi.useRealTimers();
+   }
  });
 +
 +it("replaces live text once in an expanded project before the next snapshot", async () => {
@@ -736,7 +751,7 @@ index daf21f7b921e0e5fb43060b76ec6e3084d49bcb8..5e6fee00fc539c99ccc5aa1a2b8c7639
    function onKey(e: KeyboardEvent) {
      if (isSend(e)) {
 diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
-index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e372eb7ad8 100644
+index 9d61a785286d6a2fef2d19397220e7a54d54d20a..c67f9df0404bc9ea02cb6d69f384b6ad9ba31be5 100644
 --- a/src/views/ProjectTimeline.svelte
 +++ b/src/views/ProjectTimeline.svelte
 @@ -2,7 +2,6 @@
@@ -747,21 +762,20 @@ index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e3
    import { isSend } from "../lib/enter";
    import ToolRun from "../lib/ToolRun.svelte";
    import { groupItems } from "../lib/toolrun";
-@@ -125,13 +124,6 @@
+@@ -130,12 +129,6 @@
    const openDecisions = $derived(timeline.verified ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
    const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
 -  $effect(() => {
--    void c?.items.length;
--    if (c?.coordinator) void timeline.live[c.coordinator.id];
--    if (c?.reviewer) void timeline.live[c.reviewer.id];
+-    void items;
+-    for (const id of seatIds) void timeline.live[id];
 -    queueMicrotask(() => follow(scroller));
 -  });
 -
    // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
    function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
      return {
-@@ -150,7 +142,10 @@
+@@ -154,7 +147,10 @@
    }
    async function send() {
      const sent = await projects.run(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
@@ -773,7 +787,7 @@ index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e3
    }
    function onKey(e: KeyboardEvent) {
      if (isSend(e)) {
-@@ -168,7 +163,7 @@
+@@ -172,7 +168,7 @@
      const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
      if (ok !== undefined) savedItems[i.id] = true;
    }
@@ -782,7 +796,25 @@ index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e3
      const isRev = c?.reviewer?.id === i.thread_id;
      const acct = isRev ? revAcct : coordAcct;
      const th = isRev ? c?.reviewer : c?.coordinator;
-@@ -241,8 +236,8 @@
+@@ -215,6 +211,17 @@
+
+ <svelte:window onkeydown={onWinKey} />
+
++{#snippet replyHeader(thread_id: string, item?: Item)}
++  {@const seat = seatOf({ thread_id })}
++  <div class="who small row">
++    <BackendMark kind={seat.kind} size={13} />
++    <span class="muted grow">{seat.name}</span>
++    <span class="save"><CopyButton text={item?.text ?? ""} /></span>
++    <button class="ghost tiny save" onclick={() => item && saveItem(item)} disabled={!item || savedItems[item.id]} title="Save this reply to Knowledge">{item && savedItems[item.id] ? "Saved" : "Save to Knowledge"}</button>
++    <button class="ghost tiny save" onclick={() => item && parkItem(item)} disabled={!item || parkedItems[item.id]} title="Put this on the parking lot">{item && parkedItems[item.id] ? "Parked" : "Park"}</button>
++  </div>
++{/snippet}
++
+ <div class="chat">
+   <header class="row">
+     <div class="grow head">
+@@ -245,8 +252,8 @@
          {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
        </select>
        {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
@@ -793,7 +825,7 @@ index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e3
      </span>
      <span class="seat row">
        <span class="muted">Second seat</span>
-@@ -252,7 +247,7 @@
+@@ -256,7 +263,7 @@
        </select>
        {#if project.reviewer_account_id}
          <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
@@ -802,41 +834,41 @@ index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e3
        {/if}
      </span>
    </div>
-@@ -337,7 +332,11 @@
+@@ -305,9 +312,8 @@
+       {#if i.kind === "user"}
+         <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+       {:else if i.kind === "assistant"}
+-        {@const s = seatOf(i)}
+         <div class="assistant" data-item={i.id}>
+-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
++          {@render replyHeader(i.thread_id, i)}
+           <Markdown text={i.text} />
+           {#if i.id === lastReply}
+             {@const opts = questionOptions(i.text)}
+@@ -341,7 +347,10 @@
      {/each}
      {#each [c?.coordinator, c?.reviewer] as th, k (k)}
        {#if th && timeline.live[th.id]}
 -        <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
-+        {@const s = seatOf({ thread_id: th.id })}
 +        <div class="assistant live">
-+          <div class="who small row"><BackendMark kind={s.kind} size={13} /><span class="muted grow">{s.name}</span></div>
++          {@render replyHeader(th.id)}
 +          <Markdown streaming text={timeline.live[th.id]} />
 +        </div>
        {:else if th && th.status === "working"}
          <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
        {/if}
-@@ -375,13 +374,17 @@
-   .menu button { text-align: left; padding: 6px 10px; }
-   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
-   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
--  .seat { gap: 6px; }
--  .seat select { width: auto; padding: 3px 6px; }
-+  /* Keep the same line breaks when Interrupt and Stop become available. */
-+  .seat button:disabled { visibility: hidden; }
-+  .seat { gap: 6px; min-width: 0; }
-+  .seat select { min-width: 0; width: auto; padding: 3px 6px; }
-   .seat button { padding: 2px 8px; }
-   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
-   .empty { padding: 30px 10px; text-align: center; }
-   .empty .setup { margin: 14px 0 6px; }
-   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
-+  .assistant .who { height: 22px; }
-+  .assistant .who .grow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-   .who { margin-bottom: 2px; gap: 6px; }
-   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
-   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
+@@ -419,4 +428,9 @@
+   .hov { opacity: 0; }
+   .user:hover .hov, .hov:focus-within { opacity: 1; }
+   @media (hover: none) { .hov { opacity: 0.7; } }
++
++  /* Keep the same line breaks when streaming ends or seat controls change. */
++  .live .save, .seat button:disabled { visibility: hidden; }
++  .chat .seat, .chat .seat select { min-width: 0; }
++  .assistant .who { flex-wrap: wrap; }
+ </style>
 diff --git a/src/views/WorkerTimeline.svelte b/src/views/WorkerTimeline.svelte
-index 548c031c0378421fcbf65901b8fed2560e4ea004..9d38cfb7ec0870bfe1b9483ebaef9987f572a116 100644
+index f8ed8381a9d15e6a2b0f65fc8d16bd3a734004c9..000776865eaa5b0c78c17d102b74d86ed10d59ee 100644
 --- a/src/views/WorkerTimeline.svelte
 +++ b/src/views/WorkerTimeline.svelte
 @@ -1,7 +1,6 @@
@@ -847,13 +879,13 @@ index 548c031c0378421fcbf65901b8fed2560e4ea004..9d38cfb7ec0870bfe1b9483ebaef9987
    import { isSend } from "../lib/enter";
    import ToolRun from "../lib/ToolRun.svelte";
    import { groupItems } from "../lib/toolrun";
-@@ -82,13 +81,6 @@
+@@ -83,13 +82,6 @@
    const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
    const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
 -  // Follow the timeline while near the bottom.
 -  $effect(() => {
--    void v?.items.length;
+-    void items;
 -    void (timeline.live[id] ?? "").length;
 -    queueMicrotask(() => follow(scroller));
 -  });
@@ -861,7 +893,7 @@ index 548c031c0378421fcbf65901b8fed2560e4ea004..9d38cfb7ec0870bfe1b9483ebaef9987
    async function loadChanges() {
      changesErr = null;
      try {
-@@ -113,7 +105,10 @@
+@@ -114,7 +106,10 @@
      if (!draft.text.trim()) return;
      const m = draft.text;
      const ok = await projects.run(() => api.threadSend(id, m));
