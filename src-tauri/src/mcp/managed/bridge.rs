@@ -86,6 +86,18 @@ impl Launch {
     }
 }
 
+// A missing label must never become a value that can match another failed read.
+// Linux LSMs can terminate the label with a newline or NUL. Compare it verbatim.
+fn security_label(read: std::io::Result<String>) -> Result<String> {
+    let label = read.context("Cannot read Firefox bridge security label")?;
+    let value = label.trim_end_matches(['\0', '\n']).trim();
+    ensure!(
+        !value.is_empty() && !value.contains('\0') && !value.eq_ignore_ascii_case("unknown"),
+        "Invalid Firefox bridge security label"
+    );
+    Ok(label)
+}
+
 #[derive(PartialEq)]
 struct Process {
     pid: u32,
@@ -146,7 +158,9 @@ impl Process {
                     .into_owned(),
             );
         }
-        security.push(fs::read_to_string(dir.join("attr/current")).unwrap_or_default());
+        security.push(security_label(fs::read_to_string(
+            dir.join("attr/current"),
+        ))?);
         Ok(Self {
             pid,
             start,
@@ -363,4 +377,30 @@ impl Bridge {
 pub(super) enum Operation {
     GetText,
     ReadPage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::security_label;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn t74_unreadable_or_unknown_security_labels_cannot_establish_identity() {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::InvalidData,
+            ErrorKind::Other,
+        ] {
+            for _ in 0..2 {
+                assert!(security_label(Err(Error::from(kind))).is_err());
+            }
+        }
+        for value in ["", " \n", "\0", "unknown\0", "a\0b"] {
+            assert!(security_label(Ok(value.into())).is_err());
+        }
+        for label in ["kernel\0", "unconfined\n", "profile (enforce)"] {
+            assert_eq!(security_label(Ok(label.into())).unwrap(), label);
+        }
+    }
 }
