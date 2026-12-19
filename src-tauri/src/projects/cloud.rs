@@ -146,6 +146,31 @@ impl<'a> LauncherGit<'a> {
     }
 }
 
+// Use the same Git environment and final working directory as preparation.
+// No credential helper or network access is needed for a URL lookup.
+fn local_git(dir: &Path) -> LauncherGit<'_> {
+    LauncherGit {
+        dir: dir.to_owned(),
+        helper: "credential.helper=",
+        #[cfg(test)]
+        isolated_home: None,
+    }
+}
+
+pub(super) async fn recheck(dir: &Path, repo: &str) -> Result<()> {
+    if !dir.symlink_metadata()?.is_dir() || !dir.join(".git").symlink_metadata()?.is_dir() {
+        bail!("Cloud launcher directory changed");
+    }
+    local_git(dir).check_origin(repo).await
+}
+
+#[cfg(test)]
+pub(super) async fn fixture_git(dir: &Path, args: &[&str]) {
+    let mut git = local_git(dir);
+    git.isolated_home = Some(dir);
+    git.run(args).await.unwrap();
+}
+
 fn matches_destination(urls: &str, repo: &str) -> bool {
     let url = urls.strip_suffix('\n').unwrap_or(urls);
     let url = url.to_ascii_lowercase();

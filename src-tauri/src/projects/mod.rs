@@ -576,7 +576,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, repo: project.github_repo.context("Missing cloud repository")?, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -1166,7 +1166,13 @@ mod tests {
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
-        let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher::Launcher::unmanaged(t.path().to_path_buf()), env: Some("env_1".into()), model: None };
+        let repo = "Indenex-Studio/council";
+        let mut input = project_input(&proj);
+        input.github_repo = Some(repo.to_owned());
+        st.store.update_project(&proj.id, &input).unwrap();
+        cloud::fixture_git(t.path(), &["init", "-q", "--template="]).await;
+        cloud::fixture_git(t.path(), &["remote", "add", "origin", &format!("https://github.com/{repo}.git")]).await;
+        let launch = worker::CloudLaunch { repo: repo.to_owned(), program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher::Launcher::unmanaged(t.path().to_path_buf()), env: Some("env_1".into()), model: None };
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.

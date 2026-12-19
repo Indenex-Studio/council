@@ -562,6 +562,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
 
 /// How a cloud worker is started: `codex exec --cloud` from the project's launcher clone.
 pub struct CloudLaunch {
+    pub repo: String,
     pub program: std::path::PathBuf,
     pub account: crate::backends::Account,
     pub(super) cwd: super::launcher::Launcher,
@@ -588,6 +589,15 @@ enum CloudTurn {
 }
 
 impl CloudLaunch {
+    async fn spawn(&self, current_repo: Option<&str>, remote: Option<&str>, msg: &str) -> Result<tokio::process::Child> {
+        if !current_repo.is_some_and(|repo| repo.eq_ignore_ascii_case(&self.repo)) {
+            bail!("The project's cloud repository changed. Start a new launcher.");
+        }
+        let plan = self.plan(remote, msg);
+        super::cloud::recheck(&plan.cwd, &self.repo).await?;
+        plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))
+    }
+
     fn plan(&self, remote: Option<&str>, msg: &str) -> crate::backends::CommandPlan {
         let (mut env_set, mut env_remove) = crate::backends::account_env(&self.account);
         env_remove.extend(super::cloud::GIT_ROUTING_ENV.iter().map(|k| k.to_string()));
@@ -814,8 +824,10 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &mut CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
-    let plan = launch.plan(ctx.codex_thread.as_deref(), msg);
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    // This path also handles every automatic check-in and user follow-up.
+    let thread = ctx.st.store.thread(&ctx.thread_id)?;
+    let project = ctx.st.store.project(&thread.project_id)?;
+    let mut child = launch.spawn(project.github_repo.as_deref(), ctx.codex_thread.as_deref(), msg).await?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -927,19 +939,37 @@ mod cloud_tests {
             assert!(test.status().unwrap().success());
             return;
         };
+        use super::super::cloud::fixture_git;
         let cwd = PathBuf::from(dir);
+        let repo = "Indenex-Studio/council";
+        let url = format!("https://github.com/{repo}.git");
+        fixture_git(&cwd, &["init", "-q", "--template=", "-b", "main"]).await;
+        fixture_git(&cwd, &["remote", "add", "origin", &url]).await;
         let launch = CloudLaunch {
+            repo: repo.to_owned(),
             program: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/check_cloud_env.py").into(),
             account: crate::backends::Account {
                 id: "test".into(), name: "test".into(), kind: BackendKind::Codex, folder: Some(cwd.join("account")),
             },
-            cwd: super::super::launcher::Launcher::unmanaged(cwd), env: None, model: None,
+            cwd: super::super::launcher::Launcher::unmanaged(cwd.clone()), env: None, model: None,
         };
         for remote in [None, Some("cloud-thread-1")] {
-            let plan = launch.plan(remote, "check");
-            let output = plan.spawn_piped().await.unwrap().wait_with_output().await.unwrap();
+            let child = launch.spawn(Some(repo), remote, "check").await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             assert_eq!(output.stdout, if remote.is_some() { &b"resume\n"[..] } else { &b"start\n"[..] });
+        }
+        let retry = || launch.spawn(Some(repo), Some("cloud-thread-1"), "retry");
+        assert!(launch.spawn(None, None, "check").await.is_err());
+        assert!(launch.spawn(Some("other/repo"), None, "check").await.is_err());
+        fixture_git(&cwd, &["remote", "set-url", "origin", "https://unexpected.invalid/other"]).await;
+        assert!(retry().await.is_err());
+        fixture_git(&cwd, &["remote", "set-url", "origin", &url]).await;
+        for rewrite in ["insteadOf", "pushInsteadOf"] {
+            let key = format!("url.https://unexpected.invalid/.{rewrite}");
+            fixture_git(&cwd, &["config", "--local", &key, "https://github.com/"]).await;
+            assert!(retry().await.is_err());
+            fixture_git(&cwd, &["config", "--local", "--unset", &key]).await;
         }
     }
 }
