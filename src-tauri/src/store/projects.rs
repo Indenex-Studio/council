@@ -588,11 +588,15 @@ impl Store {
     /// A crash between dispatch and receiving a session ID is ambiguous.
     /// Never replay that initial prompt automatically.
     pub(crate) fn mark_codex_sent(&self, id: &str) -> Result<()> {
-        let n = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE codex_reservations SET sent=1 WHERE thread_id=?1 AND sent=0 AND session_id IS NULL
              AND EXISTS(SELECT 1 FROM valid_codex_reservations WHERE thread_id=?1)", [id],
         )?;
         if n != 1 { bail!("Cloud worker changed or was already dispatched"); }
+        tx.execute("UPDATE threads SET started_at=?2 WHERE id=?1", params![id, now_ms()])?;
+        tx.commit()?;
         Ok(())
     }
 

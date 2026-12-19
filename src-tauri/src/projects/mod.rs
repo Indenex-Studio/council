@@ -546,8 +546,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         return fail(e);
     }
     let thread = st.store.thread(&thread.id)?;
-    st.store.set_thread_started(&thread.id)?;
-    note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
+    note(&st, &sink, &thread.id, &format!("Preparing a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
     if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
         if st.settings().github_enabled {
             let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
@@ -571,14 +570,31 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, initial: bool) -> Result<()> {
+    let result = prepare_cloud(&st, thread, initial).await;
+    let launch = match result {
+        Ok(launch) => launch,
+        Err(e) => {
+            if initial && !is_running(&st, &thread.id).await {
+                let error = format!("Cloud preparation failed before dispatch. Resume to retry. {e:#}");
+                st.store.set_thread_status(&thread.id, "failed", Some(&error))?;
+                status_changed(&st, &thread.id, &thread.status, "failed");
+                emit(&sink, &thread.id, "status", json!({"status": "failed", "error": error}));
+            }
+            return Err(e);
+        }
+    };
+    worker::spawn_cloud(st, sink, thread.id.clone(), launch, first).await
+}
+
+async fn prepare_cloud(st: &AppState, thread: &Thread, initial: bool) -> Result<worker::CloudLaunch> {
     let project = st.store.project(&thread.project_id)?;
     st.store.check_cloud_binding(thread, &project, initial)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let cwd = cloud::prepare_launcher(&st, &project).await?;
+    let cwd = cloud::prepare_launcher(st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, repo: project.github_repo.context("Missing cloud repository")?, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    Ok(worker::CloudLaunch { program, account, cwd, repo: project.github_repo.context("Missing cloud repository")?, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model })
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -822,8 +838,13 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    let initial = thread.cloud && thread.session_id.is_none();
     if thread.cloud {
-        st.store.check_cloud_binding(&thread, &st.store.project(&thread.project_id)?, false)?;
+        // No receipt is safe only when the durable dispatch flag is still clear.
+        if initial && !matches!(thread.status.as_str(), "failed" | "stopped") {
+            bail!("Cloud preparation is already in progress or this worker cannot be retried");
+        }
+        st.store.check_cloud_binding(&thread, &st.store.project(&thread.project_id)?, initial)?;
     }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
@@ -834,8 +855,15 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     note(&st, &sink, thread_id, "Resumed.");
     if thread.cloud {
         // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
-        let first = Some(msg.unwrap_or_else(|| worker::CLOUD_CHECK_IN.to_string()));
-        return start_cloud(st.clone(), sink, &thread, first, false).await;
+        let first = if initial {
+            let project = st.store.project(&thread.project_id)?;
+            let mut brief = cloud::brief(&project, &thread, &house_rules(&st.settings(), &thread));
+            if let Some(m) = msg { brief.push_str(&format!("\n\n{m}")); }
+            brief
+        } else {
+            msg.unwrap_or_else(|| worker::CLOUD_CHECK_IN.to_string())
+        };
+        return start_cloud(st.clone(), sink, &thread, Some(first), initial).await;
     }
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
@@ -1158,6 +1186,31 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn preparation_failure_retries_only_before_dispatch() {
+        let (tmp, st, sink, _, proj) = setup(false);
+        let mut input = project_input(&proj);
+        input.github_repo = Some("owner/repo".into());
+        let project = st.store.update_project(&proj.id, &input).unwrap();
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = st.store.create_thread(&project.id, "Worker", "Task", "codex", &account.id, None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&t.id, &project, "codex/task", "main").unwrap();
+        st.settings.write().unwrap().codex_path = tmp.path().join("missing-cli").display().to_string();
+        let t = st.store.thread(&t.id).unwrap();
+        assert!(start_cloud(st.clone(), sink.clone(), &t, Some("Task".into()), true).await.is_err());
+        let failed = st.store.thread(&t.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.started_at.is_none());
+        st.store.check_cloud_binding(&failed, &project, true).unwrap();
+        // A known failure can reach preparation again. No process is run.
+        let err = resume(st.clone(), sink.clone(), &t.id, None).await.unwrap_err();
+        assert!(!err.to_string().contains("original repository"));
+        st.store.mark_codex_sent(&t.id).unwrap();
+        assert!(st.store.thread(&t.id).unwrap().started_at.is_some());
+        let err = resume(st.clone(), sink, &t.id, None).await.unwrap_err();
+        assert!(err.to_string().contains("original repository"));
     }
 
     #[tokio::test]

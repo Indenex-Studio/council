@@ -589,12 +589,13 @@ enum CloudTurn {
 }
 
 impl CloudLaunch {
-    async fn spawn(&self, current_repo: Option<&str>, remote: Option<&str>, msg: &str) -> Result<tokio::process::Child> {
+    async fn spawn(&self, current_repo: Option<&str>, remote: Option<&str>, msg: &str, before_spawn: impl FnOnce() -> Result<()>) -> Result<tokio::process::Child> {
         if !current_repo.is_some_and(|repo| repo.eq_ignore_ascii_case(&self.repo)) {
             bail!("The project's cloud repository changed. Start a new launcher.");
         }
         let plan = self.plan(remote, msg);
         super::cloud::recheck(&plan.cwd, &self.repo).await?;
+        before_spawn()?;
         plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))
     }
 
@@ -833,10 +834,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &mut CloudLaunch, msg: &str, rx: &mut
     {
         bail!("The cloud worker's session, environment or account changed");
     }
-    if ctx.codex_thread.is_none() {
-        ctx.st.store.mark_codex_sent(&thread.id)?;
-    }
-    let mut child = launch.spawn(project.github_repo.as_deref(), ctx.codex_thread.as_deref(), msg).await?;
+    let remote = ctx.codex_thread.as_deref();
+    let mut child = launch.spawn(project.github_repo.as_deref(), remote, msg, || {
+        if remote.is_none() {
+            ctx.st.store.mark_codex_sent(&thread.id)
+        } else {
+            ctx.st.store.check_cloud_binding(&thread, &project, false)
+        }
+    }).await?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -965,14 +970,14 @@ mod cloud_tests {
             cwd: super::super::launcher::Launcher::unmanaged(cwd.clone()), env: None, model: None,
         };
         for remote in [None, Some("cloud-thread-1")] {
-            let child = launch.spawn(Some(repo), remote, "check").await.unwrap();
+            let child = launch.spawn(Some(repo), remote, "check", || Ok(())).await.unwrap();
             let output = child.wait_with_output().await.unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             assert_eq!(output.stdout, if remote.is_some() { &b"resume\n"[..] } else { &b"start\n"[..] });
         }
-        let retry = || launch.spawn(Some(repo), Some("cloud-thread-1"), "retry");
-        assert!(launch.spawn(None, None, "check").await.is_err());
-        assert!(launch.spawn(Some("other/repo"), None, "check").await.is_err());
+        let retry = || launch.spawn(Some(repo), Some("cloud-thread-1"), "retry", || panic!("invalid destination reached dispatch"));
+        assert!(launch.spawn(None, None, "check", || Ok(())).await.is_err());
+        assert!(launch.spawn(Some("other/repo"), None, "check", || Ok(())).await.is_err());
         fixture_git(&cwd, &["remote", "set-url", "origin", "https://unexpected.invalid/other"]).await;
         assert!(retry().await.is_err());
         fixture_git(&cwd, &["remote", "set-url", "origin", &url]).await;
