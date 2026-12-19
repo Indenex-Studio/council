@@ -305,7 +305,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.verified = false;
       this.schedule();
     }
-    if (this.loading && (e.kind === "item" || e.kind === "item_updated")) {
+    // OpeningThread already replays worker rows with update-before-create
+    // ordering. Only carry their approval invalidations through this queue.
+    if (this.loading && (e.kind === "item" || e.kind === "item_updated") &&
+        (!this.worker || e.item.kind === "approval" || e.item.kind === "denied")) {
       const append = e.kind === "item" || !!this.changes.get(e.item.id)?.append;
       this.changes.set(e.item.id, { event: e, item: e.item, append });
     }
@@ -481,6 +484,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
           if (!seat || !matchesRun(seat, event)) continue;
           this.schedule();
           if (item.kind === "approval" || item.kind === "denied") safe = false;
+          if (this.worker) continue;
           if (!rows.has(item.id) && (!append || (!this.worker && item.data?.chat && shared.has(item.data.chat)))) continue;
           rows.set(item.id, item);
           if (item.data?.chat) shared.add(item.data.chat);
@@ -498,7 +502,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       // On reconnect, a missed process exit must not leave ghost replies.
       for (const seat of seats) {
         if (seat?.status === "idle") reconcile(seat.id);
-        else if (seat?.status === "waiting_for_you") pauseStream(seat.id);
+        else if (seat?.status === "waiting_for_you" && seatFor(v, seat.id)?.status === "waiting_for_you" &&
+                 streams.get(seat.id)?.generation === seat.generation) pauseStream(seat.id);
       }
       // Check the merged snapshot, never the provisional cache preview.
       if ("thread" in v) {

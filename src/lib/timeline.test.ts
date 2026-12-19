@@ -237,6 +237,8 @@ it("merges a worker completion during cached validation without reviving the str
     emit({ kind: "delta", thread_id: "W", text: "partial" });
     emit({ kind: "item", thread_id: "W", item });
     emit({ kind: "item_updated", thread_id: "W", item: { ...item, text: "edited" } });
+    // A replayed creation must not undo the update during validation.
+    emit({ kind: "item", thread_id: "W", item });
     emit({ kind: "status", thread_id: "W", status: "done" });
     read.resolve({ ...worker, unchanged: true });
     await vi.waitFor(() => expect(timeline.verified).toBe(true));

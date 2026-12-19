@@ -198,7 +198,7 @@ it("keeps a pending WebFetch approval on its original request and generation aft
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const allow = vi.mocked(api.threadAllowSite).mockReturnValueOnce(blocked);
   vi.mocked(api.threadGet).mockImplementation(async id => ({
-    thread: { id, title: id, project_id: "project", status: "waiting_for_you", generation: 9 } as Thread,
+    thread: { id, title: id, project_id: "project", backend: "claude", status: "waiting_for_you", generation: 9 } as Thread,
     decisions: [], has_older: false, revision: "", unchanged: false,
     items: [{ id: "request-" + id, thread_id: id, kind: "approval", status: "open", label: "WebFetch",
       text: "example", data: { input: { url: "https://example.invalid/" } } } as Item],
