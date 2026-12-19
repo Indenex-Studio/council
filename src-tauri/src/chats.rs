@@ -7,7 +7,7 @@ use crate::paths;
 use crate::setup;
 use crate::state::AppState;
 use crate::store::{Message, NewMessage, Seat};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -354,10 +354,7 @@ fn prepare_ask(
     let exchange = if let Some(user) = previous {
         user.exchange
     } else {
-        let exchange = st.store.messages(&chat.id)?.iter().filter(|m| m.speaker == "user").count() as i64;
-        let user_name = st.settings().user_name;
-        st.store.insert_message(&attempt.id, NewMessage { chat_id: &chat.id, seat_id: None, speaker: "user", label: &user_name, text: prompt, status: "done", exchange }, reply)?;
-        exchange
+        st.store.insert_ask_prompt(&attempt.id, &chat.id, &st.settings().user_name, prompt, reply)?
     };
     Ok((chat, seats, exchange))
 }
@@ -405,6 +402,26 @@ pub async fn stop_reply(st: &AppState, message_id: &str) -> Result<()> {
     }
 }
 
+fn ask_retry_prompt(store: &crate::store::Store, reply: &Message) -> Result<String> {
+    let seat = reply.seat_id.as_deref().context("reply has no seat")?;
+    // Modern reply IDs carry the original prompt ID. Never guess when an
+    // older database contains multiple prompts with the same exchange.
+    let user = if reply.id.starts_with("send-") {
+        let id = reply.id.strip_suffix(format!("-{seat}").as_str()).context("Invalid reply receipt")?;
+        let user = store.message(id)?;
+        anyhow::ensure!(user.chat_id == reply.chat_id && user.speaker == "user" && user.exchange == reply.exchange,
+            "The original prompt does not match this reply");
+        user
+    } else {
+        let mut matches = store.messages(&reply.chat_id)?.into_iter()
+            .filter(|x| x.speaker == "user" && x.exchange == reply.exchange);
+        let user = matches.next().context("Couldn't find the prompt for this reply")?;
+        anyhow::ensure!(matches.next().is_none(), "Ambiguous prompt. Select the original message instead.");
+        user
+    };
+    Ok(crate::replies::context(&user.text, user.reply.as_ref()))
+}
+
 /// Run the same prompt again for one Ask reply.
 pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Result<()> {
     let m = st.store.message(&message_id)?;
@@ -416,13 +433,7 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
         bail!("That reply is still running");
     }
     let seat = st.store.seat(m.seat_id.as_deref().context("reply has no seat")?)?;
-    let prompt = st
-        .store
-        .messages(&chat.id)?
-        .into_iter()
-        .find(|x| x.speaker == "user" && x.exchange == m.exchange)
-        .map(|x| crate::replies::context(&x.text, x.reply.as_ref()))
-        .ok_or_else(|| anyhow!("Couldn't find the prompt for this reply"))?;
+    let prompt = ask_retry_prompt(&st.store, &m)?;
     st.store.restart_message(&message_id)?;
     start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
     emit(&app, ChatEvent::Changed { chat_id: chat.id });
@@ -754,6 +765,48 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn simultaneous_ask_prompts_keep_distinct_exchanges_and_retry_their_own_text() {
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = AppState::new(Paths::under(root), Store::in_memory().unwrap(), Settings::default());
+        let db = &st.store;
+        let accounts = [db.add_account(BackendKind::Claude, "First", None).unwrap()];
+        let chat = db.create_chat("ask", "Concurrent").unwrap();
+        let tokens = [uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string()];
+        let send = |i: usize| {
+            let text = ["alpha", "beta"][i];
+            let attempt = crate::outgoing::Attempt::begin(Some(&tokens[i]), (&chat.id, text)).unwrap();
+            let (_, seats, exchange) = prepare_ask(&st, &attempt, Some(chat.id.clone()), text, &accounts, None).unwrap();
+            (attempt.id.clone(), seats[0].id.clone(), exchange)
+        };
+        let gate = std::sync::Barrier::new(2);
+        let post = |i| { gate.wait(); send(i) };
+        let rows = std::thread::scope(|scope| {
+            let a = scope.spawn(|| post(0));
+            let b = scope.spawn(|| post(1));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(db.seats(&chat.id).unwrap().len(), 1);
+        assert_ne!(rows[0].2, rows[1].2);
+        for (i, (id, seat, exchange)) in rows.iter().enumerate() {
+            assert_eq!(send(i), rows[i]);
+            let answer = db.insert_message(&format!("{id}-{seat}"), NewMessage {
+                chat_id: &chat.id, seat_id: Some(seat), speaker: "seat", label: "First",
+                text: "answer", status: "done", exchange: *exchange,
+            }, None).unwrap();
+            assert_eq!(ask_retry_prompt(db, &answer).unwrap(), ["alpha", "beta"][i]);
+        }
+        assert_eq!(db.messages(&chat.id).unwrap().len(), 4);
+        // Existing ambiguous exchanges still use their own receipt.
+        db.conn().execute("UPDATE messages SET exchange=0 WHERE chat_id=?1", [&chat.id]).unwrap();
+        for (i, (id, seat, _)) in rows.iter().enumerate() {
+            let mut answer = db.message(&format!("{id}-{seat}")).unwrap();
+            assert_eq!(ask_retry_prompt(db, &answer).unwrap(), ["alpha", "beta"][i]);
+            answer.id = "legacy".into();
+            assert!(ask_retry_prompt(db, &answer).is_err());
+        }
+    }
 
     #[test]
     fn first_ask_recovers_route_seats_and_prompt_after_interrupted_writes() {

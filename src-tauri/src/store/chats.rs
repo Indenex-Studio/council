@@ -186,6 +186,16 @@ impl Store {
     pub fn add_seat(&self, chat_id: &str, account_id: &str, backend: &str, label: &str, role: &str) -> Result<Seat> {
         let id = uuid::Uuid::new_v4().to_string();
         let c = self.conn();
+        // Two first prompts can both have observed an empty seat list.
+        // Recheck under the same connection lock used for insertion.
+        if role == "ask" {
+            if let Some(seat) = c.query_row(
+                &format!("SELECT {SEAT_COLS} FROM seats WHERE chat_id=?1 AND account_id=?2 AND role='ask' ORDER BY sort LIMIT 1"),
+                params![chat_id, account_id], seat_row,
+            ).optional()? {
+                return Ok(seat);
+            }
+        }
         let sort: i64 = c.query_row("SELECT COUNT(*) FROM seats WHERE chat_id = ?1", params![chat_id], |r| r.get(0))?;
         c.execute(
             "INSERT INTO seats(id, chat_id, account_id, backend, label, role, sort) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -238,6 +248,28 @@ impl Store {
 
     pub fn add_quoted_message(&self, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {
         self.insert_message(&uuid::Uuid::new_v4().to_string(), m, reply)
+    }
+
+    // Allocate and persist together, even when two windows post to the
+    // same Ask chat. Gaps or legacy duplicate exchanges cannot cause reuse.
+    pub(crate) fn insert_ask_prompt(
+        &self, id: &str, chat: &str, label: &str, prompt: &str, reply: Option<&crate::replies::Quote>,
+    ) -> Result<i64> {
+        let reply = reply.map(serde_json::to_string).transpose()?;
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let now = now_ms();
+        let exchange = tx.query_row(
+            "INSERT INTO messages(id, chat_id, speaker, label, text, status, exchange, created_at, reply)
+             SELECT ?1, ?2, 'user', ?3, ?4, 'done', COALESCE(MAX(exchange)+1, 0), ?5, ?6
+             FROM messages WHERE chat_id=?2 RETURNING exchange",
+            params![id, chat, label, prompt, now, reply], |r| r.get(0),
+        )?;
+        if tx.execute("UPDATE chats SET updated_at=?2 WHERE id=?1 AND kind='ask'", params![chat, now])? != 1 {
+            bail!("This conversation is no longer an Ask chat");
+        }
+        tx.commit()?;
+        Ok(exchange)
     }
 
     pub(crate) fn insert_message(&self, id: &str, m: NewMessage, reply: Option<&crate::replies::Quote>) -> Result<Message> {
