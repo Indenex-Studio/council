@@ -1,4 +1,5 @@
 //! Council's local delegation boundary. Callers supply trusted context, never tool-supplied scope.
+pub mod server;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
@@ -47,7 +48,7 @@ impl Grant {
         let tool = self.tool.as_str();
         let worker = s.role == "worker";
         !s.project.trim().is_empty()
-            && !s.device.trim().is_empty()
+            && s.device == "this"
             && Path::new(&s.workspace).is_absolute()
             && s.workspace
                 .split('/')
@@ -60,7 +61,7 @@ impl Grant {
                 (true, None) | (false, Some(1..))
             )
             && (self.argv.is_empty()
-                || (matches!(tool, "Bash" | "commandExecution" | "sandbox_server")
+                || (matches!(tool, "Bash" | "commandExecution")
                     && self
                         .argv
                         .iter()
@@ -70,7 +71,7 @@ impl Grant {
                 Publish => s.role == "coordinator" && tool == "open_pr" && repo(&self.target),
                 Browse => worker && tool == "mcp__browser__navigate" && domain(&self.target),
                 Download => {
-                    worker && tool == "mcp__browser__download" && host(&self.target).is_some()
+                    worker && tool == "mcp__browser__download" && download_url(&self.target)
                 }
                 _ => {
                     worker
@@ -109,13 +110,35 @@ fn domain(s: &str) -> bool {
             .next()
             .is_some_and(|v| v.bytes().all(|b| b.is_ascii_lowercase()))
 }
-fn host(url: &str) -> Option<&str> {
+pub fn host(url: &str) -> Option<&str> {
     if url.contains('\\') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let h = url.strip_prefix("https://")?.split('/').next()?;
-    domain(h).then_some(h)
+    (domain(h)
+        && h != "localhost"
+        && !h.ends_with(".localhost")
+        && !h.ends_with(".local")
+        && !url.contains('#')
+        && !url.split('/').any(|s| matches!(s, "." | "..")))
+    .then_some(h)
 }
+fn download_url(url: &str) -> bool {
+    let Some(h) = host(url) else { return false };
+    let path = &url[8 + h.len()..];
+    path.len() > 1
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+}
+
+/// Both the concrete source and the owner-approved website must match exactly.
+pub fn allowed_source(url: &str, sites: &[String]) -> bool {
+    host(url).is_some_and(|h| sites.iter().any(|site| site == h))
+}
+
 pub fn github_read(tool: &str) -> bool {
     matches!(
         tool,
@@ -139,7 +162,7 @@ pub struct Context<'a> {
 pub enum Request<'a> {
     File { tool: &'a str, path: &'a str },
     Command { tool: &'a str, argv: &'a [String] },
-    IsolatedServer { argv: &'a [String] },
+    IsolatedServer,
     Github { tool: &'a str, repo: &'a str },
     Browser { tool: &'a str, url: &'a str },
     ReviewedPublish { repo: &'a str },
@@ -274,18 +297,7 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
             }
             (tool, op, "", argv)
         }
-        Request::IsolatedServer { argv } => {
-            let a: Vec<_> = argv.iter().map(String::as_str).collect();
-            match a.as_slice() {
-                ["vite", "--host", "127.0.0.1", "--port", p, "--strictPort"]
-                    if p.parse::<u16>().is_ok_and(|n| n >= 1024) =>
-                {
-                    ()
-                }
-                _ => return false,
-            }
-            ("sandbox_server", Server, "", argv)
-        }
+        Request::IsolatedServer => ("sandbox_server", Server, "", &[]),
         Request::Github { tool, repo } => (tool, Github, repo, &[]),
         Request::ReviewedPublish { repo } => ("open_pr", Publish, repo, &[]),
         Request::Browser { tool, url } => {

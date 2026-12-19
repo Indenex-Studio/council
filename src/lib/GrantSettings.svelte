@@ -32,7 +32,7 @@
     browse: ["mcp__browser__navigate"], download: ["mcp__browser__download"], publish: ["open_pr"]
   });
   let operations = $derived<Op[]>(op === "preset" ? options.filter(o => !["browse","download","publish"].includes(o) && (o !== "github" || project?.github_repo)) : [op]);
-  let canSpecify = $derived(["build","test","stage","commit","branch","server","read"].includes(op));
+  let canSpecify = $derived(["build","test","stage","commit","branch","read"].includes(op));
 
   onMount(() => {
     void Promise.all([api.projectsList(), api.grantsGet()]).then(([p,g]) => {
@@ -45,7 +45,7 @@
     let active = true;
     threads = []; threadId = ""; op = "github";
     if (id) void api.threadsList(id).then(rows => {
-      if (active) threads = rows.filter(t => !t.cloud && t.worktree_path && t.kind !== "coordinator");
+      if (active) threads = rows.filter(t => !t.cloud && t.worktree_path?.startsWith("/") && t.kind !== "coordinator");
     }).catch(e => error = String(e));
     return () => { active = false };
   });
@@ -110,8 +110,8 @@
       {/if}
     </div>
     <p class="small muted">{operations.map(o => o + " (" + tools[o].join(", ") + ")").join(" · ")}</p>
-    {#if op === "preset" || op === "server"}<p class="small muted">Server permission requires an isolated process adapter. Shell servers still ask. Builds and tests execute repository code.</p>{/if}
-    {#if op === "browse" || op === "download"}<p class="small muted">Requires the browser MCP server and coordinator approvals enabled for this project.</p>{/if}
+    {#if op === "preset" || op === "server"}<p class="small muted">Local workers can serve one static HTML fixture on loopback for up to five minutes. Builds and tests execute repository code.</p>{/if}
+    {#if op === "browse" || op === "download"}<p class="small muted">Requires an enabled browser MCP server, project coordinator approvals and an exact entry in Allowed websites. Download URLs must be HTTPS with a plain file path.</p>{/if}
     <div class="row">
       <label><input type="checkbox" bind:checked={persistent} /> Persistent</label>
       {#if !persistent}<label>Hours <input type="number" min="0.01" step="any" bind:value={hours} /></label>{/if}

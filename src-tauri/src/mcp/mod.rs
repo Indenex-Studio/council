@@ -27,6 +27,7 @@ pub enum Owner {
 
 #[derive(Debug, Clone)]
 pub struct Grant {
+    pub session: String,
     pub owner: Owner,
     pub project_id: String,
     pub thread_id: String,
@@ -40,6 +41,9 @@ impl Grants {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), g);
         token
+    }
+    pub fn active(&self, session: &Grant) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).values().any(|g| g.session == session.session && g.thread_id == session.thread_id)
     }
     pub fn get(&self, token: &str) -> Option<Grant> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
@@ -58,7 +62,7 @@ pub fn socket_path(st: &AppState) -> std::path::PathBuf {
 /// without the binary).
 pub fn launch_for(st: &AppState, owner: Owner, project_id: &str, thread_id: &str) -> Option<McpLaunch> {
     let exe = st.mcp_helper.clone()?;
-    let token = st.grants.issue(Grant { owner, project_id: project_id.into(), thread_id: thread_id.into() });
+    let token = st.grants.issue(Grant { session: uuid::Uuid::new_v4().to_string(), owner, project_id: project_id.into(), thread_id: thread_id.into() });
     Some(McpLaunch {
         command: exe,
         args: vec!["mcp".into()],

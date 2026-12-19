@@ -158,13 +158,13 @@ fn browser_and_server_are_narrow() {
         "mcp__browser__download",
         &json!({"url":"https://docs.test/b"})
     ));
-    let mut argv = "vite --host 127.0.0.1 --port 1420 --strictPort"
-        .split_whitespace()
-        .map(String::from)
-        .collect::<Vec<_>>();
-    assert!(evaluate(&gs, &c, Request::IsolatedServer { argv: &argv }));
-    argv[2] = "0.0.0.0".into();
-    assert!(!evaluate(&gs, &c, Request::IsolatedServer { argv: &argv }));
+    assert!(evaluate(&gs, &c, Request::IsolatedServer));
+    assert!(!approval(
+        &gs,
+        &c,
+        "Bash",
+        &json!({"command":"vite --host 127.0.0.1 --port 1420 --strictPort"})
+    ));
 }
 
 #[test]

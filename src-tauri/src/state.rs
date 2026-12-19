@@ -29,6 +29,7 @@ pub struct AppState {
     pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// MCP session tokens → what each session may do.
     pub grants: crate::mcp::Grants,
+    pub test_servers: Mutex<HashMap<String, council_permissions::server::Server>>,
     /// The `council` binary the CLIs start as their MCP helper (None: no Council tools, e.g. unit tests).
     pub mcp_helper: Option<PathBuf>,
     /// Open `ask_user` questions waiting for the user.
@@ -63,6 +64,7 @@ impl AppState {
             workers: Default::default(),
             codex_worker_env: Default::default(),
             grants: Default::default(),
+            test_servers: Default::default(),
             mcp_helper: None,
             decision_waiters: Default::default(),
             sink_cell: Default::default(),

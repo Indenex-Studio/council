@@ -20,6 +20,11 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 pub fn list(owner: Owner) -> Vec<Value> {
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
+    if owner == Owner::Worker {
+        t.push(tool("sandbox_server", "Serve one in-memory HTML test fixture on a private loopback URL. No scripts, files or outbound requests. One per worker for up to five minutes.",
+            json!({"html":{"type":"string","maxLength":262144},"seconds":{"type":"integer","minimum":1,"maximum":300}}), &["html","seconds"]));
+        t.push(tool("stop_sandbox_server", "Close this worker's test fixture.", json!({}), &[]));
+    }
     if owner == Owner::Coordinator {
         t.push(tool(
             "spawn_worker",
@@ -278,6 +283,29 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     }
     let sink = st.sink();
     match name {
+        "sandbox_server" => {
+            if args.as_object().map(|a| a.len()) != Some(2) { bail!("Only html and seconds are accepted") }
+            let html = args["html"].as_str().context("Expected HTML")?.to_owned();
+            let seconds = args["seconds"].as_u64().context("Expected seconds")?;
+            let weak = Arc::downgrade(st);
+            let session = g.clone();
+            let server = council_permissions::server::Server::start(html, seconds, move || {
+                let Some(st) = weak.upgrade() else { return false };
+                st.grants.active(&session) && st.store.thread(&session.thread_id).is_ok_and(|t|
+                    t.project_id == session.project_id && t.kind == "worker" && !t.visual &&
+                    routine::permits(&st, &t, routine::Request::IsolatedServer))
+            }).await?;
+            let mut servers = st.test_servers.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.grants.active(g) { bail!("Expired session") }
+            if servers.get(&caller.id).is_some_and(|s| s.running()) { bail!("Stop the current fixture first") }
+            let result = json!({"url":server.url,"seconds":seconds}).to_string();
+            servers.insert(caller.id, server);
+            Ok(result)
+        }
+        "stop_sandbox_server" => {
+            st.test_servers.lock().unwrap_or_else(|e|e.into_inner()).remove(&caller.id);
+            Ok("Fixture closed".into())
+        }
         "spawn_worker" => {
             let backend = args["backend"].as_str().unwrap_or("claude");
             if !["claude", "codex"].contains(&backend) {
@@ -841,7 +869,7 @@ mod github_tool_tests {
         let st = Arc::new(st);
         let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: Some("X/H".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: Some("X/1".into()) }).unwrap();
         let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
-        let g = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+        let g = Grant { session: String::new(), owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
 
         st.store.set_thread_worktree(&c.id, t.path().to_str().unwrap(), None, None).unwrap();
         assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
