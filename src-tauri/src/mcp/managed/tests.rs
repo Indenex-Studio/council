@@ -848,11 +848,16 @@ async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() 
         assert_tree_gone(&tree).await;
     }
 
-    // Discovery succeeds even though the launcher leaves a descendant
-    // behind that has already closed every stdio descriptor.
-    let (folder, st, t) = discovery("probe-closed");
-    projects::worker_spec(&st, &t).await.unwrap();
-    assert_tree_gone(&folder.path().join("tree")).await;
+    // Preserve the successful launcher's final inventory whether the
+    // surviving descendant closes its stdio descriptors or retains them.
+    for mode in ["probe-closed", "probe-held"] {
+        let (folder, st, t) = discovery(mode);
+        tokio::time::timeout(Duration::from_secs(3), projects::worker_spec(&st, &t))
+            .await
+            .expect(mode)
+            .unwrap();
+        assert_tree_gone(&folder.path().join("tree")).await;
+    }
 
     for failure in [
         "session-init-error",

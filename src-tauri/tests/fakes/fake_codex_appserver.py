@@ -29,14 +29,12 @@ def fork_descendant(close_pipes):
     while not Path("tree").exists():
         time.sleep(.001)
 
-if mode == "probe-closed" and sys.argv[1:] == ["features", "list"]:
-    fork_descendant(True)
+if mode in ("probe-closed", "probe-held") and sys.argv[1:] == ["features", "list"]:
+    fork_descendant(mode == "probe-closed")
 if mode.startswith("probe-tree-"):
     import signal
     fork_descendant(False)
-    # In the timeout case only the grandchild holds the output pipe open.
-    if mode == "probe-tree-timeout":
-        sys.exit(0)
+    # Both processes stay alive until cancellation or the discovery deadline.
     signal.pause()
 if mode.startswith("block-probe-"):
     import signal

@@ -356,6 +356,14 @@ impl Ctx {
     }
 }
 
+// An escaped writer must not keep the reader task alive after teardown.
+async fn drain_stderr(mut reader: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(std::time::Duration::from_millis(500), &mut reader).await.is_err() {
+        reader.abort();
+        let _ = reader.await;
+    }
+}
+
 async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
@@ -553,10 +561,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             let _ = child.signal(libc::SIGTERM);
         }
         if session.is_ok() && !ctx.writing_prompt {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
+            let grace = if ctx.stopping { 250 } else { 3000 };
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(grace), child.exited()).await;
         }
         let cleanup = child.finish().await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+        drain_stderr(err_reader).await;
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
         let _ = st.store.close_open_approvals(&thread_id);
@@ -1163,7 +1172,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
     child.finish().await?;
     // All of stderr, not just what arrived before the exit.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+    drain_stderr(err_reader).await;
     ctx.flush_raw();
     session?;
     if stopped {

@@ -64,10 +64,10 @@ impl OwnedGroup {
     // Watch the launcher even inside protocol reads and writes. A descendant
     // can inherit either end of the stream. Stop the group while its leader
     // remains unreaped, then consume buffered frames without starting work.
-    pub async fn supervise(
+    pub async fn supervise<T>(
         &self,
-        session: impl std::future::Future<Output = anyhow::Result<()>>,
-    ) -> anyhow::Result<()> {
+        session: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
         tokio::pin!(session);
         tokio::select! {
             biased;
@@ -78,7 +78,7 @@ impl OwnedGroup {
         self.signal(libc::SIGKILL)?;
         tokio::time::timeout(Duration::from_millis(500), session)
             .await
-            .map_err(|_| anyhow::anyhow!("Worker output drain timed out after launcher exit"))?
+            .map_err(|_| anyhow::anyhow!("Output drain timed out after launcher exit"))?
     }
 
     pub fn signal(&self, signal: libc::c_int) -> io::Result<()> {

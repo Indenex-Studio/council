@@ -46,21 +46,20 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
             .spawn()
             .context("Cannot run Codex discovery")?,
     );
-    let child = &mut group;
-    let read = async {
+    let mut stdin = group.stdin.take();
+    let stdout = group.stdout.take();
+    let leader = &group;
+    let read = async move {
         if let Some(request) = plan.preamble {
-            child
-                .stdin
+            stdin
                 .take()
                 .context("Missing node input")?
                 .write_all(request.as_bytes())
                 .await?;
         }
-        drop(child.stdin.take());
+        drop(stdin);
         let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()
+        stdout
             .context("Missing discovery output")?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
@@ -69,14 +68,14 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
             bytes.len() <= LIMIT as usize,
             "Codex discovery output too large"
         );
-        child.exited().await?;
+        leader.exited().await?;
         Ok(bytes)
     };
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Discovery cancelled")),
         _ = tokio::time::sleep(Duration::from_secs(10)) => Err(anyhow::anyhow!("Codex discovery timed out")),
-        result = read => result,
+        result = group.supervise(read) => result,
     };
     let status = group.finish().await.context("Reaping Codex discovery")?;
     let bytes = result?;
