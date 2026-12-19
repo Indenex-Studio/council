@@ -1,4 +1,5 @@
 import { tick } from "svelte";
+import { projects } from "./projects.svelte";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
 import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, matchesRun, seatFor, progressPatch, restartPatch, type Progress } from "./historyCache";
@@ -113,6 +114,17 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private git?: Pick<ThreadView, "dirty" | "delivery">;
 
   verified = $state(false);
+
+  get canAct() {
+    return this.active && this.verified && !!this.view;
+  }
+
+  // All timeline mutations converge here, including keyboard and menu actions.
+  // Read-only tools and local drafts remain usable during revalidation.
+  async mutate<R>(action: () => Promise<R>): Promise<R | undefined> {
+    if (!this.canAct) return;
+    return projects.run(action);
+  }
   private kind: "thread" | "project";
   private cached?: T;
 
@@ -167,6 +179,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     void this.refresh();
     return () => {
       this.active = false;
+      this.verified = false;
       clearTimeout(this.timer);
       stop();
       forget();
@@ -342,7 +355,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
           this.limit = expansion.previous;
           this.expansion = undefined;
         }
-        if ((this.verified || (expansion && this.view)) && !/no (thread|project) with id|mismatched|invalid timeline/i.test(String(e))) {
+        if (this.view && !/no (thread|project) with id|mismatched|invalid timeline|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
           this.error = String(e);
           return;
         }

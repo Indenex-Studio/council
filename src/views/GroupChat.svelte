@@ -143,6 +143,7 @@
   {#if chat.group?.error}<div class="error-box small">Stopped: {chat.group.error}</div>{/if}
   {#if draft.postError}<div class="error-box small">{draft.postError}</div>{/if}
   {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
+  {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}
 
   <div class="controls card">
     <div class="row wrap">

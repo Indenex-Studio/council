@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
-import { api, type ChatView, type Project, type ProjectChat } from "./api.svelte";
+import { api, type ChatView, type Project, type ProjectChat, type ThreadView } from "./api.svelte";
 import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
 import { dictation, installShortcut } from "./voice.svelte";
 import { draftFor } from "./timeline.svelte";
 import { mockInvoke } from "./devmock";
+import Thread from "../views/ThreadView.svelte";
 import Ask from "../views/Ask.svelte";
 import ProjectChatView from "../views/ProjectChat.svelte";
 
@@ -149,6 +150,87 @@ it("keeps cached group actions unavailable until verification and passes the ver
   } finally {
     await unmount(component);
   }
+});
+
+function action(label: string) {
+  const button = [...target.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  if (!button) throw new Error("Missing button " + label);
+  return button;
+}
+
+function enterDraft(text: string) {
+  const field = target.querySelector("textarea")!;
+  field.value = text;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+}
+
+it("blocks worker mutations through failed verification and retries without losing drafts", async () => {
+  const view = {
+    thread: { id: "W", project_id: "P", title: "worker", status: "working", backend: "claude" },
+    items: [{ thread_id: "W", id: "m", kind: "assistant", text: "visible answer" }],
+    decisions: [], revision: "w", running: true,
+  } as unknown as ThreadView;
+  historyCache.put("W", view, JSON.stringify([null, null, null]));
+  const pending = deferred<void>();
+  vi.spyOn(api, "threadGet").mockReturnValueOnce(pending.promise.then(() => { throw Error("offline"); })).mockResolvedValue(view);
+  const stop = vi.spyOn(api, "threadStop").mockResolvedValue(undefined);
+  const done = vi.spyOn(api, "threadMarkDone").mockResolvedValue(undefined);
+  const send = vi.spyOn(api, "threadSend").mockResolvedValue(undefined);
+  const component = mount(Thread, { target, props: { id: "W" } });
+  try {
+    await tick();
+    expect(target.textContent).toContain("visible answer");
+    enterDraft("keep this");
+    await tick();
+    for (const label of ["Stop", "Interrupt", "Mark done", "Switch account or model", "Remove", "Park", "Send"]) {
+      expect(action(label).disabled).toBe(true);
+      action(label).click();
+    }
+    pending.resolve();
+    await vi.waitFor(() => expect(target.textContent).toContain("offline"));
+    expect(target.textContent).toContain("visible answer");
+    expect(target.querySelector("textarea")!.value).toBe("keep this");
+    expect(action("Mark done").disabled).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    action("Retry").click();
+    await vi.waitFor(() => expect(action("Send").disabled).toBe(false));
+    action("Send").click();
+    expect(send).toHaveBeenCalledExactlyOnceWith("W", "keep this");
+  } finally { await unmount(component); }
+});
+
+it("gates reply choices, menu actions, seat changes and Enter while project history is cached", async () => {
+  const project = { id: "P", coordinator_account_id: "c", reviewer_account_id: "r" } as Project;
+  const view = {
+    coordinator: { id: "c", project_id: "P", status: "working" }, coordinator_running: true,
+    items: [{ thread_id: "c", id: "m", kind: "assistant", text: "Choose?\n- First\n- Second" }],
+    decisions: [], revision: "p",
+  } as unknown as ProjectChat;
+  historyCache.put("P", view, JSON.stringify(["c", "r"]));
+  const pending = deferred<ProjectChat>();
+  vi.spyOn(api, "projectChat").mockReturnValueOnce(pending.promise).mockResolvedValue(view);
+  const send = vi.spyOn(api, "projectChatSend").mockResolvedValue(undefined);
+  const component = mount(ProjectChatView, { target, props: { project } });
+  try {
+    await tick();
+    enterDraft("draft");
+    target.querySelector<HTMLButtonElement>(".more")!.click();
+    await tick();
+    for (const label of ["First", "Set up with the coordinator", "Stop", "Group chat", "Save to Knowledge", "Park", "Send"]) {
+      expect(action(label).disabled).toBe(true);
+      action(label).click();
+    }
+    expect(target.querySelector("select")!.disabled).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    pending.resolve({ ...view, unchanged: true, items: [] });
+    await vi.waitFor(() => expect(action("First").disabled).toBe(false));
+    action("First").click();
+    expect(send).toHaveBeenCalledExactlyOnceWith("P", "First");
+    expect(target.querySelector("textarea")!.value).toBe("draft");
+  } finally { await unmount(component); }
 });
 
 it("renders both active and offscreen seat updates before and after delayed revalidation", async () => {

@@ -40,6 +40,7 @@ class ChatStore {
   }
 
   contextReady = $state(false);
+  verificationFailed = $state(false);
   private visit = 0;
   private request = 0;
   private limit: number | undefined = PAGE;
@@ -109,6 +110,7 @@ class ChatStore {
   }
 
   async open(id: string | null, projectId: string | null = null) {
+    this.verificationFailed = false;
     this.expectedProject = projectId;
     this.contextReady = false;
     this.visit++;
@@ -168,6 +170,7 @@ class ChatStore {
 
   private async read(id: string, cached?: ChatView) {
     if (this.relinking.has(id)) return;
+    this.verificationFailed = false;
     const scope = this.expectedProject ?? "";
     const request = ++this.request;
     this.streamsDuringRead.clear();
@@ -207,15 +210,24 @@ class ChatStore {
       if (request === this.request) {
         this.expansion = undefined;
         this.error = String(e);
-        if (!expansion || /no chat with id|mismatched chat/i.test(String(e))) {
+        if (/no chat with id|mismatched chat|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
           historyCache.drop("chat", id);
           this.view = null;
           this.contextReady = false;
+        } else if (!expansion || !this.contextReady) {
+          this.contextReady = false;
+          this.verificationFailed = true;
         }
       }
     } finally {
       if (request === this.request) this.loading = false;
     }
+  }
+
+  async verifyAgain() {
+    if (!this.target || !this.verificationFailed) return;
+    this.error = null;
+    await this.read(this.target, this.view ?? undefined);
   }
 
   async reload() {

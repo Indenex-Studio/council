@@ -37,7 +37,7 @@
     return null;
   });
   async function pickOption(opt: string) {
-    const ok = await projects.run(() => api.projectChatSend(project.id, opt));
+    const ok = await timeline.mutate(() => api.projectChatSend(project.id, opt));
     if (ok !== undefined) await timeline.refresh();
   }
   async function jumpTo(id: string) {
@@ -65,11 +65,13 @@
   let dragging = $state(false);
   const readUrl = (f: Blob) => new Promise<string>((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
   async function addImages(files: Blob[]) {
+    if (!timeline.canAct) return;
     for (const f of files.filter((f) => f.type.startsWith("image/"))) {
       draft.adding++;
       try {
         const url = await readUrl(f);
-        const id = await api.chatImageAdd(url);
+        const id = await timeline.mutate(() => api.chatImageAdd(url));
+        if (!id) return;
         draft.pending = [...draft.pending, { id, url }];
       } catch (e) {
         projects.error = String(e);
@@ -106,7 +108,7 @@
   }
   async function pick(n: number) {
     picking = false;
-    await projects.run(() => api.fromIssue(project.id, n, ""));
+    await timeline.mutate(() => api.fromIssue(project.id, n, ""));
     await timeline.refresh();
   }
 
@@ -127,7 +129,7 @@
   });
   const coordAcct = $derived(app.accounts.find((a) => a.id === project.coordinator_account_id));
   const revAcct = $derived(app.accounts.find((a) => a.id === project.reviewer_account_id));
-  const openDecisions = $derived(timeline.verified ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
+  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
   $effect(() => {
@@ -145,18 +147,19 @@
     };
   }
   async function saveSeat(over: Partial<ProjectInput>) {
-    await projects.run(async () => {
+    await timeline.mutate(async () => {
       const fresh = await api.projectGet(project.id);
+      if (!timeline.canAct) return;
       await api.projectUpdate(project.id, input(fresh, over));
       await projects.load();
       await timeline.refresh();
     });
   }
   async function send() {
-    if ((!draft.text.trim() && !draft.pending.length) || draft.adding) return;
+    if (!timeline.canAct || !project.coordinator_account_id || (!draft.text.trim() && !draft.pending.length) || draft.adding) return;
     const t = draft.text;
     const imgs = draft.pending.map((p) => p.id);
-    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
+    const ok = await timeline.mutate(() => api.projectChatSend(project.id, t, imgs));
     if (ok !== undefined) {
       if (draft.text === t) draft.text = "";
       draft.pending = draft.pending.filter(p => !imgs.includes(p.id));
@@ -172,11 +175,11 @@
   let savedItems = $state<Record<string, boolean>>({});
   let parkedItems = $state<Record<string, boolean>>({});
   async function parkItem(i: Item) {
-    const ok = await projects.run(() => parkMessage(project.id, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
+    const ok = await timeline.mutate(() => parkMessage(project.id, i.text, { kind: "thread", id: i.thread_id, item: i.id }));
     if (ok !== undefined) parkedItems[i.id] = true;
   }
   async function saveItem(i: Item) {
-    const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
+    const ok = await timeline.mutate(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
     if (ok !== undefined) savedItems[i.id] = true;
   }
   function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
@@ -197,6 +200,7 @@
     }
   });
   function dismissSetup() {
+    if (!timeline.canAct) return;
     setupDone = true;
     try {
       localStorage.setItem(setupKey, "1");
@@ -206,14 +210,15 @@
   }
   let menuOpen = $state(false);
   async function setupWalkthrough() {
+    if (!timeline.canAct) return;
     menuOpen = false;
     dismissSetup();
-    const ok = await projects.run(() => api.projectChatSend(project.id, SETUP));
+    const ok = await timeline.mutate(() => api.projectChatSend(project.id, SETUP));
     // A new project has no coordinator thread yet: load the one this just started, so its reply shows.
     if (ok !== undefined) await timeline.refresh();
   }
   async function openGroup() {
-    const id = await projects.run(() => api.projectGroupStart(project.id));
+    const id = await timeline.mutate(() => api.projectGroupStart(project.id));
     if (!id || !timeline.active) return;
     void projects.loadGroupChats(project.id);
     app.view = { kind: "project", id: project.id, section: "group", chat: id };
@@ -234,42 +239,42 @@
       {#if menuOpen}
         <button class="scrim" aria-label="Close menu" onclick={() => (menuOpen = false)}></button>
         <div class="menu card" role="menu">
-          {#if app.settings?.github_enabled && project.github_repo}<button class="ghost" role="menuitem" onclick={() => { menuOpen = false; picking = !picking; if (picking) void loadIssues(); }} disabled={!project.coordinator_account_id}>Start from a GitHub issue…</button>{/if}
-          <button class="ghost" role="menuitem" onclick={setupWalkthrough} disabled={!project.coordinator_account_id}>Set up with the coordinator</button>
+          {#if app.settings?.github_enabled && project.github_repo}<button class="ghost" role="menuitem" onclick={() => { menuOpen = false; picking = !picking; if (picking) void loadIssues(); }} disabled={!timeline.canAct || !project.coordinator_account_id}>Start from a GitHub issue…</button>{/if}
+          <button class="ghost" role="menuitem" onclick={setupWalkthrough} disabled={!timeline.canAct || !project.coordinator_account_id}>Set up with the coordinator</button>
           <button class="ghost" role="menuitem" onclick={() => { menuOpen = false; app.view = { kind: "project", id: project.id, section: "settings" }; }}>Project settings</button>
         </div>
       {/if}
     </div>
-    <button onclick={openGroup} disabled={!project.coordinator_account_id || !project.reviewer_account_id} title={project.reviewer_account_id ? "Let the coordinator's and the second seat's models discuss, starting from this chat" : "Pick a second seat first"}>Group chat</button>
+    <button onclick={openGroup} disabled={!timeline.canAct || !project.coordinator_account_id || !project.reviewer_account_id} title={project.reviewer_account_id ? "Let the coordinator's and the second seat's models discuss, starting from this chat" : "Pick a second seat first"}>Group chat</button>
     <button class="primary" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
   </header>
 
   <div class="seats row wrap small">
     <span class="seat row">
       <span class="muted">Coordinator</span>
-      <select value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
+      <select disabled={!timeline.canAct} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
         <option value="">pick an account…</option>
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
-      {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
-      {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
+      {#if busy(c?.coordinator?.status)}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
+      {#if c?.coordinator_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
     </span>
     <span class="seat row">
       <span class="muted">Second seat</span>
-      <select value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
+      <select disabled={!timeline.canAct} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
         <option value="">none</option>
         {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if project.reviewer_account_id}
-        <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
+        <label class="row"><input disabled={!timeline.canAct} type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
+        {#if c?.reviewer_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
       {/if}
     </span>
   </div>
   {#if showIndex}<ChatIndex projectId={project.id} items={searchItems ?? items} {seatIds} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
 
-  {#if !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
+  {#if timeline.canAct && !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
     <div class="setup-tip row small">
       <span class="grow">New project? The coordinator can check your accounts, GitHub, tools and project switches and walk you through them (you approve every change).</span>
       <button onclick={setupWalkthrough}>Set up</button>
@@ -277,21 +282,21 @@
     </div>
   {/if}
 
-  {#if picking}
+  {#if picking && timeline.canAct}
     <div class="card picker">
       <div class="row"><input type="text" class="grow" placeholder="Search issues (GitHub search syntax)" bind:value={issueSearch} onkeydown={(e) => e.key === "Enter" && loadIssues()} aria-label="Search issues" /><button onclick={loadIssues}>Search</button><button class="ghost" onclick={() => (picking = false)}>×</button></div>
       <div class="small muted">Open, unclaimed issues in {project.github_repo}. Picking one hands it to the coordinator.</div>
       <div class="ilist">
         {#if issues === null}<span class="small muted">Loading…</span>{/if}
         {#each issues ?? [] as i (i.number)}
-          <button class="ghost irow row" onclick={() => pick(i.number)}><span class="muted">#{i.number}</span><span class="grow">{i.title}</span><span class="small muted">{i.labels.join(", ")}</span></button>
+          <button disabled={!timeline.canAct} class="ghost irow row" onclick={() => pick(i.number)}><span class="muted">#{i.number}</span><span class="grow">{i.title}</span><span class="small muted">{i.labels.join(", ")}</span></button>
         {/each}
       </div>
     </div>
   {/if}
 
   <div class="scroll" bind:this={scroller}>
-    {#if timeline.error}<div class="error-box small">{timeline.error}</div>{/if}
+    {#if timeline.error}<div class="error-box small">{timeline.error} <button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button></div>{/if}
     {#if c?.has_older}
       <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
     {/if}
@@ -299,7 +304,7 @@
     {:else if c.items.length === 0}
       <div class="empty muted">
         {#if !project.coordinator_account_id}Pick the coordinator's account above, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
-          <div><button class="primary setup" onclick={setupWalkthrough}>Set up with the coordinator</button></div>
+          <div><button disabled={!timeline.canAct} class="primary setup" onclick={setupWalkthrough}>Set up with the coordinator</button></div>
           <div class="small">New here? The coordinator checks your accounts, GitHub, tools and project switches, and walks you through them. You approve every change.</div>{/if}
         {#if project.reviewer_account_id}<br /><span class="small">Mention <code>@reviewer</code> to ask the second seat{project.both_reply ? " (both reply to every message now)" : ""}.</span>{/if}
       </div>
@@ -314,11 +319,11 @@
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
         <div class="assistant" data-item={i.id}>
-          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={!timeline.canAct || savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={!timeline.canAct || parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
           {#if i.id === lastReply}
             {@const opts = questionOptions(i.text)}
-            {#if opts.length}<div class="picks">{#each opts as o (o)}<button class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
+            {#if opts.length}<div class="picks">{#each opts as o (o)}<button disabled={!timeline.canAct} class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
           {/if}
         </div>
       {:else if i.kind === "note"}
@@ -328,14 +333,14 @@
           <span class="mono ell grow">{i.label === "mcp" ? "⚙ " : "$ "}{i.text}</span><span class="muted">{i.status === "running" ? "…" : i.status === "error" ? "failed" : ""}</span>
         </button>
         {#if expanded[i.id]}<pre class="io">{JSON.stringify(i.data?.input ?? {}, null, 2)}{i.data?.output ? `\n\n${i.data.output}` : ""}</pre>{/if}
-      {:else if i.kind === "approval" && timeline.verified}
+      {:else if i.kind === "approval" && timeline.canAct}
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
           {#if i.status === "open" && c?.coordinator}
             <div class="row">
-              <button class="primary" onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
-              <button onclick={() => projects.run(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
+              <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
+              <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
             </div>
           {:else}<span class="small muted">{i.status}</span>{/if}
         </div>
@@ -358,7 +363,7 @@
     {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={"project:" + project.id} mine=".user" />{/if}
     </div>
 
-  {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
+  {#each openDecisions as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
   <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
@@ -369,7 +374,7 @@
       </div>
     {/if}
     <textarea rows="3" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!timeline.canAct || !project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 
