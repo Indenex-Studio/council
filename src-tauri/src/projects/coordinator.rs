@@ -180,17 +180,29 @@ async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, c
     }
 }
 
-// Account names can contain spaces and punctuation. Match the complete
-// stored name, allowing only trailing prose punctuation at a token boundary.
-// An internal dash, dot, plus, etc. is part of the handle.
+// Compare whole stored names first. The longest current or former match
+// wins, including names containing spaces or punctuation.
 fn handle_matches(tail: &str, name: &str) -> bool {
     let Some(rest) = tail.strip_prefix(name) else { return false };
-    let suffix = rest.split_once(char::is_whitespace).map_or(rest, |(first, _)| first);
-    suffix.chars().all(mention_boundary)
+    static PROSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"[\p{Terminal_Punctuation}\p{Pe}\p{Pf}…—]").unwrap()
+    );
+    for c in rest.chars() {
+        // Prose can continue immediately after a sentence mark or closing
+        // delimiter. Ambiguous ASCII punctuation still needs a boundary
+        // (e.g. @Alex.old, @Alex:old and @Alex!old are not @Alex).
+        if c.is_whitespace() || ")]}".contains(c)
+            || (!c.is_ascii() && PROSE.is_match(c.encode_utf8(&mut [0; 4])))
+        {
+            return true;
+        }
+        if !mention_boundary(c) {
+            return false;
+        }
+    }
+    true
 }
 
-// Apply the same prose punctuation on either side. Never split the
-// interior of a handle, and keep connector punctuation and '-' attached.
 fn mention_boundary(c: char) -> bool {
     if c.is_whitespace() {
         return true;
@@ -206,9 +218,11 @@ fn mention_boundary(c: char) -> bool {
 fn starts_mention(before: &str) -> bool {
     let mut chars = before.chars().rev();
     let Some(last) = chars.next() else { return true };
-    // These punctuation marks can also end an email local part.
-    if "!?'{}".contains(last) && chars.next().is_some_and(|c| !c.is_whitespace()) {
-        return false;
+    // Quotes and other email-local punctuation may follow an opening
+    // delimiter, as in ('@reviewer'), but stay attached to a local part.
+    if "!?'{}".contains(last) {
+        return chars.find(|c| !"!?'{}".contains(*c))
+            .map_or(true, |c| mention_boundary(c) && c != '.');
     }
     mention_boundary(last)
 }
@@ -913,12 +927,18 @@ mod tests {
         let (tx, mut reviewer) = unbounded_channel();
         st.workers.lock().await.insert(r.id, (b.id, r.generation, tx));
 
-        for text in ["Please check—@reviewer", "確認：@reviewer。", "確認：@Alex-old，", "「@Alex-old」", "…@REVIEWER!"] {
+        for text in [
+            "Please check—@reviewer", "確認：@reviewer。", "確認：@Alex-old，", "「@Alex-old」", "…@REVIEWER!",
+            "確認：@reviewer。次の質問", "('@reviewer')", "確認：@Alex-old，続き", "('@Alex-old')",
+        ] {
             chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
             assert!(matches!(reviewer.try_recv(), Ok(Cmd::Send(m)) if m.contains(text)));
             assert!(coordinator.try_recv().is_err());
         }
-        for text in ["me+tag@reviewer", "me-@Alex-old", "id_@reviewer", "私@reviewer", "me!@reviewer。"] {
+        for text in [
+            "me+tag@reviewer", "me-@Alex-old", "id_@reviewer", "私@reviewer", "me!@reviewer。",
+            "me'@reviewer", "me!'@Alex-old。続き", "me@reviewer。次の質問",
+        ] {
             chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
             assert!(matches!(coordinator.try_recv(), Ok(Cmd::Send(m)) if m == text));
             assert!(reviewer.try_recv().is_err());
@@ -930,7 +950,7 @@ mod tests {
             coordinator_account_id: p.coordinator_account_id, reviewer_account_id: Some(replacement.id),
             ..Default::default()
         }).unwrap();
-        for text in ["確認：@Alex-old。", "—@Alex-old！"] {
+        for text in ["確認：@Alex-old。", "—@Alex-old！", "確認：@Alex-old。次の質問", "('@Alex-old')"] {
             assert!(chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap_err().to_string().contains("reviewer changed"));
             assert!(coordinator.try_recv().is_err());
             assert!(reviewer.try_recv().is_err());
@@ -941,7 +961,7 @@ mod tests {
     fn complete_reviewer_handles_preserve_punctuation_and_prose() {
         let alex = |text: &str| reviewer_mentions(text, Some("Alex"), &[], true);
         for text in ["Please check—@Alex-old", "…@reviewer.old", "@Alex-old private", "@Alex.old", "@alex+old", "@Alex/old", "@reviewer-old",
-                     "(@Alex:old)", "@Alex!old", "@Alex, @Alex-old", "@Alex#old", "@Alex🦀"] {
+                     "(@Alex:old)", "@Alex!old", "@Alex·old", "@Alex‐old", "@Alex, @Alex-old", "@Alex#old", "@Alex🦀"] {
             assert!(alex(text).is_err(), "{text}");
         }
         for text in ["hey @Reviewer what do you think", "(@aLex), please", "@Alex: check", "@Alex!"] {
@@ -950,6 +970,8 @@ mod tests {
         for text in ["please contact me@Alex-old.test", "a+tag@Alex", "meet @ noon", "no mention"] {
             assert!(!alex(text).unwrap(), "{text}");
         }
+        assert!(reviewer_mentions("@Alex。旧。続き", Some("Alex"), &["Alex。旧"], false).is_err());
+        assert!(reviewer_mentions("@Alex。旧。続き", Some("Alex。旧"), &["Alex"], false).unwrap());
         assert!(reviewer_mentions("@Alex-old private", Some("Alex-old"), &["Alex"], true).unwrap());
         assert!(reviewer_mentions("@Alex Smith, check", Some("Alex Smith"), &["Alex"], true).unwrap());
         assert!(reviewer_mentions("@Alex Smith, check", Some("Alex"), &["Alex Smith"], false).is_err());
