@@ -7,6 +7,7 @@
 //!
 //! The event log omits Codex file payloads. Decision evidence is available only through live inspection.
 
+use super::file_approval::policy::{FileRequest, Session};
 use super::status;
 use crate::backends::{claude, classify_error_text, codex, BackendError, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
@@ -104,11 +105,26 @@ pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: Stri
 
 /// Never infer a live decision from SQLite. A new process starts with no
 /// reviews, even if crash recovery or a previous expiry write failed.
+pub(crate) struct LiveReview {
+    item: Item,
+    session: Session,
+    operation: Option<FileRequest>,
+}
+
+pub(super) fn can_delegate_file(st: &AppState, item: &Item) -> bool {
+    let (session, operation) = {
+        let reviews = st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(review) = reviews.get(&item.id).filter(|r| &r.item == item) else { return false };
+        (review.session.clone(), review.operation.clone())
+    };
+    session.guard(st, &item.thread_id, operation.as_ref(), || Ok(())).is_ok()
+}
+
 pub(crate) fn inspect(st: &AppState, mut row: Item) -> Item {
     if row.kind != "approval" { return row; }
     if row.status.as_deref() == Some("open") {
         let reviews = st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(review) = reviews.get(&row.id).filter(|r| r.thread_id == row.thread_id
+        if let Some(review) = reviews.get(&row.id).map(|r| &r.item).filter(|r| r.thread_id == row.thread_id
             && r.label == row.label && r.created_at == row.created_at && r.ref_ == row.ref_) {
             return review.clone();
         }
@@ -151,6 +167,7 @@ struct Ctx {
     // RPC IDs belong to this app-server connection, including across turns.
     // A fresh process gets a new set, even when resuming the same thread.
     terminal_rpcs: HashSet<Value>,
+    file_session: Session,
     files: super::file_approval::Pending,
     /// Codex protocol state
     rpc_next: u64,
@@ -400,10 +417,14 @@ impl Ctx {
                 if let Ok(it) = self.st.store.add_item(&self.thread_id, "approval", &tool, title, None, Some("open"), None) {
                     data["live"] = json!(true);
                     let review = Item { data: Some(data), text: summary.clone(), ..it.clone() };
+                    let operation = prepared.as_ref().and_then(|_|
+                        self.files.verified(&req_id, &input)?.policy_request());
                     let request = Approval { rpc: req_id, input: input.clone(), file, prepared, live: Arc::new(()) };
                     let live = Arc::downgrade(&request.live);
                     self.approvals.insert(it.id.clone(), request);
-                    self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).insert(it.id.clone(), review.clone());
+                    self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).insert(it.id.clone(), LiveReview {
+                        item: review.clone(), session: self.file_session.clone(), operation,
+                    });
                     emit_item(&self.sink, &it);
                     self.set_status("waiting_for_you", None);
                     if super::coordinator::approval_routine(&review).is_some() {
@@ -526,6 +547,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             interrupting: false,
             stopping: false,
             raw: vec![],
+            file_session: Session::launch(&st, &thread),
             files: super::file_approval::Pending::new(
                 (account.kind == BackendKind::Codex && spec.role == crate::backends::Role::Worker && spec.remote.is_none() && !thread.cloud
                     && thread.kind == "worker" && matches!(thread.profile.as_str(), "edit_in_worktree" | "edit_and_push")
@@ -712,15 +734,23 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, msg: Cmd) -
     Ok(())
 }
 
-pub(super) fn legacy_delegation(st: &AppState) -> bool {
-    matches!(st.paths.config.join("permissions.json").symlink_metadata(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// No await or provider callback between the live policy checks and publication.
 /// The worker loop owns the item/turn. Serialize project/profile changes and
 /// session revocation with the final filesystem operation.
 fn publish_review(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
+    if !delegated { return publish_locked(ctx, id, false, lease); }
+    let request = ctx.approvals.get(id).context("request retired")?;
+    let intent = ctx.files.verified(&request.rpc, &request.input)
+        .and_then(|op| op.policy_request()).context("unverified operation")?;
+    let session = ctx.file_session.clone();
+    let (st, thread_id) = (ctx.st.clone(), ctx.thread_id.clone());
+    session.guard(&st, &thread_id, Some(&intent),
+        || publish_locked(ctx, id, true, lease))
+}
+
+// The scoped evaluator acquires its save guard before SQLite and the MCP
+// registry. Never invoke an evaluator recursively under the database mutex.
+fn publish_locked(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
     use anyhow::ensure;
     let request = ctx.approvals.get_mut(id).context("request retired")?;
     let branch = ctx.spec.branch.as_deref().context("no local branch")?;
@@ -732,7 +762,7 @@ fn publish_review(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::
         "SELECT t.project_id,t.profile,p.worker_tools FROM threads t
          JOIN projects p ON p.id=t.project_id JOIN thread_items i ON i.thread_id=t.id
          WHERE t.id=?1 AND t.kind='worker' AND t.backend='codex' AND t.cloud=0
-           AND t.worktree_path=?2 AND t.branch=?3 AND t.account_id=?4 AND t.status='waiting_for_you'
+           AND t.visual=0 AND t.worktree_path=?2 AND t.branch=?3 AND t.account_id=?4 AND t.status='waiting_for_you'
            AND i.id=?5 AND i.kind='approval' AND i.label='fileChange' AND i.status='open'",
         rusqlite::params![ctx.thread_id,root,branch,ctx.account_id,id],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -740,9 +770,6 @@ fn publish_review(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::
         && super::profile_of(&profile) == ctx.spec.profile && ctx.spec.remote.is_none()
         && super::worktree_dir(st, &project, branch) == ctx.spec.cwd, "assignment changed");
     let mut publish = || -> Result<()> {
-        // Standalone T13 has no T12 evaluator. Never treat a scoped installation
-        // as legacy delegation. See docs/managed-patches.md for the integration hook.
-        if delegated { ensure!(legacy_delegation(st), "scoped policy required"); }
         let op = ctx.files.verified(&request.rpc, &request.input).context("stale evidence")?;
         ensure!(op.root == ctx.spec.cwd && op.supported(), "unsupported patch");
         request.prepared.take().context("not staged")?.publish()
@@ -776,7 +803,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
         if *file && allow {
             let grant = lease.context("An active coordinator grant is required for write-time containment.")?;
             ctx.st.grants.while_current(grant, |_| Ok(()))?;
-            if !legacy_delegation(&ctx.st) { bail!("Scoped policy requires its file grant evaluator"); }
+            if !can_delegate_file(&ctx.st, &review) { bail!("Worker file policy does not permit this request"); }
         }
         if super::coordinator::approval_routine(&review).is_none() {
             bail!("This request requires owner review");
@@ -1114,6 +1141,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
 async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
     let mut ctx = Ctx {
+        file_session: Session::Blocked,
         st: st.clone(),
         sink: sink.clone(),
         thread_id: thread_id.clone(),

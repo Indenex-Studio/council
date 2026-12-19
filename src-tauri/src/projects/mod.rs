@@ -1987,6 +1987,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_scoped_file_approval_checks_worker_stamp_request_and_final_revocation() {
+        use super::file_approval::policy::{Evaluator, FileRequest};
+        // A fixture for T12's stamp / with_current / permits contract. Only
+        // this worker's exact local file is eligible, even for a coordinator.
+        struct Scoped {
+            epoch: StdMutex<u32>,
+            permitted: StdMutex<Vec<&'static str>>,
+            seen: StdMutex<Vec<String>>,
+        }
+        impl Evaluator for Scoped {
+            fn stamp(&self, _: &AppState, worker: &Thread) -> Result<String> {
+                Ok(format!("{}:{}", worker.id, self.epoch.lock().unwrap()))
+            }
+
+            fn with_current(&self, _: &AppState, worker: &Thread, expected: &str,
+                commit: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
+                let epoch = self.epoch.lock().unwrap();
+                anyhow::ensure!(expected == format!("{}:{}", worker.id, epoch), "stale");
+                commit()
+            }
+
+            fn permits(&self, _: &AppState, worker: &Thread, req: &FileRequest) -> bool {
+                assert!(self.epoch.try_lock().is_err());
+                assert_eq!(worker.kind, "worker");
+                assert_eq!(worker.worktree_path.as_deref(), Some(req.workspace.as_str()));
+                assert_eq!(req.path, "test.md");
+                self.seen.lock().unwrap().push(req.tool.into());
+                self.permitted.lock().unwrap().pop() == Some(req.tool)
+            }
+        }
+        for mode in ["grant", "stale", "revoked", "wrong-tool", "revoke-at-publication"] {
+            let (_dir, mut st, sink, _, proj) = setup(true);
+            let policy = Arc::new(Scoped {
+                epoch: StdMutex::new(1),
+                permitted: StdMutex::new(vec!["Write"; 20]),
+                seen: Default::default(),
+            });
+            Arc::get_mut(&mut st).unwrap().file_policy = Some(policy.clone());
+            enable_test_coordinator(&st, &proj);
+            let token = fixture_coordinator(&st, &proj);
+            let (th, card) = queued_file_request(&st, &sink, &proj, "managed-create").await;
+            let file = PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md");
+            match mode {
+                "stale" => *policy.epoch.lock().unwrap() = 2,
+                "revoked" => policy.permitted.lock().unwrap().clear(),
+                "wrong-tool" => *policy.permitted.lock().unwrap() = vec!["Edit"; 4],
+                _ => {}
+            }
+            let notes = coordinator::take_notes(&st, &proj.id);
+            let disclosed = notes.iter().any(|n| n.contains("Expected contents"));
+            assert_eq!(disclosed, matches!(mode, "grant" | "revoke-at-publication"));
+            if mode == "revoke-at-publication" {
+                // Permit the answer preflight but refuse the guard after the
+                // duplicate provider write has been declined.
+                *policy.permitted.lock().unwrap() = vec!["Write"];
+            }
+            let ok = approve_fixture(&st, &token, &th, &card).await;
+            assert_eq!(ok, mode == "grant", "{mode}");
+            assert!(!approve_fixture(&st, &token, &th, &card).await);
+            if ok {
+                wait_status(&st, &th.id, &["idle"]).await;
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "Expected contents\n");
+                *policy.permitted.lock().unwrap() = vec!["Edit"; 20];
+                command(&st, &th.id, Cmd::Send("file-approval-fixture managed-edit".into())).await.unwrap();
+                wait_status(&st, &th.id, &["waiting_for_you"]).await;
+                let edit = open_approval(&st, &th.id);
+                assert!(approve_fixture(&st, &token, &th, &edit).await);
+                wait_status(&st, &th.id, &["idle"]).await;
+                assert!(!approve_fixture(&st, &token, &th, &edit).await);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Revised\nBody\n");
+                assert!(policy.seen.lock().unwrap().iter().any(|s| s == "Edit"));
+            } else {
+                if mode == "revoke-at-publication" {
+                    wait_status(&st, &th.id, &["idle"]).await;
+                    assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+                }
+                assert!(!file.exists());
+            }
+            stop_and_wait(&st, &th.id).await;
+        }
+    }
+
+    #[tokio::test]
     async fn managed_mcp_file_approval_creates_edits_once_and_declines_native_writes() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);

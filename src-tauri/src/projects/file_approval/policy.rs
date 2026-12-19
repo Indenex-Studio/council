@@ -1,0 +1,139 @@
+//! T12 integration boundary. A trusted evaluator is installed at AppState
+//! construction, never selected by a worker, settings document or MCP input.
+use super::{Action, VerifiedOperation};
+use crate::{state::AppState, store::Thread};
+use anyhow::{ensure, Context, Result};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileRequest {
+    pub tool: &'static str,
+    pub path: String,
+    pub workspace: String,
+}
+
+impl VerifiedOperation {
+    pub(crate) fn policy_request(&self) -> Option<FileRequest> {
+        let [c] = self.changes.as_slice() else {
+            return None;
+        };
+        if !self.supported() {
+            return None;
+        }
+        Some(FileRequest {
+            tool: match c.action {
+                Action::Create => "Write",
+                Action::Edit => "Edit",
+            },
+            path: c.path.strip_prefix(&self.root).ok()?.to_str()?.into(),
+            workspace: self.root.to_str()?.into(),
+        })
+    }
+}
+
+pub(crate) trait Evaluator: Send + Sync {
+    fn stamp(&self, st: &AppState, worker: &Thread) -> Result<String>;
+
+    /// Called under with_current. Evaluate T12 Request::File in the worker scope.
+    fn permits(&self, st: &AppState, worker: &Thread, request: &FileRequest) -> bool;
+
+    /// Validate the launch stamp and call commit under the policy save guard.
+    /// Do not retain the SQLite or grant registry lock across the callback.
+    fn with_current(
+        &self,
+        st: &AppState,
+        worker: &Thread,
+        stamp: &str,
+        commit: Box<dyn FnOnce() -> Result<()> + '_>,
+    ) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub(crate) enum Session {
+    Blocked,
+    Legacy,
+    Scoped(Arc<str>),
+}
+
+fn legacy(st: &AppState) -> bool {
+    st.file_policy.is_none()
+        && matches!(st.paths.config.join("permissions.json").symlink_metadata(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+impl Session {
+    pub(crate) fn launch(st: &AppState, worker: &Thread) -> Self {
+        if let Some(policy) = &st.file_policy {
+            return match policy.stamp(st, worker) {
+                Ok(s) if !s.is_empty() => Self::Scoped(s.into()),
+                _ => Self::Blocked,
+            };
+        }
+        if legacy(st) {
+            Self::Legacy
+        } else {
+            Self::Blocked
+        }
+    }
+
+    pub(crate) fn guard(
+        &self,
+        st: &AppState,
+        id: &str,
+        request: Option<&FileRequest>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let t = st.store.thread(id)?;
+        ensure!(
+            t.kind == "worker"
+                && t.backend == "codex"
+                && !t.cloud
+                && !t.visual
+                && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push"),
+            "unsupported seat"
+        );
+        match self {
+            Self::Legacy if legacy(st) => commit(),
+            Self::Scoped(stamp) => {
+                let request = request.context("no managed operation")?;
+                ensure!(
+                    t.worktree_path.as_deref() == Some(&request.workspace)
+                        && crate::devices::split(&request.workspace).is_none(),
+                    "workspace changed"
+                );
+                let policy = st.file_policy.as_ref().context("missing policy")?;
+                let mut outcome = None;
+                policy.with_current(
+                    st,
+                    &t,
+                    stamp,
+                    Box::new(|| {
+                        let live = st.store.thread(id)?;
+                        ensure!(
+                            (live.id == t.id
+                                && live.project_id == t.project_id
+                                && live.account_id == t.account_id
+                                && live.worktree_path == t.worktree_path
+                                && live.branch == t.branch
+                                && live.profile == t.profile
+                                && live.backend == t.backend
+                                && live.kind == t.kind
+                                && !live.cloud
+                                && !live.visual),
+                            "worker assignment changed"
+                        );
+                        ensure!(
+                            policy.permits(st, &live, request),
+                            "file outside worker grant"
+                        );
+                        outcome = Some(commit());
+                        ensure!(matches!(outcome, Some(Ok(()))), "publication refused");
+                        Ok(())
+                    }),
+                )?;
+                outcome.context("no authorization")?
+            }
+            _ => anyhow::bail!("scoped policy required"),
+        }
+    }
+}

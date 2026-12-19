@@ -12,6 +12,7 @@ use std::os::unix::{
 use std::path::{Path, PathBuf};
 
 mod managed;
+pub(crate) mod policy;
 pub(super) use managed::Prepared;
 
 #[derive(Clone, Debug, PartialEq)]
