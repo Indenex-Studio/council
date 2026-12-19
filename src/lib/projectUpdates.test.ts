@@ -11,7 +11,7 @@ vi.mock("./api.svelte", () => ({
   },
   api: {
     projectsList: async () => [], decisionsOpen: async () => [],
-    threadGet: vi.fn(), threadRunning: vi.fn(), projectChat: vi.fn(), projectGroupChats: vi.fn(), workersList: vi.fn(async () => []),
+    threadGet: vi.fn(async (id: string) => workerSnapshot(id, true)), threadRunning: vi.fn(), projectChat: vi.fn(), projectGroupChats: vi.fn(), workersList: vi.fn(async () => []),
   },
 }));
 
@@ -118,7 +118,7 @@ it("merges completion into a delayed worker snapshot once, without fetching anot
     expect(projects.view?.running).toBe(false);
     expect(projects.view?.items.map(i => i.text)).toEqual(["complete", "second"]);
     expect(projects.live).toBe("");
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls).toEqual([["worker"], ["worker", 0]]);
   } finally {
     await projects.openThread(null);
     await vi.advanceTimersByTimeAsync(300);
@@ -194,7 +194,7 @@ it.each(["event first", "snapshot first"])("deduplicates worker completions and 
   emit({ kind: "item", thread_id: id, item: next });
   emit({ kind: "item", thread_id: id, item: next });
   expect(projects.view?.items.map(i => [i.id, i.text])).toEqual([["answer", "latest"], ["next", "second"]]);
-  expect(get).toHaveBeenCalledTimes(1);
+  expect(get.mock.calls).toEqual(order === "event first" ? [[id], [id, 0]] : [[id]]);
   await projects.openThread(null);
 });
 
@@ -226,7 +226,7 @@ it.each([
     await vi.advanceTimersByTimeAsync(0);
     expect(projects.view?.running).toBe(registered);
     expect(projects.view?.thread.status).toBe(status);
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls).toEqual([[id], [id, 0]]);
   } finally {
     await projects.openThread(null);
     await vi.advanceTimersByTimeAsync(300);
@@ -513,6 +513,146 @@ it("drops a disconnected seat's stale text but keeps a newer registration during
     expect(projects.chatLive).toEqual({ restarted: "new" });
     await projects.openChat(id);
     expect(projects.chatLive).toEqual({ restarted: "new" });
+  } finally {
+    await projects.openChat(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["status-exit", "exit-status", "status-only", "exit-only", "answer-only"])(
+  "renders before reconciling Git metadata after opening-time completion (%s)", async order => {
+    await projects.init();
+    vi.useFakeTimers();
+    try {
+      const id = "completion-" + order;
+      const initial = deferred<ThreadView>();
+      const metadata = deferred<ThreadView>();
+      const get = vi.mocked(api.threadGet).mockReset().mockReturnValueOnce(initial.promise).mockReturnValueOnce(metadata.promise);
+      if (order === "status-only") vi.mocked(api.threadRunning).mockResolvedValueOnce(false);
+      const opening = projects.openThread(id);
+      const exit = () => emit({ kind: "process", thread_id: id, generation: 1, running: false });
+      if (order.startsWith("exit")) exit();
+      if (order.includes("status")) emit({ kind: "status", thread_id: id, status: "failed", error: "ended" });
+      if (order === "status-exit") exit();
+      if (order === "answer-only") emit({ kind: "item", thread_id: id,
+        item: { id: "done", kind: "assistant", thread_id: id, text: "finished" } as ThreadView["items"][number] });
+      initial.resolve({ ...workerSnapshot(id, true), dirty: false });
+      await opening;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(projects.view?.dirty).toBe(false);
+      expect(get.mock.calls).toEqual([[id], [id, 0]]);
+      const plan = [{ text: "live", status: "done" }];
+      emit({ kind: "plan", thread_id: id, plan });
+      emit({ kind: "activity", thread_id: id, text: "latest" });
+      const delivery = { uncommitted: true, unpushed: 1, pushed: false, commits: 2 };
+      metadata.resolve({ ...workerSnapshot(id, order !== "answer-only"), dirty: true, delivery });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(projects.view).toMatchObject({ dirty: true, delivery, running: order === "answer-only",
+        thread: { plan, last_activity: "latest", status: order.includes("status") ? "failed" : "working" } });
+      if (order === "answer-only") expect(projects.view?.items[0].text).toBe("finished");
+    } finally {
+      await projects.openThread(null);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["reopen", "restart", "new header"])("ignores an obsolete Git check after %s", async change => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "obsolete-" + change;
+    const metadata = deferred<ThreadView>();
+    const clean = () => ({ ...workerSnapshot(id, true), dirty: false });
+    const get = vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(clean()).mockReturnValueOnce(metadata.promise);
+    const opening = projects.openThread(id);
+    emit({ kind: "process", thread_id: id, generation: 1, running: false });
+    await opening;
+    expect(get.mock.calls).toEqual([[id], [id, 0]]);
+    if (change === "reopen") {
+      get.mockResolvedValueOnce(clean());
+      await projects.openThread(id);
+    } else if (change === "restart") {
+      emit({ kind: "process", thread_id: id, generation: 2, running: true });
+    } else {
+      get.mockResolvedValueOnce(clean());
+      emit({ kind: "status", thread_id: id, status: "working" });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    metadata.resolve({ ...workerSnapshot(id, false), dirty: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view).toMatchObject({ running: true, dirty: false });
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["answer", "stop"])("keeps a partial worker reply through approval, navigation and resume until %s", async end => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "approval-" + end;
+    vi.mocked(api.threadGet).mockReset().mockImplementation(async key => workerSnapshot(key, true));
+    await projects.openThread(id);
+    emit({ kind: "delta", thread_id: id, text: "before" });
+    emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+    expect(projects.live).toBe("before");
+    await projects.openThread("other");
+    expect(projects.live).toBe("");
+    const reopening = projects.openThread(id);
+    emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+    await reopening;
+    expect(projects.live).toBe("before");
+    emit({ kind: "status", thread_id: id, status: "working" });
+    emit({ kind: "delta", thread_id: id, text: " after" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.live).toBe("before after");
+    await projects.openThread(id);
+    expect(projects.live).toBe("before after");
+    if (end === "stop") emit({ kind: "process", thread_id: id, generation: 1, running: false });
+    else emit({ kind: "item", thread_id: id,
+      item: { id: "reply", thread_id: id, kind: "assistant", text: "before after" } as ThreadView["items"][number] });
+    expect(projects.live).toBe("");
+    await projects.openThread(id);
+    expect(projects.live).toBe("");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it("retains a seat's paused response across project switches until the final item", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    vi.mocked(api.projectChat).mockReset().mockImplementation(async id => ({
+      coordinator: { id, status: "waiting_for_you" } as Thread, reviewer: null,
+      coordinator_running: true, reviewer_running: false, items: [], decisions: [],
+      has_older: false, revision: "", unchanged: false,
+    }));
+    const visit = (id: string) => {
+      app.view = { kind: "project", section: "chat", id };
+      return projects.openChat(id);
+    };
+    const id = "approval-seat";
+    await visit(id);
+    emit({ kind: "delta", thread_id: id, text: "before" });
+    emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+    expect(projects.chatLive[id]).toBe("before");
+    await visit("other-seat");
+    expect(projects.chatLive[id]).toBeUndefined();
+    await visit(id);
+    emit({ kind: "status", thread_id: id, status: "working" });
+    emit({ kind: "delta", thread_id: id, text: " after" });
+    expect(projects.chatLive[id]).toBe("before after");
+    emit({ kind: "item", thread_id: id,
+      item: { id: "final", thread_id: id, kind: "assistant", text: "before after" } as ThreadView["items"][number] });
+    expect(projects.chatLive[id]).toBeUndefined();
   } finally {
     await projects.openChat(null);
     await vi.advanceTimersByTimeAsync(300);

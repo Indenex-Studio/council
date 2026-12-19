@@ -1,7 +1,7 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
-import { OpeningThread } from "./openingThread";
 import { clearStream, observeThreads, processSnapshot, streamText } from "./timeline.svelte";
+import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
@@ -236,6 +236,7 @@ class ProjectStore {
       if (view.running === false) this.clearStream(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
+      if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
     } catch (e) {
       if (this.opening === opening) this.error = String(e);
     } finally {
@@ -259,18 +260,21 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView) {
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header") {
     const request = ++this.headerRequest;
-    const running = ++this.runningRequest;
+    const running = scope === "header" ? ++this.runningRequest : null;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     try {
-      const fresh = await api.threadGet(view.thread.id);
+      const fresh = await api.threadGet(view.thread.id, 0);
       if (this.view !== view || request !== this.headerRequest) return;
       // An exit supersedes liveness, but the worktree check still matters
       // for the removal prompt. A new registration supersedes both reads.
       view.dirty = fresh.dirty;
       view.delivery = fresh.delivery;
+      // Opening already merged the events and may have a newer registry
+      // probe pending. Its Git follow-up must not replace either result.
+      if (running === null) return;
       this.applyRunning(view, running, fresh.running);
       const current = view.thread;
       view.thread = {
@@ -299,10 +303,7 @@ class ProjectStore {
     } else if (e.kind === "delta") {
       if (seat) this.chatLive[id] = streamText(id) ?? "";
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
-      if ((e.kind === "item" && e.item.kind === "assistant") ||
-          (e.kind === "status" && !["working", "starting"].includes(e.status))) {
-        if (seat) delete this.chatLive[id];
-      }
+      if (endsReply(e)) this.clearStream(id);
       if (seat) this.scheduleChat();
       else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }
@@ -316,9 +317,7 @@ class ProjectStore {
         v.running = e.running;
         break;
       case "item":
-        // The snapshot can already contain this reply before its event
-        // arrives. Finish streaming even when there is no row to insert.
-        if (e.item.kind === "assistant") this.live = "";
+        // The snapshot may already contain this reply before its event arrives.
         if (!this.itemPositions.has(e.item.id)) {
           this.itemPositions.set(e.item.id, v.items.length);
           v.items.push(e.item);
@@ -332,8 +331,7 @@ class ProjectStore {
       case "status":
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
-        if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
-        void this.refreshHeader(v);
+        void this.refreshHeader(v, "header");
         break;
       case "delta":
         this.live += e.text;
