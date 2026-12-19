@@ -269,13 +269,11 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     if let Some(c) = seats.iter().find(|t| t.kind == "coordinator") {
         route.check(&st.store, project_id, text)?;
         attempt.deliver(&st.store, &sink, &c.id, &me, text, Some(&chat), async {
-            let notes = take_notes(&st, project_id);
-            let sent = if notes.is_empty() { format!("{body}{marks}") } else { format!("{}\n\n{body}{marks}", notes.join("\n")) };
-            for n in &notes {
-                let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
-                emit_item(&sink, &it);
-            }
-            enqueue(&st, &sink, &c.id, &sent, || route.check(&st.store, project_id, text)).await
+            let notes = PendingNotes::take(&st, project_id);
+            let sent = if notes.lines.is_empty() { format!("{body}{marks}") } else { format!("{}\n\n{body}{marks}", notes.lines.join("\n")) };
+            enqueue(&st, &sink, &c.id, &sent, || route.check(&st.store, project_id, text)).await?;
+            notes.accepted(&sink, &c.id);
+            Ok(())
         }).await?;
         chat["delivery"]["coordinator"] = json!("sent");
     }
@@ -295,8 +293,41 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     route.check(&st.store, project_id, text)
 }
 
-fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
-    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default()
+// While a send is awaiting its queue, other notes can arrive. Return the
+// reserved batch ahead of them on failure or cancellation. Once the queue
+// accepts it, history errors must never cause a second delivery.
+struct PendingNotes<'a> {
+    st: &'a AppState,
+    project: &'a str,
+    lines: Vec<String>,
+}
+
+impl<'a> PendingNotes<'a> {
+    fn take(st: &'a AppState, project: &'a str) -> Self {
+        let lines = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project).unwrap_or_default();
+        Self { st, project, lines }
+    }
+
+    fn accepted(mut self, sink: &Sink, thread: &str) {
+        for line in std::mem::take(&mut self.lines) {
+            match self.st.store.add_item(thread, "note", "Council", &line, None, None, None) {
+                Ok(item) => emit_item(sink, &item),
+                Err(e) => eprintln!("council: could not record delivered note: {e:#}"),
+            }
+        }
+    }
+}
+
+impl Drop for PendingNotes<'_> {
+    fn drop(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let mut pending = self.st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let newer = pending.entry(self.project.to_string()).or_default();
+        self.lines.append(newer);
+        *newer = std::mem::take(&mut self.lines);
+    }
 }
 
 /// Tell the coordinator something happened. Delivered now if it is idle, otherwise held until it is.
@@ -324,38 +355,25 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if t.session_id.is_none() || st.settings().heartbeat_minutes == 0 || !matches!(t.status.as_str(), "idle" | "stopped") {
         return;
     }
-    let notes = take_notes(st, &t.project_id);
-    if notes.is_empty() {
+    let notes = PendingNotes::take(st, &t.project_id);
+    if notes.lines.is_empty() {
         return;
     }
-    let text = notes.join("\n");
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
-        for n in &notes {
-            let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
-            emit_item(sink, &it);
-        }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
-    }
-    .await;
-    if let Err(e) = started {
-        eprintln!("council: couldn't wake the coordinator: {e:#}");
-        // Keep the notes for next time.
-        st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(t.project_id.clone()).or_default().extend(notes);
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(notes.lines.join("\n"))).await
+    }.await;
+    match started {
+        Ok(()) => notes.accepted(sink, &t.id),
+        Err(e) => eprintln!("council: couldn't wake the coordinator: {e:#}"),
     }
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
-    let notes = take_notes(st, &coordinator.project_id);
-    if notes.is_empty() {
-        return;
+    let notes = PendingNotes::take(st, &coordinator.project_id);
+    if !notes.lines.is_empty() && super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.lines.join("\n"))).await.is_ok() {
+        notes.accepted(sink, &coordinator.id);
     }
-    for n in &notes {
-        if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
-            emit_item(sink, &it);
-        }
-    }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n"))).await;
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -535,6 +553,44 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_enqueue_restores_notes_once_and_preserves_newer_notes() {
+        use crate::{paths::Paths, store::{ProjectInput, Store}, projects::worker::Cmd};
+        use tokio::sync::mpsc::unbounded_channel;
+        let root = Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = Arc::new(AppState::new(Paths::under(root), Store::in_memory().unwrap(), Default::default()));
+        let a = st.store.add_account(BackendKind::Claude, "Fixture", None).unwrap();
+        let p = st.store.create_project(&ProjectInput {
+            name: "Notes".into(), short: "nt".into(), coordinator_account_id: Some(a.id.clone()), ..Default::default()
+        }).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "C", "-", "claude", &a.id, None, "read_only", "user", "coordinator").unwrap();
+        let (closed, rx) = unbounded_channel();
+        drop(rx);
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), closed));
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = || chat_send_with_reply(st.clone(), st.sink(), &p.id, "hello", &[], None, Some(&token));
+        st.pending_notes.lock().unwrap().insert(p.id.clone(), vec!["older".into()]);
+        {
+            let _reserved = PendingNotes::take(&st, &p.id);
+            st.pending_notes.lock().unwrap().insert(p.id.clone(), vec!["newer".into()]);
+        }
+        assert!(send().await.is_err());
+        flush_notes(&st, &st.sink(), &c).await;
+        assert_eq!(st.pending_notes.lock().unwrap()[&p.id], ["older", "newer"]);
+        assert!(!st.store.items(&c.id, None).unwrap().iter().any(|i| i.kind == "note"));
+
+        let (tx, mut rx) = unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), tx));
+        send().await.unwrap();
+        send().await.unwrap();
+        flush_notes(&st, &st.sink(), &c).await;
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "older\nnewer\n\nhello"));
+        assert!(rx.try_recv().is_err());
+        let notes: Vec<_> = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
+        assert_eq!(notes, ["older", "newer"]);
+        assert!(!st.pending_notes.lock().unwrap().contains_key(&p.id));
+    }
 
     #[tokio::test]
     async fn partial_delivery_survives_reload_and_rejects_changed_recipients() {
