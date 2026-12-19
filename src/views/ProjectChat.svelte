@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -36,6 +35,7 @@
   function jumpTo(id: string) {
     const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
     if (!el) return;
+    scroller?.dispatchEvent(new Event("unpin"));
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 2200);
@@ -107,12 +107,6 @@
   const openDecisions = $derived((c?.decisions ?? []).filter((d) => !d.answer));
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
-  $effect(() => {
-    void c?.items.length;
-    void Object.values(projects.chatLive).join("").length;
-    queueMicrotask(() => follow(scroller));
-  });
-
   // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
   function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
     return {
@@ -135,7 +129,10 @@
     const imgs = pending.map((p) => p.id);
     const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
     if (ok !== undefined) {
-      text = "";
+      if (text === t) {
+        text = "";
+        scroller?.dispatchEvent(new Event("sent"));
+      }
       pending = [];
       await projects.openChat(project.id);
     }
@@ -156,7 +153,7 @@
     const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
     if (ok !== undefined) savedItems[i.id] = true;
   }
-  function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
+  function seatOf(i: Pick<Item, "thread_id">): { name: string; kind: "claude" | "codex" } {
     const isRev = c?.reviewer?.id === i.thread_id;
     const acct = isRev ? revAcct : coordAcct;
     const th = isRev ? c?.reviewer : c?.coordinator;
@@ -320,7 +317,11 @@
     {/each}
     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
       {#if th && projects.chatLive[th.id]}
-        <div class="assistant live"><Markdown text={projects.chatLive[th.id]} /></div>
+        {@const s = seatOf({ thread_id: th.id })}
+        <div class="assistant live">
+          <div class="who small row"><BackendMark kind={s.kind} size={13} /><span class="muted grow">{s.name}</span></div>
+          <Markdown text={projects.chatLive[th.id]} />
+        </div>
       {:else if th && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
@@ -365,6 +366,8 @@
   .empty { padding: 30px 10px; text-align: center; }
   .empty .setup { margin: 14px 0 6px; }
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
+  .assistant .who { height: 22px; }
+  .assistant .who .grow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }

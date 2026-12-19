@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
   import { groupItems } from "../lib/toolrun";
@@ -74,13 +73,6 @@
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
-  // Follow the timeline while near the bottom.
-  $effect(() => {
-    void v?.items.length;
-    void projects.live.length;
-    queueMicrotask(() => follow(scroller));
-  });
-
   async function loadChanges() {
     changesErr = null;
     try {
@@ -105,7 +97,10 @@
     if (!text.trim()) return;
     const m = text;
     const ok = await projects.run(() => api.threadSend(id, m));
-    if (ok !== undefined) text = "";
+    if (ok !== undefined && text === m) {
+      text = "";
+      scroller?.dispatchEvent(new Event("sent"));
+    }
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {

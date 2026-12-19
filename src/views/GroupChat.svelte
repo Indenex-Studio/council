@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
@@ -24,13 +23,6 @@
   $effect(() => {
     if (!summarizer && seats.length) summarizer = seats[0].account_id;
   });
-  // Follow new messages.
-  $effect(() => {
-    void v.messages.length;
-    void Object.values(chat.live).join("").length;
-    queueMicrotask(() => follow(scroller));
-  });
-
   function seatKind(seatId: string | null) {
     return v.seats.find((s) => s.id === seatId)?.backend ?? "claude";
   }
@@ -51,7 +43,10 @@
     const only = named?.id ?? (to || null);
     const ok = await chat.run(() => api.groupPost(v.chat.id, t));
     if (ok === undefined) return;
-    text = "";
+    if (text === t) {
+      text = "";
+      scroller?.dispatchEvent(new Event("sent"));
+    }
     // Posting while idle starts a round; while running, the message joins the next turns.
     if (!running) await chat.run(() => api.groupRun(v.chat.id, 1, only));
   }

@@ -48,16 +48,12 @@
   async function send() {
     if (!prompt.trim() || chosen.length === 0 || sending) return;
     sending = true;
-    const ok = await chat.send(prompt, chosen);
+    const sent = prompt;
+    const ok = await chat.send(sent, chosen);
     sending = false;
-    if (ok) {
+    if (ok && prompt === sent) {
       prompt = "";
-      // Your question near the top, its answers growing below it.
-      setTimeout(() => {
-        const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
-        const el = all?.[all.length - 1];
-        if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
-      }, 60);
+      scroller?.dispatchEvent(new Event("sent"));
     }
   }
   function onKey(e: KeyboardEvent) {

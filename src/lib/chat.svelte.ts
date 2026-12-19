@@ -1,5 +1,6 @@
 // The open chat (Ask or group) and live updates from the Rust side.
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
+import { untrack } from "svelte";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
@@ -23,6 +24,7 @@ class ChatStore {
   /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
   onFinished: ((messageId: string) => void) | null = null;
   private started = false;
+  private request = 0;
 
   async init() {
     if (this.started) return;
@@ -49,18 +51,23 @@ class ChatStore {
   async open(id: string | null) {
     this.error = null;
     this.group = null;
+    const request = ++this.request;
     if (!id) {
       this.view = null;
       return;
     }
-    this.view = await api.chatGet(id);
+    if (untrack(() => this.view?.chat.id) !== id) this.view = null;
+    const view = await api.chatGet(id);
+    if (this.request === request) this.view = view;
   }
 
   async reload() {
     if (!this.view) return;
     const id = this.view.chat.id;
+    const request = ++this.request;
     const v = await api.chatGet(id);
-    if (this.view?.chat.id === id) this.view = v;
+    if (request !== this.request || this.view?.chat.id !== id) return;
+    this.view = v;
     // Drop live text for replies that have finished.
     for (const m of v.messages) if (m.status !== "running") delete this.live[m.id];
     await this.loadRecent();
