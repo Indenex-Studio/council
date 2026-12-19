@@ -54,7 +54,7 @@ class ChatStore {
   // A queued Remote event can arrive after the removal notification. Chat
   // IDs are never reused. Retain only IDs for this webview session.
   private removedChats = new Set<string>();
-  private streamOwners = new Map<string, { chat: string; project: string | null }>();
+  private streamOwners = new Map<string, { chat: string; project: string | null; retired?: boolean }>();
   private retries = new Map<string, { prefix: number; activity: boolean }>();
   private streamsDuringRead = new Set<string>();
   private expansion?: { limit: number | undefined; scroller?: HTMLElement };
@@ -79,12 +79,14 @@ class ChatStore {
           }
         }
         if (removal.kind === "project") delete projects.groupChats[removal.id];
-        if (removal.kind === "project" && this.target && this.expectedProject === removal.id) this.removedChats.add(this.target);
+        // Only an explicit chat removal proves deletion. A project may have
+        // lost the group to a relink while this client was offscreen.
         for (const [id, owner] of this.streamOwners) {
-          if ((removal.kind === "chat" && owner.chat === removal.id) ||
-              (removal.kind === "project" && owner.project === removal.id)) {
-            this.removedChats.add(owner.chat);
-            this.clearStream(id);
+          if (removal.kind === "chat" && owner.chat === removal.id) this.clearStream(id);
+          if (removal.kind === "project" && owner.project === removal.id) {
+            // Ignore queued fragments of this reply until it finishes or we
+            // learn that the conversation survived under another association.
+            this.clearStream(id, true);
           }
         }
       }
@@ -102,16 +104,18 @@ class ChatStore {
       this.observeProject(e.chat_id, e.project_id, generation);
       void this.loadRecent();
       if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation >= generation) return;
+      for (const [id, owner] of this.streamOwners) {
+        if (owner.chat !== e.chat_id) continue;
+        if (owner.retired) this.streamOwners.delete(id);
+        else owner.project = null; // wait for a verified snapshot to assign ownership
+      }
       historyCache.drop("chat", e.chat_id);
       if (this.target !== e.chat_id || this.relinking.has(e.chat_id)) return;
       if (this.expectedProject === e.project_id) {
         if (generation !== undefined) void this.open(e.chat_id, e.project_id);
         return;
       }
-      this.request++;
-      this.view = null;
-      this.contextReady = false;
-      this.loading = false;
+      void this.open(null);
       this.error = "This chat moved to another project. Reopen it from its new location.";
     });
     await onEvent<ChatEvent>("chat-event", (e) => this.onChatEvent(e));
@@ -279,7 +283,10 @@ class ChatStore {
       this.contextReady = true;
       for (const m of received) {
         const owner = this.streamOwners.get(m.id);
-        if (owner) owner.project = this.expectedProject;
+        if (owner) {
+          owner.project = this.expectedProject;
+          owner.retired = false;
+        }
         if (m.status !== "running" && !this.streamsDuringRead.has(m.id) && !this.retries.has(m.id)) this.clearStream(m.id);
       }
       for (const message of finished) {
@@ -335,8 +342,10 @@ class ChatStore {
     if (visit === this.visit && !this.loading) await this.loadRecent();
   }
 
-  private clearStream(id: string) {
-    this.streamOwners.delete(id);
+  private clearStream(id: string, retire = false) {
+    const owner = this.streamOwners.get(id);
+    if (retire && owner) owner.retired = true;
+    else this.streamOwners.delete(id);
     this.retries.delete(id);
     delete this.live[id];
     delete this.activity[id];
@@ -367,7 +376,11 @@ class ChatStore {
     // snapshot. Finish them by ID, before any delayed reload can race a retry.
     if (e.kind === "finished") this.clearStream(e.message_id);
     if (e.kind === "delta" || e.kind === "activity") {
-      if (!this.streamOwners.has(e.message_id)) {
+      const owner = this.streamOwners.get(e.message_id);
+      // A newly opened association can receive deltas before its initial
+      // snapshot or relink notification arrives. Buffer them for that view.
+      if (owner?.retired && (this.target !== e.chat_id || this.expectedProject === owner.project)) return;
+      if (!owner || owner.retired) {
         this.streamOwners.set(e.message_id, {
           chat: e.chat_id, project: e.chat_id === this.target ? this.expectedProject : null,
         });
@@ -467,7 +480,7 @@ class ChatStore {
 }
 
 export function groupDraft(id: string, project: string | null) {
-  return draftFor("group:" + id + (project ? ":" + project : ""));
+  return draftFor("group:" + id + (project ? ":" + project : ""), project ?? undefined);
 }
 
 export const chat = new ChatStore();
