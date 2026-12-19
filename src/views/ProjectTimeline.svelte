@@ -274,8 +274,8 @@
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if coordinator}<span class="dot {statusInfo[coordinator.status]?.dot}" title={statusInfo[coordinator.status]?.label}></span>{/if}
-      {#if coordinator && busy(coordinator.status)}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
-      {#if coordinator && c?.coordinator_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
+      {#if coordinator}<button class="ghost" disabled={!timeline.canAct || !busy(coordinator.status)} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
+      {#if coordinator}<button class="ghost" disabled={!timeline.canAct || !c?.coordinator_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
     </span>
     <span class="seat row">
       <span class="muted">Second seat</span>
@@ -285,7 +285,7 @@
       </select>
       {#if project.reviewer_account_id}
         <label class="row"><input disabled={!timeline.canAct} type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if reviewer && c?.reviewer_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
+        {#if reviewer}<button class="ghost" disabled={!timeline.canAct || !c?.reviewer_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
     {#each ["coordinator", "reviewer"] as role}
