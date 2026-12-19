@@ -38,37 +38,45 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     }
     let head = field("# branch.oid ").filter(|s| valid_sha(s));
     if let (Some(head), Some(start)) = (head, start.filter(|s| valid_sha(s))) {
-        if let Ok((commits, unpushed)) = counts(wt, branch, base, head, start, lookup(&local), lookup(&upstream), pushed) {
-            result.commits = Some(commits);
-            result.unpushed = Some(unpushed);
-        }
+        let count = |published| count_work(wt, branch, base, head, start, lookup(&local), lookup(&upstream), published).ok();
+        result.commits = count(None);
+        // A published import can be ambiguous for the total but irrelevant to a
+        // later unpublished commit. Apply the publication boundary before attribution.
+        result.unpushed = match pushed {
+            None => result.commits,
+            Some(sha) if sha == head || result.commits == Some(0) => Some(0),
+            Some(sha) => count(Some(sha)),
+        };
     }
     Ok(result)
 }
 
-fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
+fn count_work(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<i64> {
     if head == start {
-        return Ok((0, 0));
+        return Ok(0);
     }
     ensure!(git(wt, &["rev-parse", "--is-shallow-repository"])?.trim() == "false", "Incomplete history");
     // A rewritten or unrelated branch cannot safely be attributed to this worker.
     git(wt, &["merge-base", "--is-ancestor", start, head])?;
     let mut args = vec!["rev-list", head, "--not", start];
     args.extend(upstream);
+    args.extend(published);
     ensure!(local.is_some() || upstream.is_some(), "No base ancestry available");
     if upstream.is_none() {
         // Local refs alone cannot account for every side of an unpublished merge.
-        let merges = git(wt, &["rev-list", "--merges", "-1", head, "--not", start])?;
+        let mut merges = args.clone();
+        merges.extend(["--merges", "-1"]);
+        let merges = git(wt, &merges)?;
         ensure!(merges.trim().is_empty(), "Missing remote merge ancestry");
     }
     let history = git(wt, &args)?;
     let mut work: HashSet<_> = history.lines().collect();
     if work.is_empty() {
-        return Ok((0, 0));
+        return Ok(0);
     }
     // A base rewrite can remove *all* overlap. Check the worker's history even
     // when the two current base refs coincide or point back at the launch SHA.
-    let movements = recorded_commits(wt, branch, base_name, start, head)?;
+    let movements = recorded_commits(wt, branch, base_name, start, head, &work)?;
     let unique_history = if let Some(base) = local.filter(|b| Some(*b) != upstream && *b != start) {
         let mut exclusions = args.clone();
         exclusions.push(base);
@@ -84,9 +92,17 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
     let unexplained: HashSet<_> = work.iter().copied().filter(|sha| !movements.own.contains(*sha)).collect();
     if !unexplained.is_empty() {
         if unique.len() == work.len() {
-            ensure!(unexplained.iter().all(|sha| movements.topic_commits.contains(*sha)), "Unattributed topic history");
+            let mut missing = unexplained;
+            for (topic, tip) in &movements.topics {
+                if missing.is_empty() {
+                    break;
+                }
+                let confirmed = topic_commits(wt, topic, tip)?;
+                missing.retain(|sha| !confirmed.contains(*sha));
+            }
+            ensure!(missing.is_empty(), "Unattributed topic history");
         } else {
-            ensure!(movements.topic_commits.is_empty() && !movements.base_tips.is_empty(), "Ambiguous local history");
+            ensure!(movements.topics.is_empty() && !movements.base_tips.is_empty(), "Ambiguous local history");
             let mut remaining = args.clone();
             remaining.extend(movements.base_tips.iter().map(String::as_str));
             let remaining = git(wt, &remaining)?;
@@ -94,22 +110,14 @@ fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, loc
             work.retain(|sha| !unexplained.contains(*sha));
         }
     }
-    let commits = work.len() as i64;
-    let unpushed = match published {
-        Some(sha) if commits > 0 => {
-            args.push(sha);
-            git(wt, &args)?.lines().filter(|c| work.contains(*c)).count() as i64
-        }
-        _ => commits,
-    };
-    Ok((commits, unpushed))
+    Ok(work.len() as i64)
 }
 
 #[derive(Default)]
 struct Movements {
     own: HashSet<String>,
     base_tips: Vec<String>,
-    topic_commits: HashSet<String>,
+    topics: Vec<(String, String)>,
 }
 
 fn created_commit(action: &str) -> bool {
@@ -135,17 +143,21 @@ fn topic_commits(wt: &Path, topic: &str, tip: &str) -> Result<HashSet<String>> {
     Ok(commits)
 }
 
-fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str) -> Result<Movements> {
+fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str, candidates: &HashSet<&str>) -> Result<Movements> {
     let mut movements = Movements::default();
     let remote = format!("origin/{base}");
     let log = git(wt, &["reflog", "show", "--format=%H %gs", &format!("refs/heads/{branch}")])?;
     ensure!(log.split_whitespace().next() == Some(head), "Branch moved or reflog unavailable");
     let mut reached_start = false;
     for line in log.lines() {
-        let (sha, action) = line.split_once(' ').context("Missing reflog action")?;
+        let (sha, action) = line.split_once(' ').unwrap_or((line, ""));
         if sha == start {
             reached_start = true;
             break;
+        }
+        // Excluded history cannot require a live source branch or its reflog.
+        if !candidates.contains(sha) {
+            continue;
         }
         if created_commit(action) {
             movements.own.insert(sha.to_owned());
@@ -158,7 +170,7 @@ fn recorded_commits(wt: &Path, branch: &str, base: &str, start: &str, head: &str
                 // An object ID, FETCH_HEAD or a rewritten topic is not proof
                 // that the imported history came from a separate local branch.
                 let topic = source.strip_prefix("refs/heads/").unwrap_or(source);
-                movements.topic_commits.extend(topic_commits(wt, topic, sha)?);
+                movements.topics.push((topic.to_owned(), sha.to_owned()));
             }
         }
     }

@@ -124,6 +124,42 @@ mod tests {
     }
 
     #[test]
+    fn covered_topic_does_not_silence_a_later_worker_commit() {
+        use crate::projects::git::{add_worktree, git, head_sha, tests::temp_repo};
+        for delete in [false, true] {
+            let repo = temp_repo();
+            let r = repo.path();
+            let w = r.join("worker");
+            let start = head_sha(r).unwrap();
+            add_worktree(r, &w, "worker", "main").unwrap();
+            git(r, &["checkout", "-qb", "topic"]).unwrap();
+            git(r, &["commit", "--allow-empty", "-qm", "import"]).unwrap();
+            git(&w, &["merge", "--ff-only", "topic"]).unwrap();
+            git(r, &["update-ref", "refs/remotes/origin/main", "topic"]).unwrap();
+            if delete {
+                git(r, &["checkout", "-q", "main"]).unwrap();
+                git(r, &["update-ref", "-d", "refs/heads/topic"]).unwrap();
+            } else {
+                git(r, &["commit", "--allow-empty", "-qm", "topic moved"]).unwrap();
+            }
+            git(&w, &["commit", "--allow-empty", "-qm", "independent worker change"]).unwrap();
+            let mut t = th("worker", "idle", false);
+            t.worktree_path = Some(w.to_string_lossy().into_owned());
+            t.branch = Some("worker".into());
+            t.base = Some("main".into());
+            t.start_sha = Some(start);
+            let d = crate::projects::delivery_of(&t).unwrap();
+            assert_eq!((d.commits, d.unpushed), (Some(1), Some(1)));
+            let notes = findings(&[(t.clone(), d.summary(), 0)], 0, 20);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].1.starts_with("delivery:1 commit,"));
+            git(r, &["update-ref", "refs/remotes/origin/worker", "worker"]).unwrap();
+            let published = crate::projects::delivery_of(&t).unwrap();
+            assert!(findings(&[(t, published.summary(), 0)], 0, 20).is_empty());
+        }
+    }
+
+    #[test]
     fn stalls_and_unpublished_work() {
         let now = 100 * 60_000;
         let w = vec![
