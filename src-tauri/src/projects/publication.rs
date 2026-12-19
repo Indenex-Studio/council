@@ -107,6 +107,12 @@ fn push_options(endpoint: &str, gh: &Path) -> Result<Vec<String>> {
     Ok(vec![
         "-c".into(),
         "http.followRedirects=false".into(),
+        // URL-specific settings outrank generic command-line config. Match
+        // both the reviewed URL and Git HTTP's slash-normalized base.
+        "-c".into(),
+        format!("http.{endpoint}.followRedirects=false"),
+        "-c".into(),
+        format!("http.{endpoint}/.followRedirects=false"),
         "-c".into(),
         "credential.helper=".into(),
         "-c".into(),
@@ -410,8 +416,7 @@ mod tests {
     #[test]
     fn review_is_bound_to_the_destination_base_branch_and_full_sha() {
         let t = target();
-        let review =
-            json!({"commit":SHA,"expected_sha":SHA,"branch":"codex/topic","base":"main","repo":"owner/project"});
+        let review = json!({"commit":SHA,"expected_sha":SHA,"branch":"codex/topic","base":"main","repo":"owner/project"});
         t.validate(&review).unwrap();
         let mut legacy = review.clone();
         legacy.as_object_mut().unwrap().remove("expected_sha");
@@ -508,6 +513,42 @@ mod tests {
     }
 
     #[test]
+    fn exact_url_redirect_policy_wins_in_git_without_network() {
+        // Ask Git itself to resolve conflicting settings, without a repository,
+        // user configuration, transport, helper invocation or credentials.
+        for endpoint in [URL, "https://github.com/owner/project"] {
+            let options = push_options(endpoint, Path::new("/fixture/gh")).unwrap();
+            for url in [endpoint.to_string(), format!("{endpoint}/")] {
+                let resolve = |extra: &[String]| {
+                    let output = std::process::Command::new("git")
+                        .current_dir("/")
+                        .env_clear()
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args([
+                            "-c",
+                            "http.https://github.com.followRedirects=true",
+                            "-c",
+                            &format!("http.{endpoint}.followRedirects=true"),
+                            "-c",
+                            &format!("http.{endpoint}/.followRedirects=true"),
+                            "-c",
+                            "http.followRedirects=false",
+                        ])
+                        .args(extra)
+                        .args(["config", "--get-urlmatch", "http.followRedirects", &url])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+                };
+                assert_eq!(resolve(&[]), "true");
+                assert_eq!(resolve(&options), "false");
+            }
+        }
+    }
+
+    #[test]
     fn gh_helper_is_scoped_to_the_verified_https_push() {
         let t = target();
         let fake = Path::new("/fixture/bin/gh");
@@ -518,6 +559,10 @@ mod tests {
             [
                 "-c",
                 "http.followRedirects=false",
+                "-c",
+                &format!("http.{URL}.followRedirects=false"),
+                "-c",
+                &format!("http.{URL}/.followRedirects=false"),
                 "-c",
                 "credential.helper=",
                 "-c",
