@@ -16,6 +16,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   let following = !focus;
   let typing = false;
   let expected = s.scrollTop;
+  let previousEnd = 0;
   let newest: HTMLElement | undefined;
   let anchor: HTMLElement | undefined;
   let offset = 0;
@@ -47,7 +48,11 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
   function scroll() {
     if (Math.abs(s.scrollTop - expected) > 0.5) {
       pause();
-      following = max() - s.scrollTop <= 1;
+      // A scroll to the bottom and a new delta can land in the same frame.
+      // The scroll event sees the new height even though the user reached
+      // the previous end. Only resume on downward movement in that case.
+      following = max() - s.scrollTop <= 1 ||
+        (s.scrollTop > expected && Math.abs(previousEnd - s.scrollTop) <= 1);
       expected = s.scrollTop;
       if (following) history?.save();
       else if (anchor?.dataset.item) history?.save({ id: anchor.dataset.item, offset });
@@ -64,6 +69,9 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       hasMine = !!s.querySelector(mine);
     }
     const end = max();
+    // ResizeObserver can run before the queued scroll event in this frame.
+    if (end >= previousEnd && Math.abs(s.scrollTop - expected) > 0.5) scroll();
+    previousEnd = end;
     let target = s.scrollTop;
     if (focus) {
       const el = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(focus)}"]`);

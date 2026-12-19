@@ -37,6 +37,8 @@ def measure(browser, width):
         const scroll = $(".chat .scroll"), input = $(".composer textarea");
         const geometry = () => [input, $(".composer"), $(".sidebar")].flatMap(el => {
             const {x,y,width,height} = el.getBoundingClientRect();
+            if (el === input && document.elementFromPoint(x+width/2, y+height/2) !== input)
+                throw Error("Composer input obscured");
             return [x,y,width,height];
         });
         const event = e => emit({thread_id:"c1", ...e});
@@ -48,6 +50,11 @@ def measure(browser, width):
             await frame();
             scroll.dispatchEvent(new Event("latest"));
         }
+        // Scroll events run after this task. The first delta can extend the
+        // transcript before the event for reaching its old bottom is delivered.
+        scroll.scrollTop -= 90;
+        await frame();
+        scroll.scrollTop = scroll.scrollHeight;
         event({kind:"delta", text:"MARKER\n\n" + "Streaming paragraph.\n\n".repeat(60)});
         await frame();
         const anchor = () => [...scroll.querySelectorAll(".assistant .md")].at(-1)
@@ -110,8 +117,16 @@ def measure(browser, width):
         $(".jump [title='Latest']").click();
         await frame();
         const latest = scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop;
+        const arrived = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error("Jump did not settle")), 4000);
+            scroll.addEventListener("scrollend", () => {
+                clearTimeout(timeout);
+                resolve();
+            }, {once:true});
+        });
         $(".jump [title='Your previous message']").click();
-        await new Promise(resolve => setTimeout(resolve, 750));
+        await arrived;
+        await frame();
         const jumped = scroll.scrollTop;
         event({kind:"delta", text:"more\n\n".repeat(20)});
         await frame();
