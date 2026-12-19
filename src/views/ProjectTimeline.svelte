@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Timeline, draftFor } from "../lib/timeline.svelte";
+  import { Timeline } from "../lib/timeline.svelte";
+  import { projectDraft } from "../lib/projectDrafts.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { follow } from "../lib/follow";
   import { isSend } from "../lib/enter";
@@ -22,7 +23,7 @@
   let { project }: { project: Project } = $props();
   // The parent keys this component by conversation, including all asynchronous actions.
   const timeline = new Timeline<import("../lib/api.svelte").ProjectChat>(untrack(() => project.id), false, () => scroller);
-  const draft = draftFor("ProjectChat:" + timeline.id);
+  const draft = projectDraft(timeline.id);
   onMount(() => timeline.start());
   let showIndex = $state(false);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
@@ -146,15 +147,8 @@
     });
   }
   async function send() {
-    if ((!draft.text.trim() && !draft.pending.length) || draft.adding) return;
-    const t = draft.text;
-    const imgs = draft.pending.map((p) => p.id);
-    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
-    if (ok !== undefined) {
-      if (draft.text === t) draft.text = "";
-      draft.pending = draft.pending.filter(p => !imgs.includes(p.id));
-      await timeline.refresh();
-    }
+    const sent = await projects.run(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
+    if (sent) await timeline.refresh();
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -360,7 +354,7 @@
       </div>
     {/if}
     <textarea rows="3" bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (draft.text = joinText(draft.text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (draft.text = joinText(draft.text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!draft.text.trim() && !draft.pending.length) || draft.sending || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 

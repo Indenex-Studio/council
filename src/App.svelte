@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { app } from "./lib/state.svelte";
-  import { projectDrafts } from "./lib/projectDrafts.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import RightPane from "./lib/RightPane.svelte";
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
@@ -35,7 +34,6 @@
 
   const byId = $derived(new Map(projects.list.map(p => [p.id, p])));
   const currentProject = $derived(app.view.kind === "project" ? byId.get(app.view.id) : undefined);
-  const composerProject = $derived(app.view.kind === "project" && app.view.section === "chat" ? currentProject?.id ?? null : null);
 
   // A pop-out window shows only one artifact.
   const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
@@ -92,7 +90,7 @@
     {#if layout.navOpen}<button class="scrim" aria-label="Close menu" onclick={() => (layout.navOpen = false)}></button>{/if}
   {/if}
   <Sidebar />
-  <main class="centre" use:projectDrafts={() => composerProject}>
+  <main class="centre">
     <UpdateBanner />
     <SyncBanner />
     {#if app.error}
