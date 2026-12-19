@@ -372,12 +372,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.extra_dirs.clear();
         let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).filter(|n| required.contains(n) || !inventory.configured.contains(n)).collect() };
         let github = crate::mcp::tools::worker_github(st, project.github_repo.as_deref());
-        for tool in crate::mcp::tools::worker_tools(github, &thread.profile, thread.branch.is_some()) {
-            let name = tool["name"].as_str().unwrap_or_default();
-            if matches!(name, "share_media" | "request_visual_signoff" | "open_pr") || name.starts_with("github_") {
-                spec.required_probes.push(("council".into(), name.into()));
-            }
-        }
+        spec.required_probes.extend(crate::mcp::tools::remote_required(github, &thread.profile, thread.branch.is_some()));
         spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     crate::capabilities::wrap_required(&mut spec, &inventory.configured)?;

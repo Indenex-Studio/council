@@ -47,7 +47,17 @@ impl Transport {
             if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
                 bail!("only device-local probes");
             }
+            // The node/helper has no desktop initialization. Configure TLS here
+            // so reqwest can also construct a plain HTTP client there.
+            let mut roots = rustls::RootCertStore::empty();
+            if url.scheme() == "https" {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+            let tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             let client = reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
@@ -135,33 +145,88 @@ impl Transport {
                 if id != 1 {
                     req = req.header("mcp-protocol-version", "2025-06-18");
                 }
-                let mut res = req.send().await?.error_for_status()?;
+                let res = req.send().await?.error_for_status()?;
                 if id == 1 {
                     *session = res.headers().get("mcp-session-id").cloned();
                 }
                 if id == 0 {
                     return Ok(Value::Null);
                 }
-                let mut buf = Vec::new();
-                while let Some(bytes) = res.chunk().await? {
-                    if buf.len() + bytes.len() > LIMIT {
-                        bail!("oversized reply");
-                    }
-                    buf.extend_from_slice(&bytes);
-                    if buf.starts_with(b"data:") && buf.ends_with(b"\n\n") {
-                        break;
-                    }
-                }
-                let body = std::str::from_utf8(&buf)?;
-                serde_json::from_str(
-                    body.lines()
-                        .find_map(|l| l.strip_prefix("data:"))
-                        .unwrap_or(body),
-                )?
+                http_reply(res, id).await?
             }
         };
         Ok(reply)
     }
+}
+
+// EventSource lines can end in CR, LF or CRLF, including across HTTP chunks.
+// Dispatch only on a blank line and ignore notifications and unrelated calls.
+#[derive(Default)]
+struct Events {
+    line: Vec<u8>,
+    data: String,
+    cr: bool,
+}
+
+impl Events {
+    fn feed(&mut self, chunk: &[u8], id: u32) -> Result<Option<Value>> {
+        for &byte in chunk {
+            let after_cr = std::mem::replace(&mut self.cr, byte == b'\r');
+            if after_cr && byte == b'\n' {
+                continue;
+            }
+            if !matches!(byte, b'\r' | b'\n') {
+                self.line.push(byte);
+                continue;
+            }
+            let line = std::str::from_utf8(&self.line)?.trim_start_matches('\u{feff}');
+            if line.is_empty() && !self.data.is_empty() {
+                let data = std::mem::take(&mut self.data);
+                if !data.trim().is_empty() {
+                    let v: Value = serde_json::from_str(&data)?;
+                    if v["id"] == id
+                        && v.get("method").is_none()
+                        && (v.get("result").is_some() || v.get("error").is_some())
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+            } else if let Some(field) = line.strip_prefix("data:") {
+                self.data.push_str(field.strip_prefix(' ').unwrap_or(field));
+                self.data.push('\n');
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+
+async fn http_reply(mut res: reqwest::Response, id: u32) -> Result<Value> {
+    let sse = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+    let mut remaining = LIMIT;
+    let mut buf = Vec::new();
+    let mut events = Events::default();
+    while let Some(bytes) = res.chunk().await? {
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .context("oversized reply")?;
+        if sse {
+            if let Some(v) = events.feed(&bytes, id)? {
+                return Ok(v);
+            }
+        } else {
+            buf.extend_from_slice(&bytes);
+        }
+    }
+    if sse {
+        bail!("MCP event stream ended without the requested reply");
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 // Never accept a probe command or arguments from the model.
@@ -524,6 +589,53 @@ mod tests {
         assert_eq!(firefox.calls, 1);
         assert_eq!(list["tools"].as_array().unwrap().len(), 2);
         assert!(!list.to_string().contains("private tabs"));
+    }
+
+    #[tokio::test]
+    async fn http_stream_matches_id_after_notifications_without_waiting_for_eof() -> Result<()> {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let fixture = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).await? == 0 {
+                    bail!("unexpected EOF");
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>()?;
+                }
+            }
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await?;
+            assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], 7);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            for part in [
+                ": keepalive\r\n\r\nevent: message\r\nid: 1\r\ndata: {\"method\":\"notifications/progress\"}\r\n\r",
+                "\ndata: {\"id\":8,\"result\":{}}\n\ndata: {\"id\":7,\"method\":\"ping\"}\n\nevent: message\nid: 2\nda",
+                "ta: {\"id\":7,\r\ndata: \"result\":{\"ok\":true}}\r", "\n\r\n: still open\r\n",
+            ] {
+                socket.write_all(format!("{:x}\r\n{part}\r\n",part.len()).as_bytes()).await?;
+            }
+            wait.await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let server: McpServer = serde_json::from_value(json!({"name":"fixture","url":url}))?;
+        let mut io = Transport::open(&server)?;
+        let reply =
+            tokio::time::timeout(Duration::from_secs(3), io.rpc(7, "tools/list", json!({})))
+                .await??;
+        assert_eq!(reply, json!({"ok":true}));
+        done.send(()).unwrap();
+        fixture.await??;
+        Ok(())
     }
 
     #[tokio::test]

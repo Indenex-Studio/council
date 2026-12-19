@@ -268,6 +268,15 @@ pub fn worker_tools(github: bool, profile: &str, has_branch: bool) -> Vec<Value>
     }).collect()
 }
 
+/// Tools a remote worker must actually see before receiving its first turn.
+pub fn remote_required(github: bool, profile: &str, has_branch: bool) -> Vec<(String,String)> {
+    worker_tools(github, profile, has_branch).iter().filter_map(|tool| {
+        let name = tool["name"].as_str()?;
+        (matches!(name, "share_media" | "request_visual_signoff" | "open_pr" | "record_review") || name.starts_with("github_"))
+            .then(|| ("council".to_owned(), name.to_owned()))
+    }).collect()
+}
+
 pub fn effective(st: &AppState, g: &Grant) -> Vec<Value> {
     if g.owner != Owner::Worker { return list(g.owner); }
     let Ok(t) = st.store.thread(&g.thread_id) else { return vec![] };
@@ -810,6 +819,17 @@ mod tests {
             assert_eq!(has("github_pr_view"), github);
             assert!(!has("github_issue_update") && !has("worker_capabilities"));
         }
+    }
+
+    #[test]
+    fn remote_reviewer_must_receive_record_review() {
+        let reviewer = remote_required(false, "read_only", true);
+        let editor = remote_required(false, "edit_in_worktree", true);
+        let mut rows = json!([{"name":"council","tools":{"share_media":{}, "request_visual_signoff":{}}}]);
+        assert!(crate::capabilities::verify_session(&rows, &editor).is_ok());
+        assert!(crate::capabilities::verify_session(&rows, &reviewer).unwrap_err().to_string().contains("record_review"));
+        rows[0]["tools"]["record_review"]=json!({});
+        assert!(crate::capabilities::verify_session(&rows, &reviewer).is_ok());
     }
 
     #[test]
