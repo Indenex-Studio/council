@@ -1133,6 +1133,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn interrupt_blocks_idle_and_monitor_commands_until_explicit_resume() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id, "Task", "Task", "codex", "a", None, "read_only", "user").unwrap();
+        let d = st.store.add_decision(&p.id, &t.id, "Worker", "Which?", &[], None).unwrap();
+        st.store.answer_decision(&d.id, "Red").unwrap();
+        st.store.route_answer(&t.id, &d.id, false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        st.store.set_thread_status(&t.id, "working", None).unwrap();
+        interrupt(&st, &t.id).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+        st.store.set_thread_status(&t.id, "idle", None).unwrap();
+        let change = StatusChange { thread_id: t.id.clone(), old: "working".into(), new: "idle".into() };
+        coordinator::on_status(&st, &sink, &change).await;
+        coordinator::wake_answers(&st, &sink, &t.id, true).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        resume(st.clone(), sink, &t.id, None).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::PendingAnswers)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(st.store.answer_batch(&t.id).unwrap().len(), 1);
+    }
+
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());

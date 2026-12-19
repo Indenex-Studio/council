@@ -321,6 +321,11 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
 /// The supervisor: reacts to every thread status change.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    // Interrupted turns must not trigger delivery, parking or completion
+    // reminders just because the CLI returned to idle.
+    if ch.new == "idle" && st.store.delivery_paused(&t.id).unwrap_or(true) {
+        return;
+    }
     if ch.old == "waiting_for_you" && ch.new == "working" {
         start_queued(st, sink).await;
     }
