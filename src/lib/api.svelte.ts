@@ -43,9 +43,9 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let source: EventSource | null = null;
+let lostAt = 0;
 function ensureSource() {
   if (source) return;
-  let lostAt = 0;
   source = new EventSource("/api/events");
   source.onmessage = (e) => {
     try {
@@ -59,6 +59,7 @@ function ensureSource() {
     remoteState.offline = false;
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
+    else if (lostAt) listeners.get("remote-reconnected")?.forEach(cb => cb(null));
     lostAt = 0;
   };
   source.addEventListener("resync", () => location.reload());
@@ -543,6 +544,7 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent =
+  | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null; turn_id?: string }
@@ -759,7 +761,7 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string, limit?: 0) => invoke<ThreadView>("thread_get", { id, limit }),
+  threadGet: (id: string, limit?: 0, messageId?: string) => invoke<ThreadView>("thread_get", { id, limit, messageId }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),

@@ -477,6 +477,13 @@ impl Store {
         self.item(id)
     }
 
+    pub fn assistant_item(&self, thread_id: &str, id: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE id = ?1 AND thread_id = ?2 AND kind = 'assistant'"),
+            params![id, thread_id], item_row,
+        ).optional()?)
+    }
+
     pub fn item(&self, id: &str) -> Result<Item> {
         self.conn()
             .query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id = ?1"), params![id], item_row)
@@ -687,6 +694,11 @@ mod tests {
             assert_eq!(item.id, id);
         }
         assert_eq!(s.items(&t.id, None).unwrap().len(), 2);
+        assert_eq!(s.assistant_item(&t.id, "second").unwrap().unwrap().id, "second");
+        assert!(s.assistant_item("other", "second").unwrap().is_none());
+        assert!(s.assistant_item(&t.id, "missing").unwrap().is_none());
+        let note = s.add_item(&t.id, "note", "Worker", "private", None, None, None).unwrap();
+        assert!(s.assistant_item(&t.id, &note.id).unwrap().is_none());
     }
 
     #[test]

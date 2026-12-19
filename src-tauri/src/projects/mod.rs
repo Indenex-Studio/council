@@ -613,7 +613,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
         let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
         st.store.set_thread_pr(thread_id, &url)?;
         note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-        emit(sink, thread_id, "status", json!({"status": t.status}));
+        emit(sink, thread_id, "pr", json!({"url": url}));
         return Ok(url);
     }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
@@ -629,7 +629,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
     st.store.set_thread_pr(thread_id, &url)?;
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-    emit(sink, thread_id, "status", json!({"status": t.status}));
+    emit(sink, thread_id, "pr", json!({"url": url}));
     Ok(url)
 }
 
@@ -956,12 +956,16 @@ pub struct ThreadView {
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, message_id: Option<&str>) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
-    // A zero limit requests only the header and Git state.
-    let items = if limit == Some(0) { Vec::new() } else { st.store.items(thread_id, None)? };
+    // A reserved ID permits at most one assistant row, never a history fallback.
+    let items = match message_id {
+        Some(id) => st.store.assistant_item(thread_id, id)?.into_iter().collect(),
+        None if limit == Some(0) => Vec::new(),
+        None => st.store.items(thread_id, None)?,
+    };
     Ok(ThreadView { items, running: is_running(st, thread_id).await, thread, dirty, delivery })
 }
 
@@ -1117,12 +1121,18 @@ mod tests {
         let path = project.repo_path.as_deref().unwrap();
         st.store.set_thread_worktree(&thread.id, path, Some("main"), Some("main")).unwrap();
         st.store.add_item(&thread.id, "assistant", "Worker", "finished", None, None, None).unwrap();
-        let initial = thread_view(&st, &thread.id, None).await.unwrap();
+        let initial = thread_view(&st, &thread.id, None, None).await.unwrap();
         assert_eq!(initial.items.len(), 1);
         assert_eq!(initial.dirty, Some(false));
+        let answer = &initial.items[0].id;
+        st.store.add_item(&thread.id, "assistant", "Worker", "later", None, None, None).unwrap();
+        let targeted = thread_view(&st, &thread.id, Some(0), Some(answer)).await.unwrap();
+        assert_eq!(targeted.items.len(), 1);
+        assert_eq!(&targeted.items[0].id, answer);
+        assert!(thread_view(&st, &thread.id, None, Some("missing")).await.unwrap().items.is_empty());
 
         std::fs::write(Path::new(path).join("a.txt"), "changed").unwrap();
-        let refreshed = thread_view(&st, &thread.id, Some(0)).await.unwrap();
+        let refreshed = thread_view(&st, &thread.id, Some(0), None).await.unwrap();
         assert!(refreshed.items.is_empty());
         assert_eq!(refreshed.dirty, Some(true));
         assert!(refreshed.delivery.unwrap().uncommitted);

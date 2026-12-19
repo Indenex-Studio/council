@@ -4,11 +4,19 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
-import { api, type Settings, type Thread, type Item, type Project, type ProjectChat, type WorkerRow } from "./api.svelte";
+import { api, type Settings, type Thread, type ThreadEvent, type Item, type Project, type ProjectChat, type WorkerRow } from "./api.svelte";
+
+let emit: (event: ThreadEvent) => void;
+let reconnect: () => void;
 
 vi.mock("./api.svelte", () => ({
-  isRemote: false, remoteState: {}, onEvent: async () => () => {},
+  isRemote: false, remoteState: {}, onEvent: async (name: string, callback: typeof emit & typeof reconnect) => {
+    if (name === "thread-event") emit = callback;
+    if (name === "remote-reconnected") reconnect = callback;
+    return () => {};
+  },
   api: {
+    projectsList: async () => [], workersList: async () => [], decisionsOpen: async () => [],
     settingsGet: vi.fn(), settingsSet: vi.fn(), threadGet: vi.fn(), threadAnswer: vi.fn(),
     threadSend: vi.fn(), threadInstructions: vi.fn(),
     selftestMode: async () => null, backupStatus: async () => null,
@@ -233,6 +241,69 @@ it("isolates worker drafts, delayed sends and instructions across direct A → B
     vi.unstubAllGlobals();
   }
 });
+
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["normal", "lost item", "late item", "short reconnect", "new message"].map(order => ({ role, order }))))(
+  "repairs mounted $role replies once without navigation or history reads ($order)", async ({ role, order }) => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+    vi.spyOn(app, "load").mockResolvedValue();
+    await projects.init();
+    vi.useFakeTimers();
+    const worker = role === "worker";
+    const id = role + order;
+    const projectId = "reconnect";
+    projects.list = [{ id: projectId, name: "Test", coordinator_account_id: "mock" } as Project];
+    const thread = { id, project_id: projectId, kind: role, backend: "claude", title: id, status: "working" } as Thread;
+    const answer = { id: "saved", thread_id: id, kind: "assistant", text: "persisted reply", label: "Test" } as Item;
+    const initial = { thread, items: [], running: true, dirty: null, delivery: null };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit, message) => {
+      if (limit !== 0) return initial;
+      await pending;
+      return { ...initial, thread: { ...thread, status: "idle" }, items: message === answer.id ? [answer] : [] };
+    });
+    const chat = vi.mocked(api.projectChat).mockReset().mockResolvedValue({
+      coordinator: role === "coordinator" ? thread : null, reviewer: role === "reviewer" ? thread : null,
+      coordinator_running: true, reviewer_running: true, items: [], decisions: [],
+    });
+    app.view = worker ? { kind: "thread", id, projectId } : { kind: "project", section: "chat", id: projectId };
+    const shell = mount(App, { target: document.body });
+    try {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      emit({ kind: "delta", thread_id: id, turn_id: "turn", message_id: answer.id, text: "partial" });
+      if (worker) emit({ kind: "pr", thread_id: id, url: "https://example.invalid/pull/1" });
+      await tick();
+      expect(document.querySelector(".assistant.live")?.textContent).toContain("partial");
+      const complete = () => emit({ kind: "item", thread_id: id, item: answer });
+      if (order === "normal") complete();
+      if (order === "short reconnect" || order === "new message") reconnect();
+      else emit({ kind: "status", thread_id: id, turn_id: "turn", status: "idle" });
+      if (order === "late item") complete();
+      if (order === "new message")
+        emit({ kind: "delta", thread_id: id, turn_id: "turn", message_id: "next", text: "newer" });
+      release();
+      await vi.advanceTimersByTimeAsync(750);
+      expect(document.querySelectorAll('[data-item="saved"]')).toHaveLength(1);
+      expect(document.querySelector('[data-item="saved"]')?.textContent).toContain("persisted reply");
+      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "new message" ? "newer" : "");
+      const reads: unknown[][] = worker ? [[id]] : [];
+      if (order !== "normal") reads.push([id, 0, "saved"]);
+      else if (worker) reads.push([id, 0]);
+      expect(get.mock.calls).toEqual(reads);
+      expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
+    } finally {
+      release();
+      await unmount(shell);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it.each(["read", "write"])("keeps a WebFetch approval on its original request during settings %s", async phase => {
   HTMLElement.prototype.scrollTo = vi.fn();
