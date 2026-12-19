@@ -146,8 +146,8 @@ pub fn chat_info(st: State<'_, Shared>, id: String) -> R<crate::store::Chat> {
 }
 
 #[tauri::command]
-pub async fn chat_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>) -> R<chats::ChatView> {
-    chats::chat_view(&st, &id, limit, known.as_deref()).await.map_err(err)
+pub async fn chat_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>, after: Option<String>, refresh: Option<Vec<String>>) -> R<chats::ChatView> {
+    chats::chat_view(&st, &id, limit, known.as_deref(), after.as_deref(), refresh.as_deref().unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]

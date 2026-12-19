@@ -142,7 +142,7 @@
         <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} {ready} {generation} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
-    <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={"chat:" + v.chat.id} mine=".user" />
+    <JumpNav {scroller} reveal={() => v.has_older && chat.older(scroller, true)} key={"chat:" + v.chat.id} mine=".user" />
     </div>
 
   {#if chat.group?.trimmed}

@@ -673,22 +673,29 @@ pub struct ChatView {
     pub messages: Vec<Message>,
     pub running_group: bool,
     pub has_older: bool,
+    pub has_newer: bool,
     pub revision: String,
     pub unchanged: bool,
     pub latest_summary: Option<String>,
     pub has_answer: bool,
 }
 
-pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
+pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Option<&str>, after: Option<&str>, refresh: &[String]) -> Result<ChatView> {
     let chat = st.store.chat(id)?;
     let seats = st.store.seats(id)?;
     let sessions: Vec<_> = seats.iter().map(|s| (&s.id, &s.session_id)).collect();
     let revision = serde_json::to_string(&(id, &chat.kind, &chat.project_id, chat.association_generation, sessions, limit, st.store.chat_revision(id)?))?;
-    let unchanged = known == Some(revision.as_str());
-    let (messages, has_older) = match limit {
-        _ if unchanged => (Vec::new(), false),
-        Some(n) => st.store.recent_messages(id, n, chat.kind == "ask")?,
-        None => (st.store.messages(id)?, false),
+    let unchanged = after.is_none() && known == Some(revision.as_str());
+    let (messages, has_older, has_newer) = if let Some(cursor) = after {
+        let (changes, more) = st.store.message_changes(id, cursor, refresh, limit.unwrap_or(40))?;
+        (changes, false, more)
+    } else if unchanged {
+        (Vec::new(), false, false)
+    } else if let Some(n) = limit {
+        let (rows, more) = st.store.recent_messages(id, n, chat.kind == "ask")?;
+        (rows, more, false)
+    } else {
+        (st.store.messages(id)?, false, false)
     };
     Ok(ChatView {
         chat,
@@ -697,6 +704,7 @@ pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Optio
         unchanged,
         messages,
         has_older,
+        has_newer,
         latest_summary: st.store.latest_summary(id)?,
         has_answer: st.store.has_answer(id)?,
         running_group: st.engines.lock().await.contains_key(id),
