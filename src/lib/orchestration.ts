@@ -1,0 +1,153 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { BackendKind } from "./api.svelte";
+
+// Native only. There is no Remote endpoint or browser simulation for routing.
+export const nativeRouting = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export type Provider = BackendKind;
+export const profiles = ["balanced", "quality", "performance", "conservation", "custom"] as const;
+export type Scope =
+  | { scope: "global" }
+  | { scope: "provider"; provider: Provider }
+  | { scope: "project"; project_id: string; provider?: Provider }
+  | { scope: "agent"; thread_id: string; project_id?: string; provider?: Provider };
+
+export interface Policy {
+  profile?: string;
+  provider?: Provider;
+  model?: string;
+  effort?: string;
+  speed?: string;
+  pinned?: boolean;
+  preferred?: string[];
+  fallbacks?: string[];
+  denied?: string[];
+}
+
+export interface Model {
+  provider: Provider;
+  account_id: string;
+  id: string;
+  available: boolean;
+  efforts: string[];
+  speeds: string[];
+}
+
+export interface Usage {
+  provider: Provider;
+  account_id: string;
+  remaining_pct?: number | null;
+  weekly_remaining_pct?: number | null;
+  reset_at_ms?: number | null;
+  observed_at_ms?: number | null;
+}
+
+export interface Agent {
+  provider: Provider;
+  account_id: string | null;
+  thread_id: string;
+  generation?: number | null;
+  requested_model: string | null;
+  confirmed_model: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string | null;
+}
+
+export interface Snapshot {
+  policy: Policy;
+  models: Model[];
+  usage: Usage[];
+  agents: Agent[];
+}
+
+export interface Decision {
+  status: "selected" | "blocked";
+  provider: Provider;
+  model: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function strings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(v => typeof v === "string" && !!v.trim());
+}
+function provider(value: unknown): value is Provider {
+  return value === "claude" || value === "codex";
+}
+function snapshot(value: unknown): Snapshot {
+  if (!record(value) || !record(value.policy) || !Array.isArray(value.models) ||
+      !Array.isArray(value.usage) || !Array.isArray(value.agents)) {
+    throw new Error("Invalid routing data. Refresh before editing.");
+  }
+  const p = value.policy;
+  if (["profile", "model", "effort", "speed"].some(k => k in p && typeof p[k] !== "string") ||
+      ["preferred", "fallbacks", "denied"].some(k => k in p && !strings(p[k])) ||
+      ("pinned" in p && typeof p.pinned !== "boolean") || ("provider" in p && !provider(p.provider))) {
+    throw new Error("Unsupported routing policy. No changes made.");
+  }
+  return {
+    // Keep any additional fields intact. A save replaces the entire override.
+    policy: p,
+    models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
+      typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds)),
+    usage: value.usage.filter(u => record(u) && provider(u.provider) && typeof u.account_id === "string"),
+    agents: value.agents.filter(a => record(a) && provider(a.provider) && typeof a.thread_id === "string"),
+  };
+}
+
+export async function getRouting(scope: Scope) {
+  return snapshot(await invoke("orchestration_get", { input: scope }));
+}
+export async function setRouting(scope: Scope, policy: Policy) {
+  return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
+}
+export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy): Promise<Decision> {
+  const input = { ...scope, provider: backend, ...(policy && { policy }) };
+  const result = await invoke<Decision>("orchestration_preview", { input });
+  if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
+      (result.status === "selected" && result.provider !== backend)) {
+    throw new Error("Invalid routing preview. Check the selected provider.");
+  }
+  return result;
+}
+
+// No CLI aliases or built-in model catalogue. Only use positive availability
+// evidence for the relevant account, even when two accounts share a provider.
+export function available(model: Model) {
+  return model.available === true && !/fable/i.test(model.id) && model.speeds.includes("standard");
+}
+
+export function policyProblem(p: Policy, models: Model[]): string {
+  if (p.profile && !profiles.some(profile => profile === p.profile)) return "Unsupported profile. Choose another profile or inherit.";
+  if (p.speed && p.speed !== "standard") return "Only standard speed is supported.";
+  if (p.pinned && !p.model) return "Choose a model to pin.";
+  const requested = [...(p.preferred ?? []), ...(p.fallbacks ?? [])];
+  if (new Set(requested).size !== requested.length) return "A model can appear only once in the routing order.";
+  if (p.model) requested.push(p.model);
+  const choices = models.filter(available);
+  for (const id of requested) {
+    if (p.denied?.includes(id)) return id + " is denied. Remove the conflict before saving.";
+    if (!choices.some(m => m.id === id)) return id + " is unavailable. Choose a supported model or remove it.";
+  }
+  if (p.effort && !choices.some(m => (!p.model || m.id === p.model) && m.efforts.includes(p.effort!))) {
+    return "Unsupported effort. Choose an available effort or inherit.";
+  }
+  return "";
+}
+
+// Preview is advisory. Never copy a substituted or unverified selection into
+// an explicit thread request, even if the backend reports it as selected.
+export function decisionProblem(d: Decision, p: Policy, models: Model[]): string {
+  if (d.status === "blocked") return d.reason || "Routing blocked.";
+  if (p.model && p.model !== d.model) return "The preview did not select the requested model.";
+  if (d.model && p.denied?.includes(d.model)) return "The preview selected a denied model.";
+  if (d.speed && d.speed !== "standard") return "The preview selected an unsupported speed.";
+  if (p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
+  if (d.model && !models.some(m => available(m) && m.provider === d.provider && m.id === d.model &&
+    (!d.effort || m.efforts.includes(d.effort)))) return "The selection is unverified for this account or effort.";
+  return "";
+}
