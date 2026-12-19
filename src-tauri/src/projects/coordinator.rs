@@ -189,6 +189,19 @@ fn handle_matches(tail: &str, name: &str) -> bool {
     suffix.chars().all(|c| ".,:;!?)]}’”'\"".contains(c))
 }
 
+fn mention_boundary(c: char) -> bool {
+    if c.is_whitespace() {
+        return true;
+    }
+    // Keep ASCII email-local characters such as '+' and '-' attached.
+    if c.is_ascii() {
+        return "([{'\"),:;]}".contains(c);
+    }
+    static PUNCTUATION: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{P}").unwrap());
+    PUNCTUATION.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
 fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown: bool) -> Result<bool> {
     let text = text.to_lowercase();
     let current = current.map(str::to_lowercase);
@@ -199,7 +212,7 @@ fn reviewer_mentions(text: &str, current: Option<&str>, former: &[&str], unknown
     let mut mentioned = false;
     for (i, _) in text.match_indices('@') {
         // Embedded @ in email addresses and identifiers is ordinary text.
-        if text[..i].chars().next_back().is_some_and(|c| !c.is_whitespace() && !"([{‘“'\"".contains(c)) {
+        if text[..i].chars().next_back().is_some_and(|c| !mention_boundary(c)) {
             continue;
         }
         let tail = &text[i + 1..];
@@ -868,10 +881,43 @@ mod tests {
         assert!(reviewer_mentions("@Reviewer!", Some("Alex"), &["Reviewer"], true).unwrap());
     }
 
+    #[tokio::test]
+    async fn punctuation_routes_to_only_the_mentioned_seat() {
+        use crate::{paths::Paths, projects::worker::Cmd, store::{ProjectInput, Store}};
+        use tokio::sync::mpsc::unbounded_channel;
+        let root = Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = Arc::new(AppState::new(Paths::under(root), Store::in_memory().unwrap(), Default::default()));
+        let s = &st.store;
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Alex-old", None).unwrap();
+        let p = s.create_project(&ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), both_reply: false,
+            coordinator_account_id: Some(a.id.clone()), reviewer_account_id: Some(b.id.clone()),
+            ..Default::default()
+        }).unwrap();
+        let c = s.acquire_seat(&p.id, "coordinator", &a.id, "-").unwrap();
+        let r = s.acquire_seat(&p.id, "reviewer", &b.id, "-").unwrap();
+        let (tx, mut coordinator) = unbounded_channel();
+        st.workers.lock().await.insert(c.id, (a.id, c.generation, tx));
+        let (tx, mut reviewer) = unbounded_channel();
+        st.workers.lock().await.insert(r.id, (b.id, r.generation, tx));
+
+        for text in ["Please check—@reviewer", "確認：@Alex-old please", "…@REVIEWER!"] {
+            chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
+            assert!(matches!(reviewer.try_recv(), Ok(Cmd::Send(m)) if m.contains(text)));
+            assert!(coordinator.try_recv().is_err());
+        }
+        for text in ["me+tag@reviewer", "me-@Alex-old", "id_@reviewer", "私@reviewer"] {
+            chat_send(st.clone(), st.sink(), &p.id, text).await.unwrap();
+            assert!(matches!(coordinator.try_recv(), Ok(Cmd::Send(m)) if m == text));
+            assert!(reviewer.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn complete_reviewer_handles_preserve_punctuation_and_prose() {
         let alex = |text: &str| reviewer_mentions(text, Some("Alex"), &[], true);
-        for text in ["@Alex-old private", "@Alex.old", "@alex+old", "@Alex/old", "@reviewer-old",
+        for text in ["Please check—@Alex-old", "…@reviewer.old", "@Alex-old private", "@Alex.old", "@alex+old", "@Alex/old", "@reviewer-old",
                      "(@Alex:old)", "@Alex!old", "@Alex, @Alex-old", "@Alex#old", "@Alex🦀"] {
             assert!(alex(text).is_err(), "{text}");
         }

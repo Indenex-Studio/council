@@ -519,6 +519,7 @@ dependencies = [
  "futures-util",
  "libc",
  "qrcode",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
