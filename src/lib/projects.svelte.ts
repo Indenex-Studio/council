@@ -1,10 +1,14 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { untrack } from "svelte";
+import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 
 class ProjectStore {
-  list = $state<Project[]>([]);
-  threads = $state<Record<string, Thread[]>>({});
+  // These API snapshots are replaced wholesale. Deep proxies for every row
+  // and history item add dependencies on each navigation.
+  list = $state.raw<Project[]>([]);
+  threads = $state.raw<Record<string, Thread[]>>({});
   groupChats = $state<Record<string, Chat[]>>({});
   /** Bumped when an image is shared or signed off, so the Visuals view reloads. */
   visualsTick = $state(0);
@@ -19,12 +23,24 @@ class ProjectStore {
     } catch {}
   }
 
-  async loadGroupChats(projectId: string) {
+  // Sidebar reads may share a request. Explicit reloads after creating a
+  // group must supersede any read started before the mutation.
+  private groupsPending = new Map<string, Promise<Chat[]>>();
+
+  async loadGroupChats(projectId: string, ifMissing = false) {
+    if (ifMissing && (this.groupChats[projectId] || this.groupsPending.has(projectId))) return;
+    const request = api.projectGroupChats(projectId);
+    this.groupsPending.set(projectId, request);
     try {
-      this.groupChats[projectId] = await api.projectGroupChats(projectId);
-    } catch {}
+      const chats = await request;
+      if (this.groupsPending.get(projectId) === request) this.groupChats[projectId] = chats;
+    } catch {
+      // A later visit can retry.
+    } finally {
+      if (this.groupsPending.get(projectId) === request) this.groupsPending.delete(projectId);
+    }
   }
-  workers = $state<WorkerRow[]>([]);
+  workers = $state.raw<WorkerRow[]>([]);
   /** The open thread. */
   view = $state<ThreadView | null>(null);
   /** Streaming text of the open thread's current reply. */
@@ -41,7 +57,7 @@ class ProjectStore {
     this.#err.set(v);
   }
   /** The open project chat (coordinator + reviewer). */
-  chat = $state<ProjectChat | null>(null);
+  chat = $state.raw<ProjectChat | null>(null);
   chatProject = $state<string | null>(null);
   /** Streaming text per seat thread. */
   chatLive = $state<Record<string, string>>({});
@@ -84,8 +100,15 @@ class ProjectStore {
     }
   }
 
+  private workerRequest = 0;
+  private workersApplied = 0;
   async loadWorkers() {
-    this.workers = await api.workersList();
+    const request = ++this.workerRequest;
+    const workers = await api.workersList();
+    // Apply in order even when sustained activity outpaces the transport.
+    if (request < this.workersApplied) return;
+    this.workersApplied = request;
+    this.workers = workers;
     const by: Record<string, Thread[]> = {};
     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
@@ -97,20 +120,52 @@ class ProjectStore {
     } catch {}
   }
 
+  private chatRequest = 0;
+  // Only retain streaming text, never whole histories. Events may arrive
+  // before the initial snapshot identifies the two seat threads.
+  private streams = new Map<string, string>();
+  private changedWhileOpening = new Set<string>();
+
   async openChat(projectId: string | null) {
-    this.chatProject = projectId;
-    this.chatLive = {};
-    this.chat = projectId ? await api.projectChat(projectId) : null;
+    // A send can finish after its component was destroyed. Don't let its
+    // refresh take ownership of a different route or subscribe the mount effect.
+    if (projectId && !untrack(() => {
+      const route = app.view;
+      return route.kind === "project" && route.section === "chat" && route.id === projectId;
+    })) return;
+    if (this.chatTimer !== null) window.clearTimeout(this.chatTimer);
+    this.chatTimer = null;
+    if (untrack(() => this.chatProject) !== projectId) {
+      this.chatProject = projectId;
+      this.chat = null;
+      this.chatLive = {};
+      this.changedWhileOpening.clear();
+    }
+    const request = ++this.chatRequest;
+    if (!projectId) return;
+    try {
+      const chat = await api.projectChat(projectId);
+      if (request !== this.chatRequest) return;
+      this.chat = chat;
+      const live: Record<string, string> = {};
+      for (const seat of [chat.coordinator, chat.reviewer]) {
+        if (!seat) continue;
+        const text = this.streams.get(seat.id);
+        if (text) live[seat.id] = text;
+        if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
+      }
+      this.chatLive = live;
+      this.changedWhileOpening.clear();
+    } catch (e) {
+      if (request === this.chatRequest) this.error = String(e);
+    }
   }
 
   private scheduleChat() {
     if (!this.chatProject || this.chatTimer !== null) return;
-    this.chatTimer = window.setTimeout(async () => {
+    this.chatTimer = window.setTimeout(() => {
       this.chatTimer = null;
-      if (!this.chatProject) return;
-      const id = this.chatProject;
-      const c = await api.projectChat(id);
-      if (this.chatProject === id) this.chat = c;
+      if (this.chatProject) void this.openChat(this.chatProject);
     }, 150);
   }
 
@@ -118,23 +173,38 @@ class ProjectStore {
     this.files[projectId] = await api.filesList(projectId);
   }
 
+  private threadRequest = 0;
   async openThread(id: string | null) {
+    const request = ++this.threadRequest;
     this.live = "";
-    this.view = id ? await api.threadGet(id) : null;
+    this.view = null;
+    if (!id) return;
+    try {
+      const view = await api.threadGet(id);
+      if (request === this.threadRequest) this.view = view;
+    } catch (e) {
+      if (request === this.threadRequest) this.error = String(e);
+    }
   }
 
   private onEvent(e: ThreadEvent) {
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
-    // Project chat seats.
+    const id = e.thread_id;
     const c = this.chat;
-    if (c && (c.coordinator?.id === e.thread_id || c.reviewer?.id === e.thread_id)) {
-      if (e.kind === "delta") this.chatLive[e.thread_id] = (this.chatLive[e.thread_id] ?? "") + e.text;
-      else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
-        if (e.kind === "item" && e.item.kind === "assistant") this.chatLive[e.thread_id] = "";
-        if (e.kind === "status" && !["working", "starting"].includes(e.status)) this.chatLive[e.thread_id] = "";
-        this.scheduleChat();
+    const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
+    if (e.kind === "delta") {
+      const text = (this.streams.get(id) ?? "") + e.text;
+      this.streams.set(id, text);
+      if (seat) this.chatLive[id] = text;
+    } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
+      if ((e.kind === "item" && e.item.kind === "assistant") ||
+          (e.kind === "status" && !["working", "starting"].includes(e.status))) {
+        this.streams.delete(id);
+        if (seat) delete this.chatLive[id];
       }
+      if (seat) this.scheduleChat();
+      else if (!c && this.chatProject) this.changedWhileOpening.add(id);
     }
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
@@ -154,7 +224,7 @@ class ProjectStore {
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
         // Running state may have changed (process ended): reload the header data.
         void api.threadGet(v.thread.id).then((nv) => {
-          if (this.view?.thread.id === nv.thread.id) {
+          if (this.view === v && v.thread.status === e.status) {
             this.view.running = nv.running;
             this.view.dirty = nv.dirty;
             this.view.thread = nv.thread;
