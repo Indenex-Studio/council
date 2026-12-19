@@ -192,6 +192,16 @@ impl CommandPlan {
     /// Start it with piped stdio. Retries briefly on "Text file busy" (ETXTBSY): a just-written
     /// executable can still be open for writing in another thread's freshly forked child.
     pub async fn spawn_piped(&self) -> std::io::Result<tokio::process::Child> {
+        let mut child = self.spawn_pipes().await?;
+        if let (Some(p), Some(stdin)) = (&self.preamble, child.stdin.as_mut()) {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(p.as_bytes()).await?;
+        }
+        Ok(child)
+    }
+
+    // Workers take ownership of the group before any fallible preamble I/O.
+    pub(crate) async fn spawn_pipes(&self) -> std::io::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
@@ -199,13 +209,6 @@ impl CommandPlan {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-                Ok(mut child) => {
-                    if let (Some(p), Some(stdin)) = (&self.preamble, child.stdin.as_mut()) {
-                        use tokio::io::AsyncWriteExt;
-                        stdin.write_all(p.as_bytes()).await?;
-                    }
-                    return Ok(child);
                 }
                 r => return r,
             }

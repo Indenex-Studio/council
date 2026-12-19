@@ -837,40 +837,76 @@ async fn t74_discovery_group_stop_interrupt_timeout_reap_child_and_grandchild() 
             result.unwrap();
         }
         assert!(!projects::is_running(&st, &t.id).await);
-        let ids: Vec<i32> = std::fs::read_to_string(tree)
-            .unwrap()
-            .split_whitespace()
-            .take(3)
-            .map(|s| s.parse().unwrap())
-            .collect();
-        assert_eq!(ids[0], ids[2]);
-        assert!(ids[0] > 1 && ids[1] > 1);
-        // The launcher must already have been reaped by discovery.
-        let mut status = 0;
-        // SAFETY: positive fixture PIDs only, valid status buffer.
-        assert_eq!(
-            unsafe { libc::waitpid(ids[0], &mut status, libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while unsafe { libc::waitpid(ids[1], &mut status, libc::WNOHANG) } == 0 {
+        assert_tree_gone(&tree).await;
+    }
+
+    // Discovery succeeds even though the launcher leaves a descendant
+    // behind that has already closed every stdio descriptor.
+    let (folder, st, t) = discovery("probe-closed");
+    projects::worker_spec(&st, &t).await.unwrap();
+    assert_tree_gone(&folder.path().join("tree")).await;
+
+    for failure in [
+        "session-init-error",
+        "session-reserved",
+        "refuse-still-running",
+    ] {
+        let (folder, st, t) = discovery(&format!("worker-tree-{failure}"));
+        projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while projects::is_running(&st, &t.id).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("grandchild survived discovery cleanup");
-        assert!(libc::WIFSIGNALED(status));
-        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
-        assert_eq!(unsafe { libc::killpg(ids[0], 0) }, -1);
+        .expect(failure);
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
+            st.store.thread(&t.id).unwrap().status,
+            "failed",
+            "{failure}"
         );
+        assert_tree_gone(&folder.path().join("tree")).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_tree_gone(tree: &Path) {
+    use std::time::Duration;
+    let ids: Vec<i32> = std::fs::read_to_string(tree)
+        .unwrap()
+        .split_whitespace()
+        .take(3)
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(ids[0], ids[2]);
+    assert!(ids[0] > 1 && ids[1] > 1);
+    // The launcher must already have been reaped by discovery.
+    let mut status = 0;
+    // SAFETY: positive fixture PIDs only, valid status buffer.
+    assert_eq!(
+        unsafe { libc::waitpid(ids[0], &mut status, libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while unsafe { libc::waitpid(ids[1], &mut status, libc::WNOHANG) } == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("grandchild survived discovery cleanup");
+    assert!(libc::WIFSIGNALED(status));
+    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+    assert_eq!(unsafe { libc::killpg(ids[0], 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 async fn queued_turn(case: &str, retry: bool) {

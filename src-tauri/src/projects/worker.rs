@@ -7,7 +7,7 @@
 //!
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
-use super::status;
+use super::{owned_group::OwnedGroup, status};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -334,15 +334,6 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
     Ok(())
 }
 
-fn terminate(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // SAFETY: plain syscall on the process group we created for this child.
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
-        }
-    }
-}
-
 async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, startup: CancellationToken) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -381,9 +372,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.set_status("stopped", None);
                 return Ok(());
             }
-            child = plan.spawn_piped() => child.with_context(|| format!("could not start {}", plan.program.display()))?,
+            child = plan.spawn_pipes() => OwnedGroup::new(child.with_context(|| format!("could not start {}", plan.program.display()))?),
         };
-        let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
@@ -411,103 +401,122 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
         });
 
-        if account.kind == BackendKind::Codex {
-            ctx.rpc_next = 1;
-            ctx.init_id = 1;
-            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
-        }
-
-        let mut lines = BufReader::new(stdout).lines();
         let mut initialized = account.kind == BackendKind::Claude;
-        if account.kind == BackendKind::Claude && !has_first {
-            // Claude prints nothing until it gets a message: it is ready and waiting.
-            ctx.set_status("idle", None);
-        }
-        loop {
-            tokio::select! {
-                // A ready verification reply must never outrun a pending cancellation.
-                // Return here between prompts, including those queued before startup.
-                biased;
-                cmd = rx.recv() => match cmd {
-                    Some(Cmd::Stop) | None => {
+        let session: Result<()> = async {
+            if let Some(preamble) = &plan.preamble {
+                tokio::select! {
+                    biased;
+                    _ = startup.cancelled() => {
                         ctx.stopping = true;
-                        terminate(pid);
-                        break;
+                        return Ok(());
                     }
-                    Some(Cmd::Send(text)) if codex_worker => ctx.queued.push(text),
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
-                    Some(Cmd::Interrupt) => {
-                        let discarded = !ctx.queued.is_empty();
-                        ctx.queued.clear();
-                        ctx.steer = None;
-                        ctx.wait_for_completion = false;
-                        if codex_worker && ctx.codex_thread.is_none() {
-                            ctx.stopping = true;
-                            terminate(pid);
-                            break;
-                        }
-                        if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
-                            if discarded { ctx.set_status("idle", None); }
-                        } else if !codex_worker || !ctx.interrupting {
-                            interrupt(&mut ctx, &mut stdin).await?;
-                        }
-                    }
-                },
-                _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                // Drain ready completion frames before deciding to steer.
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => {
-                        ctx.raw.push(l.clone());
-                        if ctx.raw.len() >= 200 { ctx.flush_raw(); }
-                        match account.kind {
-                            BackendKind::Claude => {
-                                for e in claude::parse_line(&l) { ctx.apply(e); }
-                            }
-                            BackendKind::Codex => {
-                                let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
-                                    initialized = true;
-                                }
-                                tokio::select! {
-                                    biased;
-                                    _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
-                                    result = codex_line(&mut ctx, &mut stdin, &mut lines, &mut rx, v) => result?,
-                                }
-                                if ctx.stopping {
-                                    terminate(pid);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ => break,
-                },
-                _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
-                    if ctx.steer.is_some() => {
-                    ctx.steer = None;
-                    ctx.add("error", "Codex", "No steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
-                }
-                _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
-                    && ctx.steer.is_none() && !ctx.wait_for_completion
-                    && !ctx.interrupting && !ctx.queued.is_empty() => {
-                    // recv can yield for Tokio's cooperative budget with commands pending.
-                    if !rx.is_empty() {
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    let text = ctx.queued.remove(0);
-                    send(&mut ctx, &mut stdin, text).await?;
+                    result = stdin.write_all(preamble.as_bytes()) => result?,
                 }
             }
-        }
+            if account.kind == BackendKind::Codex {
+                ctx.rpc_next = 1;
+                ctx.init_id = 1;
+                write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
+            }
+
+            let mut lines = BufReader::new(stdout).lines();
+            if account.kind == BackendKind::Claude && !has_first {
+                // Claude prints nothing until it gets a message: it is ready and waiting.
+                ctx.set_status("idle", None);
+            }
+            loop {
+                tokio::select! {
+                    // A ready verification reply must never outrun a pending cancellation.
+                    // Return here between prompts, including those queued before startup.
+                    biased;
+                    cmd = rx.recv() => match cmd {
+                        Some(Cmd::Stop) | None => {
+                            ctx.stopping = true;
+                            break;
+                        }
+                        Some(Cmd::Send(text)) if codex_worker => ctx.queued.push(text),
+                        Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                        Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                        Some(Cmd::Interrupt) => {
+                            let discarded = !ctx.queued.is_empty();
+                            ctx.queued.clear();
+                            ctx.steer = None;
+                            ctx.wait_for_completion = false;
+                            if codex_worker && ctx.codex_thread.is_none() {
+                                ctx.stopping = true;
+                                break;
+                            }
+                            if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
+                                if discarded { ctx.set_status("idle", None); }
+                            } else if !codex_worker || !ctx.interrupting {
+                                interrupt(&mut ctx, &mut stdin).await?;
+                            }
+                        }
+                    },
+                    _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
+                    // Drain ready completion frames before deciding to steer.
+                    line = lines.next_line() => match line {
+                        Ok(Some(l)) => {
+                            ctx.raw.push(l.clone());
+                            if ctx.raw.len() >= 200 { ctx.flush_raw(); }
+                            match account.kind {
+                                BackendKind::Claude => {
+                                    for e in claude::parse_line(&l) { ctx.apply(e); }
+                                }
+                                BackendKind::Codex => {
+                                    let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                                    if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
+                                        initialized = true;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
+                                        result = codex_line(&mut ctx, &mut stdin, &mut lines, &mut rx, v) => result?,
+                                    }
+                                    if ctx.stopping {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => break,
+                    },
+                    _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
+                        if ctx.steer.is_some() => {
+                        ctx.steer = None;
+                        ctx.add("error", "Codex", "No steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
+                    }
+                    _ = std::future::ready(()), if ctx.codex_thread.is_some() && ctx.codex_start.is_none()
+                        && ctx.steer.is_none() && !ctx.wait_for_completion
+                        && !ctx.interrupting && !ctx.queued.is_empty() => {
+                        // recv can yield for Tokio's cooperative budget with commands pending.
+                        if !rx.is_empty() {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        let text = ctx.queued.remove(0);
+                        send(&mut ctx, &mut stdin, text).await?;
+                    }
+                }
+            }
+            Ok(())
+        }.await;
+        // No early return between spawning and teardown, including failed
+        // initialization, refused overrides and inventory verification errors.
         drop(stdin);
-        if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
-            let _ = child.kill().await;
+        if ctx.stopping {
+            let _ = child.signal(libc::SIGTERM);
         }
+        if session.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
+        }
+        let cleanup = child.finish().await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
+        let _ = st.store.close_open_approvals(&thread_id);
+        cleanup.context("Reaping worker process group")?;
+        session?;
 
         if account.kind == BackendKind::Codex && !ctx.stopping {
             if codex::refused_mcp_override(&err_text).is_some() {
@@ -518,7 +527,6 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
         }
 
-        let _ = st.store.close_open_approvals(&thread_id);
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -995,9 +1003,8 @@ async fn report_branch(ctx: &Ctx) {
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    let mut child = OwnedGroup::new(plan.spawn_pipes().await.with_context(|| format!("could not start {}", plan.program.display()))?);
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
-    let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let err_buf = Arc::new(StdMutex::new(String::new()));
@@ -1047,8 +1054,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             c = rx.recv() => match c {
                 Some(Cmd::Send(m)) => ctx.queued.push(m),
                 Some(Cmd::Stop) | None => {
-                    terminate(pid);
-                    let _ = child.wait().await;
+                    let _ = child.signal(libc::SIGTERM);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
+                    child.finish().await?;
                     ctx.flush_raw();
                     return Ok(CloudTurn::Stopped);
                 }
@@ -1059,7 +1067,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.exited()).await;
+    child.finish().await?;
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();

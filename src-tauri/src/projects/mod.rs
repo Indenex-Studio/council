@@ -6,6 +6,7 @@ pub mod coordinator;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
+mod owned_group;
 pub mod routine;
 pub mod status;
 pub mod worker;

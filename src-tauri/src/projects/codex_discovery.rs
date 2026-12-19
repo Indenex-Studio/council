@@ -1,5 +1,6 @@
 //! Resolve native Codex tools for this launch only. Never persist CLI inventory,
 //! return raw CLI output in errors, or look inside an account's config folder.
+use super::owned_group::OwnedGroup;
 use crate::backends::{codex, CommandPlan, LaunchSpec};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -34,32 +35,10 @@ fn probe_plan(spec: &LaunchSpec, args: &[&str], verify: bool) -> CommandPlan {
     plan
 }
 
-// CommandPlan creates a private process group. Keep the unreaped leader
-// until after signalling so its process group number cannot be recycled.
-struct Probe(tokio::process::Child);
-
-impl Probe {
-    fn kill_group(&self) {
-        if let Some(pid) = self.0.id() {
-            // SAFETY: this is the positive PID of our own group leader.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-impl Drop for Probe {
-    fn drop(&mut self) {
-        // Backstop for task abort. Tokio reaps the child on drop in that case.
-        self.kill_group();
-    }
-}
-
 async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>> {
     const LIMIT: u64 = 2 << 20;
     ensure!(!cancel.is_cancelled(), "Discovery cancelled");
-    let mut group = Probe(
+    let mut group = OwnedGroup::new(
         plan.to_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -67,7 +46,7 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
             .spawn()
             .context("Cannot run Codex discovery")?,
     );
-    let child = &mut group.0;
+    let child = &mut group;
     let read = async {
         if let Some(request) = plan.preamble {
             child
@@ -90,10 +69,7 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
             bytes.len() <= LIMIT as usize,
             "Codex discovery output too large"
         );
-        ensure!(
-            child.wait().await?.success(),
-            "Codex discovery or isolation override failed"
-        );
+        child.exited().await?;
         Ok(bytes)
     };
     let result = tokio::select! {
@@ -102,11 +78,13 @@ async fn probe(plan: CommandPlan, cancel: &CancellationToken) -> Result<Vec<u8>>
         _ = tokio::time::sleep(Duration::from_secs(10)) => Err(anyhow::anyhow!("Codex discovery timed out")),
         result = read => result,
     };
-    if group.0.id().is_some() {
-        group.kill_group();
-        group.0.wait().await.context("Reaping Codex discovery")?;
-    }
-    result
+    let status = group.finish().await.context("Reaping Codex discovery")?;
+    let bytes = result?;
+    ensure!(
+        status.success(),
+        "Codex discovery or isolation override failed"
+    );
+    Ok(bytes)
 }
 
 fn valid_name(s: &str) -> bool {

@@ -13,14 +13,27 @@ from pathlib import Path
 control = Path("discovery-mode")
 mode = control.read_text().strip() if control.is_file() else "normal"
 account = Path(os.environ["CODEX_HOME"]).name if "CODEX_HOME" in os.environ else "default"
-if mode.startswith("probe-tree-"):
+def fork_descendant(close_pipes):
+    import time
     import signal
     leader = os.getpid()
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         signal.alarm(15)
+        if close_pipes:
+            for fd in (0, 1, 2):
+                os.close(fd)
         Path("tree").write_text(f"{leader} {os.getpid()} {os.getpgrp()} ready")
         signal.pause()
+        os._exit(1)
+    while not Path("tree").exists():
+        time.sleep(.001)
+
+if mode == "probe-closed" and sys.argv[1:] == ["features", "list"]:
+    fork_descendant(True)
+if mode.startswith("probe-tree-"):
+    import signal
+    fork_descendant(False)
     # In the timeout case only the grandchild holds the output pipe open.
     if mode == "probe-tree-timeout":
         sys.exit(0)
@@ -86,6 +99,10 @@ if sys.argv[1:4] == ["mcp", "list", "--json"]:
     print(json.dumps([{"name": name, "enabled": f"mcp_servers.{name}.enabled=false" not in disabled}
                       for name in names] + [{"name": "off", "enabled": False}]))
     sys.exit(0)
+
+if mode.startswith("worker-tree-"):
+    fork_descendant(True)
+    mode = mode.removeprefix("worker-tree-")
 
 if mode.startswith("refuse-"):
     with Path("attempts").open("a") as attempts:
