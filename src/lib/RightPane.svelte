@@ -85,7 +85,7 @@
 </aside>
 
 <style>
-  .pane { position: relative; border-left: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; min-width: 0; }
+  .pane { position: relative; border-left: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
   .handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
   .handle:hover, .handle:focus-visible { background: var(--accent); opacity: 0.4; outline: none; }
   .tabs { padding: 8px 8px 0; border-bottom: 1px solid var(--border); gap: 2px; }
