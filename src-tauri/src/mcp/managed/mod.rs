@@ -220,3 +220,6 @@ impl Slot {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;
