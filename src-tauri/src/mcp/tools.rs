@@ -126,9 +126,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Resolve the branch to a full SHA before review. Inspect that exact commit with `git diff <base>...<sha>`, then supply it as reviewed_sha. If the branch moved, review again. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "reviewed_sha":{"type":"string","pattern":"^[0-9a-fA-F]{40}$","description":"Full SHA pinned before reviewing the diff"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
-            &["id", "reviewed_sha", "passed", "summary"],
+            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Resolve the branch to a full SHA before review. Inspect that exact commit with `git diff <base>...<sha>`, then supply it as expected_sha. If the branch moved, review again. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
+            json!({"id": id, "expected_sha":{"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA pinned before reviewing the diff"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            &["id", "expected_sha", "passed", "summary"],
         ));
     }
     if owner != Owner::Reviewer {
@@ -228,12 +228,12 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args[k].as_str().filter(|x| !x.trim().is_empty()).with_context(|| format!("`{k}` is required"))
 }
 
-fn reviewed_sha(args: &Value) -> Result<String> {
-    let sha = args["reviewed_sha"].as_str().unwrap_or_default();
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Supply reviewed_sha as the full 40-character SHA you reviewed");
+fn expected_sha(args: &Value) -> Result<String> {
+    let sha = args["expected_sha"].as_str().unwrap_or_default();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        bail!("Supply expected_sha as the full 40-character SHA you reviewed");
     }
-    Ok(sha.to_ascii_lowercase())
+    Ok(sha.to_owned())
 }
 
 fn check_review_head(expected: &str, current: &str) -> Result<()> {
@@ -567,10 +567,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
-            let commit = reviewed_sha(args)?;
+            let commit = expected_sha(args)?;
             check_review_head(&commit, &projects::current_head(st, &t).await?)?;
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch, "base": t.base, "repo": st.store.project(&t.project_id)?.github_repo})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "expected_sha": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch, "base": t.base, "repo": st.store.project(&t.project_id)?.github_repo})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
@@ -822,13 +822,13 @@ mod tests {
         let sha = "a".repeat(40);
         for owner in [Owner::Reviewer, Owner::Worker] {
             let tool = list(owner).into_iter().find(|v| v["name"] == "record_review").unwrap();
-            assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("reviewed_sha")));
+            assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("expected_sha")));
         }
-        for args in [json!({}), json!({"reviewed_sha":"abcdef0"}), json!({"reviewed_sha":"g".repeat(40)})] {
-            assert!(reviewed_sha(&args).is_err());
+        for args in [json!({}), json!({"expected_sha":"abcdef0"}), json!({"expected_sha":"g".repeat(40)}), json!({"expected_sha":sha.to_uppercase()})] {
+            assert!(expected_sha(&args).is_err());
         }
         for passed in [true, false] {
-            let pinned = reviewed_sha(&json!({"reviewed_sha":sha.to_uppercase(),"passed":passed})).unwrap();
+            let pinned = expected_sha(&json!({"expected_sha":sha,"passed":passed})).unwrap();
             check_review_head(&pinned, &sha).unwrap();
             assert!(check_review_head(&pinned, &"b".repeat(40)).is_err());
         }

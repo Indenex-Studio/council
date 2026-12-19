@@ -224,6 +224,7 @@ impl Target {
         ensure!(
             valid_sha(&self.sha)
                 && review["commit"] == self.sha
+                && review["expected_sha"] == self.sha
                 && review["branch"] == self.branch
                 && review["repo"] == self.repo
                 && review["base"] == self.base
@@ -410,13 +411,17 @@ mod tests {
     fn review_is_bound_to_the_destination_base_branch_and_full_sha() {
         let t = target();
         let review =
-            json!({"commit":SHA,"branch":"codex/topic","base":"main","repo":"owner/project"});
+            json!({"commit":SHA,"expected_sha":SHA,"branch":"codex/topic","base":"main","repo":"owner/project"});
         t.validate(&review).unwrap();
+        let mut legacy = review.clone();
+        legacy.as_object_mut().unwrap().remove("expected_sha");
+        assert!(t.validate(&legacy).is_err());
         for (key, value) in [
             ("repo", "fork/project"),
             ("branch", "codex/other"),
             ("base", "release"),
             ("commit", OTHER),
+            ("expected_sha", OTHER),
         ] {
             let mut changed = review.clone();
             changed[key] = json!(value);
