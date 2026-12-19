@@ -114,7 +114,7 @@ it("blocks unverified, paid and unsupported options, including cloud effort and 
   expect(target.textContent).toContain("did not select the requested model");
   expect(button("Start worker").disabled).toBe(true);
   expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
-    scope: "project", project_id: "project", provider: "codex", policy: { model: model.id, effort: "high" },
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id, effort: "high" },
   } });
 });
 
@@ -162,4 +162,45 @@ it("keeps project reads and in-flight saves scoped to their original project", a
   await settle();
   expect(select("Model").value).toBe("");
   expect(target.textContent).not.toContain("Routing saved.");
+});
+
+it("keeps token events separate from quota windows and suppresses misleading trends and benchmark times", async () => {
+  const sample = { provider: "codex", account_id: "first", observed_at_ms: 200, remaining_pct: 0,
+    weekly_remaining_pct: null, weekly_reset_at_ms: 700, reset_at_ms: 500 };
+  const row = { config: "baseline", phase: "cold", injection: "none", verified: 2, failed: 0, abandoned: 0, verified_ms: 4 };
+  ipc.mockResolvedValueOnce({ ...data, usage: [
+    { ...sample, observed_at_ms: 100, remaining_pct: 5, weekly_remaining_pct: 20, weekly_reset_at_ms: 600 },
+    { provider: "codex", account_id: "first", basis: "turn", input_tokens: 0, observed_at_ms: 300 },
+    sample,
+  ], benchmark: { status: "ok", rows: [row, { ...row, failed: 1, verified_ms: 123 }] } });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  const text = target.textContent.replace(/\s+/g, " ");
+  expect(text).toContain("Window remaining · 0%");
+  expect(text).toContain("Change · -5 pp");
+  expect(text).toContain("Weekly remaining · unknown");
+  expect(text).toContain("Change · unknown");
+  expect(text).toContain("Input tokens · 0");
+  expect(text).toContain("Output tokens · unknown");
+  expect(text).toContain("4 ms");
+  expect(text).not.toContain("123 ms");
+});
+
+it("does not report historical or requested model IDs as the current confirmation", async () => {
+  const agent = { thread_id: "seat", provider: "codex", generation: 2, account_id: "first",
+    requested_model: model.id, confirmed_model: null, reason: "waiting for runner" };
+  ipc.mockResolvedValueOnce({ ...data, agents: [
+    { ...agent, generation: 1, confirmed_model: "previous-generation" },
+    { ...agent, account_id: "second", confirmed_model: "different-account" }, agent,
+  ] });
+  component = mount(RoutingPanel, { target, props: { projectId: "project",
+    targets: [{ id: "seat", kind: "reviewer", generation: 2, backend: "codex", account_id: "first" }],
+  } });
+  await settle();
+  expect(ipc).toHaveBeenCalledExactlyOnceWith("orchestration_get", { input: {
+    scope: "agent", thread_id: "seat", project_id: "project", provider: "codex",
+  } });
+  expect(target.textContent).toContain("Confirmed · unknown");
+  expect(target.textContent).toContain("waiting for runner");
+  expect(target.textContent).not.toMatch(/previous-generation|different-account/);
 });

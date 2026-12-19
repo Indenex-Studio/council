@@ -48,10 +48,25 @@ export interface Model {
 export interface Usage {
   provider: Provider;
   account_id: string;
+  basis?: "session_total" | "turn";
   remaining_pct?: number | null;
   weekly_remaining_pct?: number | null;
   reset_at_ms?: number | null;
+  weekly_reset_at_ms?: number | null;
   observed_at_ms?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+}
+
+// Optional get/set extension: T194 bench::report's result, never raw runs.
+export interface BenchmarkRow {
+  config: string;
+  phase: string;
+  injection: string;
+  verified: number;
+  failed: number;
+  abandoned: number;
+  verified_ms: number | "unknown";
 }
 
 export interface Agent {
@@ -83,6 +98,7 @@ export interface Snapshot {
   models: Model[];
   usage: Usage[];
   agents: Agent[];
+  benchmark?: BenchmarkRow[];
 }
 
 export interface Decision {
@@ -121,6 +137,10 @@ function snapshot(value: unknown): Snapshot {
       typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds)),
     usage: value.usage.filter(u => record(u) && provider(u.provider) && typeof u.account_id === "string"),
     agents: value.agents.filter(a => record(a) && provider(a.provider) && typeof a.thread_id === "string"),
+    benchmark: record(value.benchmark) && value.benchmark.status === "ok" && Array.isArray(value.benchmark.rows)
+      ? value.benchmark.rows.filter(row => record(row) &&
+          [row.config, row.phase, row.injection].every(v => typeof v === "string"))
+      : undefined,
   };
 }
 
@@ -130,8 +150,8 @@ export async function getRouting(scope: Scope) {
 export async function setRouting(scope: Scope, policy: Policy) {
   return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
 }
-export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy): Promise<Decision> {
-  const input = { ...scope, provider: backend, ...(policy && { policy }) };
+export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string): Promise<Decision> {
+  const input = { ...scope, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
   const result = await invoke<Decision>("orchestration_preview", { input });
   if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
       (result.status === "selected" && result.provider !== backend)) {

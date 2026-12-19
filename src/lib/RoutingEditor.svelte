@@ -3,6 +3,7 @@
   import { app } from "./state.svelte";
   import ModelPolicy from "./ModelPolicy.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
+  import RoutingEvidence from "./RoutingEvidence.svelte";
   import {
     decisionProblem, getRouting, policyProblem, previewRouting, setRouting,
     type Decision, type Policy, type Provider, type RoutingTarget, type Scope, type Snapshot,
@@ -66,7 +67,7 @@
     edit(policy);
     busy = "Previewing…";
     try {
-      decision = await previewRouting(scope, backend, dirty ? policy : undefined);
+      decision = await previewRouting(scope, backend, dirty ? policy : undefined, target?.account_id ?? undefined);
     } catch (e) {
       error = String(e);
     } finally {
@@ -119,6 +120,7 @@
   {/if}
   {#if error}<div class="error-box small" role="alert">{error}</div>{/if}
   <div class="small muted" role="status">{busy || (saved ? "Routing saved." : dirty ? "Unsaved routing changes" : "")}</div>
+  {#if data}<RoutingEvidence {data} {provider} accountId={target?.account_id} />{/if}
 </div>
 
 <style>

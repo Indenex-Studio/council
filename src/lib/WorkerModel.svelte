@@ -75,7 +75,7 @@
     decision = undefined;
     try {
       const policy = model ? { ...data.policy, ...options } : undefined;
-      const result = await previewRouting(scope, provider, policy);
+      const result = await previewRouting(scope, provider, policy, accountId);
       if (token === request) decision = result;
     } catch (e) {
       if (token === request) error = String(e);
