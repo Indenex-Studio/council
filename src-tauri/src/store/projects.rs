@@ -546,9 +546,53 @@ impl Store {
         Ok(())
     }
 
-    /// A cloud worker: no local folder; its branch (on GitHub) and base.
-    pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
-        self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;
+    /// Bind only a new worker, in the same transaction that assigns its branch.
+    pub fn set_thread_cloud(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
+        let env = project.worker_tools.codex_cloud_env.trim();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE threads SET cloud=1, cloud_env=nullif(?1,''), branch=?2, base=?3, worktree_path=NULL
+             WHERE id=?4 AND project_id=?5 AND cloud=0 AND session_id IS NULL AND branch IS NULL
+               AND status='starting' AND backend='codex' AND kind='worker'",
+            params![env, branch, base, id, project.id],
+        )?;
+        if n != 1 { bail!("Cannot reassign a cloud worker"); }
+        tx.execute(
+            "INSERT INTO codex_reservations(thread_id,project_id,reserved_repo,reserved_path,branch,base,account_id,cloud_env)
+             SELECT id,project_id,?2,?3,branch,base,account_id,cloud_env FROM threads WHERE id=?1",
+            params![id, project.github_repo, project.repo_path],
+        )?;
+        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM valid_codex_reservations WHERE thread_id=?1)", [id], |r| r.get(0))?;
+        if !valid { bail!("Cloud destination changed or the branch is already reserved"); }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn check_cloud_binding(&self, t: &Thread, project: &Project, initial: bool) -> Result<()> {
+        let valid: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM valid_codex_reservations
+             WHERE thread_id=?1 AND project_id=?2 AND reserved_repo=?3 AND reserved_path IS ?4
+               AND account_id=?5 AND cloud_env IS ?6 AND session_id IS ?7
+               AND ((?8 AND sent=0 AND session_id IS NULL)
+                 OR (NOT ?8 AND sent=1 AND length(trim(session_id))>0)))",
+            params![t.id, project.id, project.github_repo, project.repo_path, t.account_id, t.cloud_env, t.session_id, initial],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            bail!("Cannot verify this cloud session's original repository, environment or account. Check the provider before starting a new worker.");
+        }
+        Ok(())
+    }
+
+    /// A crash between dispatch and receiving a session ID is ambiguous.
+    /// Never replay that initial prompt automatically.
+    pub(crate) fn mark_codex_sent(&self, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE codex_reservations SET sent=1 WHERE thread_id=?1 AND sent=0 AND session_id IS NULL
+             AND EXISTS(SELECT 1 FROM valid_codex_reservations WHERE thread_id=?1)", [id],
+        )?;
+        if n != 1 { bail!("Cloud worker changed or was already dispatched"); }
         Ok(())
     }
 
@@ -652,6 +696,51 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn cloud_binding_survives_reopen_and_rejects_retarget_or_legacy_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("store.db");
+        let s = Store::open(&db).unwrap();
+        let mut settings = input("Cloud");
+        settings.worker_tools.codex_cloud_env = "env-a".into();
+        let p = s.create_project(&settings).unwrap();
+        let new = |title| s.create_thread(&p.id, title, "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+        let worker = new("Reserved");
+        let legacy = new("Legacy");
+        s.conn().execute("UPDATE threads SET cloud=1,branch='legacy',base='main',cloud_env='env-a',session_id='old' WHERE id=?1", [&legacy.id]).unwrap();
+        s.set_thread_cloud(&worker.id, &p, "codex/task", "main").unwrap();
+        s.mark_codex_sent(&worker.id).unwrap();
+        assert!(s.mark_codex_sent(&worker.id).is_err());
+        assert!(s.check_cloud_binding(&s.thread(&worker.id).unwrap(), &p, false).is_err());
+        s.set_thread_session(&worker.id, Some("receipt")).unwrap();
+        s.set_thread_status(&worker.id, "stopped", None).unwrap();
+        drop(s);
+
+        let s = Store::open(&db).unwrap();
+        let t = s.thread(&worker.id).unwrap();
+        s.check_cloud_binding(&t, &p, false).unwrap();
+        assert!(s.check_cloud_binding(&s.thread(&legacy.id).unwrap(), &p, false).is_err());
+        assert!(s.set_thread_cloud(&legacy.id, &p, "legacy", "main").is_err());
+        for field in ["repo", "path", "base", "env"] {
+            let mut edit = input("Cloud");
+            edit.worker_tools.codex_cloud_env = "env-a".into();
+            match field {
+                "repo" => edit.github_repo = Some("other/project".into()),
+                "path" => edit.repo_path = Some("/different".into()),
+                "base" => edit.base_branch = Some("other".into()),
+                _ => edit.worker_tools.codex_cloud_env = "env-b".into(),
+            }
+            let changed = s.update_project(&p.id, &edit).unwrap();
+            assert!(s.check_cloud_binding(&t, &changed, false).is_err(), "{field}");
+            assert!(s.check_cloud_binding(&t, &p, false).is_err(), "stale snapshot");
+        }
+        settings.github_repo = Some("indenex-studio/hearthwood".into());
+        let restored = s.update_project(&p.id, &settings).unwrap();
+        s.check_cloud_binding(&t, &restored, false).unwrap();
+        s.set_thread_session(&t.id, Some("wrong")).unwrap();
+        assert!(s.check_cloud_binding(&s.thread(&t.id).unwrap(), &restored, false).is_err());
     }
 
     #[test]

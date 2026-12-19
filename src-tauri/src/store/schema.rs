@@ -259,6 +259,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    // Additive objects independent of the numbered timeline and worker
+    // migrations. Reopening an older database must not infer cloud identity.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(include_str!("cloud_binding.sql"))?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -542,8 +542,9 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     }
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
-    let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
-    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
+    if let Err(e) = st.store.set_thread_cloud(&thread.id, project, &branch, &base) {
+        return fail(e);
+    }
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     note(&st, &sink, &thread.id, &format!("Started a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
@@ -564,13 +565,14 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
     let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
-    start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
+    start_cloud(st.clone(), sink, &thread, Some(brief), true).await?;
     st.store.thread(&thread.id)
 }
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
-pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, initial: bool) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
+    st.store.check_cloud_binding(thread, &project, initial)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
@@ -748,6 +750,9 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud && !is_running(&st, thread_id).await {
+        st.store.check_cloud_binding(&thread, &st.store.project(&thread.project_id)?, false)?;
+    }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -761,7 +766,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
     } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
+        start_cloud(st.clone(), sink, &thread, Some(labelled), false).await
     } else {
         let spec = worker_spec(&st, &thread).await?;
         worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
@@ -817,6 +822,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.cloud {
+        st.store.check_cloud_binding(&thread, &st.store.project(&thread.project_id)?, false)?;
+    }
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -826,12 +834,8 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     note(&st, &sink, thread_id, "Resumed.");
     if thread.cloud {
         // Reconnect: a message, or a check-in that asks for a summary of where the task stands.
-        let first = match (msg, &thread.session_id) {
-            (Some(m), _) => Some(m),
-            (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
-        };
-        return start_cloud(st.clone(), sink, &thread, first).await;
+        let first = Some(msg.unwrap_or_else(|| worker::CLOUD_CHECK_IN.to_string()));
+        return start_cloud(st.clone(), sink, &thread, first, false).await;
     }
     let spec = worker_spec(&st, &thread).await?;
     worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
@@ -1162,14 +1166,15 @@ mod tests {
         let (t, st, sink, _ev, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
-        st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
         let repo = "Indenex-Studio/council";
         let mut input = project_input(&proj);
         input.github_repo = Some(repo.to_owned());
-        st.store.update_project(&proj.id, &input).unwrap();
+        input.worker_tools.codex_cloud_env = "env_1".into();
+        let bound = st.store.update_project(&proj.id, &input).unwrap();
+        st.store.set_thread_cloud(&th.id, &bound, "codex/dm-1-cloud-fix", "main").unwrap();
         cloud::fixture_git(t.path(), &["init", "-q", "--template="]).await;
         cloud::fixture_git(t.path(), &["remote", "add", "origin", &format!("https://github.com/{repo}.git")]).await;
         let launch = worker::CloudLaunch { repo: repo.to_owned(), program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher::Launcher::unmanaged(t.path().to_path_buf()), env: Some("env_1".into()), model: None };
@@ -1206,6 +1211,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(st.store.thread(&th.id).unwrap().status, "stopped");
         assert!(changes(&st, &th.id).unwrap_err().to_string().contains("cloud worker"));
+
+        // Restart must fail before preparing a checkout or writing the prompt.
+        input.github_repo = Some("other/repo".into());
+        st.store.update_project(&proj.id, &input).unwrap();
+        let before = st.store.items(&th.id, None).unwrap().len();
+        for message in [None, Some("follow up".to_owned())] {
+            let err = resume(st.clone(), sink.clone(), &th.id, message).await.unwrap_err();
+            assert!(err.to_string().contains("original repository"), "{err}");
+        }
+        assert!(send(st.clone(), sink, &th.id, "more", "You").await.is_err());
+        assert_eq!(st.store.items(&th.id, None).unwrap().len(), before);
     }
 
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {

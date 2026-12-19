@@ -827,6 +827,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &mut CloudLaunch, msg: &str, rx: &mut
     // This path also handles every automatic check-in and user follow-up.
     let thread = ctx.st.store.thread(&ctx.thread_id)?;
     let project = ctx.st.store.project(&thread.project_id)?;
+    ctx.st.store.check_cloud_binding(&thread, &project, ctx.codex_thread.is_none())?;
+    if thread.session_id != ctx.codex_thread || thread.cloud_env != launch.env
+        || thread.account_id.as_deref() != Some(launch.account.id.as_str())
+    {
+        bail!("The cloud worker's session, environment or account changed");
+    }
+    if ctx.codex_thread.is_none() {
+        ctx.st.store.mark_codex_sent(&thread.id)?;
+    }
     let mut child = launch.spawn(project.github_repo.as_deref(), ctx.codex_thread.as_deref(), msg).await?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
@@ -859,9 +868,11 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &mut CloudLaunch, msg: &str, rx: &mut
                     for e in codex::parse_exec_line(&l) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
+                                if let Some(expected) = &ctx.codex_thread {
+                                    if expected != session_id { bail!("Unexpected Codex cloud session"); }
+                                } else {
+                                    ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id))?;
                                     ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
