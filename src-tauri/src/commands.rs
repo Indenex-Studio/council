@@ -562,15 +562,22 @@ pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::Webview
     if !t.cloud || projects::is_running(&st,&id).await {
         return Err("Stop the cloud worker before abandoning capture".into());
     }
-    let capture = crate::mcp::capture::pending(&st.paths.data,&t.project_id,&id).map_err(err)?
-        .ok_or("No pending cloud capture")?;
-    let prompt = format!("Abandon capture {} for worker #{}?\n\nOnly continue if recovery is impossible. This permanently discards partial files and allows removal. Verified files are kept. No success or review will be recorded.", capture.ticket(),t.number);
+    let capture = crate::mcp::capture::owner_recovery(&st.paths.data,&t).map_err(err)?;
+    let prompt = if capture.is_legacy() {
+        format!("Abandon recovery for legacy cloud worker #{}?\n\nCouncil has no capture record for this session. If it has expired, unsaved work may be unrecoverable. Confirm only if recovery is impossible. This records abandonment and allows removal. It deletes no files and records no success or review.",t.number)
+    } else {
+        format!("Abandon capture {} for worker #{}?\n\nOnly continue if recovery is impossible. This permanently discards partial files and allows removal. Verified files are kept. No success or review will be recorded.", capture.ticket(),t.number)
+    };
     let confirmed = tokio::task::spawn_blocking(move || {
         app.dialog().message(prompt).buttons(MessageDialogButtons::OkCancel).blocking_show()
     }).await.map_err(err)?;
     if !confirmed { return Ok(()); }
     let workers = st.workers.lock().await;
     if workers.contains_key(&id) { return Err("Worker resumed during confirmation".into()); }
+    let current = st.store.thread(&id).map_err(err)?;
+    if !current.cloud || current.project_id != t.project_id || current.session_id != t.session_id {
+        return Err("The cloud session changed during confirmation".into());
+    }
     let discarded = capture.abandon(&reason).map_err(err)?;
     drop(workers);
     projects::note(&st,&st.sink(),&id,&format!("Desktop owner abandoned capture {}. Discarded {discarded} incomplete files. Reason: {}",capture.ticket(),reason.trim()));

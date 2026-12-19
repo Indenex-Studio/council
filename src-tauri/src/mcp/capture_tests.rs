@@ -70,6 +70,14 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     let admin = Grant { owner:Owner::Coordinator,project_id:p.id.clone(),thread_id:"coordinator".into() };
     let reader = Grant { owner:Owner::Worker,project_id:p.id.clone(),thread_id:reviewer.id.clone() };
     let data = &st.paths.data;
+    let legacy = st.store.create_thread(&p.id,"Legacy","Expired","codex","a",None,"edit_in_worktree","user")?;
+    st.store.set_thread_cloud(&legacy.id,None,"legacy","main")?;
+    st.store.set_thread_session(&legacy.id,Some("old-session"))?;
+    let recovery = owner_recovery(data,&st.store.thread(&legacy.id)?)?;
+    assert!(recovery.is_legacy());
+    let pending_now = begin(data,&p.id,&legacy.id)?;
+    assert!(recovery.abandon("Expired").is_err());
+    assert!(!pending_now.acknowledged()? && !can_close(data,&p.id,&legacy.id,true)?);
     let cloud = tempfile::tempdir()?;
     let repo = cloud.path();
     git(repo,&["init","-q","-b","main"]);

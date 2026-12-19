@@ -905,7 +905,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 pub(crate) fn require_cloud_receipt(st: &AppState, t: &Thread) -> Result<()> {
     if t.cloud && (status::RUNNING.contains(&t.status.as_str())
         || !crate::mcp::capture::can_close(&st.paths.data,&t.project_id,&t.id,t.session_id.is_some())?) {
-        bail!("Cloud capture is pending. Wait for the verified receipt or Resume to recover before closing this worker.");
+        bail!("A cloud capture is pending or missing. Resume to recover it. For an expired session, the desktop owner can choose Abandon capture recovery.");
     }
     Ok(())
 }
@@ -1192,6 +1192,32 @@ mod tests {
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_cloud_removal_requires_confirmed_recovery() -> Result<()> {
+        use crate::mcp::capture;
+        let (_dir,st,sink,_ev,project) = setup(false);
+        let t = st.store.create_thread(&project.id,"Legacy","Earlier work","codex","a",None,"edit_in_worktree","user")?;
+        st.store.set_thread_cloud(&t.id,None,"legacy","main")?;
+        assert!(capture::owner_recovery(&st.paths.data,&st.store.thread(&t.id)?).is_err());
+        st.store.set_thread_session(&t.id,Some("expired"))?;
+        st.store.set_thread_status(&t.id,"done",None)?;
+        let t = st.store.thread(&t.id)?;
+        let proposal = capture::owner_recovery(&st.paths.data,&t)?;
+        assert!(proposal.is_legacy());
+        assert!(proposal.abandon("   ").is_err());
+        assert!(remove_thread(&st,&t.id,false,true).await.is_err());
+        assert!(delete_project(&st,&project.id).await.is_err());
+        assert_eq!(proposal.abandon("Legacy workspace expired")?,0);
+        assert!(!proposal.acknowledged()?);
+        assert!(proposal.abandon("duplicate").is_err());
+        assert!(capture::owner_recovery(&st.paths.data,&t).is_err());
+        assert!(mark_done(&st,&sink,&t.id).await.is_err());
+        remove_thread(&st,&t.id,false,false).await?;
+        delete_project(&st,&project.id).await?;
+        assert!(capture::abandoned(&st.paths.data,&project.id,&t.id)?);
+        Ok(())
     }
 
     #[tokio::test]

@@ -88,8 +88,26 @@ pub(crate) fn abandoned(data: &Path, project: &str, thread: &str) -> Result<bool
         params![project,thread], |r| r.get::<_,bool>(0)).optional()?.unwrap_or(false))
 }
 
+/// Prepare the desktop confirmation without manufacturing a pending upload.
+/// A pre-upgrade session has no ticket. Its audit ID exists only in memory
+/// until the owner confirms and the transaction rechecks the missing history.
+pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Capture> {
+    ensure!(t.cloud && t.kind == "worker", "Expected a cloud worker");
+    if let Some(c) = pending(data,&t.project_id,&t.id)? {
+        return Ok(c);
+    }
+    ensure!(t.session_id.is_some() && !can_close(data,&t.project_id,&t.id,true)?,
+        "No pending or missing cloud capture");
+    Ok(Capture {
+        data:data.into(),
+        source:Grant { owner:Owner::Worker, project_id:t.project_id.clone(), thread_id:t.id.clone() },
+        ticket:format!("legacy-{}",uuid::Uuid::new_v4().simple()),
+    })
+}
+
 impl Capture {
     pub(crate) fn ticket(&self) -> &str { &self.ticket }
+    pub(crate) fn is_legacy(&self) -> bool { self.ticket.starts_with("legacy-") }
 
     /// Called only after local owner confirmation, while holding the worker registry lock.
     /// -1 permits removal but is neither a verified receipt nor a passing review.
@@ -98,6 +116,17 @@ impl Capture {
         let mut db = private::open(&self.data)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let g = &self.source;
+        if self.is_legacy() {
+            ensure!(tx.execute("INSERT INTO captures(project,author,ticket,acknowledged)
+                SELECT ?1,?2,?3,-1 WHERE NOT EXISTS
+                (SELECT 1 FROM captures WHERE project=?1 AND author=?2)",
+                params![g.project_id,g.thread_id,self.ticket])? == 1,
+                "Capture history changed during confirmation");
+            tx.execute("INSERT INTO abandoned_captures VALUES(?,?,?,?,?,0)",
+                params![self.ticket,g.project_id,g.thread_id,crate::store::now_ms(),reason.trim()])?;
+            tx.commit()?;
+            return Ok(0);
+        }
         ensure!(tx.execute("UPDATE captures SET acknowledged=-1,manifest=NULL
             WHERE ticket=? AND project=? AND author=? AND acknowledged=0",
             params![self.ticket,g.project_id,g.thread_id])? == 1, "capture changed during confirmation");
