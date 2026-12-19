@@ -363,19 +363,37 @@ it("never exposes a cold stale WebFetch grant and delegates live validation to t
   } finally { await unmount(component); }
 });
 
-it("keeps the history but removes controls for both replaced project accounts", async () => {
-  const project = { id: "P", coordinator_account_id: "new", reviewer_account_id: "new2" } as Project;
-  const seat = (id: string) => ({ id, account_id: "old", project_id: "P", generation: 3, status: "working", last_activity: "old activity" });
+it.each(["new2", null])("preserves verified Stop across coordinator switch and reviewer selection %s", async reviewer => {
+  const project = { id: "P", coordinator_account_id: "new", reviewer_account_id: reviewer } as Project;
+  const seat = (id: string) => ({ id, account_id: "old-" + id, project_id: "P", generation: 3, status: "working", last_activity: "old activity" });
   const view = {
     coordinator: seat("c"), reviewer: seat("r"), coordinator_running: true, reviewer_running: true,
     items: [{ thread_id: "c", id: "m", kind: "assistant", text: "Choose?\n- First\n- Second" }], decisions: [],
   } as unknown as ProjectChat;
-  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  historyCache.put("P", view, JSON.stringify(["new", reviewer]));
+  const pending = deferred<ProjectChat>();
+  vi.spyOn(api, "projectChat").mockReturnValueOnce(pending.promise).mockResolvedValue({ ...view, coordinator_running: false, reviewer_running: false });
+  const stop = vi.spyOn(api, "seatStop").mockResolvedValue(undefined);
   const component = mount(ProjectChatView, { target, props: { project } });
   try {
-    await vi.waitFor(() => expect(target.textContent).toContain("Choose?"));
+    await tick();
+    expect(target.textContent).toContain("Choose?");
+    expect(target.querySelector(".seats button")).toBeNull();
+    pending.resolve(view);
+    await vi.waitFor(() => expect(target.textContent).toContain("Previous reviewer"));
     expect(target.textContent).not.toContain("old activity");
     expect(target.querySelector(".seats .dot")).toBeNull();
-    expect([...target.querySelectorAll("button")].map(b => b.textContent?.trim()).filter(t => ["Interrupt", "Stop", "First"].includes(t!))).toEqual([]);
+    expect([...target.querySelectorAll("button")].map(b => b.textContent?.trim()).filter(t => ["Interrupt", "First"].includes(t!))).toEqual([]);
+    const buttons = target.querySelectorAll<HTMLButtonElement>(".seats button");
+    expect(buttons).toHaveLength(2);
+    for (const [n, kind] of (["coordinator", "reviewer"] as const).entries()) {
+      const seat = view[kind]!;
+      expect(buttons[n].parentElement?.textContent).toContain("Previous " + kind + " · " + seat.account_id);
+      buttons[n].click();
+      expect(stop).toHaveBeenNthCalledWith(n + 1, "P", kind, seat);
+      events.get("thread-event")!({ thread_id: seat.id, account_id: seat.account_id, generation: 3, project_id: "P", kind: "status", status: "stopped" });
+    }
+    await tick();
+    expect(target.querySelector(".seats button")).toBeNull();
   } finally { await unmount(component); }
 });

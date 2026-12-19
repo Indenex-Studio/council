@@ -272,6 +272,19 @@
         {#if reviewer && c?.reviewer_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
+    {#each ["coordinator", "reviewer"] as role}
+      {@const kind = role === "coordinator" ? "coordinator" : "reviewer"}
+      {@const seat = c?.[kind]}
+      {@const running = kind === "coordinator" ? c?.coordinator_running : c?.reviewer_running}
+      {#if timeline.canAct && !changingSeat && running && seat?.account_id && seat.generation !== undefined && !currentSeat(seat.id)}
+        {#key JSON.stringify([seat.id, seat.account_id, seat.generation])}
+          <span class="seat row">
+            Previous {kind} · {app.accounts.find(a => a.id === seat.account_id)?.name ?? seat.account_id}
+            <button class="ghost" onclick={() => timeline.mutate(() => api.seatStop(project.id, kind, seat))}>Stop</button>
+          </span>
+        {/key}
+      {/if}
+    {/each}
   </div>
   {#if showIndex}<ChatIndex projectId={project.id} items={searchItems ?? items} {seatIds} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
 
