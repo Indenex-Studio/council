@@ -13,10 +13,13 @@
 use super::{Project, Thread};
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-pub fn launcher_dir(st: &AppState, project_id: &str) -> PathBuf {
-    st.paths.data.join("projects").join(project_id).join("cloud-launcher")
+pub fn launcher_dir(st: &AppState, project_id: &str, repo: &str, base: &str) -> PathBuf {
+    // Retargeting a project must never reuse a clone from another origin or base.
+    let key = Sha256::digest(format!("{repo}\0{base}").as_bytes());
+    st.paths.data.join("projects").join(project_id).join("cloud-launchers").join(format!("{key:x}"))
 }
 
 fn gh_helper(st: &AppState) -> Result<String> {
@@ -28,7 +31,13 @@ fn gh_helper(st: &AppState) -> Result<String> {
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
-    let dir = launcher_dir(st, &project.id);
+    let dir = launcher_dir(st, &project.id, &repo, &base);
+    if dir.join(".git").exists() {
+        let origin = super::git::git(&dir, &["remote", "get-url", "origin"])?;
+        if origin.trim() != format!("https://github.com/{repo}.git") {
+            bail!("Cached Codex launcher has a different origin");
+        }
+    }
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
         let mut c = tokio::process::Command::new("git");
@@ -82,6 +91,8 @@ pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> R
     }
     let repo = project.github_repo.clone().context("No GitHub repo")?;
     let branch = thread.branch.clone().context("No branch")?;
+    st.store.require_cloud_session(thread)?;
+    st.store.check_branch_owner(project, &thread.id, &branch)?;
     crate::github::branch_head(st, &repo, &branch).await
 }
 

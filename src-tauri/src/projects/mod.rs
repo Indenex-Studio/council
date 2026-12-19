@@ -616,6 +616,9 @@ async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     if thread.backend != "codex" || account.kind != BackendKind::Codex { bail!("Cloud account mismatch"); }
+    if thread.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main")) {
+        bail!("The project's base changed during Codex cloud initialization");
+    }
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
@@ -1373,6 +1376,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.path().join("launches")).unwrap(), first);
     }
 
+    #[test]
+    fn confirmed_codex_restart_keeps_the_original_environment() {
+        let (_d, st, _, project) = web_fixture();
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+        st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+        st.store.set_thread_cloud(&t.id, Some("env_original"), "codex/work", "main").unwrap();
+        st.store.set_thread_started(&t.id).unwrap();
+        st.store.begin_cloud_dispatch(&t.id).unwrap();
+        st.store.set_thread_session(&t.id, Some("cloud-thread-1")).unwrap();
+        assert_eq!(st.store.mark_threads_interrupted().unwrap(), [t.id.clone()]);
+        let recovered = st.store.thread(&t.id).unwrap();
+        assert_eq!(recovered.cloud_env.as_deref(), Some("env_original"));
+        st.store.require_cloud_session(&recovered).unwrap();
+        assert!(st.store.begin_cloud_dispatch(&t.id).is_err());
+        let mut changed = project_input(&project);
+        changed.github_repo = Some("org/other".into());
+        st.store.update_project(&project.id, &changed).unwrap();
+        assert!(st.store.require_cloud_session(&recovered).is_err());
+    }
+
     #[tokio::test]
     async fn interrupted_cloud_initialization_never_creates_a_session() {
         let (d, st, sink, project) = web_fixture();
@@ -1404,7 +1428,10 @@ mod tests {
             }
         }
         assert!(!d.path().join("launches").exists());
-        assert!(!cloud::launcher_dir(&st, &project.id).exists());
+        let dir = cloud::launcher_dir(&st, &project.id, "org/demo", "main");
+        assert!(!dir.exists());
+        assert_ne!(dir, cloud::launcher_dir(&st, &project.id, "org/other", "main"));
+        assert_ne!(dir, cloud::launcher_dir(&st, &project.id, "org/demo", "next"));
     }
 
     #[tokio::test]

@@ -379,15 +379,23 @@ full SHA to `record_review` as `commit`. A new push requires another review.
 #### Ownership, recovery and draft PRs
 
 Council reserves each branch in SQLite before starting a local, device or cloud worker.
-The reservation covers the project, matching GitHub repositories and shared checkout paths
-until the thread is removed. GitHub ancestry proves the commit descends from the base.
+The same SQLite write records the branch, base, repository and checkout path. Editing the project
+does not release the original reservation. It lasts until the thread is removed. Codex launcher
+clones are separate for each repository and base. When upgrading older databases, Council uses
+the saved Claude repository pin where present and otherwise the repository recorded on the project.
+It cannot reconstruct previous project settings. GitHub ancestry proves the commit descends from the base.
 It cannot prove who pushed it. Other installations and people with write access can still
 change the branch. Stop the remote session before removing its thread or reusing its branch.
 
 While Claude launches, Council refuses to mark the thread done or delete it or its project.
-Council saves the validated receipt before waiting for CLI exit. A later CLI error retains
-the receipt. If the app exits before the receipt reaches SQLite, check claude.ai/code manually.
-Council cannot discover that session reliably or safely retry creation.
+Council saves each validated Claude link for manual recovery as it arrives. Only a single
+unambiguous receipt after draining the launch terminal becomes a usable session ID, even if the
+CLI then reports failure. Duplicate or conflicting links stay in the timeline for manual inspection.
+
+For either backend, only the initial launch can consume the saved configuration to create a
+session. Recovery requires the original metadata and an existing session ID. If interrupted
+before confirmation, inspect claude.ai/code or chatgpt.com/codex before starting another worker.
+Council cannot tell whether the provider created a session before the interruption.
 
 GitHub accepts a mutable branch for PR creation and offers no expected-head condition there.
 For both cloud backends Council checks the reviewed SHA again after label setup, creates only
