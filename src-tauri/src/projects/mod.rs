@@ -32,7 +32,12 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if old == new {
         return;
     }
-    if matches!(new, "idle" | "done" | "stopped") {
+    notify_status(st, thread_id, old, new, true)
+}
+
+// A policy pause may interrupt a write. Keep even the worker's scratch data for recovery.
+fn notify_status(st: &AppState, thread_id: &str, old: &str, new: &str, cleanup: bool) {
+    if cleanup && matches!(new, "idle" | "done" | "stopped") {
         clean_worker_tmp(st, thread_id);
     }
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -138,6 +143,13 @@ pub fn project_input(p: &Project) -> ProjectInput {
 
 pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Project> {
     let p = normalize(st, p)?;
+    let old = st.store.project(id)?;
+    if old.worker_tools != p.worker_tools || old.repo_path != p.repo_path || old.github_repo != p.github_repo ||
+        old.board != p.board || old.base_branch != p.base_branch || old.instructions != p.instructions ||
+        old.coordinator_rules != p.coordinator_rules || old.coordinator_prompt != p.coordinator_prompt ||
+        old.coordinator_account_id != p.coordinator_account_id || old.reviewer_account_id != p.reviewer_account_id {
+        routine::invalidate(st, Some(id))?;
+    }
     st.store.update_project(id, &p)
 }
 
@@ -240,6 +252,10 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
 
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
+    let policy_stamp = routine::stamp(st, thread)?;
+    if routine::scoped(st, &thread.project_id) && routine::scope(thread).is_none() {
+        bail!("Scoped sessions require a supported local workspace and permission profile");
+    }
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -264,6 +280,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
     spec.input = InputMode::Streaming;
     spec.scoped = routine::scoped(st, &thread.project_id);
+    spec.policy_stamp = policy_stamp;
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
     spec.extra_allow = thread.extra_allow.clone();
@@ -421,6 +438,11 @@ pub struct NewThread {
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
+    if routine::scoped(&st, &project.id) {
+        let settings = st.settings();
+        let device = n.device.as_ref().unwrap_or(if n.visual { &settings.visual_device } else { &settings.default_device });
+        if n.cloud || !device.is_empty() { bail!("Scoped projects require a local worker. Remote and cloud execution cannot enforce these grants."); }
+    }
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.trim().is_empty());
     if let Some(m) = &model {
@@ -575,6 +597,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    if routine::scoped(&st, &thread.project_id) { bail!("Cloud sessions cannot enforce local grants"); }
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -917,6 +940,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
         _ => bail!("Unknown tool"),
     };
     let mut thread = st.store.thread(thread_id)?;
+    if routine::scoped(&st, &thread.project_id) { bail!("Use a scoped grant or answer the approval once"); }
     if thread.backend != "claude" {
         bail!("Only Claude workers deny actions without asking");
     }
@@ -1210,6 +1234,48 @@ mod tests {
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+    }
+
+    #[tokio::test]
+    async fn tighter_policy_stops_a_live_fake_worker_and_keeps_work() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let t = start_thread(st.clone(), sink.clone(), new(&project, &st, BackendKind::Claude, "Scoped")).await.unwrap();
+        wait_status(&st, &t.id, &["waiting_for_you"]).await;
+        let old = routine::stamp(&st, &t).unwrap();
+        let row = routine::Grant {
+            scope: routine::scope(&t).unwrap(), tool: "Bash".into(), operation: council_permissions::Operation::Test,
+            target: String::new(), argv: vec![], persistent: true, expires_ms: None, revoked: false
+        };
+        let work = Path::new(&row.scope.workspace).join("unsaved.txt");
+        std::fs::write(&work, "keep").unwrap();
+        let pending = open_approval(&st,&t.id);
+        routine::save(&st, vec![], vec![row.clone()]).unwrap();
+        assert!(!routine::current(&st,&t.id,&old));
+        wait_status(&st, &t.id, &["stopped"]).await;
+        stop_and_wait(&st,&t.id).await;
+        assert_ne!(st.store.item(&pending.id).unwrap().status.as_deref(),Some("open"));
+        let cmd = json!({"command":"cargo test"});
+        assert_eq!(routine::route(&st,&t,"Bash",&cmd),routine::Route::Automatic);
+        let stamp = routine::stamp(&st,&t).unwrap();
+        resume(st.clone(),sink,&t.id,Some("Continue".into())).await.unwrap();
+        wait_status(&st,&t.id,&["waiting_for_you"]).await;
+        let mut change=project_input(&project);
+        change.instructions="Tighter project rules".into();
+        update_project(&st,&project.id,change).unwrap();
+        assert!(!routine::current(&st,&t.id,&stamp));
+        wait_status(&st,&t.id,&["stopped"]).await;
+        update_project(&st,&project.id,project_input(&project)).unwrap();
+        assert_eq!(routine::route(&st,&t,"Bash",&cmd),routine::Route::Owner);
+        assert_eq!(std::fs::read_to_string(work).unwrap(),"keep");
+        assert!(st.store.items(&t.id,None).unwrap().iter().any(|i|i.text.contains("Paused for restart")));
+        for cloud in [true,false] {
+            let mut request=new(&project,&st,BackendKind::Codex,"unsupported");
+            request.cloud=cloud;
+            if !cloud { request.device=Some("remote".into()); }
+            let err=start_thread(st.clone(),st.sink(),request).await.unwrap_err();
+            assert!(err.to_string().contains("local worker"));
+        }
+        assert!(!crate::remote::REMOTE_COMMANDS.iter().any(|n| n.starts_with("grants_")));
     }
 
     #[tokio::test]

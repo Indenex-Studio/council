@@ -187,7 +187,7 @@ async fn coordinator_runs_workers_through_mcp() {
     wait_for(&st, &w2id, &["idle"]).await;
     wait_for(&st, &w1id, &["idle"]).await;
 
-    // approve_worker_request: refused while the project setting is off, then allowed for routine requests.
+    // approve_worker_request: a project switch alone never permits a command.
     let open_req = |st: &AppState, id: &str| st.store.items(id, None).unwrap().into_iter().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).map(|i| i.id);
     let (err, _) = h.tool("message_worker", json!({"id": "1", "text": "Again"}));
     assert!(!err);
@@ -199,36 +199,38 @@ async fn coordinator_runs_workers_through_mcp() {
     input.worker_tools.coordinator_approves = true;
     st.store.update_project(&project.id, &input).unwrap();
     let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": req, "allow": true, "reason": "Part of its task"}));
-    assert!(!err, "{out}");
+    assert!(err && out.contains("Only the owner"), "{out}");
+    approve_all(&st, &w1id).await;
     wait_for(&st, &w1id, &["idle"]).await;
-    let items = st.store.items(&w1id, None).unwrap();
-    assert!(items.iter().any(|i| i.id == req && i.status.as_deref() == Some("approved")), "answered");
-    assert!(items.iter().any(|i| i.text == "The coordinator allowed `touch x`: Part of its task"));
     let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": req, "allow": true}));
     assert!(err && out.contains("already answered"), "{out}");
     // A request that isn't routine stays with the user.
     let push = st.store.add_item(&w1id, "approval", "Bash", "git push", Some(&json!({"tool": "Bash", "input": {"command": "git push origin main"}})), Some("open"), Some("req-x")).unwrap();
     let (err, out) = h.tool("approve_worker_request", json!({"id": "1", "request": push.id, "allow": true}));
-    assert!(err && out.contains("isn't routine"), "{out}");
+    assert!(err && out.contains("Only the owner"), "{out}");
     st.store.update_item(&push.id, None, None, Some("denied")).unwrap();
 
-    // Reviews gate open_pr.
-    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("No review yet"), "{out}");
+    // The review gate and the coordinator's publish authority are independent.
+    let review_error = || async {
+        projects::review_gate(&st, &st.store.thread(&w1id).unwrap()).await.unwrap_err().to_string()
+    };
+    let out = review_error().await;
+    assert!(out.contains("No review yet"), "{out}");
     let (err, out) = h.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));
     assert!(err && out.contains("isn't available"), "the coordinator can't review: {out}");
-    let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &coord.id).unwrap();
+    let reviewer = st.store.create_thread_kind(&project.id,"Reviewer","Review","claude",&claude.id,None,"read_only","user","reviewer").unwrap();
+    let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &reviewer.id).unwrap();
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": false, "summary": "Missing tests for the login path."}));
     assert!(!err, "{out}");
-    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
+    let out = review_error().await;
+    assert!(out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
     let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Looks good; tests pass."}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
-    st.settings.write().unwrap().github_confirm_writes = false;
+    projects::review_gate(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("GitHub repo"), "past the review gate, stopped only by the missing repo: {out}");
     // A new commit after the review needs a new review.
@@ -236,14 +238,14 @@ async fn coordinator_runs_workers_through_mcp() {
     std::fs::write(wt.join("b.txt"), "b\n").unwrap();
     projects::git::git(&wt, &["add", "."]).unwrap();
     projects::git::git(&wt, &["commit", "-qm", "more"]).unwrap();
-    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("new commits since the review"), "{out}");
+    let out = review_error().await;
+    assert!(out.contains("new commits since the review"), "{out}");
     // Graphical work also needs the user's visual sign-off of the current commit.
     let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Re-reviewed."}));
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
-    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("hasn't signed off"), "{out}");
+    let out = review_error().await;
+    assert!(out.contains("hasn't signed off"), "{out}");
     let home = st.paths.home.clone();
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("bridge.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
@@ -258,22 +260,23 @@ async fn coordinator_runs_workers_through_mcp() {
     let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "More cracks on the arches").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "changes");
-    let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("asked for changes") && out.contains("More cracks"), "{out}");
+    let out = review_error().await;
+    assert!(out.contains("asked for changes") && out.contains("More cracks"), "{out}");
     let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", &[vid.clone()], &w1id).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Approve").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "approved");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("GitHub repo"), "review and sign-off both pass: {out}");
+    projects::review_gate(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    assert!(err && out.contains("GitHub repo"), "still no repo: {out}");
     st.store.set_thread_visual(&w1id, false).unwrap();
-    // A worker may only open its own PR; it can't review itself.
+    // Workers can never publish or review themselves.
     let w2spec = projects::worker_spec(&st, &st.store.thread(&w2id).unwrap()).await.unwrap();
     let mut wk = Helper::start(&w2spec.mcp.unwrap().env);
     wk.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let (err, out) = wk.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("only open their own"), "{out}");
+    assert!(err && out.contains("isn't available"), "{out}");
     let (err, out) = wk.tool("open_pr", json!({}));
-    assert!(err && out.contains("No review yet"), "{out}");
+    assert!(err && out.contains("isn't available"), "{out}");
     let (err, out) = wk.tool("record_review", json!({"id": "2", "passed": true, "summary": "me"}));
     assert!(err && out.contains("own branch"), "{out}");
     let (err, out) = wk.tool("record_review", json!({"id": "1", "passed": true, "summary": "x"}));

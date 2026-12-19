@@ -49,6 +49,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
             paths::validate_executable(p, &st.paths.home).map_err(err)?;
         }
     }
+    projects::routine::invalidate_settings(&st,&s).map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
     Ok(s)

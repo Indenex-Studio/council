@@ -155,6 +155,7 @@ pub fn github_read(tool: &str) -> bool {
 
 pub struct Context<'a> {
     pub scope: &'a Scope,
+    pub allowed_sites: &'a [String],
     pub writable: bool,
     pub now_ms: i64,
 }
@@ -269,7 +270,9 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
     let root = &ctx.scope.workspace;
     let (tool, op, target, argv): (&str, Operation, &str, &[String]) = match request {
         Request::File { tool, path }
-            if ctx.scope.device == "this" && confined(root, path, tool == "Write") =>
+            if ctx.scope.device == "this"
+                && confined(root, path, tool == "Write")
+                && (tool != "Write" || !Path::new(root).join(path).exists()) =>
         {
             (tool, if tool == "Read" { Read } else { Edit }, "", &[])
         }
@@ -301,6 +304,9 @@ pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bo
         Request::Github { tool, repo } => (tool, Github, repo, &[]),
         Request::ReviewedPublish { repo } => ("open_pr", Publish, repo, &[]),
         Request::Browser { tool, url } => {
+            if !allowed_source(url, ctx.allowed_sites) {
+                return false;
+            }
             let Some(h) = host(url) else { return false };
             if tool == "mcp__browser__navigate" {
                 (tool, Browse, h, &[])
@@ -391,6 +397,15 @@ pub fn approval(
             let Some(path) = input["file_path"].as_str() else {
                 return false;
             };
+            if tool == "Edit"
+                && (!input["old_string"].as_str().is_some_and(|s| !s.is_empty())
+                    || !input["new_string"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || input["replace_all"] == true)
+            {
+                return false;
+            }
             Path::new(path).is_absolute()
                 && keys(&[
                     "file_path",

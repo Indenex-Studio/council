@@ -22,7 +22,7 @@
   let remote = $derived(/^@([^:]+):(.*)$/.exec(path));
   let scope = $derived<Grant["scope"]>({ project: projectId, device: remote?.[1] ?? "this", workspace: remote?.[2] ?? path, role: thread?.kind ?? "coordinator" });
   let worker = $derived(scope.role === "worker" && thread?.profile !== "read_only" && !thread?.visual);
-  let options = $derived<Op[]>(worker ? ["read", "edit", "build", "test", "stage", "commit", "branch", "server", "github", "browse", "download"] : scope.role === "coordinator" ? ["github", "publish"] : ["github"]);
+  let options = $derived<Op[]>(worker ? thread?.backend === "codex" ? ["read", "build", "test", "stage", "commit", "branch", "server", "github"] : ["read", "edit", "build", "test", "stage", "commit", "branch", "server", "github", "browse", "download"] : scope.role === "coordinator" ? ["github", "publish"] : ["github"]);
   let commands = $derived(thread?.backend === "codex" ? "commandExecution" : "Bash");
   const github = ["github_pr_view","github_pr_checks","github_actions_runs","github_actions_logs","github_releases_list"];
   let tools = $derived<Record<Op,string[]>>({
@@ -83,7 +83,7 @@
 
 <section>
   <strong>Scoped permissions</strong>
-  <p class="small muted">Changes here save immediately on this computer. Restart existing workers to apply tighter CLI launch rules. Council checks each new approval and GitHub read. Visual work and destructive actions stay with you.</p>
+  <p class="small muted">Changes here save immediately on this computer. Changes to permissions can pause affected sessions. Review the worktree and resume to apply the new rules. Security settings changes revoke previous grants. Council checks each new approval and GitHub read. Visual work and destructive actions stay with you.</p>
   <div class="row">
     <select aria-label="Permission project" bind:value={projectId}>
       <option value="">Choose project</option>

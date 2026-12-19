@@ -1,5 +1,6 @@
 //! Desktop grant storage and the common adapter for CLI approvals and Council tools.
 //! Never infer authority from the model's reason, title, cwd or recommended decision.
+use crate::settings::Settings;
 use crate::{
     state::{AppState, Shared},
     store::{now_ms, Item, Thread},
@@ -7,14 +8,148 @@ use crate::{
 use anyhow::{ensure, Result};
 pub use council_permissions::{evaluate, Context, Grant, Request, Scope};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{fs, sync::Mutex};
+
+fn security_settings(s: &Settings) -> Value {
+    serde_json::json!([
+        s.claude_path,
+        s.codex_path,
+        s.gh_path,
+        s.allowed_sites,
+        s.command_allowlist,
+        s.mcp_servers,
+        s.github_enabled,
+        s.github_confirm_writes,
+        s.coordinator_delegates,
+        s.web_research,
+        s.worker_rules,
+        s.coordinator_rules,
+        s.visual_rules,
+        s.reviewer_rules
+    ])
+}
+
+fn policy(st: &AppState, project: &str) -> Result<String> {
+    let p = st.store.project(project)?;
+    let inputs = serde_json::json!([
+        security_settings(&st.settings()),
+        p.worker_tools,
+        p.repo_path,
+        p.base_branch,
+        p.github_repo,
+        p.board,
+        p.instructions,
+        p.coordinator_rules,
+        p.coordinator_prompt,
+        p.coordinator_account_id,
+        p.reviewer_account_id
+    ]);
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&inputs)?)
+    ))
+}
+
+// A CLI launch, its MCP token and a running fixture all use the same snapshot.
+// Include the row index so revoke + regrant cannot revive the old session.
+pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
+    let rows = load(st)?;
+    let scoped = rows.iter().any(|g| g.scope.project == t.project_id);
+    // Legacy sessions carry no scoped authority. First opt-in invalidates every legacy launch.
+    if !scoped {
+        return Ok("legacy".into());
+    }
+    let now = now_ms();
+    let scope = scope(t);
+    let active: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            Some(&g.scope) == scope.as_ref()
+                && !g.revoked
+                && g.expires_ms.map_or(true, |end| now < end)
+        })
+        .collect();
+    let data = serde_json::json!([
+        policy(st, &t.project_id)?,
+        scoped,
+        active,
+        t.profile,
+        t.visual,
+        t.kind,
+        t.worktree_path,
+        t.account_id,
+        t.cloud
+    ]);
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&data)?)))
+}
+
+pub fn current(st: &AppState, id: &str, expected: &str) -> bool {
+    st.store
+        .thread(id)
+        .and_then(|t| stamp(st, &t))
+        .is_ok_and(|p| p == expected)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    grant: Grant,
+    policy: String,
+}
+
+pub fn invalidate_settings(st: &AppState, next: &Settings) -> Result<()> {
+    if security_settings(&st.settings()) != security_settings(next) {
+        invalidate(st, None)?;
+    }
+    Ok(())
+}
+
+pub fn invalidate(st: &AppState, project: Option<&str>) -> Result<()> {
+    let before = load(st)?;
+    let mut next = before.clone();
+    for g in &mut next {
+        if project.map_or(true, |id| id == g.scope.project) {
+            g.revoked = true;
+        }
+    }
+    if next != before {
+        save(st, before, next)?;
+    }
+    Ok(())
+}
 
 static SAVE: Mutex<()> = Mutex::new(());
 
 fn load(st: &AppState) -> Result<Vec<Grant>> {
     let file = st.paths.config.join("permissions.json");
     match fs::read(file) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let mut policies = std::collections::HashMap::new();
+            match serde_json::from_slice::<Vec<Saved>>(&bytes) {
+                Ok(rows) => Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut g = row.grant;
+                        let expected = policies
+                            .entry(g.scope.project.clone())
+                            .or_insert_with(|| policy(st, &g.scope.project).ok());
+                        if expected.as_ref() != Some(&row.policy) {
+                            g.revoked = true
+                        }
+                        g
+                    })
+                    .collect()),
+                // Older unbound rows are history only. Never silently adopt an old permission.
+                Err(_) => Ok(serde_json::from_slice::<Vec<Grant>>(&bytes)?
+                    .into_iter()
+                    .map(|mut g| {
+                        g.revoked = true;
+                        g
+                    })
+                    .collect()),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e.into()),
     }
@@ -41,10 +176,37 @@ pub(crate) fn save(st: &AppState, before: Vec<Grant>, next: Vec<Grant>) -> Resul
             "Invalid scope, tool, target or expiration"
         );
         st.store.project(&g.scope.project)?;
+        for t in st.store.threads(Some(&g.scope.project))? {
+            if t.cloud
+                || t.worktree_path
+                    .as_deref()
+                    .and_then(crate::devices::split)
+                    .is_some()
+            {
+                ensure!(
+                    matches!(
+                        t.status.as_str(),
+                        "stopped" | "done" | "failed" | "usage_limit"
+                    ),
+                    "Finish remote and cloud sessions before enabling local grants"
+                );
+            }
+        }
     }
     fs::create_dir_all(&st.paths.config)?;
     let tmp = st.paths.config.join("permissions.json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
+    let rows = next
+        .into_iter()
+        .map(|grant| -> Result<Saved> {
+            let policy = if grant.revoked {
+                String::new()
+            } else {
+                policy(st, &grant.scope.project)?
+            };
+            Ok(Saved { grant, policy })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    fs::write(&tmp, serde_json::to_vec_pretty(&rows)?)?;
     fs::rename(tmp, st.paths.config.join("permissions.json"))?;
     Ok(())
 }
@@ -73,8 +235,7 @@ pub fn scope(t: &Thread) -> Option<Scope> {
     }
     let path = t.worktree_path.as_deref()?;
     let (device, workspace) = match crate::devices::split(path) {
-        Some(("this", _)) => return None,
-        Some(pair) => pair,
+        Some(_) => return None,
         None => ("this", path),
     };
     Some(Scope {
@@ -89,9 +250,17 @@ pub fn permits(st: &AppState, t: &Thread, request: Request<'_>) -> bool {
     let (Some(scope), Ok(grants)) = (scope(t), load(st)) else {
         return false;
     };
+    if t.visual && !matches!(request, Request::Github { .. }) {
+        return false;
+    }
+    // Browser permissions require the project tool switches and the delegated approval path.
+    if matches!(request, Request::Browser { .. }) {
+        return false;
+    }
     evaluate(
         &grants,
         &Context {
+            allowed_sites: &[],
             scope: &scope,
             writable: t.profile != "read_only",
             now_ms: now_ms(),
@@ -113,7 +282,9 @@ pub fn route(st: &AppState, t: &Thread, tool: &str, input: &Value) -> Route {
     else {
         return Route::Owner;
     };
+    let settings = st.settings();
     let ctx = Context {
+        allowed_sites: &settings.allowed_sites,
         scope: &scope,
         writable: t.profile != "read_only",
         now_ms: now_ms(),
@@ -122,8 +293,8 @@ pub fn route(st: &AppState, t: &Thread, tool: &str, input: &Value) -> Route {
         return Route::Owner;
     }
     if tool.starts_with("mcp__browser__") {
-        let settings = st.settings();
-        if !project.worker_tools.coordinator_approves
+        if t.backend != "claude"
+            || !project.worker_tools.coordinator_approves
             || project.worker_tools.mcp_off.iter().any(|n| n == "browser")
             || !settings
                 .mcp_servers

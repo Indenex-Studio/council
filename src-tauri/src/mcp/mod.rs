@@ -28,6 +28,7 @@ pub enum Owner {
 #[derive(Debug, Clone)]
 pub struct Grant {
     pub session: String,
+    pub policy: String,
     pub owner: Owner,
     pub project_id: String,
     pub thread_id: String,
@@ -61,8 +62,9 @@ pub fn socket_path(st: &AppState) -> std::path::PathBuf {
 /// How a CLI should start the helper for this thread, or None when the helper isn't available (tests
 /// without the binary).
 pub fn launch_for(st: &AppState, owner: Owner, project_id: &str, thread_id: &str) -> Option<McpLaunch> {
+    let policy = crate::projects::routine::stamp(st, &st.store.thread(thread_id).ok()?).ok()?;
     let exe = st.mcp_helper.clone()?;
-    let token = st.grants.issue(Grant { session: uuid::Uuid::new_v4().to_string(), owner, project_id: project_id.into(), thread_id: thread_id.into() });
+    let token = st.grants.issue(Grant { policy, session: uuid::Uuid::new_v4().to_string(), owner, project_id: project_id.into(), thread_id: thread_id.into() });
     Some(McpLaunch {
         command: exe,
         args: vec!["mcp".into()],
@@ -108,6 +110,9 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
     let Some(grant) = v["token"].as_str().and_then(|t| st.grants.get(t)) else {
         return json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "Unauthorized: unknown or expired session token"}});
     };
+    if !crate::projects::routine::current(st,&grant.thread_id,&grant.policy) {
+        return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"Permissions changed. Restart this session."}});
+    }
     let params = &msg["params"];
     let result = match msg["method"].as_str().unwrap_or("") {
         "initialize" => json!({

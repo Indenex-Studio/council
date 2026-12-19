@@ -291,7 +291,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let session = g.clone();
             let server = council_permissions::server::Server::start(html, seconds, move || {
                 let Some(st) = weak.upgrade() else { return false };
-                st.grants.active(&session) && st.store.thread(&session.thread_id).is_ok_and(|t|
+                st.grants.active(&session) && routine::current(&st, &session.thread_id, &session.policy) && st.store.thread(&session.thread_id).is_ok_and(|t|
                     t.project_id == session.project_id && t.kind == "worker" && !t.visual &&
                     routine::permits(&st, &t, routine::Request::IsolatedServer))
             }).await?;
@@ -462,6 +462,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !ask_allow(st, g, &format!("Change Council's Settings?\n- {}", diff.join("\n- "))).await? {
                 bail!("The user declined these changes");
             }
+            routine::invalidate_settings(st,&new)?;
             new.save(&st.paths.settings_file())?;
             *st.settings.write().unwrap_or_else(|p| p.into_inner()) = new;
             sink("settings-changed", json!({}));
@@ -774,7 +775,7 @@ async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::gith
 /// Always ask (setup changes), whatever the GitHub confirmation setting says.
 async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool> {
     let a = ask_user(st, g, &json!({"question": question, "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    Ok(a == "The user answered: Allow")
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
@@ -783,7 +784,7 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     }
     let (_, who) = author(st, g);
     let a = ask_user(st, g, &json!({"question": format!("{who} wants to change GitHub. {what}"), "options": ["Allow", "Deny"], "recommended": 0})).await?;
-    Ok(a.starts_with("The user answered: Allow"))
+    Ok(a == "The user answered: Allow")
 }
 
 async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
@@ -811,6 +812,9 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
     let answer = tokio::time::timeout(ASK_WAIT, rx).await;
     st.decision_waiters.lock().await.remove(&d.id);
+    if !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy) {
+        bail!("The session expired while waiting for confirmation");
+    }
     let _ = st.store.set_thread_status(&g.thread_id, "working", None);
     emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
     projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
@@ -869,7 +873,7 @@ mod github_tool_tests {
         let st = Arc::new(st);
         let p = st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: Some("X/H".into()), coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: Some("X/1".into()) }).unwrap();
         let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
-        let g = Grant { session: String::new(), owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+        let mut g = Grant { policy: String::new(), session: "fixture".into(), owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
 
         st.store.set_thread_worktree(&c.id, t.path().to_str().unwrap(), None, None).unwrap();
         assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
@@ -892,6 +896,8 @@ mod github_tool_tests {
         assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
         assert!(routine::save(&st, revoked, grants).is_err(), "revocations cannot be undone");
 
+        g.policy = routine::stamp(&st, &st.store.thread(&c.id).unwrap()).unwrap();
+        st.grants.issue(g.clone());
         // Denied: nothing is sent to GitHub.
         let (st2, pid) = (st.clone(), p.id.clone());
         let h = tokio::spawn(async move { answer_next(st2, pid, "Deny").await });

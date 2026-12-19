@@ -44,6 +44,7 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    if !routine::current(&st, &thread_id, &spec.policy_stamp) { bail!("Permissions changed. Restart this session."); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
@@ -289,6 +290,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             queued: vec![],
             spec: spec.clone(),
         };
+        if !routine::current(&st, &thread_id, &spec.policy_stamp) { bail!("Permissions changed. Restart this session."); }
         let plan = crate::backends::plan(&spec);
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
@@ -324,8 +326,16 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             // Claude prints nothing until it gets a message: it is ready and waiting.
             ctx.set_status("idle", None);
         }
+        let mut policy_check = tokio::time::interval(std::time::Duration::from_millis(250));
+        let mut paused = false;
         loop {
             tokio::select! {
+                _ = policy_check.tick() => {
+                    if !routine::current(&st, &thread_id, &spec.policy_stamp) {
+                        paused = true;
+                        break;
+                    }
+                },
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -346,6 +356,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     _ => break,
                 },
                 cmd = rx.recv() => match cmd {
+                    _ if !routine::current(&st, &thread_id, &spec.policy_stamp) => {
+                        paused = true;
+                        break;
+                    }
                     Some(Cmd::Stop) | None => {
                         ctx.stopping = true;
                         terminate(pid);
@@ -368,11 +382,23 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                             }
                             if allow { ctx.activity(&format!("Allowed {tool} by scoped permission")); }
                         }
-                        answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?
+                        answer(&mut ctx, &mut stdin, &item_id, allow, remember && !spec.scoped).await?
                     },
                     Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
+        }
+        if paused {
+            ctx.stopping = true;
+            st.grants.revoke_thread(&thread_id);
+            st.test_servers.lock().unwrap_or_else(|e|e.into_inner()).remove(&thread_id);
+            // Preserve the thread, worktree, recorded messages and provider session. Do not
+            // replay an interrupted tool or approve any queued request on the next launch.
+            let message = "Permissions changed. Paused for restart. Review the latest messages and worktree before resuming.";
+            ctx.add("system", "Council", message, None, None, None);
+            ctx.activity(message);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), interrupt(&mut ctx, &mut stdin)).await;
+            terminate(pid);
         }
         drop(stdin);
         if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
@@ -382,7 +408,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
 
-        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
+        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping && !spec.scoped {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
                 spec.disable_mcp.retain(|n| *n != name);
                 // Put back the messages that were waiting, then retry.
@@ -414,7 +440,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         if let Some(w) = &why {
             ctx.add("error", "Council", w, None, None, None);
         }
-        ctx.set_status(final_status, why.as_deref());
+        if paused {
+            st.store.set_thread_status(&thread_id, "stopped", None)?;
+            super::notify_status(&st, &thread_id, &ctx.status, "stopped", false);
+            emit(&sink, &thread_id, "status", json!({"status": "stopped"}));
+        } else {
+            ctx.set_status(final_status, why.as_deref());
+        }
         return Ok(());
     }
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
