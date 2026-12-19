@@ -12,8 +12,6 @@ export function endsReply(e: ThreadEvent) {
 export class OpeningThread {
   private running?: boolean;
   needsWorktreeCheck = false;
-  missingMessage?: string;
-  reconnectMessage?: string;
   private patch: Partial<Thread> = {};
   private added = new Map<string, Item>();
   private updates = new Map<string, Item>();

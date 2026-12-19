@@ -528,8 +528,9 @@ pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>>
 }
 
 #[tauri::command]
-pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, message_id: Option<String>) -> R<projects::ThreadView> {
-    projects::thread_view(&st, &id, limit, message_id.as_deref()).await.map_err(err)
+pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, message_id: Option<String>, message_ids: Option<Vec<String>>) -> R<projects::ThreadView> {
+    let ids = message_ids.or_else(|| message_id.map(|value| vec![value]));
+    projects::thread_view(&st, &id, limit, ids.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]

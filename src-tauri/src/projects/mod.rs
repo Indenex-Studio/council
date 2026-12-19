@@ -642,13 +642,22 @@ pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -
         return Ok(());
     }
     let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
-    if crate::devices::split(wt).is_some() {
-        git::git(Path::new(wt), &["push", "origin", branch])?;
-    } else {
-        crate::github::push_branch(st, Path::new(wt), branch).await?;
-    }
+    push_and_notify(sink, thread_id, url, async {
+        if crate::devices::split(wt).is_some() {
+            git::git(Path::new(wt), &["push", "origin", branch])?;
+        } else {
+            crate::github::push_branch(st, Path::new(wt), branch).await?;
+        }
+        Ok(())
+    }).await?;
     let head = current_head(st, &t).await.unwrap_or_default();
     note(st, sink, thread_id, &format!("Pushed reviewed commits (now at {}) to {url}", &head[..head.len().min(8)]));
+    Ok(())
+}
+
+async fn push_and_notify(sink: &Sink, thread_id: &str, url: &str, push: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    push.await?;
+    emit(sink, thread_id, "pr", json!({"url": url}));
     Ok(())
 }
 
@@ -956,13 +965,25 @@ pub struct ThreadView {
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, message_id: Option<&str>) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, message_ids: Option<&[String]>) -> Result<ThreadView> {
+    if message_ids.is_some_and(|ids| ids.len() > 16) {
+        bail!("Too many assistant messages requested");
+    }
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
-    // A reserved ID permits at most one assistant row, never a history fallback.
-    let items = match message_id {
-        Some(id) => st.store.assistant_item(thread_id, id)?.into_iter().collect(),
+    // Targeted recovery never falls back to a history read, even for an empty batch.
+    let items = match message_ids {
+        Some(ids) => {
+            let mut rows = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if seen.insert(id) {
+                    rows.extend(st.store.assistant_item(thread_id, id)?);
+                }
+            }
+            rows
+        },
         None if limit == Some(0) => Vec::new(),
         None => st.store.items(thread_id, None)?,
     };
@@ -1115,6 +1136,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_pr_only_notifies_delivery_after_successful_push() {
+        let events: Events = Default::default();
+        let copy = events.clone();
+        let sink: Sink = Arc::new(move |name, payload| copy.lock().unwrap().push((name.into(), payload)));
+        let url = "https://example.invalid/pull/1";
+        assert!(push_and_notify(&sink, "worker", url, async { bail!("fake push failed") }).await.is_err());
+        push_and_notify(&sink, "worker", url, async {
+            assert!(events.lock().unwrap().is_empty());
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![("thread-event".to_string(), json!({"thread_id": "worker", "kind": "pr", "url": url}))]);
+    }
+
+    #[tokio::test]
     async fn zero_limit_refreshes_git_state_without_history() {
         let (_tmp, st, _sink, _events, project) = setup(true);
         let thread = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
@@ -1125,11 +1160,13 @@ mod tests {
         assert_eq!(initial.items.len(), 1);
         assert_eq!(initial.dirty, Some(false));
         let answer = &initial.items[0].id;
-        st.store.add_item(&thread.id, "assistant", "Worker", "later", None, None, None).unwrap();
-        let targeted = thread_view(&st, &thread.id, Some(0), Some(answer)).await.unwrap();
-        assert_eq!(targeted.items.len(), 1);
+        let later = st.store.add_item(&thread.id, "assistant", "Worker", "later", None, None, None).unwrap();
+        let batch = vec![answer.clone(), later.id, answer.clone()];
+        let targeted = thread_view(&st, &thread.id, Some(0), Some(&batch)).await.unwrap();
+        assert_eq!(targeted.items.len(), 2);
+        assert!(thread_view(&st, &thread.id, Some(0), Some(&vec![answer.clone(); 17])).await.is_err());
         assert_eq!(&targeted.items[0].id, answer);
-        assert!(thread_view(&st, &thread.id, None, Some("missing")).await.unwrap().items.is_empty());
+        assert!(thread_view(&st, &thread.id, None, Some(&["missing".to_string()])).await.unwrap().items.is_empty());
 
         std::fs::write(Path::new(path).join("a.txt"), "changed").unwrap();
         let refreshed = thread_view(&st, &thread.id, Some(0), None).await.unwrap();

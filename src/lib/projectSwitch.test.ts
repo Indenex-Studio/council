@@ -307,7 +307,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
 
 it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
   ["match", "already saved", "next before lookup", "next during lookup", "terminal then next",
-    "leave before lookup", "leave during lookup"].map(order => ({ role, order }))))(
+    "leave before lookup", "leave during lookup", "two gaps", "late failure", "batch", "cancel batch"].map(order => ({ role, order }))))(
   "binds delayed $role recovery to the visit and requested message ($order)", async ({ role, order }) => {
     HTMLElement.prototype.scrollTo = vi.fn();
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
@@ -324,10 +324,14 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
     let open!: () => void, finish!: () => void;
     const opening = new Promise<void>(resolve => { open = resolve; });
     const recovery = new Promise<void>(resolve => { finish = resolve; });
-    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit) => {
+    const count = order.includes("batch") ? 33 : order === "two gaps" ? 2 : 1;
+    const keys = Array.from({ length: count }, (_, i) => i === 0 ? "A" : "reply-" + i);
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit, requested) => {
       if (limit === 0) {
         await recovery;
-        return { thread: { ...thread, status: "idle" }, items: [item], running: false, dirty: null, delivery: null };
+        const ids = Array.isArray(requested) ? requested : requested ? [requested] : [];
+        const answers = ids.map(key => ({ ...item, id: key, created_at: keys.indexOf(key) }));
+        return { thread: { ...thread, status: "idle" }, items: answers, running: false, dirty: null, delivery: null };
       }
       await opening;
       return { thread, items, running: true, dirty: null, delivery: null };
@@ -345,28 +349,52 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
       flushSync();
       await vi.advanceTimersByTimeAsync(0);
       emit({ kind: "delta", thread_id: id, turn_id: "first", message_id: "A", text: "partial A" });
-      if (order === "terminal then next") {
+      if (order === "late failure") {
+        emit({ kind: "status", thread_id: id, turn_id: "first", status: "idle" });
+      } else if (order === "terminal then next") {
         emit({ kind: "status", thread_id: id, turn_id: "first", status: "idle" });
         emit({ kind: "status", thread_id: id, turn_id: "next", status: "working" });
         next();
       } else {
         reconnect();
         reconnect();
+        for (const key of keys.slice(1)) {
+          emit({ kind: "delta", thread_id: id, turn_id: key, message_id: key, text: "partial " + key });
+          reconnect();
+          reconnect();
+        }
       }
       if (order === "next before lookup") next();
       if (order === "leave before lookup") leave();
       open();
       await vi.advanceTimersByTimeAsync(0);
       if (order === "next during lookup") next();
-      if (order === "leave during lookup") leave();
+      if (order === "late failure") {
+        next();
+        emit({ kind: "item", thread_id: id, item: { ...item, id: "B", text: "B", created_at: 2 } });
+        emit({ kind: "status", thread_id: id, turn_id: "next", status: "failed", error: "new failure" });
+      }
+      if (order === "leave during lookup" || order === "cancel batch") leave();
       finish();
       await vi.advanceTimersByTimeAsync(750);
       const reads: unknown[][] = worker ? [[id]] : [];
-      if (order !== "already saved" && order !== "leave before lookup") reads.push([id, 0, "A"]);
+      if (order !== "already saved" && order !== "leave before lookup") {
+        for (let index = 0; index < keys.length; index += 16) {
+          const batch = keys.slice(index, index + 16);
+          reads.push([id, 0, batch.length === 1 ? batch[0] : batch]);
+          if (order === "cancel batch") break;
+        }
+      }
+      if (worker && order === "late failure") reads.push([id, 0]);
       expect(get.mock.calls).toEqual(reads);
       expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
-      const left = order.startsWith("leave");
-      expect(document.querySelectorAll('[data-item="A"]')).toHaveLength(left ? 0 : 1);
+      const left = order.startsWith("leave") || order === "cancel batch";
+      for (const key of keys) expect(document.querySelectorAll('[data-item="' + key + '"]')).toHaveLength(left ? 0 : 1);
+      if (order === "late failure") {
+        const seat = role === "coordinator" ? projects.chat?.coordinator : projects.chat?.reviewer;
+        expect(worker ? projects.view?.thread : seat).toMatchObject({ status: "failed", error: "new failure" });
+        expect((worker ? projects.view : projects.chat)?.items.map(i => i.id)).toEqual(["A", "B"]);
+      }
       const newer = order.includes("next");
       expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(newer ? "reply B" : "");
       if (newer) {
@@ -387,7 +415,7 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
   },
 );
 
-it.each(["opening", "mounted", "superseded"])(
+it.each(["opening", "mounted", "superseded", "existing PR push"])(
   "refreshes only worker delivery after a PR event (%s)", async phase => {
     HTMLElement.prototype.scrollTo = vi.fn();
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
@@ -396,6 +424,7 @@ it.each(["opening", "mounted", "superseded"])(
     vi.useFakeTimers();
     const id = "pr-" + phase;
     const thread = { id, project_id: "project", status: "working", title: id, branch: "topic" } as Thread;
+    if (phase === "existing PR push") thread.pr_url = "https://example.invalid/current";
     const delivery = { commits: 2, uncommitted: false, unpushed: 2, pushed: false };
     const initial = { thread, items: [], running: true, dirty: false, delivery };
     const pushed = { ...delivery, unpushed: 0, pushed: true };

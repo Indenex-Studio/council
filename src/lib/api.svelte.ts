@@ -761,7 +761,8 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string, limit?: 0, messageId?: string) => invoke<ThreadView>("thread_get", { id, limit, messageId }),
+  threadGet: (id: string, limit?: 0, messageId?: string | string[]) =>
+    invoke<ThreadView>("thread_get", Array.isArray(messageId) ? { id, limit, messageIds: messageId } : { id, limit, messageId }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
