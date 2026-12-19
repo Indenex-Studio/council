@@ -4,9 +4,10 @@ import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
-const revision = "d35c891f769c075915655207570e0ae84b0dafe0";
+const revision = "e1d70e056c2992021e34a70de4f59975bf892709";
 const sources = new Map();
-for (const path of ["lib/timeline.svelte.ts", "lib/historyCache.ts", "lib/api.svelte.ts", "lib/devmock.ts", "views/ProjectTimeline.svelte"]) {
+for (const path of ["lib/timeline.svelte.ts", "lib/historyCache.ts", "lib/api.svelte.ts", "lib/devmock.ts", "views/ProjectTimeline.svelte",
+  "views/WorkerTimeline.svelte", "lib/chat.svelte.ts", "views/Ask.svelte", "views/GroupChat.svelte"]) {
   let code = execFileSync("git", ["show", revision + ":src/" + path], { encoding: "utf8" });
   // Add fixture rows before T22 applies its own limit, revision and cache logic.
   if (path === "lib/devmock.ts") code = code.replace("        ]),\n        decisions: mockDecisions", `
@@ -16,10 +17,25 @@ for (const path of ["lib/timeline.svelte.ts", "lib/historyCache.ts", "lib/api.sv
           }}),
         ]),
         decisions: mockDecisions`);
+  if (path === "lib/devmock.ts") code += `
+    for (const kind of ["worker", "ask", "group"]) {
+      if (kind !== "worker") chats.push({id: kind, project_id: null, kind, title: kind, created_at: 0, updated_at: 0});
+      for (let n = 0; n < 87; n++) {
+        const id = n === 86 ? "latest" : kind + n;
+        const text = n ? "History " + n : "Original";
+        const reply = n === 86 ? {id: kind + "0", label: "You", excerpt: "Original"} : null;
+        if (kind === "worker") mockItems.push(item(id, "user", "You", text, {thread_id: "t2", data: {reply}}));
+        else messages.push({id, chat_id: kind, seat_id: null, speaker: "user", text, label: "You",
+          status: "done", elapsed_ms: null, error: null, exchange: n, created_at: n, reply});
+      }
+    }
+  `;
   // T22 owns navigation. Insert only the T38 bubble into its existing markup.
-  if (path === "views/ProjectTimeline.svelte") code = code
+  if (path.startsWith("views/")) code = code
     .replace('import JumpNav', 'import QuotedMessage from "../lib/QuotedMessage.svelte";\n  import JumpNav')
-    .replace('{#if i.data?.images?.length}', '<QuotedMessage quote={i.data?.reply} {scroller} />{#if i.data?.images?.length}');
+    .replace('<div class="user" data-item={i.id}>', '$&<QuotedMessage quote={i.data?.reply} {scroller} />')
+    .replace('<Markdown text={ex.user.text} />', '<QuotedMessage quote={ex.user.reply} {scroller} />$&')
+    .replace('<Markdown text={m.text} />', '<QuotedMessage quote={m.reply} {scroller} />$&');
   sources.set(resolve("src", path), code);
 }
 
@@ -30,6 +46,7 @@ export default defineConfig({
     resolveId(id) {
       // Vitest may re-resolve a cached root-relative module URL on later runs.
       if (id.startsWith("/src/") && sources.has(resolve("." + id))) return resolve("." + id);
+      if (id === "t22-worker") return resolve("src/views/WorkerTimeline.svelte");
       if (id === "t22-project") return resolve("src/views/ProjectTimeline.svelte");
       if (id.endsWith("/timeline.svelte")) return resolve("src/lib/timeline.svelte.ts");
       if (id.endsWith("/historyCache")) return resolve("src/lib/historyCache.ts");

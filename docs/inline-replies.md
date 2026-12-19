@@ -26,13 +26,15 @@ Drafts and retry tokens are window-local. Sent messages survive restart.
 
 ## T22 integration
 
-Checked Studio T22 at `d35c891f769c075915655207570e0ae84b0dafe0`. This branch starts from the full-history
+Checked Studio T22 at `e1d70e056c2992021e34a70de4f59975bf892709`. This branch starts from the full-history
 backend. All four views supply a reveal callback for a missing target when
 `has_older` is true. Run `npx vitest run --config scripts/t22-replies.config.mjs` with the pinned
 Studio commit available locally. The isolated Vite overlay reads the T22
-ProjectTimeline, Timeline, cache, API and devmock from Git into memory. It
+ProjectTimeline, WorkerTimeline, Ask, GroupChat, their loaders, cache, API
+and devmock from Git into memory. For each view it
 seeds older rows before T22 applies its limit, mounts the T38 quote and
-JumpNav, verifies the initial 40 rows, then clicks through to the old source.
+JumpNav, verifies the initial 40 rows, then clicks through to the old source
+and checks that it receives the scroll and highlight.
 It exercises T22's actual client expansion with the devmock data source.
 The combined native build remains an integration check.
 
