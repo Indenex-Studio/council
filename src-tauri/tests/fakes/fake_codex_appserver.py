@@ -111,6 +111,26 @@ while True:
                     note("serverRequest/resolved", {"threadId": TID, "requestId": rpc})
             note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
             continue
+        if "private-approval" in text:
+            scope = {"threadId": TID, "turnId": tid, "itemId": "cmd"}
+            cmd = "cargo test confidential-argv"
+            item = {"id": "cmd", "type": "commandExecution", "command": cmd}
+            note("item/started", {"item": item})
+            req = {"jsonrpc": "2.0", "id": 900 + turn, "method": "item/commandExecution/requestApproval",
+                   "params": {**scope, "command": cmd, "reason": "confidential-reason"}}
+            send(req)
+            if "withdraw" in text:
+                assert read().get("method") == "turn/steer"
+                note("serverRequest/resolved", {**scope, "requestId": req["id"]})
+                send(req)
+                note("item/completed", {"item": {"type": "agentMessage", "id": "barrier", "text": "Withdrawn"}})
+                assert read().get("method") == "turn/steer"
+            else:
+                reply = read()
+                assert reply["id"] == req["id"] and reply["result"]["decision"] == "accept"
+            note("item/completed", {"item": {**item, "status": "failed", "exitCode": 1, "aggregatedOutput": "confidential-result"}})
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": [item]}})
+            continue
         if "file-approval-fixture" in text:
             scope = {"threadId": TID, "turnId": tid}
             changes = [{"kind": {"type": "add"}, "path": "docs/test.md", "pathUri": (Path.cwd() / "docs/test.md").as_uri(), "diff": "Expected contents\n"}]

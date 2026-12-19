@@ -23,6 +23,8 @@ pub struct AppState {
     pub codex_features: tokio::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
     /// Preview URLs handed to the sandboxed iframe.
     pub tokens: crate::artifacts::protocol::Tokens,
+    // The worker owns the only active decision for each unique timeline ID.
+    pub(crate) approval_reviews: Mutex<HashMap<String, crate::store::Item>>,
     /// Running workers by thread id.
     pub workers: crate::projects::worker::Workers,
     /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
@@ -60,6 +62,7 @@ impl AppState {
             limits: Default::default(),
             codex_features: Default::default(),
             tokens: Default::default(),
+            approval_reviews: Default::default(),
             workers: Default::default(),
             codex_worker_env: Default::default(),
             grants: Default::default(),

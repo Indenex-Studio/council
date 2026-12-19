@@ -295,6 +295,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .rev()
                 .take(40)
                 .rev()
+                .map(|i| projects::worker::inspect(st, i.clone()))
                 .map(|i| match i.kind.as_str() {
                     "tool" => json!({"kind": "tool", "what": i.text.chars().take(200).collect::<String>(), "status": i.status, "at": i.created_at}),
                     _ => json!({"kind": i.kind, "from": i.label, "text": i.text.chars().take(2000).collect::<String>(), "status": i.status, "at": i.created_at}),
@@ -543,10 +544,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
-            let cmd = projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
+            let it = projects::worker::inspect(st, it);
+            projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
             projects::answer_request(st, &t.id, &it.id, allow, false, true).await?;
-            let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
-            projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
+            projects::note(st, &sink, &t.id, &format!("The coordinator {} the request.", if allow { "allowed" } else { "denied" }));
             Ok(format!("{} thread {}'s request.", if allow { "Allowed" } else { "Denied" }, t.number))
         }
         "github_pr_view" => crate::github::pr_view(st, &repo_of(st, g)?, &args["pr"]).await,

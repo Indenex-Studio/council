@@ -5,7 +5,7 @@
 //! * Codex: `codex app-server --listen stdio://` (JSON-RPC); `thread/start` or `thread/resume`, then
 //!   `turn/start` (idle) or `turn/steer` (mid-turn); approvals are server requests we answer.
 //!
-//! The event log omits Codex file payloads. Only verified patches enter the timeline.
+//! The event log omits Codex file payloads. Decision evidence is available only through live inspection.
 
 use super::status;
 use crate::backends::{claude, classify_error_text, codex, BackendError, BackendEvent, BackendKind, LaunchSpec};
@@ -78,6 +78,25 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     Ok(())
 }
 
+/// Never infer a live decision from SQLite. A new process starts with no
+/// reviews, even if crash recovery or a previous expiry write failed.
+pub(crate) fn inspect(st: &AppState, mut row: Item) -> Item {
+    if row.kind != "approval" { return row; }
+    if row.status.as_deref() == Some("open") {
+        let reviews = st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(review) = reviews.get(&row.id).filter(|r| r.thread_id == row.thread_id
+            && r.label == row.label && r.created_at == row.created_at && r.ref_ == row.ref_) {
+            return review.clone();
+        }
+        row.status = Some("expired".into());
+    }
+    // This also hides legacy rows saved with inline evidence.
+    row.text = "Permission request".into();
+    row.data = None;
+    row.ref_ = None;
+    row
+}
+
 struct Approval {
     rpc: Value,
     input: Value,
@@ -143,6 +162,7 @@ impl Ctx {
 
     fn consume(&mut self, key: &str) {
         if let Some(request) = self.approvals.remove(key) {
+            self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
             if request.file { self.files.resolve(&request.rpc); }
             if self.kind == BackendKind::Codex { self.terminal_rpcs.insert(request.rpc); }
         }
@@ -323,12 +343,19 @@ impl Ctx {
                     data["fileChange"] = self.files.claim(&req_id, &input);
                     if data["fileChange"]["verified"] == true { "Review proposed file changes" } else { "File changes could not be verified. Only denial is available." }.to_owned()
                 } else { summary };
-                if let Some(it) = self.add("approval", &tool, &summary, Some(data), Some("open"), Some(&id)) {
+                // Publish only after the live review is registered. Neither the
+                // wire request ID nor the evidence belongs in the timeline.
+                let title = if self.kind == BackendKind::Codex { summary.as_str() } else { "Review permission request" };
+                if let Ok(it) = self.st.store.add_item(&self.thread_id, "approval", &tool, title, None, Some("open"), None) {
+                    data["live"] = json!(true);
+                    let review = Item { data: Some(data), text: summary.clone(), ..it.clone() };
                     let request = Approval { rpc: req_id, input: input.clone(), file, live: Arc::new(()) };
                     let live = Arc::downgrade(&request.live);
                     self.approvals.insert(it.id.clone(), request);
+                    self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).insert(it.id.clone(), review.clone());
+                    emit_item(&self.sink, &it);
                     self.set_status("waiting_for_you", None);
-                    if file && it.data.as_ref().is_some_and(|d| d["fileChange"]["verified"] == true) {
+                    if super::coordinator::approval_routine(&review).is_some() {
                         let (st, sink) = (self.st.clone(), self.sink.clone());
                         let card = it.clone();
                         tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card, live).await; });
@@ -346,13 +373,12 @@ impl Ctx {
                     } else {
                         None
                     };
-                    if let Some((what, cmd)) = auto {
+                    if let Some((what, _)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, true, false).await;
                         });
-                        let short: String = cmd.chars().take(120).collect();
-                        self.activity(&format!("Council allowed {what}: {short}"));
+                        self.activity(&format!("Council allowed {what}"));
                     } else if coordinator && self.st.settings().coordinator_delegates {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
@@ -360,7 +386,7 @@ impl Ctx {
                         });
                         self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
                     } else {
-                        self.activity(&format!("Waiting for you: {summary}"));
+                        self.activity(&format!("Waiting for you: {title}"));
                     }
                 } else {
                     // The evidence was claimed before storage. Retire it before
@@ -516,12 +542,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
                         match account.kind {
                             BackendKind::Claude => {
-                                ctx.raw.push(l.clone());
+                                if thread.kind == "worker" && !l.contains("control_request") { ctx.raw.push(l.clone()); }
                                 for e in claude::parse_line(&l) { ctx.apply(e)?; }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if !contains_command(&v) && !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
+                                if thread.kind == "worker" && !contains_command(&v) && !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
@@ -622,7 +648,17 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
 
 async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
     let Approval { rpc: req, input, file, .. } = ctx.approvals.get(item_id).context("That request isn't open any more")?;
+    let review = inspect(&ctx.st, ctx.st.store.item(item_id)?);
+    if review.thread_id != ctx.thread_id || review.status.as_deref() != Some("open") {
+        bail!("That request isn't open any more");
+    }
+    if allow && review.label == "commandExecution" && !input["command"].as_str().is_some_and(|c| !c.trim().is_empty()) {
+        bail!("The exact command is unavailable");
+    }
     if delegated {
+        if super::coordinator::approval_routine(&review).is_none() {
+            bail!("This request requires owner review");
+        }
         let t = ctx.st.store.thread(&ctx.thread_id)?;
         if t.kind != "worker" || !ctx.st.store.project(&t.project_id)?.worker_tools.coordinator_approves {
             bail!("Worker delegation is disabled");
@@ -855,7 +891,7 @@ fn contains_command(v: &Value) -> bool {
         Value::Array(items) => items.iter().any(contains_command),
         Value::Object(fields) => fields.contains_key("command") || fields.contains_key("argv")
             || matches!(v["type"].as_str(), Some("commandExecution" | "command_execution"))
-            || v["method"].as_str().is_some_and(|m| m.starts_with("item/commandExecution/"))
+            || v["method"].as_str().is_some_and(|m| m.starts_with("item/commandExecution/") || m.ends_with("/requestApproval"))
             || fields.values().any(contains_command),
         _ => false,
     }

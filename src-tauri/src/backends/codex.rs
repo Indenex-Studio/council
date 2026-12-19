@@ -447,7 +447,11 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
             }]
         }
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" if is_request => {
-            let summary = p["reason"].as_str().or(p["command"].as_str()).unwrap_or(method).to_string();
+            let summary = match method {
+                "item/commandExecution/requestApproval" => "Review requested command",
+                "item/permissions/requestApproval" => "Review requested permissions",
+                _ => "Review proposed file changes",
+            }.to_owned();
             vec![BackendEvent::ApprovalNeeded { id: v["id"].to_string(), tool: method.trim_start_matches("item/").trim_end_matches("/requestApproval").into(), summary, input: p.clone() }]
         }
         _ => vec![],

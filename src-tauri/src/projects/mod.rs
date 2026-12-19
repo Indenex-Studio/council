@@ -773,7 +773,7 @@ pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, 
 }
 
 pub(crate) async fn answer_request(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool, delegated: bool) -> Result<()> {
-    let it = st.store.item(item_id)?;
+    let it = worker::inspect(st, st.store.item(item_id)?);
     if it.thread_id != thread_id || it.kind != "approval" || it.status.as_deref() != Some("open") {
         bail!("That request isn't open any more");
     }
@@ -967,7 +967,9 @@ pub async fn thread_view(st: &AppState, thread_id: &str) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     let dirty = thread.worktree_path.as_deref().filter(|_| thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
     let delivery = delivery_of(&thread);
-    Ok(ThreadView { items: st.store.items(thread_id, None)?, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    let running = is_running(st, thread_id).await;
+    let items = st.store.items(thread_id, None)?.into_iter().map(|i| worker::inspect(st, i)).collect();
+    Ok(ThreadView { items, running, thread, dirty, delivery })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
@@ -1091,7 +1093,7 @@ mod tests {
     }
 
     fn open_approval(st: &AppState, id: &str) -> Item {
-        st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
+        st.store.items(id, None).unwrap().into_iter().rev().map(|i| worker::inspect(st, i)).find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
     }
 
     #[test]
@@ -1368,7 +1370,7 @@ mod tests {
             }
             let cards = tokio::time::timeout(Duration::from_secs(4), async {
                 loop {
-                    let cards: Vec<_> = st.store.items(&th.id, None).unwrap().into_iter().filter(|i| i.kind == "approval").collect();
+                    let cards: Vec<_> = st.store.items(&th.id, None).unwrap().into_iter().filter(|i| i.kind == "approval").map(|i| worker::inspect(&st, i)).collect();
                     if cards.last().is_some_and(|c| c.status.as_deref() == Some("open")
                         && c.data.as_ref().unwrap()["fileChange"]["changes"][0]["path"] == "legitimate") { break cards; }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1589,6 +1591,9 @@ mod tests {
             }
             if marker == "Resolution replayed" {
                 assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("open"));
+                let view = thread_view(&st, &th.id).await.unwrap();
+                let retired = view.items.iter().find(|i| i.id == card.id).unwrap();
+                assert!(retired.data.is_none() && retired.status.as_deref() == Some("expired"));
                 assert!(events.lock().unwrap().iter().any(|(_, e)| e["kind"] == "item_updated"
                     && e["item"]["id"] == card.id && e["item"]["status"] == "expired"
                     && e["item"]["data"].is_null() && e["item"]["text"] == "Request closed. History update pending."));
@@ -1618,6 +1623,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_command_approval_is_private_and_never_reopens_from_history() {
+        for mode in ["answer", "abort", "ignore"] {
+            let (dir, st, sink, events, proj) = setup(true);
+            enable_test_coordinator(&st, &proj);
+            let mut launch = new(&proj, &st, BackendKind::Codex, "Private review");
+            launch.task = if mode == "answer" { "private-approval" } else { "private-approval withdraw" }.into();
+            let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+            wait_status(&st, &th.id, &["waiting_for_you"]).await;
+            let card = open_approval(&st, &th.id);
+            let view = thread_view(&st, &th.id).await.unwrap();
+            assert!(view.items.contains(&card));
+            assert_eq!(card.data.as_ref().unwrap()["input"]["command"], "cargo test confidential-argv");
+            let summary = st.store.item(&card.id).unwrap();
+            assert!(summary.data.is_none() && coordinator::approval_routine(&summary).is_none());
+            let mut wrong = summary.clone();
+            wrong.thread_id = "foreign".into();
+            assert_eq!(worker::inspect(&st, wrong).status.as_deref(), Some("expired"));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !st.pending_notes.lock().unwrap().contains_key(&proj.id) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            if mode == "answer" {
+                let notes = coordinator::take_notes(&st, &proj.id);
+                assert!(notes.iter().any(|n| n.contains("cargo test confidential-argv") && n.contains(&card.id)));
+                answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+            } else {
+                st.store.conn().execute_batch(if mode == "abort" {
+                    "CREATE TRIGGER fail_close BEFORE UPDATE ON thread_items WHEN NEW.status='expired'
+                     BEGIN SELECT RAISE(ABORT, 'confidential-database'); END;"
+                } else {
+                    "CREATE TRIGGER fail_close BEFORE UPDATE ON thread_items WHEN NEW.status='expired'
+                     BEGIN SELECT RAISE(IGNORE); END;"
+                }).unwrap();
+                command(&st, &th.id, Cmd::Send("Resolve".into())).await.unwrap();
+                wait_status(&st, &th.id, &["working"]).await;
+                assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+                assert_eq!(st.store.item(&card.id).unwrap(), summary);
+                let db = dir.path().join("reopened.sqlite");
+                st.store.snapshot_to(&db).unwrap();
+                let restart = AppState::new(Paths::under(dir.path()), Store::open(&db).unwrap(), Settings::default());
+                restart.store.mark_threads_interrupted().unwrap();
+                for state in [st.as_ref(), &restart] {
+                    let reopened = thread_view(state, &th.id).await.unwrap();
+                    let row = reopened.items.iter().find(|i| i.id == card.id).unwrap();
+                    assert_eq!(row.status.as_deref(), Some("expired"));
+                    assert!(row.data.is_none());
+                    assert!(answer(state, &th.id, &row.id, true, false).await.is_err());
+                }
+                command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
+            }
+            wait_status(&st, &th.id, &["idle"]).await;
+            stop_and_wait(&st, &th.id).await;
+            let history = st.store.items(&th.id, None).unwrap();
+            assert_eq!(history.iter().filter(|i| i.kind == "approval").count(), 1);
+            assert!(history.iter().any(|i| i.kind == "tool" && i.status.as_deref() == Some("error")));
+            let after = thread_view(&st, &th.id).await.unwrap();
+            assert!(after.items.iter().all(|i| i.kind != "approval" || (i.data.is_none() && i.status.as_deref() != Some("open"))));
+            for output in [json!(history), json!(after), json!(*events.lock().unwrap()), json!(persisted_events(&st, &th.id))] {
+                assert!(!output.to_string().contains("confidential-"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_keeps_review_evidence_but_redacts_local_failures() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);
@@ -1639,7 +1709,7 @@ mod tests {
         }
         let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
         let emitted = json!(*events.lock().unwrap()).to_string();
-        assert!(timeline.contains("Expected contents") && emitted.contains("Expected contents"));
+        assert!(!timeline.contains("Expected contents") && !emitted.contains("Expected contents"));
         assert!(timeline.contains("approval accept") && emitted.contains("Command failed."));
         for output in [persisted_events(&st, &th.id), timeline, emitted, notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
             assert!(!output.contains("private-argv-marker"));

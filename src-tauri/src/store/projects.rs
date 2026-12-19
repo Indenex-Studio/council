@@ -460,7 +460,9 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
-        c.execute(&format!("{EXPIRE_APPROVAL} AND label = 'fileChange'"), [])?;
+        // A failed history repair must not leave workers marked running.
+        // Only the current process's live registry can make a card actionable.
+        let _ = c.execute(EXPIRE_APPROVAL, []);
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
