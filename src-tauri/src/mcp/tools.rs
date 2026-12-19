@@ -123,9 +123,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "commit": {"type":"string","description":"For Claude cloud, required full GitHub SHA you reviewed"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
-            &["id", "passed", "summary"],
+            "Record another worker's review. Capture the full branch SHA before reviewing, inspect that immutable commit against its base and supply the same SHA as expected_sha. If the branch moved, review again.",
+            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"}}),
+            &["id", "expected_sha", "passed", "summary"],
         ));
     }
     if owner != Owner::Reviewer {
@@ -512,16 +512,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
-            let commit = projects::current_head(st, &t).await?;
-            if projects::claude_cloud::applies(&t) && args["commit"].as_str() != Some(commit.as_str()) {
-                bail!("Pass the full reviewed commit SHA. The verified Claude branch currently points to {commit}.");
-            }
+            let expected = s(args, "expected_sha")?;
+            let head = projects::current_head(st, &t).await?;
+            projects::verify_review_sha(Some(expected), &head)?;
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
-            crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
-            projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
-            Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &commit[..commit.len().min(8)]))
+            crate::knowledge::review_recorded(st, &t, &by, passed, summary, expected);
+            projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
+            Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
         }
         "open_pr" => {
             let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
@@ -793,6 +792,12 @@ mod tests {
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
         let r = names(Owner::Reviewer);
         assert!(r.contains(&"read_worker".to_string()) && !r.contains(&"spawn_worker".to_string()) && !r.contains(&"message_worker".to_string()));
+        for owner in [Owner::Worker, Owner::Reviewer] {
+            let tool = list(owner).into_iter().find(|t| t["name"] == "record_review").unwrap();
+            let schema = &tool["inputSchema"];
+            assert!(schema["required"].as_array().unwrap().iter().any(|key| key == "expected_sha"));
+            assert_eq!(schema["properties"]["expected_sha"]["pattern"], "^[a-f0-9]{40}$");
+        }
         for t in list(Owner::Coordinator) {
             assert_eq!(t["inputSchema"]["type"], "object");
         }

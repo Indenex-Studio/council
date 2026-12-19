@@ -227,7 +227,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             }
             s.push_str(". Never merge, and never add a `cleared` label.\n");
         }
-        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
+        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: capture the full branch SHA before reviewing. Inspect `git diff <base>...<sha>` and files at that exact commit, run read-only checks, then call Council's `record_review` tool once with that SHA as expected_sha, passed true/false and a short summary (for a fail, exactly what must change).\n"),
         PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
@@ -771,6 +771,17 @@ fn invalidate_review(st: &AppState, review: &Item) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_review_sha(expected: Option<&str>, head: &str) -> Result<()> {
+    let sha = expected.context("Missing expected_sha. Review the current commit again.")?;
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("expected_sha must be the full lowercase 40-character commit SHA");
+    }
+    if sha != head {
+        bail!("The branch moved since review. Review the new commit before recording a verdict.");
+    }
+    Ok(())
+}
+
 async fn reviewed_head(st: &AppState, t: &Thread) -> Result<(String, Item)> {
     let head = current_head(st, t).await?;
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
@@ -780,9 +791,10 @@ async fn reviewed_head(st: &AppState, t: &Thread) -> Result<(String, Item)> {
     if d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }
-    if d["commit"].as_str() != Some(head.as_str()) {
+    if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str())
+        || verify_review_sha(d["expected_sha"].as_str(), &head).is_err() {
         if t.cloud { invalidate_review(st, &r)?; }
-        bail!("The branch has new commits since the review passed; it needs a new review");
+        bail!("The review does not identify the current branch and commit. Review it again.");
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
         if git::is_dirty(Path::new(wt))? {
@@ -1474,6 +1486,63 @@ mod tests {
         assert_ne!(dir, cloud::launcher_dir(&st, &project.id, "org/demo", "next"));
     }
 
+    #[test]
+    fn review_requires_a_full_lowercase_sha_even_when_the_strings_match() {
+        for invalid in ["", "abcd", &"A".repeat(40), &"x".repeat(40), &"a".repeat(41)] {
+            assert!(verify_review_sha(Some(invalid), invalid).is_err());
+        }
+        assert!(verify_review_sha(None, &"a".repeat(40)).is_err());
+    }
+
+    #[tokio::test]
+    async fn cloud_review_rejects_a_push_between_inspection_and_verdict() {
+        use crate::mcp::{tools::call, Grant, Owner};
+        for kind in [BackendKind::Codex, BackendKind::Claude] {
+            let (d, st, sink, project) = web_fixture();
+            let t = if kind == BackendKind::Claude {
+                let mut req = new(&project, &st, kind, "review me");
+                req.cloud = true;
+                start_thread(st.clone(), sink, req).await.unwrap()
+            } else {
+                let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
+                let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+                st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+                st.store.set_thread_cloud(&t.id, None, "codex/work", "main").unwrap();
+                st.store.set_thread_started(&t.id).unwrap();
+                st.store.begin_cloud_dispatch(&t.id).unwrap();
+                st.store.pin_codex_session(&t.id, "cloud-thread-1").unwrap();
+                st.store.thread(&t.id).unwrap()
+            };
+            let reviewer = Grant { owner: Owner::Reviewer, project_id: project.id, thread_id: "reviewer".into() };
+            let head = d.path().join("head");
+            std::fs::write(d.path().join("comparison"), "ahead").unwrap();
+            std::fs::write(&head, "a".repeat(40)).unwrap();
+            let inspected = current_head(&st, &t).await.unwrap();
+            let pushed = "b".repeat(40);
+            std::fs::write(&head, &pushed).unwrap();
+            let mut args = json!({"id":t.id, "summary":"reviewed", "passed":true, "commit":pushed});
+            assert!(call(&st, &reviewer, "record_review", &args).await.unwrap_err().to_string().contains("expected_sha"));
+            args["expected_sha"] = json!(inspected);
+            for passed in [false, true] {
+                args["passed"] = json!(passed);
+                assert!(call(&st, &reviewer, "record_review", &args).await.unwrap_err().to_string().contains("branch moved"));
+            }
+            assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"));
+            st.store.add_item(&t.id, "review", "Reviewer", "legacy", Some(&json!({"passed":true,"commit":pushed,"branch":t.branch})), None, None).unwrap();
+            assert!(review_gate(&st, &t).await.is_err());
+            args["expected_sha"] = json!(pushed);
+            args["commit"] = json!(inspected);
+            call(&st, &reviewer, "record_review", &args).await.unwrap();
+            let (_, review) = reviewed_head(&st, &t).await.unwrap();
+            let data = review.data.unwrap();
+            assert_eq!(data["commit"], pushed);
+            assert_eq!(data["expected_sha"], pushed);
+            std::fs::write(&head, "c".repeat(40)).unwrap();
+            assert!(review_gate(&st, &t).await.is_err());
+            assert!(!d.path().join("created").exists());
+        }
+    }
+
     #[tokio::test]
     async fn cloud_pr_races_invalidate_the_review_and_never_publish_ready() {
         let (d, st, sink, proj) = web_fixture();
@@ -1485,7 +1554,7 @@ mod tests {
         for mode in ["before", "during", "ready", "stable"] {
             std::fs::write(d.path().join("race"), mode).unwrap();
             std::fs::write(d.path().join("head"), &head).unwrap();
-            let review = st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head})), Some("passed"), None).unwrap();
+            let review = st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head,"expected_sha":head,"branch":t.branch})), Some("passed"), None).unwrap();
             let result = open_pr(&st, &sink, &t.id, "test", false).await;
             assert_eq!(d.path().join("created").exists(), mode != "before");
             let saved = st.store.thread(&t.id).unwrap();
@@ -1599,7 +1668,7 @@ mod tests {
         std::fs::write(d.path().join("comparison"), "ahead").unwrap();
         assert_eq!(current_head(&st, &one).await.unwrap(), head);
         assert!(review_gate(&st, &one).await.is_err());
-        st.store.add_item(&one.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head})), None, None).unwrap();
+        st.store.add_item(&one.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head,"expected_sha":head,"branch":one.branch})), None, None).unwrap();
         review_gate(&st, &one).await.unwrap();
         std::fs::write(d.path().join("head"), "b".repeat(40)).unwrap();
         assert!(review_gate(&st, &one).await.is_err());

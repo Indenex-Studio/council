@@ -374,14 +374,17 @@ send another prompt. The project heartbeat reports new pushes to an existing coo
 `read_worker.cloud_delivery.verified_head` reports a pushed branch only
 when GitHub confirms it descends from the launch commit. A checkpoint may still change.
 After confirming completion, have a local reviewer inspect that exact commit and pass its
-full SHA to `record_review` as `commit`. A new push requires another review.
+full SHA to `record_review` as `expected_sha`. Every backend requires this field for both
+verdicts. Capture the 40-character lowercase SHA before review. A new push or an older verdict
+without a recorded `expected_sha` requires another review.
 
 #### Ownership, recovery and draft PRs
 
 Council reserves each branch in SQLite before starting a local, device or cloud worker.
 The same SQLite write records the branch, base, repository and checkout path. Editing the project
 does not release the original reservation or move it into the new repository. Two repositories
-can own the same branch name independently. Reservations last until the thread is removed. Codex launcher
+can own the same branch name independently. Local-only reservations keep their original
+checkout path even when a project later adds a GitHub repository. Reservations last until the thread is removed. Codex launcher
 clones are separate for each repository and base. When upgrading older databases, Council uses
 the saved Claude repository pin where present and otherwise the repository recorded on the project.
 It cannot reconstruct previous project settings. GitHub ancestry proves the commit descends from the base.
