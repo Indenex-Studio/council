@@ -1170,6 +1170,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_worker_diagnostics_never_forward_sensitive_output() {
+        let (dir, st, sink, events, proj) = setup(false);
+        st.settings.write().unwrap().notifications = false;
+        enable_test_coordinator(&st, &proj);
+        let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        for scenario in ["sensitive-stderr", "sensitive-json"] {
+            let th = st.store.create_thread(&proj.id, "Cloud", "Task", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
+            st.store.set_thread_cloud(&th.id, None, "codex/test", "main").unwrap();
+            let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: dir.path().into(), env: None, model: None };
+            worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch, Some(scenario.into())).await.unwrap();
+            wait_status(&st, &th.id, &["failed"]).await;
+            coordinator::on_status(&st, &sink, &StatusChange { thread_id: th.id.clone(), old: "working".into(), new: "failed".into() }).await;
+            let notes = coordinator::take_notes(&st, &proj.id).join("\n");
+            let saved = st.store.thread(&th.id).unwrap();
+            let error = saved.error.as_deref().unwrap();
+            assert!(error.len() < 128 && notes.contains(error));
+            let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
+            let emitted = json!(*events.lock().unwrap()).to_string();
+            assert!(timeline.contains(error) && emitted.contains(error));
+            for output in [persisted_events(&st, &th.id), timeline, emitted, notes, json!(saved).to_string()] {
+                assert!(!output.contains("private-marker") && !output.contains("/outside/secrets") && !output.contains("diff --git"));
+            }
+            stop(&st, &th.id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         std::env::set_var("COUNCIL_CLOUD_RETRY_MS", "200");
         let (t, st, sink, events, proj) = setup(false);

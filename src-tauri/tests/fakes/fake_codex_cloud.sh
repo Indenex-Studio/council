@@ -15,6 +15,16 @@ echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
 echo '{"type":"item.started","item":{"id":"edit1","type":"file_change","changes":[{"path":"/private/cloud-file","diff":"cloud-patch-marker"}]}}'
 echo '{"type":"item.completed","item":{"id":"edit1","type":"fileChange","status":"completed","changes":[{"path":"/private/cloud-file","diff":"cloud-patch-marker"}]}}'
+case "$msg" in
+  sensitive-stderr|sensitive-json)
+    if [ "$msg" = sensitive-json ]; then
+      echo '{"type":"error","message":"private-marker /outside/secrets"}'
+      echo '{"type":"turn.failed","error":{"message":"private-marker /outside/secrets"}}'
+    fi
+    printf '%040000d\n' 0 >&2
+    printf 'diff --git /outside/secrets\n+private-marker /outside/secrets\n' >&2
+    exit 1;;
+esac
 case "$msg" in *drop-me*)
   echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2; exit 1;;
 esac

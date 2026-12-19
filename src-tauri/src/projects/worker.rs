@@ -8,7 +8,7 @@
 //! The event log omits Codex file payloads. Only verified patches enter the timeline.
 
 use super::status;
-use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
+use crate::backends::{claude, classify_error_text, codex, BackendError, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{Item, Thread};
@@ -319,12 +319,15 @@ impl Ctx {
                 }
             }
             BackendEvent::Activity { text } => self.activity(&text),
-            BackendEvent::Error { message, .. } => {
-                self.add("error", &self.label.clone(), &message, None, None, None);
+            BackendEvent::Error { error, message } => {
+                let text = if self.kind == BackendKind::Codex { failure_message(&error) } else { &message };
+                self.add("error", &self.label.clone(), text, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
                 if !ok && !self.interrupting {
-                    let m = message.unwrap_or_else(|| "The turn failed".into());
+                    let m = if self.kind == BackendKind::Codex {
+                        failure_message(error.as_ref().unwrap_or(&BackendError::Other)).to_owned()
+                    } else { message.unwrap_or_else(|| "The turn failed".into()) };
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
                     if self.status == "usage_limit" {
                         crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, None);
@@ -406,7 +409,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                 let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
                 s.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if s.len() > 64_000 {
-                    let cut = s.len() - 32_000;
+                    let mut cut = s.len() - 32_000;
+                    while !s.is_char_boundary(cut) { cut += 1; }
                     s.drain(..cut);
                 }
             }
@@ -436,7 +440,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
+                                if !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
@@ -498,8 +502,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
-            let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
-            Some(format!("The {} process ended: {last}", account.kind.as_str()))
+            Some(format!("The {} process ended. {}", account.kind.as_str(), failure_message(&classify_error_text(&err_text))))
         } else {
             None
         };
@@ -623,17 +626,17 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     None => write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/start", codex::thread_start_params(&ctx.spec))).await?,
                 }
             } else if id == ctx.thread_req_id {
-                if let Some(err) = v.get("error") {
+                if v.get("error").is_some() {
                     if ctx.resuming {
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
-                        ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
+                        ctx.add("system", "Council", "Couldn't resume the earlier Codex session. Started a new one that won't remember earlier turns.", None, None, None);
                         ctx.rpc_next += 1;
                         ctx.thread_req_id = ctx.rpc_next;
                         write_line(stdin, &codex::rpc_request(ctx.thread_req_id, "thread/start", codex::thread_start_params(&ctx.spec))).await?;
                         return Ok(());
                     }
-                    bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
+                    bail!("Codex couldn't start a session");
                 }
                 let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
@@ -646,8 +649,8 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 for q in queued {
                     send(ctx, stdin, q).await?;
                 }
-            } else if let Some(err) = v.get("error") {
-                ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
+            } else if v.get("error").is_some() {
+                ctx.add("error", "Codex", "Codex could not complete the request.", None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
                 ctx.codex_turn.get_or_insert_with(|| turn.to_string());
             }
@@ -726,6 +729,26 @@ fn cloud_retry() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+fn contains_diagnostic(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(contains_diagnostic),
+        Value::Object(fields) => !v["error"].is_null() || v["method"] == "error"
+            || matches!(v["type"].as_str(), Some("error" | "turn.failed"))
+            || v["status"] == "failed" || fields.values().any(contains_diagnostic),
+        _ => false,
+    }
+}
+
+// Diagnostics can contain complete patches, paths, or command arguments.
+// Only a fixed category may leave the process reader.
+fn failure_message(error: &BackendError) -> &'static str {
+    match error {
+        BackendError::UsageLimit => "The account reached its usage limit.",
+        BackendError::NotSignedIn => "The CLI reported an authentication problem.",
+        BackendError::Other => "The worker failed to complete the turn.",
+    }
+}
+
 enum CloudTurn {
     Done,
     /// The task is still busy with an earlier turn: try again later.
@@ -733,7 +756,7 @@ enum CloudTurn {
     /// The live stream ended before the turn finished (the task keeps running in the cloud).
     Dropped,
     Stopped,
-    Failed(String),
+    Failed(&'static str),
 }
 
 impl CloudLaunch {
@@ -773,8 +796,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
         st.workers.lock().await.remove(&thread_id);
-        if let Err(e) = r {
-            let msg = format!("{e:#}");
+        if r.is_err() {
+            let msg = "Council could not start or follow the cloud task.";
             let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
             let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
             super::status_changed(&st, &thread_id, &old, "failed");
@@ -874,8 +897,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             }
             CloudTurn::Stopped => break,
             CloudTurn::Failed(m) => {
-                ctx.add("error", &ctx.label.clone(), &m, None, None, None);
-                ctx.set_status("failed", Some(&m));
+                ctx.add("error", &ctx.label.clone(), m, None, None, None);
+                ctx.set_status("failed", Some(m));
                 detached = false;
                 quiet_since = None;
                 warned = false;
@@ -965,21 +988,27 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
             s.push_str(&String::from_utf8_lossy(&buf[..n]));
             if s.len() > 32_000 {
-                let cut = s.len() - 16_000;
+                let mut cut = s.len() - 16_000;
+                while !s.is_char_boundary(cut) { cut += 1; }
                 s.drain(..cut);
             }
         }
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
-    let mut failed: Option<String> = None;
+    let mut failed = None;
+    let mut transient = None;
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                    if !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
-                    for e in codex::parse_exec_event(&v) {
+                    // Never archive a raw diagnostic, even transient errors followed by a retry.
+                    let diagnostic = contains_diagnostic(&v)
+                        || v["item"]["exit_code"].as_i64().is_some_and(|n| n != 0)
+                        || v["item"]["exitCode"].as_i64().is_some_and(|n| n != 0);
+                    if !diagnostic && !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
+                    for mut e in codex::parse_exec_event(&v) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
                                 if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
@@ -987,14 +1016,22 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                                     let _ = ctx.st.store.set_thread_session(&ctx.thread_id, Some(session_id));
                                 }
                             }
-                            BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
+                            BackendEvent::TurnDone { ok: false, error, .. } => {
+                                failed = Some(failure_message(error.as_ref().unwrap_or(&BackendError::Other)));
+                                continue;
                             }
+                            BackendEvent::Error { error, .. } => {
+                                transient = Some(failure_message(error));
+                                continue;
+                            }
+                            BackendEvent::TurnDone { ok: true, .. } => done = true,
+                            BackendEvent::ToolResult { id, .. } if diagnostic => {
+                                e = BackendEvent::ToolResult { id: id.clone(), is_error: true, output: "Cloud tool failed.".into() };
+                            }
+                            _ if diagnostic => continue,
                             _ => {}
                         }
-                        if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
-                            ctx.apply(e);
-                        }
+                        ctx.apply(e);
                     }
                 }
                 _ => break,
@@ -1032,6 +1069,5 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if lower.contains("stream ended") || lower.contains("stream disconnected") || lower.contains("reconnect") {
         return Ok(CloudTurn::Dropped);
     }
-    let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
-    Ok(CloudTurn::Failed(tail))
+    Ok(CloudTurn::Failed(transient.unwrap_or_else(|| failure_message(&classify_error_text(&err)))))
 }
