@@ -7,6 +7,7 @@
 //!
 //! The event log omits Codex file payloads. Decision evidence is available only through live inspection.
 
+mod approval_stream;
 use super::file_approval::policy::{FileRequest, Session};
 use super::status;
 use crate::backends::{claude, classify_error_text, codex, BackendError, BackendEvent, BackendKind, LaunchSpec};
@@ -206,11 +207,17 @@ impl Ctx {
         self.expire_card(key);
     }
 
-    fn consume(&mut self, key: &str) {
-        if let Some(request) = self.approvals.remove(key) {
-            self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    fn hide_review(&self, key: &str) {
+        let removed = self.st.approval_reviews.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        if removed.is_some() {
             // Invalidate the exact card before any SQLite repair or reread.
             emit(&self.sink, &self.thread_id, "approval_retired", json!({"item_id": key}));
+        }
+    }
+
+    fn consume(&mut self, key: &str) {
+        if let Some(request) = self.approvals.remove(key) {
+            self.hide_review(key);
             if request.file { self.files.resolve(&request.rpc); }
             if self.kind == BackendKind::Codex { self.terminal_rpcs.insert(request.rpc); }
         }
@@ -599,7 +606,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
         }
 
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = approval_stream::Stream::new(BufReader::new(stdout).lines());
         let mut initialized = account.kind == BackendKind::Claude;
         if account.kind == BackendKind::Claude && !has_first {
             // Claude prints nothing until it gets a message: it is ready and waiting.
@@ -647,7 +654,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(msg @ (Cmd::Send(_) | Cmd::Notes(_))) => send(&mut ctx, &mut stdin, msg).await?,
                     Some(Cmd::Answer { item_id, allow, remember, delegated, lease, reply }) => {
-                        let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated, lease.as_ref()).await;
+                        let result = answer(&mut ctx, &mut stdin, &mut lines, &item_id, allow, remember, delegated, lease.as_ref()).await;
                         if result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
                             ctx.expire_all();
                             let _ = reply.send(result);
@@ -787,7 +794,7 @@ fn publish_locked(ctx: &mut Ctx, id: &str, delegated: bool, lease: Option<&std::
     }
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
+async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut approval_stream::Stream, item_id: &str, allow: bool, remember: bool, delegated: bool, lease: Option<&std::sync::Weak<crate::mcp::Grant>>) -> Result<()> {
     let Approval { rpc: req, input, file, .. } = ctx.approvals.get(item_id).context("That request isn't open any more")?;
     let review = inspect(&ctx.st, ctx.st.store.item(item_id)?);
     if review.thread_id != ctx.thread_id || review.status.as_deref() != Some("open") {
@@ -838,11 +845,23 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
                 _ if file => codex::approval_result(false),
                 _ => codex::approval_decision(&input, allow, remember),
             };
-            write_line(stdin, &codex::rpc_result(&req, decision)).await?
+            let response = codex::rpc_result(&req, decision);
+            if file && allow {
+                // Keep the proof private and non-actionable throughout delivery.
+                ctx.hide_review(item_id);
+                let terminal = lines.decline(stdin, &response).await?;
+                if !terminal.as_ref().is_some_and(|v| ctx.files.declined(&req, &input, v)) {
+                    ctx.expire(item_id);
+                    ctx.resume_after_expiry("Council could not confirm the exact file refusal");
+                    bail!("No matching terminal file decline. Council did not apply the patch.");
+                }
+            } else {
+                write_line(stdin, &response).await?;
+            }
         }
     }
-    // Always decline Codex first. A failed pipe cannot cause an unseen write.
-    // Revalidate after the await. Once declined, even a rejected publication is terminal.
+    // Recheck policy, grant and filesystem after the provider has closed
+    // the exact proposal. The terminal event will be processed normally next.
     if file && allow && publish_review(ctx, item_id, delegated, lease).is_err() {
         ctx.expire(item_id);
         ctx.resume_after_expiry("Council declined the Codex write and could not safely publish the patch");

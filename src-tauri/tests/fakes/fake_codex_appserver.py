@@ -167,6 +167,30 @@ while True:
             note("item/started", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "inProgress", "changes": changes}})
             request = {"jsonrpc": "2.0", "id": 900 + turn, "method": "item/fileChange/requestApproval",
                        "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None, "startedAtMs": 1770073200123}}
+            if "inflight-" in text:
+                # A reply cannot fit until we start draining stdin. Observe its
+                # first byte, then invalidate the item before accepting the rest.
+                import os, fcntl
+                capacity = fcntl.fcntl(0, fcntl.F_GETPIPE_SZ)
+                request["id"] = "blocked-" + "x" * (capacity + 65536)
+                send(request)
+                first = os.read(0, 1)
+                assert first == b"{"
+                if "inflight-withdraw" in text:
+                    note("serverRequest/resolved", {**scope, "requestId": request["id"]})
+                else:
+                    note("item/fileChange/patchUpdated", {**scope, "itemId": "c2", "changes": [
+                        {"kind": {"type": "add"}, "path": "../private", "diff": "replacement-private"}]})
+                response = json.loads(first.decode() + sys.stdin.readline())
+                assert response["id"] == request["id"] and response["result"] == {"decision": "decline"}
+                # Even a matching late completion and replay must not revive it.
+                note("item/completed", {**scope, "item": {"type": "fileChange", "id": "c2",
+                    "status": "declined", "changes": changes}})
+                send(request)
+                note("item/completed", {"item": {"type": "agentMessage", "id": "ack", "text": "Blocked decline consumed"}})
+                assert read().get("method") == "turn/steer"
+                note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+                continue
             if "broken-pipe" in text:
                 import os, time
                 os.close(0)
@@ -242,6 +266,15 @@ while True:
         decision = a["result"]["decision"]
         if "file-approval-fixture" in text:
             assert decision == "decline", "Council must never authorize a second provider write"
+            if "no-confirmation" not in text:
+                terminal = {**scope, "item": {"type": "fileChange", "id": "c2", "status": "declined", "changes": changes}}
+                if "mismatch-confirmation" in text:
+                    terminal["item"]["changes"] = []
+                if "foreign-confirmation" in text:
+                    terminal["turnId"] = "different"
+                if "withdraw-confirmation" in text:
+                    note("serverRequest/resolved", {**scope, "requestId": request["id"]})
+                note("item/completed", terminal)
             if "managed-" in text:
                 send(request)
         if "db-failure" in text:

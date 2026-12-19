@@ -400,6 +400,25 @@ impl Pending {
         }
     }
 
+    /// A single terminal item in the ordered provider stream seals this
+    /// specific proposal. A bare serverRequest/resolved is ambiguous.
+    pub(super) fn declined(&self, req: &Value, p: &Value, frame: &Value) -> bool {
+        let params = &frame["params"];
+        let item = &params["item"];
+        self.verified(req, p).is_some()
+            && frame.get("id").is_none()
+            && frame["method"] == "item/completed"
+            && self.matches(params)
+            && item["id"] == p["itemId"]
+            && item["type"] == "fileChange"
+            && item["status"] == "declined"
+            && self
+                .items
+                .get(p["itemId"].as_str().unwrap_or_default())
+                .and_then(Option::as_ref)
+                .is_some_and(|e| item["changes"] == e.changes)
+    }
+
     pub fn verified(&self, req: &Value, p: &Value) -> Option<&VerifiedOperation> {
         if !self.matches(p) {
             return None;

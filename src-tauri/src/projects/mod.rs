@@ -1987,6 +1987,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_approval_cannot_publish_on_withdrawal_or_replacement_during_blocked_decline() {
+        for scenario in ["inflight-withdraw", "inflight-replace"] {
+            let (_dir, st, sink, events, proj) = setup(true);
+            enable_test_coordinator(&st, &proj);
+            let token = fixture_coordinator(&st, &proj);
+            let (th, card) = queued_file_request(&st, &sink, &proj, scenario).await;
+            let target = PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md");
+            assert!(!approve_fixture(&st, &token, &th, &card).await);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Blocked decline consumed") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_expired(&st, &events, &th, &card);
+            assert!(!approve_fixture(&st, &token, &th, &card).await);
+            command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
+            wait_status(&st, &th.id, &["idle"]).await;
+            assert!(!target.exists());
+            assert_eq!(st.store.items(&th.id, None).unwrap().iter().filter(|i| i.kind == "approval").count(), 1);
+            stop_and_wait(&st, &th.id).await;
+            for output in [persisted_events(&st, &th.id), json!(*events.lock().unwrap()).to_string()] {
+                assert!(!output.contains("replacement-private") && !output.contains("Expected contents"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_approval_requires_exact_terminal_file_decline() {
+        for scenario in ["no-confirmation", "foreign-confirmation", "mismatch-confirmation", "withdraw-confirmation"] {
+            let (_dir, st, sink, events, proj) = setup(true);
+            enable_test_coordinator(&st, &proj);
+            let (th, card) = queued_file_request(&st, &sink, &proj, scenario).await;
+            let err = answer(&st, &th.id, &card.id, true, false).await.unwrap_err();
+            assert!(err.to_string().contains("terminal file decline"), "{scenario}");
+            wait_status(&st, &th.id, &["idle"]).await;
+            assert_expired(&st, &events, &th, &card);
+            assert!(!PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md").exists());
+            stop_and_wait(&st, &th.id).await;
+        }
+    }
+
+    #[tokio::test]
     async fn managed_scoped_file_approval_checks_worker_stamp_request_and_final_revocation() {
         use super::file_approval::policy::{Evaluator, FileRequest};
         // A fixture for T12's stamp / with_current / permits contract. Only
