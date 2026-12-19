@@ -35,3 +35,34 @@ it("signals one short Remote outage without reloading or opening a second stream
     vi.unstubAllEnvs();
   }
 });
+
+it("uploads from the Remote client and passes only image IDs on every send", async () => {
+  vi.stubEnv("DEV", false);
+  const calls: [string, Record<string, unknown>][] = [];
+  vi.stubGlobal("fetch", async (url: string, req: RequestInit) => {
+    calls.push([url, JSON.parse(String(req.body))]);
+    return { status: 200, json: async () => ({ ok: "image-id" }) };
+  });
+  try {
+    const { api, visualUrl } = await import("./api.svelte");
+    expect(api.clipboardImage).toBeUndefined();
+    const images = [await api.chatImageAdd("data:image/png;base64,fixture")];
+    await api.askSend(null, "", ["a"], images);
+    await api.groupPost("g", "", "p", 2, images);
+    await api.threadSend("w", "caption", images, "a");
+    await api.projectChatSend("p", "", images, ["a", null, false]);
+    await api.threadSend("w", "text");
+    expect(calls).toEqual([
+      ["/api/invoke/chat_image_add", { data: "data:image/png;base64,fixture" }],
+      ["/api/invoke/ask_send", { chatId: null, prompt: "", accountIds: ["a"], images: ["image-id"] }],
+      ["/api/invoke/group_post", { chatId: "g", text: "", expectedProject: "p", expectedGeneration: 2, images: ["image-id"] }],
+      ["/api/invoke/thread_send", { id: "w", text: "caption", expectedAccount: "a", images: ["image-id"] }],
+      ["/api/invoke/project_chat_send", { projectId: "p", text: "", images: ["image-id"], expectedSeats: ["a", null, false] }],
+      ["/api/invoke/thread_send", { id: "w", text: "text" }],
+    ]);
+    expect(visualUrl(images[0])).toBe("/api/visual/image-id");
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
