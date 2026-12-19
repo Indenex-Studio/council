@@ -63,13 +63,56 @@ publication. The synchronous policy lock spans a short trusted helper only.
 It cannot revoke a running session. No Landlock, device or live CLI behavior
 is established here.
 
-Next, test one read-only synthetic worker calling a single trusted Edit tool.
-Require the actual provider to expose that tool without ambient workspace
-writes before integration. Pass the tool an exact preimage and replacement,
-use T12 and T13 on the same operation and acquire descriptors beneath a pinned
-root without following links. Run only on an exclusively controlled disposable
-checkout, with private scratch and no other writer. Test a competing rename,
-hardlink, open writer, revocation and worker termination before enabling any
-publication. Without enforced writer exclusion or a conditional filesystem
-commit primitive, keep shared checkout edits disabled. Never fall back to
-unrestricted provider acceptance.
+## Bounded worker prototype
+
+The follow-up test is `projects::tests::ordinary::broker::ordinary_persistent_worker_and_child`.
+Use the same combined build, set `FIXTURE_SYSROOT` to the installed x86-64
+Linux Rust sysroot (the directory printed by `rustc --print sysroot`), and
+filter for this test instead. It requires GCC, Git, Cargo with lockfile v4,
+and nested user, PID, network and mount namespaces. Missing prerequisites
+fail the test. No dependency download or live provider is involved.
+
+The fixture uses the real T13 Codex streaming worker plan, initialize,
+thread/start and turn/start messages, a read-only profile and T15's linked
+checkout validation, pinned launch and temporary mount. A second Bubblewrap
+namespace runs Python in place of the provider. It exposes the assigned
+checkout and Git metadata read-only, an outside sentinel, read-only scratch
+and system tools. The worker and a persistent subprocess attempt writes
+with an intentionally permissive prompt. Both repeat the probes after
+revocation, including through a retained read descriptor. Their direct
+writes never depend on a model decision.
+
+A test-only Rust dispatcher handles two synthetic tools over stdio. T12's
+real save, route, permits and with_current APIs gate every operation with
+the original worker stamp. The dispatcher holds the save guard through
+each bounded operation. Revocation waits for an already running operation
+to finish. The test invalidates the project after receiving a valid edit
+and before dispatch. That queued edit, another edit and another Cargo test
+are denied while the same worker and child are alive.
+
+* Edit accepts a single-line exact preimage and replacement. T13 verifies
+  the corresponding hunk and path. Only the three preselected files can
+  be written, via host-held descriptors never inherited across exec.
+  Tests cover a same-content inode replacement and hardlink before dispatch,
+  stale text, traversal, symlink and instruction files. The two Rust hunks
+  are separate edits without multi-file atomicity.
+* Commands require a matching T12 command grant and one of four fixed argv
+  vectors. Each uses a fresh T15 launch. Offline cargo build and cargo test
+  get private writable tmpfs for Cargo home, target and temporary files.
+  The compiled tests check the source change, scratch readback and denied
+  writes. Git status --short and git diff --stat report the three changes
+  without index updates. Git add is denied. Commit, branch and push are
+  outside this probe. Fixture setup alone seeds a local Git commit.
+
+### Remaining integration limits
+
+The test drives a dedicated stdio loop and fake tool protocol. It does
+not establish live CLI tool support, the full Council worker supervisor
+or provider sandbox behavior. No model gets the broker's file descriptors.
+There is no production opt-in or fallback. The disposable checkout has a
+single trusted writer. Pinning the inode cannot protect against another
+host writer renaming or linking it during the write. Partial writes, crashes,
+external writers and immediate cancellation of running commands remain
+unverified. A real integration needs enforced exclusive checkout ownership
+or conditional publication, a provider-supported tool boundary and lifecycle
+handling before enabling edits. No device or remote behavior is inferred.

@@ -1,4 +1,5 @@
 //! Opt-in T12 + T15 experiment. No provider or production execution path.
+mod broker;
 use super::*;
 use crate::projects::workspace::{prepare, BWRAP};
 use anyhow::ensure;
@@ -35,10 +36,14 @@ fn automatic(st: &AppState, t: &Thread, path: &Path) -> bool {
 // Independently apply T13 checks to synthetic evidence. This does not
 // turn a Codex fileChange RPC into an Edit approval.
 fn checked(root: &Path, path: &Path) -> bool {
+    let old = original(path);
+    checked_change(root, path, old, &old.replace("old", "new"))
+}
+
+fn checked_change(root: &Path, path: &Path, old: &str, new: &str) -> bool {
     let mut p = file_approval::Pending::new(Some(root));
     p.turn(Some("t"), Some("u"));
-    let old = original(path);
-    let diff = format!("@@ -1 +1 @@\n-{old}\n+{}\n", old.replace("old", "new"));
+    let diff = format!("@@ -1 +1 @@\n-{old}\n+{new}\n");
     p.observe(&json!({"method":"item/started","params":{
         "threadId":"t","turnId":"u","item":{"id":"i","type":"fileChange",
         "status":"inProgress","changes":[{"path":path,"kind":{"type":"update"},
