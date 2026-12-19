@@ -452,24 +452,27 @@ it("invalidates deleted project and group history even when folder cleanup faile
   expect(historyCache.get("chat", id, projectId)).toBeUndefined();
 });
 
-it("retries a failed Git lookup and enables Remove only after fresh metadata arrives", async () => {
-  const view = { thread: { id: "W", project_id: "P", status: "stopped", backend: "claude" },
-    items: [], decisions: [], running: false, dirty: false } as unknown as ThreadView;
+it.each(["ipc", "git", "unknown"])("retries failed Git metadata (%s) before enabling Remove", async failure => {
+  const view = { thread: { id: "W", project_id: "P", status: "stopped", backend: "claude", branch: "feature", worktree_path: "fixture" },
+    items: [], decisions: [], running: false, dirty: null, delivery: null, git_error: null } as unknown as ThreadView;
   const git = deferred<ThreadView>();
   let lookups = 0;
   vi.spyOn(api, "threadGet").mockImplementation(async (_, limit) => {
     if (limit !== 0) return view;
-    if (++lookups === 1) throw Error("Git unavailable");
+    if (++lookups === 1) {
+      if (failure === "ipc") throw Error("Git unavailable");
+      return { ...view, git_error: failure === "git" ? "Git unavailable" : null };
+    }
     return git.promise;
   });
   const component = mount(Thread, { target, props: { id: "W" } });
   try {
-    await vi.waitFor(() => expect(target.textContent).toContain("Git unavailable"));
+    await vi.waitFor(() => expect(target.textContent).toMatch(/Git (metadata )?unavailable/));
     expect(action("Remove").disabled).toBe(true);
     action("Retry").click();
     await vi.waitFor(() => expect(lookups).toBe(2));
     expect(action("Remove").disabled).toBe(true);
-    git.resolve(view);
+    git.resolve({ ...view, dirty: false, delivery: { uncommitted: false, unpushed: 0, pushed: false, commits: 0 } });
     await vi.waitFor(() => expect(action("Remove").disabled).toBe(false));
     expect(target.textContent).not.toContain("Git unavailable");
   } finally { await unmount(component); }

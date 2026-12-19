@@ -991,9 +991,19 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
+    if thread.kind != "worker" {
+        bail!("Only worker threads can be removed");
+    }
     let project = st.store.project(&thread.project_id)?;
+    // A force confirmation covers known changes, never a failed Git lookup.
+    if delete_worktree && !thread.cloud && thread.branch.is_some() {
+        let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        if git::is_dirty(Path::new(path)).context("Cannot verify worktree state")? && !force {
+            bail!("The worktree has uncommitted changes");
+        }
+    }
+    stop_and_wait(st, thread_id).await;
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
@@ -1022,6 +1032,7 @@ pub struct ThreadView {
     pub decisions: Vec<crate::store::Decision>,
     pub running: bool,
     pub dirty: Option<bool>,
+    pub git_error: Option<String>,
     /// Where its commits stand (local workers with a branch).
     pub delivery: Option<git::Delivery>,
 }
@@ -1038,28 +1049,35 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
         None => (st.store.items(thread_id, None)?, false),
     };
     let metadata = limit.unwrap_or(0) == 0;
-    let dirty = thread.worktree_path.as_deref().filter(|_| metadata && thread.branch.is_some()).and_then(|w| git::is_dirty(Path::new(w)).ok());
-    let delivery = if metadata { delivery_of(&thread) } else { None };
+    let (delivery, git_error) = if metadata {
+        match checked_delivery(&thread) {
+            Ok(info) => (info, None),
+            Err(e) => (None, Some(format!("Cannot verify Git worktree: {e:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+    let dirty = delivery.as_ref().map(|d| d.uncommitted);
     let decisions = if limit == Some(0) {
         Vec::new()
     } else {
         st.store.project_decisions(&thread.project_id, true)?.into_iter().filter(|d| d.thread_id == thread_id).collect()
     };
-    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery })
+    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery, git_error })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
 pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
-    if t.cloud || t.kind != "worker" {
-        return None;
+    checked_delivery(t).ok().flatten()
+}
+
+fn checked_delivery(t: &Thread) -> Result<Option<git::Delivery>> {
+    if t.cloud || t.kind != "worker" || t.branch.is_none() {
+        return Ok(None);
     }
-    let (wt, branch) = (t.worktree_path.as_deref()?, t.branch.as_deref()?);
-    let remote = crate::devices::split(wt).is_some();
-    let wt = Path::new(wt);
-    if !remote && !wt.is_dir() {
-        return None;
-    }
-    git::delivery(wt, branch, t.base.as_deref().unwrap_or("main")).ok()
+    let wt = t.worktree_path.as_deref().context("Missing worktree path")?;
+    let branch = t.branch.as_deref().context("Missing worktree branch")?;
+    git::delivery(Path::new(wt), branch, t.base.as_deref().unwrap_or("main")).map(Some)
 }
 
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
@@ -1131,6 +1149,12 @@ mod tests {
         std::fs::write(root.join("unknown"), b"unrecognized").unwrap();
         std::fs::create_dir(root.join("files")).unwrap();
         st.store.set_thread_worktree(&t.id, &wt.to_string_lossy(), Some("fixture/nested"), Some("main")).unwrap();
+        // An ordinary directory with no Git metadata must never look clean.
+        let meta = thread_view(&st, &t.id, Some(0), None).await.unwrap();
+        assert!(meta.git_error.is_some());
+        assert!(meta.dirty.is_none() && meta.delivery.is_none());
+        assert!(remove_thread(&st, &t.id, true, true).await.is_err());
+        assert!(st.store.thread(&t.id).is_ok());
         remove_thread(&st, &t.id, false, false).await.unwrap();
         assert!(st.store.thread(&t.id).is_err());
         let deleted = delete_project(&st, &p.id).await.unwrap();

@@ -126,7 +126,7 @@
   }
   async function remove() {
     if (!timeline.canAct || !timeline.gitReady || !t) return;
-    const hasWt = !!t.branch;
+    const hasWt = !!t.branch && !t.cloud;
     const delWt = hasWt && confirm(`Also delete this worker's worktree folder? The branch ${t.branch} is kept either way.\n\nOK = delete the folder, Cancel = keep it.`);
     let force = false;
     if (delWt && v?.dirty) {
