@@ -871,6 +871,30 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
+// Only the provider's complete, standalone rejection is safe to replay.
+fn busy_rejection(code: Option<i32>, empty_stdout: bool, complete_stderr: bool, err: &str) -> bool {
+    code == Some(1) && empty_stdout && complete_stderr &&
+        matches!(err, "Error: remote thread already has an active turn" |
+            "Error: remote thread already has an active turn\n" |
+            "Error: remote thread already has an active turn\r\n")
+}
+
+#[test]
+fn only_an_isolated_busy_rejection_permits_replay() {
+    let busy = "Error: remote thread already has an active turn\n";
+    assert!(busy_rejection(Some(1),true,true,busy));
+    for diagnostic in ["stream disconnected","reconnecting","stream ended","warning"] {
+        for mixed in [format!("{busy}{diagnostic}"),format!("{diagnostic}\n{busy}")] {
+            assert!(!busy_rejection(Some(1),true,true,&mixed));
+        }
+    }
+    for code in [None,Some(0),Some(2)] {
+        assert!(!busy_rejection(code,true,true,busy));
+    }
+    assert!(!busy_rejection(Some(1),false,true,busy));
+    assert!(!busy_rejection(Some(1),true,false,busy));
+}
+
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>,
     ticket: &capture::Capture, work: Option<&str>, delivery: &mut Option<String>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
@@ -894,17 +918,21 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let eb = err_buf.clone();
     let err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
+        let mut complete = true;
         while let Ok(n) = stderr.read(&mut buf).await {
             if n == 0 {
-                break;
+                return complete;
             }
             let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
             s.push_str(&String::from_utf8_lossy(&buf[..n]));
             if s.len() > 32_000 {
-                let cut = s.len() - 16_000;
+                complete = false;
+                let mut cut = s.len() - 16_000;
+                while !s.is_char_boundary(cut) { cut += 1; }
                 s.drain(..cut);
             }
         }
+        false
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
@@ -914,7 +942,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    saw_output |= !l.trim().is_empty();
+                    saw_output = true;
                     if capture::marked(&l) {
                         if ctx.codex_thread.is_none() { continue; }
                         let capture = ticket.clone();
@@ -963,7 +991,11 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         }
                     }
                 }
-                _ => break,
+                Ok(None) => break,
+                Err(_) => {
+                    saw_output = true; // unreadable stdout cannot prove rejection
+                    break;
+                }
             },
             c = rx.recv() => match c {
                 Some(Cmd::CloudWake) => {}
@@ -983,7 +1015,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let exit = child.wait().await?;
     // All of stderr, not just what arrived before the exit.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+    let complete_stderr = matches!(tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await,
+        Ok(Ok(true)));
     ctx.flush_raw();
     let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done && exit.success() && failed.is_none() {
@@ -993,8 +1026,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         return Ok(CloudTurn::Failed(m));
     }
     let lower = err.to_lowercase();
-    // Retry a busy rejection only when there was no evidence of acceptance.
-    if !saw_output && lower.contains("already has an active turn") {
+    if busy_rejection(exit.code(),!saw_output,complete_stderr,&err) {
         return Ok(CloudTurn::Busy);
     }
     if lower.contains("stream ended") || lower.contains("stream disconnected") || lower.contains("reconnect") {
