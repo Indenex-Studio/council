@@ -4,6 +4,7 @@ pub mod cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
+mod launch;
 pub(crate) mod publication;
 pub mod heartbeat;
 pub mod routine;
@@ -401,7 +402,7 @@ pub struct NewThread {
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
-    let model = n.model.filter(|m| !m.trim().is_empty());
+    let model = n.model.as_ref().filter(|m| !m.trim().is_empty());
     if let Some(m) = &model {
         if !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)) {
             bail!("Model name {m:?} has unexpected characters");
@@ -415,12 +416,20 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         if (!target.is_empty() || !required.is_empty()) && st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
         crate::capabilities::inspect(&st, &project, &account, &target, None, Some(required.clone())).await?.require(&required)?;
     }
-    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    if n.issue.is_some_and(|i| i <= 0) { bail!("Issue numbers are positive"); }
+    if n.cloud {
+        if account.kind != BackendKind::Codex { bail!("Cloud workers run on Codex accounts"); }
+        cloud::check_cloud_ok(&project)?;
+        if n.visual { bail!("Graphical work needs Council's image tools and your apps on a worker device"); }
+    }
+    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.map(String::as_str), &n.profile, &n.created_by)?;
+    launch::attempt(&st, &sink, &thread.id, prepare_thread(st.clone(), sink.clone(), n, project, account, target, &thread)).await
+}
+
+// From insertion onward the thread owns a slot. Keep its task and worktree
+// available for recovery even when setup or the second capability check fails.
+async fn prepare_thread(st: Arc<AppState>, sink: Sink, n: NewThread, project: Project, account: Account, target: String, thread: &Thread) -> Result<Thread> {
     if let Some(i) = n.issue {
-        if i <= 0 {
-            st.store.delete_thread(&thread.id)?;
-            bail!("Issue numbers are positive");
-        }
         st.store.set_thread_issue(&thread.id, i)?;
     }
     if n.visual {
@@ -433,7 +442,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
     let device = Some(target).filter(|d| !d.is_empty());
-    let setup = (|| -> Result<()> {
+    (|| -> Result<()> {
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
             let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
@@ -473,11 +482,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             }
         }
         Ok(())
-    })();
-    if let Err(e) = setup {
-        st.store.delete_thread(&thread.id)?;
-        return Err(e);
-    }
+    })()?;
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
     let on_device = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| format!(" on {d}")).unwrap_or_default();
@@ -510,26 +515,12 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
         return st.store.thread(&thread.id);
     }
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
+    launch::local(&st, &sink, &thread, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 
 /// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
 async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
-    let fail = |e: anyhow::Error| -> Result<Thread> {
-        let _ = st.store.delete_thread(&thread.id);
-        Err(e)
-    };
-    if account.kind != BackendKind::Codex {
-        return fail(anyhow::anyhow!("Cloud workers run on Codex accounts for now (Claude Code can't start cloud sessions from a script)"));
-    }
-    if let Err(e) = cloud::check_cloud_ok(project) {
-        return fail(e);
-    }
-    if thread.visual {
-        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your apps, so it runs on one of your computers, not in the cloud"));
-    }
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
     let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
@@ -726,11 +717,8 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     }
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
-    } else if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
     } else {
-        let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(labelled)).await
+        launch::restart(&st, &sink, &thread, Some(labelled)).await
     }
 }
 
@@ -797,10 +785,9 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
             (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
         };
-        return start_cloud(st.clone(), sink, &thread, first).await;
+        return launch::restart(&st, &sink, &thread, first).await;
     }
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, msg).await
+    launch::restart(&st, &sink, &thread, msg).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -817,8 +804,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     st.store.set_thread_session(thread_id, None)?;
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), spec, Some(handoff)).await
+    launch::restart(&st, &sink, &thread, Some(handoff)).await
 }
 
 /// A plain summary built from the timeline and git, no model call.

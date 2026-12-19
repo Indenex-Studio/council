@@ -46,18 +46,21 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
+    let old;
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        // No fallible operation between registering the sender and spawning
+        // its receiver. A failed store write must not leave a phantom worker.
+        old = st.store.thread(&thread_id)?.status;
+        st.store.set_thread_status(&thread_id, "starting", None)?;
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
     }
-    let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-    st.store.set_thread_status(&thread_id, "starting", None)?;
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {

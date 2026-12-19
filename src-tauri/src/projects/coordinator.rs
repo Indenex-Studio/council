@@ -1,7 +1,7 @@
 //! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
 //! the worker cap and its queue, and desktop notifications.
 
-use super::{status, worker::{emit, emit_item}};
+use super::{status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -376,23 +376,9 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
 
 /// Start queued workers while there is room under the cap.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    let _guard = st.queue_lock.lock().await;
-    loop {
-        if running_workers(st, None) >= st.settings().max_workers as usize {
-            return;
-        }
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
-        }
-        .await;
-        if let Err(e) = started {
-            let msg = format!("Couldn't start from the queue: {e:#}");
-            let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
-            emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
-        }
-    }
+    super::launch::drain(st, sink, |t| async move {
+        super::launch::local(st, sink, &t, Some(t.task.clone())).await
+    }).await;
 }
 
 #[derive(Serialize)]
