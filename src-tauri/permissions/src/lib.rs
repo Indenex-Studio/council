@@ -1,4 +1,5 @@
 //! Council's local delegation boundary. Callers supply trusted context, never tool-supplied scope.
+pub mod discovery;
 pub mod publication;
 pub mod server;
 use serde::{Deserialize, Serialize};

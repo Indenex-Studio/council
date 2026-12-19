@@ -290,7 +290,6 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         "reviewer" => crate::mcp::Owner::Reviewer,
         _ => crate::mcp::Owner::Worker,
     };
-    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     spec.repo_settings = project.worker_tools.repo_settings && !spec.scoped;
     spec.model = thread.model.clone().or(match account.kind {
         BackendKind::Claude => Some(s.claude_model.clone()),
@@ -326,7 +325,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = codex_worker_env(st, &program).await;
+            let (known, codex_servers) = if spec.scoped {
+                scoped_codex_tools(&spec).await?
+            } else {
+                codex_worker_env(st, &program).await
+            };
             let tools = &project.worker_tools;
             let keep = |f: &str| !spec.scoped && match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -370,6 +373,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
     }
+    spec.mcp = crate::mcp::launch_for(st, owner, &project.id, &thread.id);
     if let Some((dev, dir)) = remote {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
@@ -388,6 +392,26 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)
+}
+
+/// Scoped sessions must inspect the same account and working directory they
+/// launch with. A process-wide cache keyed by executable alone cannot attest this.
+async fn scoped_codex_tools(spec: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
+    let run = |args: &'static [&'static str]| async move {
+        let (set, remove) = crate::backends::account_env(&spec.account);
+        let mut cmd = tokio::process::Command::new(&spec.program);
+        for name in remove { cmd.env_remove(name); }
+        cmd.args(args).current_dir(&spec.cwd).envs(set).envs(spec.env_extra.iter().cloned())
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    };
+    let (features, servers) = tokio::join!(run(&["features", "list"]), run(&["mcp", "list", "--json"]));
+    let tools = council_permissions::discovery::parse(features, servers)?;
+    if !tools.0.iter().any(|f| codex::WORKER_DISABLED_FEATURES.contains(&f.as_str())) {
+        bail!("Unrecognized Codex feature inventory. Scoped launch refused.");
+    }
+    Ok(tools)
 }
 
 /// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
