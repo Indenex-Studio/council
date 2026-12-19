@@ -425,7 +425,26 @@ impl Store {
         self.set_thread(id, "session_id", &session)
     }
     pub fn begin_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
-        let c = self.conn();
+        Self::claim_run(&self.conn(), id, account, generation)
+    }
+
+    // Return the pre-start status for notifications. Commit both writes before
+    // publishing a sender or issuing any tool grants. Failure rolls back both.
+    pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let thread = Self::claim_run(&tx, id, account, generation)?;
+        if tx.execute(
+            "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",
+            params![id, thread.generation, now_ms()],
+        )? != 1 {
+            bail!("The worker changed before startup");
+        }
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
         // Discovery can await external programs. Claim only the exact runner
         // and project seat for which the launch was prepared, including A-B-A.
         if c.execute(

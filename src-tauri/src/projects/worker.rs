@@ -45,14 +45,18 @@ impl Registration {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
-async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
     }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = st.store.begin_run(id, account, expected_generation)?;
+    let thread = if local {
+        st.store.begin_local_run(id, account, expected_generation)?
+    } else {
+        st.store.begin_run(id, account, expected_generation)?
+    };
     let generation = thread.generation;
     entries.insert(id.to_owned(), Registration { generation, tx });
     drop(entries);
@@ -103,19 +107,14 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone()).await?;
+    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, true, tx.clone()).await?;
     super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
     }
-    let started = st.store.set_run_status(&thread_id, generation, "starting", None);
-    if !matches!(started, Ok(true)) {
-        unregister(&st.workers, &sink, &thread_id, generation).await;
-        started?;
-        bail!("Worker changed before launch");
-    }
+
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
@@ -753,7 +752,7 @@ impl CloudLaunch {
 /// follow-up when resuming.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, tx).await?;
+    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, false, tx).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
@@ -1032,14 +1031,14 @@ mod registry_tests {
             })
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let first = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap().generation;
-        assert!(register(&st, &sink, &id, "a", first, tx).await.is_err());
+        let first = register(&st, &sink, &id, "a", 0, true, tx.clone()).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", first, true, tx).await.is_err());
         assert_eq!(st.store.thread(&id).unwrap().generation, first);
         assert_eq!(status::after_exit("usage_limit", false), "usage_limit");
         unregister(&st.workers, &sink, &id, first).await;
         let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(register(&st, &sink, &id, "a", 0, tx.clone()).await.is_err());
-        let next = register(&st, &sink, &id, "a", first, tx).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", 0, true, tx.clone()).await.is_err());
+        let next = register(&st, &sink, &id, "a", first, true, tx).await.unwrap().generation;
         assert!(next > first);
         {
             let workers = st.workers.lock().await;
@@ -1058,8 +1057,35 @@ mod registry_tests {
 }
 
 #[cfg(test)]
-mod site_tests {
+mod worker_tests {
     use super::*;
+
+    fn fixture() -> (AppState, Thread, LaunchSpec) {
+        let dir = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let paths = crate::paths::Paths::under(dir);
+        let store = crate::store::Store::in_memory().unwrap();
+        let project = store.create_project(&crate::store::ProjectInput { name: "Test".into(), short: "ts".into(), ..Default::default() }).unwrap();
+        let thread = store.create_thread(&project.id, "Web", "read", "claude", "a", None, "read_only", "user").unwrap();
+        let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Claude, name: "fixture".into(), folder: None };
+        let spec = LaunchSpec::chat_seat(dir.join("unused"), account, dir.to_owned());
+        (AppState::new(paths, store, Default::default()), thread, spec)
+    }
+
+    #[tokio::test]
+    async fn startup_status_failure_publishes_no_sender_or_grants() {
+        let (mut state, thread, spec) = fixture();
+        state.mcp_helper = Some(spec.program.clone());
+        let st = Arc::new(state);
+        st.store.conn().execute_batch("CREATE TRIGGER fail_start BEFORE UPDATE OF status ON threads
+            WHEN new.status='starting' BEGIN SELECT RAISE(ABORT,'forced status failure'); END;").unwrap();
+        let result = spawn(st.clone(), st.sink(), thread.id.clone(), thread.generation, spec, None).await;
+        assert!(result.unwrap_err().to_string().contains("forced status failure"));
+        assert!(!st.workers.lock().await.contains_key(&thread.id));
+        assert!(!st.grants.has_thread(&thread.id));
+        assert_eq!(st.store.thread(&thread.id).unwrap().generation, thread.generation);
+        st.store.conn().execute_batch("DROP TRIGGER fail_start").unwrap();
+        st.store.begin_local_run(&thread.id, "a", thread.generation).unwrap();
+    }
 
     #[test]
     fn website_permission_requires_the_matching_live_open_request() {
