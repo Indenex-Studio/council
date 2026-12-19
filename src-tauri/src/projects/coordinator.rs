@@ -183,9 +183,19 @@ async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, c
     }
 }
 
+// Avoid treating an email address or a longer handle as a recipient.
+fn mentions_name(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let text = text.to_lowercase();
+    let handle = format!("@{}", name.to_lowercase());
+    text.match_indices(handle.as_str()).any(|(i, found)| {
+        !text[..i].chars().next_back().is_some_and(word)
+            && !text[i + found.len()..].chars().next().is_some_and(word)
+    })
+}
+
 fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
-    let t = text.to_lowercase();
-    t.contains("@reviewer") || reviewer_name.map(|n| t.contains(&format!("@{}", n.to_lowercase()))).unwrap_or(false)
+    mentions_name(text, "reviewer") || reviewer_name.is_some_and(|name| mentions_name(text, name))
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -197,12 +207,26 @@ struct ProjectRoute {
 impl ProjectRoute {
     fn current(store: &crate::store::Store, project: &Project, text: &str) -> Result<Self> {
         let reviewer = project.reviewer_account_id.as_deref();
-        // Account removal can leave a stale project reference. Only a named
-        // mention needs a display-name lookup, and only recipients must exist.
-        let mentioned = if mentions_reviewer(text, None) {
-            true
-        } else if !project.both_reply && text.contains('@') {
+        let mentioned = if text.contains('@') {
             let name = reviewer.map(|id| store.account_name(id)).transpose()?.flatten();
+            let former = store.former_reviewers(&project.id)?;
+            for (id, old) in &former {
+                if mentions_name(text, old)
+                    && (reviewer != Some(id.as_str()) || !name.as_ref().is_some_and(|n| n.to_lowercase() == old.to_lowercase())) {
+                    bail!("That reviewer changed. Check the recipient and update the mention before sending.");
+                }
+            }
+            // A reviewer deleted before this migration may have no surviving
+            // name. Fail closed on a standalone handle, while allowing email.
+            if let Some(id) = reviewer {
+                if name.is_none() && !former.iter().any(|(a, _)| a == id)
+                    && text.match_indices('@').any(|(i, _)| {
+                        !text[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
+                            && text[i + 1..].chars().next().is_some_and(|c| !c.is_whitespace())
+                    }) {
+                    bail!("The configured reviewer was removed. Check the mention before sending.");
+                }
+            }
             mentions_reviewer(text, name.as_deref())
         } else {
             false
@@ -745,10 +769,19 @@ mod tests {
         s.remove_account(&b.id).unwrap();
         p = s.project(&p.id).unwrap();
         assert_eq!(p.reviewer_account_id.as_ref(), Some(&b.id));
-        for text in ["ordinary message", "contact me@example.org"] {
+        for text in ["ordinary message", "contact me@example.org", "mail me@Second.example", "@Secondary", "@other"] {
             assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("coordinator", a.id.clone())]);
         }
-        assert!(ProjectRoute::current(&s, &p, "@reviewer check").is_err());
+        for text in ["@reviewer check", "@Second private", "only (@sEcOnD), please"] {
+            assert!(ProjectRoute::current(&s, &p, text).is_err());
+        }
+        let other = s.create_project(&ProjectInput {
+            name: "Other".into(), short: "ot".into(), coordinator_account_id: Some(a.id.clone()), ..Default::default()
+        }).unwrap();
+        assert!(ProjectRoute::current(&s, &other, "@Second").is_ok());
+        p.reviewer_account_id = None;
+        assert!(ProjectRoute::current(&s, &p, "@Second private").is_err());
+        p.reviewer_account_id = Some(b.id.clone());
         p.both_reply = true;
         assert!(ProjectRoute::current(&s, &p, "both").is_err());
     }

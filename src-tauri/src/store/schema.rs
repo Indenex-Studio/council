@@ -305,6 +305,26 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         route TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS delivery_ref ON thread_items(ref) WHERE kind='user' AND ref IS NOT NULL;")?;
+    // Keep only the project-local names necessary to reject stale mentions.
+    // Triggers capture the prior name in the same transaction as the change.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS former_reviewers (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL, name TEXT NOT NULL,
+        PRIMARY KEY(project_id, account_id, name)
+    );
+    CREATE TRIGGER IF NOT EXISTS reviewer_removed BEFORE DELETE ON accounts BEGIN
+        INSERT OR IGNORE INTO former_reviewers
+        SELECT id, OLD.id, OLD.name FROM projects WHERE reviewer_account_id=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS reviewer_renamed BEFORE UPDATE OF name ON accounts WHEN OLD.name != NEW.name BEGIN
+        INSERT OR IGNORE INTO former_reviewers
+        SELECT id, OLD.id, OLD.name FROM projects WHERE reviewer_account_id=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS reviewer_changed BEFORE UPDATE OF reviewer_account_id ON projects
+    WHEN OLD.reviewer_account_id IS NOT NEW.reviewer_account_id BEGIN
+        INSERT OR IGNORE INTO former_reviewers
+        SELECT OLD.id, id, name FROM accounts WHERE id=OLD.reviewer_account_id;
+    END;")?;
     // Keep numbered migrations identical to Studio T22 through runner generation.
     // Detect this additive field by capability so either upgrade order works.
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('seats') WHERE name='generation')", [], |r| r.get::<_, bool>(0))? {

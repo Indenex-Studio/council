@@ -108,6 +108,13 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn former_reviewers(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let db = self.conn();
+        let mut stmt = db.prepare("SELECT account_id, name FROM former_reviewers WHERE project_id=?1")?;
+        let rows = stmt.query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn account_name(&self, id: &str) -> Result<Option<String>> {
         Ok(self.conn().query_row("SELECT name FROM accounts WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
