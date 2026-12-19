@@ -23,7 +23,10 @@
 
   let tab = $state<"timeline" | "changes">("timeline");
   // The parent keys this component by conversation, including all asynchronous actions.
-  const timeline = new Timeline<import("../lib/api.svelte").ThreadView>(untrack(() => id), true, () => scroller);
+  const owner = untrack(() => projects.workers.find(w => w.thread.id === id)?.thread);
+  const timeline = new Timeline<import("../lib/api.svelte").ThreadView>(untrack(() => id), true, () => scroller,
+    JSON.stringify([owner?.project_id, owner?.account_id, owner?.session_id]),
+    untrack(() => app.view.kind === "thread" ? app.view.projectId : owner?.project_id));
   const draft = draftFor("ThreadView:" + timeline.id);
   onMount(() => timeline.start());
   let changes = $state<FileChange[] | null>(null);
@@ -128,11 +131,12 @@
       if (!force) return;
     }
     if (!confirm(`Remove the thread “${t.title}” from Council?`)) return;
+    const projectId = t.project_id;
     const ok = await projects.run(() => api.threadRemove(id, delWt, force));
-    if (ok !== undefined && timeline.active) {
+    if (ok !== undefined) {
       await projects.loadWorkers();
-      if (!timeline.active) return;
-      app.view = { kind: "project", id: t.project_id, section: "chat" };
+      if (app.view.kind !== "thread" || app.view.id !== id) return;
+      app.view = { kind: "project", id: projectId, section: "chat" };
     }
   }
   async function doSwitch() {
@@ -273,7 +277,7 @@
 {i.data.output}{/if}</pre>
               {/if}
             </div>
-          {:else if i.kind === "approval"}
+          {:else if i.kind === "approval" && timeline.verified}
             <div class="approval card" class:open={i.status === "open"}>
               <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
               <div><b>{i.text}</b></div>
@@ -287,7 +291,7 @@
                 </div>
               {/if}
             </div>
-          {:else if i.kind === "denied"}
+          {:else if i.kind === "denied" && timeline.verified}
             <div class="approval card">
               <div class="small muted">Blocked by the “{profileLabel[t.profile]}” profile</div>
               <pre class="io">{i.text}</pre>
@@ -313,7 +317,7 @@
             <div class="system small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
           {:else if i.kind === "error"}
             <div class="error-box small">{i.text}</div>
-          {:else}
+          {:else if i.kind === "system"}
             <div class="system small muted">{i.text}</div>
           {/if}
           {/if}
@@ -323,7 +327,7 @@
         {:else if t.status === "working"}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
-        <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={id} mine=".user" />
+        <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />
     </div>
     {:else}
       <div class="scroll">
@@ -345,7 +349,7 @@
       </div>
     {/if}
 
-    {#each projects.openDecisions.filter((d) => d.thread_id === id) as d (d.id)}<DecisionCard {d} />{/each}
+    {#each timeline.verified ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} />{/each}
     <div class="composer card">
       <textarea rows="2" bind:value={draft.text} onkeydown={onKey} placeholder={busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={(x) => (draft.text = joinText(draft.text, x))} /><button class="primary" onclick={send} disabled={!draft.text.trim() || t.status === "done"}>Send</button></div>

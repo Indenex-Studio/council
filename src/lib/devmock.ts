@@ -321,6 +321,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
         return {
+          decisions: mockDecisions.filter(d => !d.answer && d.thread_id === thread.id),
           thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), running: true,
           dirty: args.limit ? null : true,
           delivery: args.limit ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },

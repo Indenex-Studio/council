@@ -1,7 +1,8 @@
 import { tick } from "svelte";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
-export const PAGE = 40;
+import { historyCache, onForget, PAGE, MAX_WINDOW } from "./historyCache";
+export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
 class Draft {
@@ -32,6 +33,19 @@ export function anchor(s?: HTMLElement) {
 // even while the originating component is unmounted. Only copy matching thread IDs
 // into a view once its snapshot establishes which seats belong to it.
 const streams = new Map<string, string>();
+onForget(removal => {
+  if (!removal) {
+    drafts.clear();
+    streams.clear();
+    return;
+  }
+  const { kind, id } = removal;
+  if (kind === "thread") streams.delete(id);
+  if (kind === "chat") {
+    drafts.delete("ask:" + id);
+    drafts.delete("group:" + id);
+  } else drafts.delete((kind === "thread" ? "ThreadView:" : "ProjectChat:") + id);
+});
 const observers = new Set<(e: ThreadEvent) => void>();
 let listening = false;
 function ended(e: ThreadEvent) {
@@ -45,6 +59,7 @@ function observe(cb: (e: ThreadEvent) => void) {
     void onEvent<ThreadEvent>("thread-event", e => {
       if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
       else if (ended(e)) streams.delete(e.thread_id);
+      historyCache.item(e);
       for (const notify of observers) notify(e);
     }).catch(() => { listening = false; });
   }
@@ -66,18 +81,61 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private restore = false;
   private git?: Pick<ThreadView, "dirty" | "delivery">;
 
-  constructor(readonly id: string, private worker: boolean, private scroller: () => HTMLElement | undefined) {}
+  verified = $state(false);
+  private kind: "thread" | "project";
+  private cached?: T;
+
+  constructor(readonly id: string, private worker: boolean, private scroller: () => HTMLElement | undefined,
+              private scope = "", private projectId?: string) {
+    this.kind = worker ? "thread" : "project";
+    this.cached = historyCache.get<T>(this.kind, id, scope);
+    if (this.cached && "thread" in this.cached && projectId && this.cached.thread.project_id !== projectId) {
+      historyCache.drop(this.kind, id);
+      this.cached = undefined;
+    }
+    if (this.cached) {
+      this.limit = historyCache.windowSize(this.kind, id);
+      this.view = this.preview(this.cached);
+      this.syncLive(this.cached);
+    }
+  }
+
+  // Keep unverified actions out of the component tree, including generic row fallbacks.
+  private preview(v: T): T {
+    const actions = v.items.some(i => i.kind === "approval" || i.kind === "denied");
+    return { ...v, decisions: [], items: actions ? v.items.filter(i => i.kind !== "approval" && i.kind !== "denied") : v.items };
+  }
+
+  private syncLive(v: ProjectChat | ThreadView) {
+    const ids = "thread" in v ? [v.thread.id] : [v.coordinator?.id, v.reviewer?.id];
+    this.live = Object.fromEntries(ids.flatMap(id => id && streams.has(id) ? [[id, streams.get(id)!]] : []));
+  }
 
   start() {
     const stop = observe(e => this.event(e));
-    const decisions = this.worker ? null : onEvent<{ decision: Decision }>("decision", e => {
-      if (e.decision.project_id === this.id) this.schedule();
+    const forget = onForget(removal => {
+      if (removal && !(removal.kind === this.kind && removal.id === this.id) &&
+          !(removal.kind === "project" && removal.id === this.projectId)) return;
+      this.active = false;
+      this.view = null;
+      this.cached = undefined;
+      this.live = {};
+      this.verified = false;
+      clearTimeout(this.timer);
+    });
+    const decisions = onEvent<{ decision: Decision }>("decision", e => {
+      if (this.worker ? e.decision.thread_id === this.id : e.decision.project_id === this.id) {
+        this.verified = false;
+        this.request++;
+        this.schedule();
+      }
     });
     void this.refresh();
     return () => {
       this.active = false;
       clearTimeout(this.timer);
       stop();
+      forget();
       void decisions?.then(unsubscribe => unsubscribe());
     };
   }
@@ -95,6 +153,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const v = this.view;
     const id = e.thread_id;
     if (this.worker && id !== this.id) return;
+    if ((e.kind === "item" || e.kind === "item_updated") && e.item.thread_id !== id) return;
     if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
     if (!v && e.kind === "delta") return;
     if (e.kind === "delta") {
@@ -109,9 +168,19 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       return;
     }
     if (ended(e)) delete this.live[id];
+    if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval" && !this.worker) {
+      this.verified = false;
+    }
+    if (this.loading && (v || this.worker)) this.request++;
+    if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
+      const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
+      if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
+    }
     // Keep the first visible row when new items arrive while reading older history.
-    if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id)) this.limit++;
+    if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
+        (this.limit > PAGE || this.worker)) this.limit++;
     if (this.worker && e.kind === "status") void this.metadata();
+    if (e.kind === "item" || e.kind === "item_updated") this.cached = undefined;
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const items = v.items.slice();
       const index = items.findIndex(i => i.id === e.item.id);
@@ -120,7 +189,6 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.view = { ...v, items };
       // Don't let an in-flight snapshot undo this event. Retry the expanded window.
       if (!this.loading) return;
-      this.request++;
     }
     this.schedule();
   }
@@ -140,6 +208,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   older(all = false) {
     this.scroller()?.dispatchEvent(new Event("unpin"));
+    this.cached = undefined;
     this.limit = all ? undefined : (this.limit ?? 0) + PAGE;
     this.restore = !all;
     return this.refresh();
@@ -151,12 +220,34 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     this.loading = true;
     this.error = "";
     try {
-      const v = this.worker ? await api.threadGet(this.id, this.limit) : await api.projectChat(this.id, this.limit);
+      const cached = this.limit === historyCache.windowSize(this.kind, this.id) ? this.cached : undefined;
+      const args: [string, number | undefined, string?] = [this.id, this.limit];
+      if (cached?.revision) args.push(cached.revision);
+      const response = this.worker ? await api.threadGet(...args) : await api.projectChat(...args);
       if (!this.active || request !== this.request) return;
+      const seats = "thread" in response ? [response.thread] : [response.coordinator, response.reviewer];
+      const project = this.worker ? this.projectId : this.id;
+      if (("thread" in response && response.thread.id !== this.id) ||
+          (project && seats.some(t => t && t.project_id !== project)) ||
+          response.items.some(i => !seats.some(t => t?.id === i.thread_id))) {
+        throw new Error("Mismatched timeline");
+      }
+      if (response.unchanged && (!cached || response.revision !== cached.revision)) throw new Error("Invalid timeline revision");
+      const v = response.unchanged && cached
+        ? { ...response, items: cached.items, has_older: cached.has_older, unchanged: false }
+        : response;
       const restore = this.restore ? anchor(this.scroller()) : undefined;
       this.restore = false;
-      const ids = "thread" in v ? [v.thread.id] : [v.coordinator?.id, v.reviewer?.id];
-      this.live = Object.fromEntries(ids.flatMap(id => id && streams.has(id) ? [[id, streams.get(id)!]] : []));
+      this.syncLive(v);
+      this.verified = true;
+      this.cached = undefined;
+      if (this.limit && this.limit <= MAX_WINDOW) historyCache.put(this.id, v, this.scope, this.limit);
+      else {
+        const prior = historyCache.get<T>(this.kind, this.id, this.scope);
+        if (!prior || prior.items.at(-1)?.id !== v.items.at(-1)?.id) {
+          historyCache.put(this.id, { ...v, revision: "", items: v.items.slice(-PAGE), has_older: v.has_older || v.items.length > PAGE }, this.scope);
+        }
+      }
       this.view = { ...v, ...this.git } as T;
       if (this.worker && !this.gitRequest) void this.metadata();
       if (restore) {
@@ -164,7 +255,17 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         restore();
       }
     } catch (e) {
-      if (this.active && request === this.request) this.error = String(e);
+      if (this.active && request === this.request) {
+        if (this.verified && !/no (thread|project) with id|mismatched|invalid timeline/i.test(String(e))) {
+          this.error = String(e);
+          return;
+        }
+        historyCache.drop(this.kind, this.id);
+        this.view = null;
+        this.verified = false;
+        this.cached = undefined;
+        this.error = String(e);
+      }
     } finally {
       if (this.active && request === this.request) this.loading = false;
     }

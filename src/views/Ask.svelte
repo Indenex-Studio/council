@@ -80,8 +80,7 @@
     if (!v || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
     const ok = await chat.run(() => api.chatDelete(id));
-    if (ok !== undefined && chat.view?.chat.id === id) {
-      await chat.open(null);
+    if (ok !== undefined) {
       await chat.loadRecent();
     }
   }
@@ -121,7 +120,7 @@
           </div>
         {/each}
       {/if}
-      {#if v}<JumpNav {scroller} reveal={() => v?.has_older && chat.older(undefined, true)} key={v.chat.id} mine=".prompt" />{/if}
+      {#if v}<JumpNav {scroller} reveal={() => v?.has_older && chat.older(undefined, true)} key={"chat:" + v.chat.id} mine=".prompt" />{/if}
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}

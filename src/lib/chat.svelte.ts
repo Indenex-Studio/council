@@ -2,6 +2,7 @@
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
 import { tick } from "svelte";
 import { anchor, PAGE } from "./timeline.svelte";
+import { historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
@@ -33,9 +34,21 @@ class ChatStore {
   private prepend?: HTMLElement;
   loading = $state(false);
 
+  constructor() {
+    onForget(removal => {
+      if (!removal || (removal.kind === "chat" && removal.id === this.target) ||
+          (removal.kind === "project" && (!this.view || this.view.chat.project_id === removal.id))) {
+        void this.open(null);
+        this.live = {};
+        this.activity = {};
+      }
+    });
+  }
+
   async init() {
     if (this.started) return;
     this.started = true;
+    await onEvent<Removal>("history-removed", forgetHistory);
     await onEvent<ChatEvent>("chat-event", (e) => this.onChatEvent(e));
     await onEvent<GroupState>("group-state", (g) => {
       if (this.target !== g.chat_id) return;
@@ -66,8 +79,10 @@ class ChatStore {
     this.error = null;
     this.group = null;
     this.loading = false;
-    if (id !== this.view?.chat.id) this.view = null;
-    if (id) await this.read(id);
+    const cached = id ? historyCache.get<ChatView>("chat", id) : undefined;
+    if (cached && id) this.limit = historyCache.windowSize("chat", id);
+    this.view = cached ?? null;
+    if (id) await this.read(id, cached);
   }
 
   async older(scroller?: HTMLElement, all = false) {
@@ -78,12 +93,21 @@ class ChatStore {
     await this.read(this.target);
   }
 
-  private async read(id: string) {
+  private async read(id: string, cached?: ChatView) {
     const request = ++this.request;
     this.loading = true;
     try {
-      const v = await api.chatGet(id, this.limit);
-      if (request !== this.request || v.chat.id !== this.target) return;
+      const response = cached?.revision ? await api.chatGet(id, this.limit, cached.revision) : await api.chatGet(id, this.limit);
+      if (request !== this.request || id !== this.target) return;
+      if (response.chat.id !== id || response.messages.some(m => m.chat_id !== id) ||
+          (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
+      const v = response.unchanged && cached
+        ? { ...response, messages: cached.messages, has_older: cached.has_older, unchanged: false }
+        : response;
+      if (this.limit && this.limit <= MAX_WINDOW) historyCache.put(id, v, "", this.limit);
+      else if (!historyCache.get("chat", id)) {
+        historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE });
+      }
       const restore = anchor(this.prepend);
       this.prepend = undefined;
       this.view = v;
@@ -98,7 +122,11 @@ class ChatStore {
         if (request === this.request) restore();
       }
     } catch (e) {
-      if (request === this.request) this.error = String(e);
+      if (request === this.request) {
+        historyCache.drop("chat", id);
+        this.view = null;
+        this.error = String(e);
+      }
     } finally {
       if (request === this.request) this.loading = false;
     }
@@ -112,6 +140,7 @@ class ChatStore {
   private onChatEvent(e: ChatEvent) {
     if (e.kind === "delta") this.live[e.message_id] = (this.live[e.message_id] ?? "") + e.text;
     else if (e.kind === "activity") this.activity[e.message_id] = e.text;
+    if (e.kind === "changed" || e.kind === "finished") historyCache.drop("chat", e.chat_id);
     if (this.target !== e.chat_id) {
       if (e.kind === "finished") {
         delete this.live[e.message_id];
