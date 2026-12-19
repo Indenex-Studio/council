@@ -129,6 +129,31 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn local(st: &Arc<AppState>, sink: &Sink, thread: &Thread, account: &crate::backends::Account, spec: &LaunchSpec) -> Self {
+        Self {
+            st: st.clone(),
+            sink: sink.clone(),
+            thread_id: thread.id.clone(),
+            generation: thread.generation,
+            kind: account.kind,
+            account_id: account.id.clone(),
+            label: account.name.clone(),
+            status: "starting".into(),
+            interrupting: false,
+            stopping: false,
+            raw: vec![],
+            approvals: HashMap::new(),
+            rpc_next: 0,
+            init_id: 0,
+            thread_req_id: 0,
+            resuming: false,
+            codex_thread: None,
+            codex_turn: None,
+            queued: vec![],
+            spec: spec.clone(),
+        }
+    }
+
     fn set_status(&mut self, s: &str, error: Option<&str>) {
         if self.status == s && error.is_none() {
             return;
@@ -200,6 +225,25 @@ impl Ctx {
                     if let Ok(it) = self.st.store.update_item(&it.id, None, Some(&data), Some(if is_error { "error" } else { "ok" })) {
                         emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
                     }
+                }
+            }
+            BackendEvent::ApprovalCancelled { id } => {
+                // The CLI request ID is distinct from Council's persisted item ID.
+                // Revoke in memory first, even if SQLite cannot expire the card.
+                let cancelled: Vec<_> = self.approvals.iter()
+                    .filter(|(_, (req, _))| req.as_str() == Some(id.as_str()))
+                    .map(|(item, _)| item.clone()).collect();
+                if cancelled.is_empty() {
+                    return;
+                }
+                for item in cancelled {
+                    self.approvals.remove(&item);
+                    if let Ok(it) = self.st.store.update_item(&item, None, None, Some("expired")) {
+                        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+                    }
+                }
+                if self.approvals.is_empty() && self.status == "waiting_for_you" {
+                    self.set_status("working", None);
                 }
             }
             BackendEvent::ApprovalNeeded { id, tool, summary, input } => {
@@ -313,28 +357,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
     for _attempt in 0..8 {
-        let mut ctx = Ctx {
-            st: st.clone(),
-            sink: sink.clone(),
-            thread_id: thread_id.clone(),
-            generation: thread.generation,
-            kind: account.kind,
-            account_id: account.id.clone(),
-            label: account.name.clone(),
-            status: "starting".into(),
-            interrupting: false,
-            stopping: false,
-            raw: vec![],
-            approvals: HashMap::new(),
-            rpc_next: 0,
-            init_id: 0,
-            thread_req_id: 0,
-            resuming: false,
-            codex_thread: None,
-            codex_turn: None,
-            queued: vec![],
-            spec: spec.clone(),
-        };
+        let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         let plan = crate::backends::plan(&spec);
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
@@ -372,6 +395,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
         }
         loop {
             tokio::select! {
+                // Consume already-readable cancellation frames before a queued answer.
+                biased;
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -1008,6 +1033,39 @@ mod worker_tests {
         assert_eq!(st.store.thread(&thread.id).unwrap().generation, thread.generation);
         st.store.conn().execute_batch("DROP TRIGGER fail_start").unwrap();
         st.store.begin_local_run(&thread.id, "a", thread.generation).unwrap();
+    }
+
+    #[test]
+    fn claude_cancel_expires_only_the_matching_live_web_request() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        ctx.set_status("waiting_for_you", None);
+        let waiting = st.store.thread(&thread.id).unwrap();
+        let input = json!({"url": "https://example.org/path"});
+        let mut add = |id: &str| {
+            let it = st.store.add_item(&thread.id, "approval", "WebFetch", "fetch",
+                Some(&json!({"input": input})), Some("open"), Some(id)).unwrap();
+            ctx.approvals.insert(it.id.clone(), (json!(id), input.clone()));
+            it
+        };
+        let first = add("one");
+        let second = add("two");
+        let cancel = |ctx: &mut Ctx, id: &str| {
+            let frame = json!({"type": "control_cancel_request", "request_id": id});
+            for e in claude::parse_line(&frame.to_string()) { ctx.apply(e); }
+        };
+        cancel(&mut ctx, "one");
+        cancel(&mut ctx, "one");
+        assert_eq!(st.store.item(&first.id).unwrap().status.as_deref(), Some("expired"));
+        // Even a stale open row and waiting status cannot restore the grant.
+        assert!(validate_site(&waiting, thread.generation, &first, ctx.approvals.get(&first.id), "example.org").is_err());
+        validate_site(&waiting, thread.generation, &second, ctx.approvals.get(&second.id), "example.org").unwrap();
+        assert_eq!(ctx.status, "waiting_for_you");
+        cancel(&mut ctx, "two");
+        assert!(ctx.approvals.is_empty());
+        assert_eq!(ctx.status, "working");
+        assert!(st.settings().allowed_sites.is_empty());
     }
 
     #[test]
