@@ -57,6 +57,9 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
             bail!("This worker is already running");
         }
         st.store.require_dispatch_clear(&thread_id)?;
+        if st.store.thread(&thread_id)?.account_id.as_deref() != Some(spec.account.id.as_str()) {
+            bail!("The account changed while starting this session. Try again.");
+        }
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
@@ -69,7 +72,6 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
         let _ = super::waiters::cancel(&st, &thread_id, false).await;
-        st.workers.lock().await.remove(&thread_id);
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -81,6 +83,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
             }
             emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
         }
+        st.workers.lock().await.remove(&thread_id);
     });
     Ok(())
 }

@@ -419,6 +419,18 @@ impl Store {
         self.set_thread(id, "branch", &branch)?;
         self.set_thread(id, "base", &base)
     }
+    /// The previous runner's limit and CLI session belong to its account.
+    /// Leave owner decisions and the explicit-resume flag untouched.
+    pub(crate) fn replace_seat_account(&self, id: &str, backend: &str, account_id: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET backend=?2, account_id=?3, model=NULL, session_id=NULL,
+             status='stopped', error=NULL, updated_at=?4 WHERE id=?1 AND kind IN ('coordinator','reviewer')",
+            params![id, backend, account_id, now_ms()],
+        )?;
+        if changed != 1 { bail!("No such project seat"); }
+        Ok(())
+    }
+
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.set_thread(id, "backend", &backend)?;
         self.set_thread(id, "account_id", &account_id)?;

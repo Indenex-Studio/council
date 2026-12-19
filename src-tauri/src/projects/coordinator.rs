@@ -138,10 +138,16 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     if let Some(t) = st.store.seat_thread(&project.id, kind)? {
         let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
         if want.is_some() && t.account_id != want {
-            // The project setting changed: move the seat to the new account (a fresh session).
+            // Serialize the binding change with process registration. A
+            // usage-limited process can still own the old account.
+            let workers = st.workers.try_lock().context("Seat is busy. Try again.")?;
+            if workers.contains_key(&t.id) {
+                bail!("Stop the current {kind} before changing its account");
+            }
+            st.store.require_dispatch_clear(&t.id)?;
             let a = st.store.account(want.as_deref().unwrap_or(""))?;
-            st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
-            st.store.set_thread_session(&t.id, None)?;
+            check_account(st, &a)?;
+            st.store.replace_seat_account(&t.id, a.kind.as_str(), &a.id)?;
         }
         return st.store.thread(&t.id);
     }
@@ -150,6 +156,7 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
         _ => project.coordinator_account_id.clone().context("Pick the coordinator's account in the project chat first")?,
     };
     let a = st.store.account(&account_id)?;
+    check_account(st, &a)?;
     let title = if kind == "reviewer" { "Reviewer" } else { "Coordinator" };
     let t = st.store.create_thread_kind(&project.id, title, "Project chat", a.kind.as_str(), &a.id, None, "read_only", "user", kind)?;
     // Read-only, in the repo (or the files folder when there is no repo).
@@ -163,21 +170,43 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     st.store.thread(&t.id)
 }
 
+fn check_account(st: &AppState, account: &Account) -> Result<()> {
+    if account.kind == BackendKind::Claude && crate::chats::limits(st).iter().any(|l|
+        l.account_id == account.id && l.limited &&
+        l.resets_at.is_none_or(|at| at > crate::store::now_ms() / 1000)) {
+        bail!(super::worker::CLAUDE_LIMIT);
+    }
+    Ok(())
+}
+
+pub(super) fn destination(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
+    let t = seat(st, project, kind)?;
+    st.store.require_dispatch_clear(&t.id)?;
+    require_available(&t)?;
+    if let Some(id) = &t.account_id { check_account(st, &st.store.account(id)?)?; }
+    Ok(t)
+}
+
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
-pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+pub async fn deliver(st: &Arc<AppState>, sink: &Sink, destination: &Thread, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
+    let thread_id = destination.id.as_str();
+    let workers = st.workers.lock().await;
     let seat = st.store.thread(thread_id)?;
+    if destination.account_id != seat.account_id {
+        bail!("The selected account changed. Your message was not sent.");
+    }
+    let sender = workers.get(thread_id).cloned();
+    drop(workers);
     if seat.kind == "worker" { bail!("Use worker messaging for a worker"); }
     require_available(&seat)?;
     st.store.require_dispatch_clear(thread_id)?;
-    if super::is_running(st, thread_id).await {
+    if let Some(sender) = sender {
         let (reply, accepted) = tokio::sync::oneshot::channel();
-        super::command(st, thread_id, super::worker::Cmd::SeatMessage {
-            text: sent.to_string(), reply,
-        }).await?;
+        sender.send(super::worker::Cmd::SeatMessage { text: sent.to_string(), reply })
+            .map_err(|_| anyhow::anyhow!("Session stopped before accepting your message"))?;
         accepted.await.context("Session stopped before accepting your message")??;
     } else {
-        let t = st.store.thread(thread_id)?;
-        let spec = super::worker_spec(st, &t).await?;
+        let spec = super::worker_spec(st, &seat).await?;
         super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await?;
     }
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
@@ -218,20 +247,13 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
     let chat = if images.is_empty() { json!({"chat": uuid::Uuid::new_v4().to_string()}) } else { json!({"chat": uuid::Uuid::new_v4().to_string(), "images": images}) };
     let me = st.settings().user_name;
-    // Check both recipients before taking notes or submitting to either.
-    for (selected, kind) in [(to_coordinator, "coordinator"), (to_reviewer, "reviewer")] {
-        if selected {
-            if let Some(t) = st.store.seat_thread(project_id, kind)? {
-                st.store.require_dispatch_clear(&t.id)?;
-                require_available(&t)?;
-            }
-        }
-    }
-    if to_coordinator {
-        let c = seat(&st, &project, "coordinator")?;
+    // Resolve both selected accounts before taking notes or submitting to either.
+    let coordinator = to_coordinator.then(|| destination(&st, &project, "coordinator")).transpose()?;
+    let reviewer = to_reviewer.then(|| destination(&st, &project, "reviewer")).transpose()?;
+    if let Some(c) = coordinator {
         let notes = take_notes(&st, project_id);
         let sent = if notes.is_empty() { format!("{text}{marks}") } else { format!("{}\n\n{text}{marks}", notes.join("\n")) };
-        if let Err(err) = deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await {
+        if let Err(err) = deliver(&st, &sink, &c, "user", &me, text, &sent, Some(chat.clone())).await {
             let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
             pending.entry(project_id.to_owned()).or_default().splice(..0, notes);
             return Err(err);
@@ -241,8 +263,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             emit_item(&sink, &it);
         }
     }
-    if to_reviewer {
-        let r = seat(&st, &project, "reviewer")?;
+    if let Some(r) = reviewer {
         // The reviewer sees what the coordinator said since the reviewer last spoke.
         let mut context = String::new();
         if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
@@ -252,7 +273,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             }
         }
         let sent = format!("{context}[{me}]: {text}{marks}");
-        deliver(&st, &sink, &r.id, "user", &me, text, &sent, Some(chat)).await?;
+        deliver(&st, &sink, &r, "user", &me, text, &sent, Some(chat)).await?;
     }
     Ok(())
 }

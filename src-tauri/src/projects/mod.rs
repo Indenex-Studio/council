@@ -1157,13 +1157,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminated_limited_seat_switches_only_to_available_destination() {
+        let (_dir, st, sink, _, mut p) = setup(false);
+        let old = st.store.add_account(BackendKind::Claude, "Previous", Some(std::path::Path::new("fixture-old"))).unwrap();
+        let new = st.store.add_account(BackendKind::Claude, "Replacement", Some(std::path::Path::new("fixture-new"))).unwrap();
+        crate::chats::set_limit(&st, &sink, &old.id, true, None);
+        for kind in ["coordinator", "reviewer"] {
+            let t = st.store.create_thread_kind(&p.id,"Seat","Chat","claude",&old.id,None,"read_only","user",kind).unwrap();
+            st.store.set_thread_session(&t.id,Some("old-session")).unwrap();
+            st.store.set_thread_status(&t.id,"usage_limit",None).unwrap();
+            if kind == "coordinator" { p.coordinator_account_id = Some(new.id.clone()); }
+            else { p.reviewer_account_id = Some(new.id.clone()); }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(),tx);
+            assert!(coordinator::destination(&st,&p,kind).is_err());
+            assert_eq!(st.store.thread(&t.id).unwrap().account_id.as_ref(), Some(&old.id));
+            assert!(rx.try_recv().is_err());
+            st.workers.lock().await.remove(&t.id);
+            crate::chats::set_limit(&st,&sink,&new.id,true,None);
+            assert!(coordinator::destination(&st,&p,kind).is_err());
+            assert_eq!(st.store.thread(&t.id).unwrap().session_id.as_deref(),Some("old-session"));
+            crate::chats::set_limit(&st,&sink,&new.id,false,None);
+            let selected = coordinator::destination(&st,&p,kind).unwrap();
+            assert_eq!(selected.account_id.as_ref(),Some(&new.id));
+            assert_eq!(selected.status,"stopped");
+            assert!(selected.session_id.is_none());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(t.id.clone(),tx);
+            assert!(coordinator::deliver(&st,&sink,&t,"user","Owner","Stale","Stale",None).await.is_err());
+            assert!(rx.try_recv().is_err());
+            let submit = || coordinator::deliver(&st,&sink,&selected,"user","Owner","Follow up","Follow up",None);
+            let (result, ()) = tokio::join!(submit(),worker::seat_reply(&st,&sink,&t.id,&mut rx,false));
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn claude_usage_limit_before_or_during_chat_send_rejects_without_submission() {
         for behind_turn in [false, true] {
             let (_dir, st, sink, _, p) = setup(false);
             let t = st.store.create_thread_kind(&p.id,"Seat","Chat","claude","a",None,"read_only","user","coordinator").unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             st.workers.lock().await.insert(t.id.clone(),tx);
-            let submit = || coordinator::deliver(&st,&sink,&t.id,"user","Owner","Draft","Draft",None);
+            let submit = || coordinator::deliver(&st,&sink,&t,"user","Owner","Draft","Draft",None);
             let (result, ()) = tokio::join!(submit(),worker::limited_seat(&st,&sink,&t.id,&mut rx,behind_turn));
             assert!(result.unwrap_err().to_string().contains("usage limit"));
             assert_eq!(st.store.thread(&t.id).unwrap().status,"usage_limit");
@@ -1179,7 +1215,7 @@ mod tests {
         let t = st.store.create_thread_kind(&p.id,"Seat","Chat","claude","a",None,"read_only","user","coordinator").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         st.workers.lock().await.insert(t.id.clone(),tx);
-        let submit = || coordinator::deliver(&st,&sink,&t.id,"user","Owner","Follow up","Follow up",None);
+        let submit = || coordinator::deliver(&st,&sink,&t,"user","Owner","Follow up","Follow up",None);
         let (result, ()) = tokio::join!(submit(),worker::seat_reply(&st,&sink,&t.id,&mut rx,true));
         assert!(result.unwrap_err().to_string().contains("Interruption"));
         interrupt(&st,&t.id).await.unwrap();
