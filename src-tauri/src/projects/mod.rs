@@ -747,11 +747,10 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
     let thread = st.store.thread(thread_id)?;
-    if from == "Coordinator" || from == "Council" {
-        st.store.require_dispatch_clear(thread_id)?;
-        if thread.status == "queued" {
-            bail!("This worker must start through the queue");
-        }
+    // A running process is not permission to bypass a project or manual hold.
+    st.store.require_dispatch_clear(thread_id)?;
+    if thread.status == "queued" {
+        bail!("This worker must start through the queue");
     }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
@@ -1170,6 +1169,26 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+    }
+
+    #[tokio::test]
+    async fn direct_messages_cannot_steer_held_or_interrupted_running_workers() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let make = |name| st.store.create_thread(&p.id, name, name, "codex", "a", None, "read_only", "user").unwrap();
+        let sibling = make("Sibling");
+        let t = make("Running");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        st.store.set_thread_status(&t.id, "working", None).unwrap();
+        let d = st.store.add_decision(&p.id, &sibling.id, "Worker", "Proceed?", &[], None).unwrap();
+        for sender in ["Owner", "Coordinator", "Council"] {
+            assert!(send(st.clone(), sink.clone(), &t.id, "Continue", sender).await.is_err());
+        }
+        st.store.answer_decision(&d.id, "Yes").unwrap();
+        st.store.set_delivery_paused(&t.id, true).unwrap();
+        assert!(send(st.clone(), sink, &t.id, "Continue", "Owner").await.is_err());
+        assert!(st.store.items(&t.id, None).unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
