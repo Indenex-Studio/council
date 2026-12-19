@@ -50,19 +50,22 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
 pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    {
+    let old = {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
         check()?;
-        w.insert(thread_id.clone(), (spec.account.id.clone(), tx.clone()));
-    }
-    if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
-    }
-    let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-    st.store.set_thread_status(&thread_id, "starting", None)?;
+        // Publish the sender only when setup and the first queued message are
+        // complete. Other senders must not overtake the initial message.
+        if let Some(m) = first {
+            tx.send(Cmd::Send(m)).map_err(|_| anyhow::anyhow!("Worker queue closed"))?;
+        }
+        let old = st.store.thread(&thread_id)?.status;
+        st.store.set_thread_status(&thread_id, "starting", None)?;
+        w.insert(thread_id.clone(), (spec.account.id.clone(), tx));
+        old
+    };
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
@@ -278,11 +281,27 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+// Keep a single receiver for the worker lifetime. During a startup retry
+// only messages already removed from the channel need to be carried over.
+// Unread sends and controls stay in FIFO order, including concurrent arrivals.
+struct StartupInbox {
+    rx: mpsc::UnboundedReceiver<Cmd>,
+    waiting: Vec<String>,
+}
+
+impl StartupInbox {
+    fn begin_attempt(&mut self) -> (Vec<String>, &mut mpsc::UnboundedReceiver<Cmd>) {
+        (std::mem::take(&mut self.waiting), &mut self.rx)
+    }
+}
+
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
+    let mut inbox = StartupInbox { rx, waiting: vec![] };
     for _attempt in 0..8 {
+        let (queued, rx) = inbox.begin_attempt();
         let mut ctx = Ctx {
             st: st.clone(),
             sink: sink.clone(),
@@ -301,7 +320,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             resuming: false,
             codex_thread: None,
             codex_turn: None,
-            queued: vec![],
+            queued,
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
@@ -383,20 +402,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
                 spec.disable_mcp.retain(|n| *n != name);
-                // Put back the messages that were waiting, then retry.
-                while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
-                    }
-                }
-                let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
-                }
-                if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
-                    e.1 = tx2;
-                }
-                rx = rx2;
+                inbox.waiting = ctx.queued;
                 continue;
             }
         }
@@ -890,4 +896,41 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
     Ok(CloudTurn::Failed(tail))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_preserves_accepted_messages_and_controls_across_startup() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inbox = StartupInbox { rx, waiting: vec![] };
+        let (mut queued, rx) = inbox.begin_attempt();
+        tx.send(Cmd::Send("first".into())).unwrap();
+        let Cmd::Send(first) = rx.try_recv().unwrap() else { panic!("missing first send") };
+        queued.push(first);
+
+        // Force a concurrent sender into the interval between attempts,
+        // without relying on a sleep or launching a CLI.
+        let concurrent = tx.clone();
+        let (go, ready) = tokio::sync::oneshot::channel();
+        let sender = tokio::spawn(async move {
+            ready.await.unwrap();
+            concurrent.send(Cmd::Send("during".into())).unwrap();
+            concurrent.send(Cmd::Stop).unwrap();
+        });
+        tx.send(Cmd::Send("before".into())).unwrap();
+        inbox.waiting = queued;
+        go.send(()).unwrap();
+        sender.await.unwrap();
+        let (waiting, rx) = inbox.begin_attempt();
+        assert_eq!(waiting, ["first"]);
+        tx.send(Cmd::Send("after".into())).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "before"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "during"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send(m)) if m == "after"));
+        assert!(rx.try_recv().is_err());
+    }
 }
