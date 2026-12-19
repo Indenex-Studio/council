@@ -17,8 +17,11 @@
   autoClear(() => err, () => (err = null));
 
   $effect(() => {
-    if (projectId) void api.artifactsList(projectId).then((l) => (projectList = l));
+    let active = true;
+    projectList = [];
+    if (projectId) void api.artifactsList(projectId).then((l) => { if (active) projectList = l; });
     else void artifacts.load();
+    return () => { active = false; };
   });
 
   async function create() {

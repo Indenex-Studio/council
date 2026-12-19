@@ -492,11 +492,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return null;
       }
       case "account_limits": return [];
-      case "artifacts_list": return (scope ? scoped(arts) : arts).map(artView).sort((a, b) => b.updated_at - a.updated_at);
+      case "artifacts_list": return (scope ? scoped(arts) : arts.filter((a) => a.project_id === null)).map(artView).sort((a, b) => b.updated_at - a.updated_at);
       case "artifact_create": {
-        const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null };
+        const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null; expected_source?: { project_id: string | null } };
         const m = r.message_id ? byId(messages, r.message_id) : null;
-        const owner = m ? byId(chats, m.chat_id).project_id : scope?.id ?? null;
+        const owner = m ? byId(chats, m.chat_id).project_id : null;
+        if (m && r.expected_source && r.expected_source.project_id !== owner) throw new Error("The source chat changed projects");
         const seat = seats.find((s) => s.id === m?.seat_id);
         const a = { id: crypto.randomUUID(), project_id: owner, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
         arts.push(a);

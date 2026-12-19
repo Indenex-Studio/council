@@ -34,8 +34,8 @@ class ArtifactStore {
     app.rightTab = "artifact";
   }
 
-  async create(title: string, kind: ArtifactKind, lang: string | null, content: string, messageId: string | null) {
-    const a = await api.artifactCreate({ title, kind, lang, content, message_id: messageId });
+  async create(title: string, kind: ArtifactKind, lang: string | null, content: string, messageId: string | null, projectId: string | null = null) {
+    const a = await api.artifactCreate({ title, kind, lang, content, message_id: messageId, expected_source: { project_id: projectId } });
     await this.load();
     this.show(a.id);
     return a;

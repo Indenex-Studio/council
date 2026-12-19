@@ -694,7 +694,7 @@ export const api = {
   artifactsList: (projectId: string | null = null) => invoke<Artifact[]>("artifacts_list", { projectId }),
   artifactGet: (id: string) => invoke<{ artifact: Artifact; versions: ArtifactVersion[] }>("artifact_get", { id }),
   artifactRead: (id: string, n: number) => invoke<string>("artifact_read", { id, n }),
-  artifactCreate: (req: { title: string; kind: ArtifactKind; lang: string | null; content: string; message_id: string | null }) =>
+  artifactCreate: (req: { title: string; kind: ArtifactKind; lang: string | null; content: string; message_id: string | null; expected_source?: { project_id: string | null } }) =>
     invoke<Artifact>("artifact_create", { req }),
   artifactSave: (id: string, content: string, note: string | null, author: string | null = null) =>
     invoke<number>("artifact_save", { id, content, note, author }),

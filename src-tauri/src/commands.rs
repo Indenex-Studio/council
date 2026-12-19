@@ -230,7 +230,13 @@ pub fn artifact_read(st: State<'_, Shared>, id: String, n: i64) -> R<String> {
 }
 
 #[derive(Deserialize)]
+pub struct ArtifactSource {
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct NewArtifactReq {
+    expected_source: Option<ArtifactSource>,
     title: String,
     kind: String,
     lang: Option<String>,
@@ -243,20 +249,24 @@ pub struct NewArtifactReq {
 #[tauri::command]
 pub fn artifact_create(st: State<'_, Shared>, req: NewArtifactReq) -> R<Artifact> {
     let user_name = st.settings().user_name;
-    let (source_kind, chat_id, backend, label) = match &req.message_id {
+    let (source_kind, chat_id, project_id, backend, label) = match &req.message_id {
         Some(mid) => {
             let m = st.store.message(mid).map_err(err)?;
             let seat = m.seat_id.as_deref().map(|s| st.store.seat(s)).transpose().map_err(err)?;
             let backend = seat.as_ref().map(|s| s.backend.clone()).unwrap_or_else(|| "user".into());
             let label = if m.speaker == "user" { user_name.clone() } else { m.label.clone() };
-            ("message", Some(m.chat_id), backend, label)
+            let owner = st.store.chat(&m.chat_id).map_err(err)?.project_id;
+            if req.expected_source.as_ref().is_some_and(|s| s.project_id != owner) {
+                return Err("The source chat changed projects. Reopen it before saving.".into());
+            }
+            ("message", Some(m.chat_id), owner, backend, label)
         }
-        None => ("user", None, "user".to_string(), user_name.clone()),
+        None => ("user", None, None, "user".to_string(), user_name.clone()),
     };
     st.artifacts()
         .create(
             NewArtifact {
-                project_id: None,
+                project_id: project_id.as_deref(),
                 title: &req.title,
                 kind: &req.kind,
                 lang: req.lang.as_deref().filter(|l| !l.is_empty()),

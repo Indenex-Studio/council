@@ -159,11 +159,16 @@ impl<'a> Artifacts<'a> {
         validate(n.title, n.kind, n.lang, content)?;
         let id = uuid::Uuid::new_v4().to_string();
         let t = now_ms();
-        self.store.conn().execute(
+        let inserted = self.store.conn().execute(
             "INSERT INTO artifacts(id, project_id, title, kind, lang, source_kind, source_id, chat_id, author_backend, author_label, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11
+             WHERE ?6 <> 'message' OR EXISTS (
+                 SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat_id
+                 WHERE m.id=?7 AND c.id=?8 AND c.project_id IS ?2
+             )",
             params![id, n.project_id, n.title.trim(), n.kind, n.lang, n.source_kind, n.source_id, n.chat_id, n.author_backend, n.author_label, t],
         )?;
+        anyhow::ensure!(inserted == 1, "The artifact source changed. Reopen the chat before saving.");
         self.add_version(&id, content, Some("Created"), Some(n.author_label))?;
         self.get(&id)
     }
@@ -259,6 +264,31 @@ mod tests {
 
     fn new<'a>(title: &'a str, kind: &'a str) -> NewArtifact<'a> {
         NewArtifact { project_id: None, title, kind, lang: None, source_kind: "user", source_id: None, chat_id: None, author_backend: Some("user"), author_label: "You" }
+    }
+
+    #[test]
+    fn reply_artifacts_stay_private_when_the_chat_moves() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::in_memory().unwrap();
+        let arts = Artifacts { store: &store, data: t.path() };
+        store.conn().execute("INSERT INTO projects(id,name,created_at) VALUES ('A','First',1),('B','Second',1)", []).unwrap();
+        let chat = store.create_chat("group", "Context").unwrap();
+        store.set_chat_project(&chat.id, "A").unwrap();
+        let m = store.add_message(crate::store::NewMessage {
+            chat_id: &chat.id, seat_id: None, speaker: "seat", label: "Seat", text: "private", status: "done", exchange: 0,
+        }).unwrap();
+        let save = |owner| arts.create(NewArtifact {
+            source_kind: "message", project_id: owner, chat_id: Some(&chat.id), source_id: Some(&m.id),
+            ..new("Reply", "md")
+        }, "private");
+        assert!(save(None).is_err());
+        let a = save(Some("A")).unwrap();
+        store.set_chat_project(&chat.id, "B").unwrap();
+        assert!(save(Some("A")).is_err());
+        assert!(arts.list(None).unwrap().is_empty());
+        assert!(arts.list(Some("B")).unwrap().is_empty());
+        assert!(arts.list(Some("A")).unwrap()[0].chat_id.is_none());
+        assert_eq!(arts.read(&a.id, 1).unwrap(), "private");
     }
 
     #[test]

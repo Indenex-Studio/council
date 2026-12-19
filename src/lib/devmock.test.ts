@@ -327,6 +327,11 @@ describe("preview reference validation and event isolation", () => {
     expect((await cards())[0]).toMatchObject({ ...detached, id: card.id, title: "Keep", source_item: null });
     expect(await invoke("knowledge_get", { id: note.id, projectId })).toMatchObject({ ...detached, body: "Original" });
     expect(await invoke("artifacts_list", { projectId })).toMatchObject([{ title: "Saved", chat_id: null, source_id: null }]);
+    expect(await invoke("artifacts_list", { projectId: null })).toEqual([]);
+    await expect(invoke("artifact_create", { req: {
+      title: "Stale", kind: "md", content: "Private", message_id: sourceItem, expected_source: { project_id: "p1" },
+    } })).rejects.toThrow();
+    expect(await invoke("artifacts_list")).toEqual([]);
     for (const cmd of ["parked_list", "knowledge_list", "artifacts_list"]) {
       expect(await invoke(cmd, { projectId: "p2" })).toEqual([]);
     }

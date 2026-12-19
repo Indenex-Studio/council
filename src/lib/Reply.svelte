@@ -51,11 +51,11 @@
     try {
       if (i === null) {
         const first = text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 80) || "Reply";
-        await artifacts.create(`${m.label}: ${first}`, "md", null, text, m.id);
+        await artifacts.create(`${m.label}: ${first}`, "md", null, text, m.id, projectId);
       } else {
         const b = blocks[i];
         const k = kindOf(b.lang);
-        await artifacts.create(`${m.label}: ${b.lang || "code"} ${blocks.length > 1 ? `#${i + 1}` : ""}`.trim(), k.kind, k.lang, b.code, m.id);
+        await artifacts.create(`${m.label}: ${b.lang || "code"} ${blocks.length > 1 ? `#${i + 1}` : ""}`.trim(), k.kind, k.lang, b.code, m.id, projectId);
       }
     } catch (e) {
       chat.error = String(e);
