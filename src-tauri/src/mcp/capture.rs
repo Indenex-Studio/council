@@ -1,6 +1,6 @@
 //! Each cloud work turn owns a durable ticket. Only the local host can acknowledge
 //! a sealed manifest after verifying every referenced object in the private store.
-use super::{cloud_files, private, Grant, Owner};
+use super::{cloud_files, private, review, Grant, Owner};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -97,13 +97,13 @@ impl Capture {
     pub(crate) fn prompt(&self, base: &str) -> Result<String> {
         let db = private::open(&self.data)?;
         let mut start = 0u64;
-        let mut revision = base.to_string();
+        let mut revision = review::base(&db,&self.source)?.unwrap_or_else(|| base.to_string());
         let mut extra = "Append the basenames of all requested private deliverables from ignored .council-tmp/ in stable order. Never include secrets.".to_string();
         if let Some(raw) = self.raw(&db)? {
             let m = parse(&raw)?;
             revision = m.base;
             extra = format!("Require HEAD {} and append exactly these extra basenames in order: {:?}.",
-                m.head, m.files.iter().skip(1).map(|f| &f.name).collect::<Vec<_>>());
+                m.head, m.files.iter().skip(1).filter(|f| f.name != "review.bundle").map(|f| &f.name).collect::<Vec<_>>());
             for f in &m.files {
                 let n: u64 = db.query_row("SELECT received FROM files WHERE id=?", [self.id(f)?], |r| r.get(0))
                     .optional()?.unwrap_or(0);
@@ -139,6 +139,14 @@ Repeat with the first chunk increased by the count until the end marker appears.
         let raw = STANDARD.decode(header.strip_prefix(&format!("{prefix}manifest "))
             .and_then(|s| s.strip_suffix(" COUNCIL_FILE_V2")).context("wrong capture ticket")?)?;
         let m = parse(&raw)?;
+        if let Some(base) = review::base(&db,&self.source)? {
+            ensure!(base == m.base, "capture does not start at the Council launcher revision");
+            if m.head != base {
+                ensure!(m.files.iter().any(|f| f.name == "review.bundle"), "missing Git bundle");
+            } else {
+                ensure!(m.files[0].size == 0, "unchanged HEAD cannot have a patch");
+            }
+        }
         ensure!(db.execute("UPDATE captures SET manifest=?1 WHERE ticket=?2 AND acknowledged=0 AND (manifest IS NULL OR manifest=?1)",
             params![raw,self.ticket])? == 1, "snapshot changed");
         for f in m.files.iter().filter(|f| f.size == 0) {
@@ -148,17 +156,20 @@ Repeat with the first chunk increased by the count until the end marker appears.
         while let Some(frame) = lines.next() {
             if frame == end {
                 ensure!(lines.next().is_none(), "trailing output");
-                self.acknowledge(&mut db,&m)?;
-                return Ok(Some(format!("Private capture verified and saved for {}..{} ({} files, ticket {}).",
-                    m.base,m.head,m.files.len(),self.ticket)));
+                let exact = self.acknowledge(&mut db,&m)?;
+                let kind = if exact { "Git objects verified" } else { "file receipt only" };
+                return Ok(Some(format!("Private capture verified and saved ({kind}, {} files, ticket {}).",
+                    m.files.len(),self.ticket)));
             }
             cloud_files::ingest(&mut db,&self.source,&m.files,frame)?;
         }
         Ok(None)
     }
 
-    fn acknowledge(&self, db: &mut Connection, m: &Manifest) -> Result<()> {
+    fn acknowledge(&self, db: &mut Connection, m: &Manifest) -> Result<bool> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut patch = Vec::new();
+        let mut bundle = Vec::new();
         for f in &m.files {
             let id = self.id(f)?;
             ensure!(!private::list(&tx,&self.source,Some(&id),0)?[0].is_null(), "file incomplete");
@@ -170,12 +181,25 @@ Repeat with the first chunk increased by the count until the end marker appears.
                 let bytes = row.get_ref(1)?.as_blob()?;
                 ensure!(row.get::<_,u64>(0)? == pos && row.get::<_,String>(2)? == format!("{:x}",Sha256::digest(bytes)), "damaged block");
                 pos += bytes.len() as u64;
+                ensure!(pos <= f.size, "oversized stored file");
+                match f.name.as_str() {
+                    "changes.patch" => patch.extend_from_slice(bytes),
+                    "review.bundle" => bundle.extend_from_slice(bytes),
+                    _ => {}
+                }
                 hash.update(bytes);
             }
             ensure!(pos == f.size && format!("{:x}",hash.finalize()) == f.sha256, "incomplete snapshot");
         }
+        let exact = m.base != m.head && review::base(&tx,&self.source)?.is_some();
+        if exact {
+            let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
+            review::verify(&self.data,&self.source,&m.base,&m.head,&patch,&bundle)?;
+            tx.execute("INSERT INTO verified_reviews VALUES(?,?,?,?,?,?)",
+                params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
+        }
         ensure!(tx.execute("UPDATE captures SET acknowledged=1 WHERE ticket=? AND acknowledged=0", [&self.ticket])? == 1, "stale ticket");
         tx.commit()?;
-        Ok(())
+        Ok(exact)
     }
 }

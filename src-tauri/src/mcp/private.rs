@@ -54,6 +54,14 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
           project TEXT NOT NULL, author TEXT NOT NULL, ticket TEXT PRIMARY KEY,
           manifest BLOB, acknowledged INTEGER NOT NULL DEFAULT 0);
         CREATE UNIQUE INDEX IF NOT EXISTS pending_capture ON captures(project,author) WHERE acknowledged=0;
+        CREATE TABLE IF NOT EXISTS cloud_bases(
+          project TEXT, author TEXT, oid TEXT NOT NULL, PRIMARY KEY(project,author));
+        CREATE TABLE IF NOT EXISTS verified_reviews(
+          ticket TEXT PRIMARY KEY, base TEXT NOT NULL, head TEXT NOT NULL,
+          patch TEXT NOT NULL, bundle TEXT NOT NULL, verified_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS abandoned_captures(
+          ticket TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
+          at INTEGER NOT NULL, reason TEXT NOT NULL, discarded INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS files(
           id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
           name TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL,
@@ -126,7 +134,7 @@ pub(super) fn list(db: &Connection, g: &Grant, id: Option<&str>, page: u64) -> R
         WHERE project=?1 AND complete AND (?2 IS NULL OR id=?2)
         AND (?3 OR author=?4 OR EXISTS(SELECT 1 FROM readers WHERE file=files.id AND reader=?4))
         ORDER BY updated DESC,id LIMIT 50 OFFSET ?5")?;
-    let mut rows = stmt.query(params![g.project_id,id,g.owner != Owner::Worker,g.thread_id,page.min(100)*50])?;
+    let mut rows = stmt.query(params![g.project_id,id,g.owner == Owner::Coordinator,g.thread_id,page.min(100)*50])?;
     let mut out = vec![];
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

@@ -1,6 +1,5 @@
 //! Cloud workers: Codex cloud tasks. They run in OpenAI's cloud environment for the repo (its CPU and
-//! memory, not this computer's), push their branch to GitHub, and Council reviews and opens the PR
-//! from that branch.
+//! memory, not this computer's). Private capture and publication are separate.
 //!
 //! Council starts each task from a small "launcher" clone of the project's GitHub repo, kept on the
 //! project's base branch, so the cloud task starts from what's on GitHub (never from an unpushed local
@@ -43,12 +42,20 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     if !dir.join(".git").exists() {
         std::fs::create_dir_all(dir.parent().unwrap())?;
         run(
-            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--filter=blob:none".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
+            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
             None,
         )
         .await?;
     } else {
-        run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), base.clone()], Some(dir.clone())).await?;
+        let mut fetch = vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "fetch".into(), "--quiet".into(), "--depth".into(), "1".into()];
+        // Upgrade old blobless launchers so review never needs a lazy network fetch.
+        if dir.join(".git/objects/pack").read_dir()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "promisor")) {
+            if !dir.join(".git/council-full-base").exists() { fetch.push("--refetch".into()); }
+            fetch.push("--no-filter".into());
+        }
+        fetch.extend(["origin".into(), base.clone()]);
+        run(fetch, Some(dir.clone())).await?;
+        std::fs::write(dir.join(".git/council-full-base"), b"")?;
         run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], Some(dir.clone())).await?;
     }
     Ok(dir)
@@ -64,13 +71,13 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
     s.push_str(&format!(
-        "\nHow to work:\n- Start from `{base}`. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
+        "\nHow to work:\n- Start from `{base}`. Do all your work on a new branch named exactly `{branch}`.\n- Commit locally and run the project's builds and tests. Keep work private. Do not push checkpoints. Only publish the assigned branch on a separate explicit owner instruction. A private or no-push task must stay unpublished.\n- Never open a PR, merge, force-push or push other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     s.push_str(crate::mcp::cloud_files::GUIDE);
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
-    s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
+    s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary of your work, checks, branch, last commit and publication status.\n\nTask:\n");
     s.push_str(&thread.task);
     s
 }

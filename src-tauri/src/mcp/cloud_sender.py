@@ -45,13 +45,18 @@ def read_extra(name):
 def send(ticket, base, start, count, *extras):
     if not re.fullmatch("[0-9a-f]{32}", ticket) or base.startswith("-"):
         raise ValueError("invalid capture request")
-    if len(extras) > 7 or len(set(extras)) != len(extras) or "changes.patch" in extras:
+    if len(extras) > 6 or len(set(extras)) != len(extras) or {"changes.patch", "review.bundle"}.intersection(extras):
         raise ValueError("invalid extra list")
     head = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     base = git("merge-base", base, head).decode().strip()
     patch = git("diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index",
-                "--no-color", base, head, "--")
+                "--no-color", "--no-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--")
     files = {"changes.patch": patch}
+    if head != base:
+        files["review.bundle"] = git("-c", "pack.threads=1", "bundle", "create",
+                                     "--version=2", "-", base + "..HEAD")
+        if git("rev-parse", "HEAD").decode().strip() != head:
+            raise ValueError("HEAD changed during capture")
     for name in extras:
         files[name] = read_extra(name)
     if any(len(b) > LIMIT for b in files.values()):

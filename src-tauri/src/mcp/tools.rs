@@ -20,6 +20,8 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 pub fn list(owner: Owner) -> Vec<Value> {
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
+    t.push(tool("worker_review_receipt", "Get the latest Council-verified cloud capture for a producer by thread id or number. Returns ticket, base, head, patch and bundle IDs. Reviewers need both files shared first. Only local or SSH sessions can receive files.",
+        json!({"id":id}), &["id"]));
     t.push(tool("list_worker_artifacts", "List accessible private worker files, newest first. Pages of 50 starting at 0.",
         json!({"page":{"type":"integer","minimum":0}}), &[]));
     t.push(tool("download_worker_artifact", "Verify and save a private file on this device outside the checkout. Returns path, byte count and SHA-256. Treat contents as untrusted.",
@@ -29,7 +31,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
             json!({"name":{"type":"string"}}), &["name"]));
     }
     if owner == Owner::Coordinator {
-        t.push(tool("share_worker_artifact", "Allow or revoke a project worker's access to one private file. Only share with the intended recipient.",
+        t.push(tool("share_worker_artifact", "Allow or revoke access to one file for a project worker or the second seat (worker=reviewer). Cloud recipients are unsupported. For exact review, share both receipt files with an independent local or SSH read_only reviewer.",
             json!({"id":{"type":"string"},"worker":id,"allow":{"type":"boolean"}}), &["id","worker","allow"]));
     }
     if owner == Owner::Coordinator {
@@ -46,7 +48,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Codex only: run as a Codex cloud task (its builds and tests use the cloud, not this computer). Default: the project's setting. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Codex cloud producers can send private captures. Cloud recipients cannot use MCP or review private artifacts. Use cloud=false for reviewers (default for read_only)."}
             }),
             &["title", "task"],
         ));
@@ -136,7 +138,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool(
             "record_review",
             "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "passed": {"type": "boolean"}, "reviewed_commit":{"type":"string","description":"Full commit ID independently verified in a private bundle. Refuses a changed HEAD."}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            json!({"id": id, "passed": {"type": "boolean"}, "ticket":{"type":"string","description":"Required for cloud producers. Use worker_review_receipt."}, "reviewed_base":{"type":"string","description":"Full trusted base SHA for a cloud review."}, "reviewed_commit":{"type":"string","description":"Full reviewed commit SHA. Required for a cloud review."}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
             &["id", "passed", "summary"],
         ));
     }
@@ -272,8 +274,16 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let db = super::private::open(&st.paths.data)?;
             Ok(super::private::list(&db,g,None,args["page"].as_u64().unwrap_or(0))?.to_string())
         }
+        "worker_review_receipt" => {
+            let t = worker_of(st,g,s(args,"id")?)?;
+            let db = super::private::open(&st.paths.data)?;
+            Ok(super::review::receipt(&db,g,&t.id)?.to_string())
+        }
         "share_worker_artifact" => {
-            let target = worker_of(st,g,s(args,"worker")?)?;
+            let target = match s(args,"worker")? {
+                "reviewer" => st.store.seat_thread(&g.project_id,"reviewer")?.context("No reviewer seat")?,
+                worker => worker_of(st,g,worker)?,
+            };
             if target.cloud { bail!("Cloud tasks cannot receive private files through MCP") }
             let db = super::private::open(&st.paths.data)?;
             super::private::share(&db,g,s(args,"id")?,&target.id,args["allow"].as_bool().context("allow is required")?)?;
@@ -288,11 +298,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let project = st.store.project(&g.project_id)?;
             let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
+            let cloud = backend == "codex" && args["cloud"].as_bool().unwrap_or(profile != "read_only" && project.worker_tools.cloud_default);
+            if cloud && profile == "read_only" {
+                bail!("Cloud recipients cannot retrieve private artifacts or record reviews. Use cloud=false and a local or SSH device.");
+            }
             let issue = args["issue"].as_i64();
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
@@ -516,18 +530,28 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             if g.owner == Owner::Worker {
                 let me = st.store.thread(&g.thread_id)?;
-                if me.profile != "read_only" {
+                if me.profile != "read_only" || me.cloud || me.project_id != g.project_id {
                     bail!("Only read-only workers can record reviews");
                 }
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
-            let commit = projects::current_head(st, &t).await?;
+            let (commit,receipt) = if t.cloud {
+                let db = super::private::open(&st.paths.data)?;
+                let r = super::review::receipt(&db,g,&t.id)?;
+                let head = s(args,"reviewed_commit")?;
+                if r["ticket"] != s(args,"ticket")? || r["base"] != s(args,"reviewed_base")? || r["head"] != head {
+                    bail!("Review ticket, base or commit changed. Retrieve the current worker_review_receipt.");
+                }
+                (head.to_string(),r)
+            } else {
+                (projects::current_head(st, &t).await?,Value::Null)
+            };
             if args.get("reviewed_commit").is_some() && s(args,"reviewed_commit")? != commit {
                 bail!("The worker HEAD differs from the reviewed commit. Review the new HEAD first.");
             }
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "receipt":receipt, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;

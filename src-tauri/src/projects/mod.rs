@@ -586,6 +586,7 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
+    crate::mcp::review::pin(&st.paths.data,&project.id,&thread.id,&cwd)?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
@@ -617,8 +618,8 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let project = st.store.project(&t.project_id)?;
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
     if t.cloud {
+        review_gate(st,&t).await?;
         let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
-        cloud::remote_head(st, &project, &t).await?.context("The worker's branch isn't on GitHub yet")?;
         let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
         let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
         let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
@@ -718,6 +719,9 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     }
     if d["commit"].as_str() != Some(head.as_str()) {
         bail!("The branch has new commits since the review passed; it needs a new review");
+    }
+    if t.cloud {
+        crate::mcp::review::publication(&st.paths.data,t,&d,&head)?;
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
         if git::is_dirty(Path::new(wt))? {

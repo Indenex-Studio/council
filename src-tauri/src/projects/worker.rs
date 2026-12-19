@@ -572,7 +572,7 @@ pub struct CloudLaunch {
 }
 
 /// Sent when Council checks back on a task whose live stream ended while it was still working.
-pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, reply with a short summary: what changed, how you checked it, the branch you pushed and its last commit.";
+pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, summarize your changes, checks, branch and last commit. Do not push on a check-in.";
 /// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
 fn cloud_retry() -> std::time::Duration {
     let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
