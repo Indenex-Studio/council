@@ -92,11 +92,57 @@ pub(crate) fn prepare(
     })
 }
 
+/// Look up the actual head repository and branch across *all* base branches.
+/// Two results suffice to prove ambiguity. Never silently turn create into update.
+pub(crate) async fn check_open_prs(
+    st: &AppState,
+    repo: &str,
+    branch: &str,
+    base: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let (owner, _) = repo.split_once('/').context("Invalid repository")?;
+    let args = super::a(&[
+        "api",
+        &format!("repos/{repo}/pulls"),
+        "--method",
+        "GET",
+        "-f",
+        "state=open",
+        "-f",
+        &format!("head={owner}:{branch}"),
+        "-f",
+        "per_page=2",
+    ]);
+    let prs: Vec<serde_json::Value> = serde_json::from_str(&super::gh(st, &args).await?)
+        .context("Could not verify open pull requests for this branch")?;
+    match (expected, prs.as_slice()) {
+        (None, []) => Ok(()),
+        (Some(url), [pr]) => {
+            super::check_pr_url(repo, url)?;
+            let same_repo = |side: &str| pr[side]["repo"]["full_name"].as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo));
+            ensure!(
+                pr["html_url"] == url && pr["state"] == "open" && pr["draft"] == true
+                && same_repo("head") && same_repo("base")
+                && pr["head"]["ref"] == branch && pr["base"]["ref"] == base,
+                "The open pull request is not the approved draft destination"
+            );
+            Ok(())
+        }
+        _ => bail!("Unexpected or ambiguous open pull requests for {repo} branch {branch}. Check GitHub before retrying."),
+    }
+}
+
 pub(crate) async fn push_branch(
     st: &AppState,
     repo: &str,
     worktree: &Path,
     branch: &str,
+    base: &str,
+    existing: Option<&str>,
     approved: &str,
     check: impl Fn() -> Result<()>,
 ) -> Result<()> {
@@ -155,9 +201,16 @@ pub(crate) async fn push_branch(
     {
         bail!("Could not isolate Git publication");
     }
+    // Last network read before push. Revalidate local state after that await.
+    check_open_prs(st, repo, branch, base, existing).await?;
     let plan = prepare(repo, branch, approved, git)?;
     check()?;
-    let out = isolated()
+    let mut push = isolated();
+    // Unit tests record the real argv boundary and refuse every transport.
+    #[cfg(test)]
+    push.env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TRACE", st.paths.runtime.join("push.trace"));
+    let out = push
         .env("GIT_OBJECT_DIRECTORY", objects)
         .args([
             "-c",

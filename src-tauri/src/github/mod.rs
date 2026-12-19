@@ -298,6 +298,7 @@ pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, 
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
+    publication::check_open_prs(st, repo, branch, base, None).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
         bail!("Remote branch changed before label setup");
     }
@@ -309,7 +310,8 @@ pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, 
     check()?;
     let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     let url = out.lines().last().unwrap_or("").trim();
-    verify_pr(st, repo, branch, base, url, Some(reviewed), true).await
+    publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
+    verify_pr(st, repo, branch, base, url, reviewed).await
         .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
     Ok(url.into())
 }
@@ -325,13 +327,13 @@ pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: Option<&str>, draft: bool) -> Result<()> {
+pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: &str) -> Result<()> {
     enabled(st)?;
     check_pr_url(repo, url)?;
     let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
     let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
-    if v["url"] != url || v["state"] != "OPEN" || (draft && v["isDraft"] != true) || v["isCrossRepository"] != false
-        || v["headRefName"] != branch || v["baseRefName"] != base || reviewed.is_some_and(|sha| v["headRefOid"] != sha) {
+    if v["url"] != url || v["state"] != "OPEN" || v["isDraft"] != true || v["isCrossRepository"] != false
+        || v["headRefName"] != branch || v["baseRefName"] != base || v["headRefOid"] != reviewed {
         bail!("PR {url} does not match the expected publication target or reviewed commit. Inspect it manually.");
     }
     Ok(())

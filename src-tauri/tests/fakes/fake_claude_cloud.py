@@ -50,6 +50,19 @@ elif a[:2]==['pr','view']:
     print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready',
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))
+elif a[:2]==['api','repos/org/demo/pulls']:
+    assert a[2:7]==['--method','GET','-f','state=open','-f']
+    assert a[7].startswith('head=org:') and a[8:]==['-f','per_page=2']
+    (root/'queried').write_text(a[7])
+    if (root/'open-prs').exists():
+        print((root/'open-prs').read_text())
+    elif (root/'created').exists():
+        repo=dict(full_name='org/demo')
+        print(json.dumps([dict(html_url='https://github.com/org/demo/pull/7',state='open',
+            draft=(root/'race').read_text()!='ready',head=dict(repo=repo,ref=(root/'created').read_text()),
+            base=dict(repo=repo,ref='main'))]))
+    else:
+        print('[]')
 elif a[0]=='api':
     assert a[1].startswith('repos/org/demo/')
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))

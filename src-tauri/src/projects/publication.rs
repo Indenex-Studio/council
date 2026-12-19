@@ -201,17 +201,14 @@ pub(crate) async fn publish_reviewed(
             check()?;
         }
         if !t.cloud {
-            if let Some(url) = existing {
-                // A branch push also updates the PR. Validate its destination first.
-                github::verify_pr(st, repo, branch, base, url, None, false).await?;
-                check()?;
-            }
             let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
-            github::publication::push_branch(st, repo, wt, branch, sha, &check).await?;
+            github::publication::push_branch(st, repo, wt, branch, base, existing, sha, &check)
+                .await?;
             check()?;
         }
         let url = if let Some(url) = existing {
-            github::verify_pr(st, repo, branch, base, url, Some(sha), t.cloud).await?;
+            github::publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
+            github::verify_pr(st, repo, branch, base, url, sha).await?;
             url.to_owned()
         } else {
             let summary = st
@@ -237,13 +234,9 @@ pub(crate) async fn publish_reviewed(
             github::branch_head(st, repo, branch).await?.as_ref() == Some(sha),
             "Remote branch changed after review"
         );
-        let text = if existing.is_none() || t.cloud {
-            format!(
-                "Verified draft {url} at {sha}. Check its current head again before marking ready."
-            )
-        } else {
-            format!("Verified reviewed commit {sha} on {url}.")
-        };
+        let text = format!(
+            "Verified draft {url} at {sha}. Check its current head again before marking ready."
+        );
         let item = approved
             .check(st, t, Some((&url, &text)))?
             .context("Publication was not recorded")?;

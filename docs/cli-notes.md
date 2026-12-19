@@ -427,11 +427,15 @@ the exact review and visual sign-off entries. Replacing either decision, even at
 SHA, requires a fresh confirmation. A visual request records the worker commit in
 `signoff_sha` alongside the image IDs. A changed or unknown commit, a newer request,
 or a missing pin expires the old request. Request fresh approval for that revision.
+Once sign-off is requested, even a legacy worker without the visual flag must
+resolve pending or rejected visuals with a fresh approval before publication.
+When GitHub confirmation is enabled, only an exact `Allow` on the original
+operation's card authorizes it. Conditional text declines the operation.
 
 A local scratch worker without a Git repository can request owner approval of
 concept images only. The card binds those image IDs to the worker and its
 scratch folder. Initializing Git before answering expires the card. Git-backed
-work requires a resolved commit even for concepts. Publication requires a
+work requires a resolved commit even for concepts. Visual publication requires a
 commit-bound approval that includes a final visual from that worker.
 
 Publication failures, including a changed HEAD during confirmation, mark only the
@@ -440,8 +444,13 @@ captured review stale and update its open timeline immediately.
 For local workers, Council checks that the clean worktree belongs to the reserved checkout
 and that origin has exactly one fetch and one push destination for the configured repository.
 It pushes the reviewed SHA to that branch over HTTPS from an isolated Git repository. Device
-worktrees cannot use this isolated push path. Existing local PR updates require an open PR
-in the same repository with the expected branch and base. Existing cloud PRs must remain drafts.
+worktrees cannot use this isolated push path. Before pushing, Council lists open PRs for the
+head branch across all bases in the destination repository. Creation requires zero matches.
+An update requires exactly one open draft with the recorded URL, repository, branch and base.
+Ready PRs, ambiguous results and lookup errors block the push. Council repeats the destination
+check after publication for local and cloud drafts. GitHub cannot lock PR state during a Git
+push. A PR opened or marked ready after preflight may receive the push before Council detects
+the change. Inspect GitHub before retrying a failed verification.
 
 GitHub accepts a mutable branch for PR creation and offers no expected-head condition there.
 For local and cloud workers Council checks the reviewed SHA after label setup, creates only

@@ -559,3 +559,131 @@ async fn legacy_rejection_without_decision_still_blocks_publication() {
     let error = open_pr(&st, &sink, &t.id, "", false).await.unwrap_err();
     assert!(error.to_string().contains("Revise the design"), "{error}");
 }
+
+#[tokio::test]
+async fn only_empty_creation_or_one_expected_draft_can_reach_git_push() {
+    let draft = json!({"html_url":URL,"state":"open","draft":true,
+        "head":{"repo":{"full_name":"org/demo"},"ref":"codex/task"},
+        "base":{"repo":{"full_name":"org/demo"},"ref":"main"}});
+    let mut ready = draft.clone();
+    ready["draft"] = json!(false);
+    let mut other = draft.clone();
+    other["base"]["ref"] = json!("release");
+    let mut fork = draft.clone();
+    fork["head"]["repo"]["full_name"] = json!("fork/demo");
+    let mut unexpected = draft.clone();
+    unexpected["html_url"] = json!("https://github.com/org/demo/pull/8");
+    for (update, response, reaches_push) in [
+        (false, json!([ready]), false),
+        (false, json!([draft]), false),
+        (false, json!({"error":"unknown"}), false),
+        (true, json!([]), false),
+        (true, json!([ready]), false),
+        (true, json!([draft, other]), false),
+        (true, json!([other]), false),
+        (true, json!([fork]), false),
+        (true, json!([unexpected]), false),
+        (false, json!([]), true),
+        (true, json!([draft]), true),
+    ] {
+        let (d, st, sink, t, sha) = local_fixture();
+        st.settings.write().unwrap().github_enabled = true;
+        let t = if update { attach_pr(&st, &t) } else { t };
+        let approved = review_gate(&st, &t).await.unwrap();
+        fs::write(d.path().join("open-prs"), response.to_string()).unwrap();
+        let err = publish_reviewed(&st, &sink, &t, &approved, "", false, t.pr_url.as_deref())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fs::read_to_string(d.path().join("queried")).unwrap_or_default(),
+            "head=org:codex/task",
+            "{err:#}"
+        );
+        assert!(!d.path().join("created").exists());
+        let trace = st.paths.runtime.join("push.trace");
+        assert_eq!(trace.exists(), reaches_push, "{response} {err:#}");
+        if reaches_push {
+            let log = fs::read_to_string(trace).unwrap();
+            assert!(
+                log.contains("push --no-follow-tags")
+                    && log.contains(&format!("{sha}:refs/heads/codex/task")),
+                "{log}"
+            );
+            assert!(err.to_string().contains("Git refused"), "{err:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejection_during_destination_lookup_stops_push() {
+    let (d, st, sink, t, sha) = local_fixture();
+    st.settings.write().unwrap().github_enabled = true;
+    let approved = review_gate(&st, &t).await.unwrap();
+    let root = d.path();
+    fs::write(root.join("pause"), "api repos/org/demo/pulls").unwrap();
+    let reject = async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !root.join("waiting").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = request_final(&st, &t, &sha);
+        st.store
+            .resolve_signoff(&id, "Change it", Some(&sha))
+            .unwrap();
+        fs::write(root.join("release"), "").unwrap();
+    };
+    let (result, _) = tokio::join!(
+        publish_reviewed(&st, &sink, &t, &approved, "", false, None),
+        reject
+    );
+    assert!(result.unwrap_err().to_string().contains("sign-off changed"));
+    assert!(!st.paths.runtime.join("push.trace").exists());
+}
+
+#[tokio::test]
+async fn draft_confirmation_refuses_conditions_and_replaced_question() {
+    for replace in [false, true] {
+        let (d, st, sink, t, sha) = local_fixture();
+        {
+            let mut settings = st.settings.write().unwrap();
+            settings.github_enabled = true;
+            settings.github_confirm_writes = true;
+            settings.notifications = false;
+        }
+        let grant = crate::mcp::Grant {
+            owner: crate::mcp::Owner::Worker,
+            thread_id: t.id.clone(),
+            project_id: t.project_id.clone(),
+        };
+        let args = json!({"title":"Proposed draft"});
+        let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+        let answer = async {
+            let card = st.store.open_decisions().unwrap().pop().unwrap();
+            for field in ["org/demo", "codex/task", "main", &sha, "Proposed draft"] {
+                assert!(card.question.contains(field), "{}", card.question);
+            }
+            let response = if replace {
+                st.store
+                    .conn()
+                    .execute(
+                        "UPDATE decisions SET question='Another operation' WHERE id=?1",
+                        [&card.id],
+                    )
+                    .unwrap();
+                "Allow"
+            } else {
+                "Allow only after another review"
+            };
+            coordinator::answer_decision(st.clone(), sink, &card.id, response)
+                .await
+                .unwrap();
+        };
+        let (reply, _) = tokio::join!(biased; request,answer);
+        assert!(reply.unwrap_err().to_string().contains("declined"));
+        assert!(!d.path().join("queried").exists());
+        assert!(!st.paths.runtime.join("push.trace").exists());
+    }
+}
