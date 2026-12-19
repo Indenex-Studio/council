@@ -27,9 +27,9 @@
   const draft = projectDraft(timeline.id);
   onMount(() => timeline.start());
   let showIndex = $state(false);
+  const items = $derived(timeline.view?.items ?? []);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
   const lastReply = $derived.by(() => {
-    const items = c?.items ?? [];
     for (let k = items.length - 1; k >= 0; k--) {
       if (items[k].kind === "user") return null;
       if (items[k].kind === "assistant") return items[k].id;
@@ -93,7 +93,7 @@
       void addImages(files);
     }
   }
-  const blocks = $derived(groupItems(timeline.view?.items ?? []));
+  const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
   let expanded = $state<Record<string, boolean>>({});
   let picking = $state(false);
@@ -111,9 +111,14 @@
   }
 
   const c = $derived(timeline.view);
+  const coordinatorId = $derived(c?.coordinator?.id);
+  const reviewerId = $derived(c?.reviewer?.id);
+  const seatIds = $derived([coordinatorId, reviewerId].filter((x): x is string => !!x));
+  const hasOlder = $derived(c?.has_older);
   let searchItems = $state.raw<Item[] | null>(null);
   $effect(() => {
-    if (!showIndex || !c?.has_older) return;
+    if (!showIndex || !hasOlder) return;
+    void items; // Refresh search on history changes, never on activity alone.
     let active = true;
     void api.projectChat(project.id).then(full => {
       if (active) searchItems = full.items;
@@ -126,9 +131,8 @@
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
   $effect(() => {
-    void c?.items.length;
-    if (c?.coordinator) void timeline.live[c.coordinator.id];
-    if (c?.reviewer) void timeline.live[c.reviewer.id];
+    void items;
+    for (const id of seatIds) void timeline.live[id];
     queueMicrotask(() => follow(scroller));
   });
 
@@ -256,7 +260,7 @@
       {/if}
     </span>
   </div>
-  {#if showIndex}<ChatIndex projectId={project.id} items={searchItems ?? c?.items ?? []} seatIds={[c?.coordinator?.id, c?.reviewer?.id].filter((x): x is string => !!x)} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
+  {#if showIndex}<ChatIndex projectId={project.id} items={searchItems ?? items} {seatIds} onJump={jumpTo} onClose={() => (showIndex = false)} />{/if}
 
   {#if !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
     <div class="setup-tip row small">

@@ -2,7 +2,7 @@ import { tick } from "svelte";
 import { OpeningThread } from "./openingThread";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
-import { historyCache, onForget, PAGE, MAX_WINDOW } from "./historyCache";
+import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, type Progress } from "./historyCache";
 export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
@@ -116,6 +116,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private opening?: OpeningThread;
   private trailing = false;
   private gitRequest = 0;
+  private progress?: Map<string, Progress>;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
   private expansion?: { previous: number | undefined; restore: boolean };
@@ -183,6 +184,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   private invalidate() {
     this.request++;
     this.opening = undefined;
+    this.progress = undefined;
     this.loading = false;
     this.trailing = false;
   }
@@ -205,6 +207,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const id = e.thread_id;
     if (this.worker && id !== this.id) return;
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.thread_id !== id) return;
+    if (e.kind === "activity" || e.kind === "plan") {
+      const patch = e.kind === "plan" ? { plan: e.plan } : { last_activity: e.text };
+      // A cold read or seat replacement may still be establishing membership.
+      // Only publish progress against a matching thread in a validated view.
+      if (this.progress) this.progress.set(id, { ...this.progress.get(id), ...patch });
+      if (v) this.view = withProgress(v, id, patch);
+      return;
+    }
     if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
     this.opening?.record(e);
     if (e.kind === "process") {
@@ -217,12 +227,6 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (!v && e.kind === "delta") return;
     if (e.kind === "delta") {
       this.live[id] = streams.get(id) ?? (this.live[id] ?? "") + e.text;
-      return;
-    }
-    if (e.kind === "activity" || e.kind === "plan") {
-      if (!this.worker) return;
-      const patch = e.kind === "plan" ? { plan: e.plan } : { last_activity: e.text };
-      if (v && "thread" in v) this.view = { ...v, thread: { ...v.thread, ...patch } };
       return;
     }
     if (ended(e)) delete this.live[id];
@@ -299,6 +303,9 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const request = ++this.request;
     const changed = processSnapshot();
     const opening = this.opening = this.worker ? new OpeningThread(this.id) : undefined;
+    // Rust persists progress before emitting it. Only events received after this
+    // read began need to override its snapshot, including on a cold mount.
+    const progress = this.progress = new Map<string, Progress>();
     this.loading = true;
     this.error = "";
     try {
@@ -326,6 +333,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       } else if ("coordinator" in v) {
         if (v.coordinator) v.coordinator_running = changed(v.coordinator.id) ?? v.coordinator_running;
         if (v.reviewer) v.reviewer_running = changed(v.reviewer.id) ?? v.reviewer_running;
+      }
+      for (const seat of seats) {
+        const patch = seat && progress.get(seat.id);
+        if (seat && patch) v = withProgress(v, seat.id, patch);
       }
       const restore = this.expansion?.restore ? anchor(this.scroller()) : undefined;
       this.expansion = undefined;
@@ -367,6 +378,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (this.active && request === this.request) {
         this.loading = false;
         this.opening = undefined;
+        this.progress = undefined;
         if (this.trailing) {
           this.trailing = false;
           this.schedule();

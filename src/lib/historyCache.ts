@@ -1,6 +1,19 @@
 import type { ChatView, ProjectChat, ThreadView, ThreadEvent } from "./api.svelte";
 
 export type History = ChatView | ProjectChat | ThreadView;
+export type Progress = Partial<Pick<ThreadView["thread"], "plan" | "last_activity">>;
+
+export function withProgress<T extends ProjectChat | ThreadView>(view: T, id: string, patch: Progress): T {
+  if ("thread" in view) {
+    return view.thread.id === id ? { ...view, thread: { ...view.thread, ...patch } } : view;
+  }
+  for (const role of ["coordinator", "reviewer"] as const) {
+    const seat = view[role];
+    if (seat?.id === id) return { ...view, [role]: { ...seat, ...patch } };
+  }
+  return view;
+}
+
 export type Kind = "project" | "thread" | "chat";
 export type Removal = { kind: Kind; id: string } | null;
 type Entry = { limit: number; key: string; scope: string; view: History; bytes: number; project?: string };
@@ -59,20 +72,24 @@ export class HistoryCache {
     }
   }
 
-  // Keep the warm preview current even while its worker is offscreen. Account
+  // Keep the warm preview current even while a seat is offscreen. Account
   // for the changed fields without serializing the message history per event.
   progress(event: ThreadEvent) {
     if (event.kind !== "activity" && event.kind !== "plan") return;
-    const entry = this.entries.get("thread:" + event.thread_id);
-    if (!entry || !("thread" in entry.view)) return;
-    const thread = entry.view.thread;
     const patch = event.kind === "plan" ? { plan: event.plan } : { last_activity: event.text };
-    const previous = event.kind === "plan" ? { plan: thread.plan } : { last_activity: thread.last_activity };
-    const change = 2 * (JSON.stringify(patch).length - JSON.stringify(previous).length);
-    entry.bytes += change;
-    this.bytes += change;
-    if (this.bytes > this.budget) this.remove(entry.key);
-    else entry.view = { ...entry.view, thread: { ...thread, ...patch } };
+    for (const entry of this.entries.values()) {
+      const view = entry.view;
+      if ("chat" in view) continue;
+      const thread = "thread" in view ? view.thread :
+        view.coordinator?.id === event.thread_id ? view.coordinator : view.reviewer;
+      if (thread?.id !== event.thread_id) continue;
+      const previous = event.kind === "plan" ? { plan: thread.plan } : { last_activity: thread.last_activity };
+      const change = 2 * (JSON.stringify(patch).length - JSON.stringify(previous).length);
+      entry.bytes += change;
+      this.bytes += change;
+      if (this.bytes > this.budget) this.remove(entry.key);
+      else entry.view = withProgress(view, event.thread_id, patch);
+    }
   }
 
   // Final text replaces a stream even when its owner is offscreen. A patched
