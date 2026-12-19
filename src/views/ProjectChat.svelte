@@ -346,7 +346,7 @@
 <style>
   .chat { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 16px 24px; gap: 8px; }
   @media (max-width: 760px) { .chat { padding: 8px; gap: 4px; } }
-  header { flex-wrap: wrap; padding-right: 36px; gap: 8px; }
+  header { position: relative; container-type: inline-size; flex-wrap: wrap; padding-right: 36px; gap: 8px; }
   .title { font-size: 18px; margin: 0; }
   .wrap { flex-wrap: wrap; }
   .seats { gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--border); }
@@ -355,7 +355,12 @@
   .sub { white-space: nowrap; }
   .menu-wrap { position: relative; }
   .more { font-size: 18px; padding: 2px 10px; line-height: 1; }
-  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; padding: 4px; min-width: 240px; }
+  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; padding: 4px; width: min(240px, 100cqi); }
+  /* When the trigger wraps to the left, anchor the menu to the header instead. */
+  @container (max-width: 540px) {
+    .menu-wrap { position: static; }
+    .menu button { white-space: normal; overflow-wrap: anywhere; }
+  }
   .menu button { text-align: left; padding: 6px 10px; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
