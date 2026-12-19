@@ -86,6 +86,49 @@ fn clean(s: &str) -> bool {
             .all(|p| !matches!(p, "" | "." | ".."))
 }
 
+// Codex supplies raw contents for an add and a unified diff for an update.
+// Require complete hunks, reject metadata, extra patches and deletion-only edits.
+fn edit_diff(diff: &str) -> Option<()> {
+    fn count(range: &str, sign: char) -> Option<usize> {
+        let mut parts = range.strip_prefix(sign)?.split(',');
+        parts.next()?.parse::<usize>().ok()?;
+        let n = parts.next().unwrap_or("1").parse().ok()?;
+        parts.next().is_none().then_some(n)
+    }
+    let mut lines = diff.lines().peekable();
+    if lines.peek()?.starts_with("--- ") {
+        lines.next()?;
+        lines.next()?.strip_prefix("+++ ")?;
+    }
+    let mut added = false;
+    let (mut old, mut new) = (0usize, 0usize);
+    for line in lines {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            if old != 0 || new != 0 {
+                return None;
+            }
+            let (ranges, _) = header.split_once(" @@")?;
+            let (left, right) = ranges.split_once(' ')?;
+            old = count(left, '-')?;
+            new = count(right, '+')?;
+        } else if line != "\\ No newline at end of file" {
+            match line.as_bytes().first()? {
+                b'+' => {
+                    new = new.checked_sub(1)?;
+                    added |= !line[1..].trim().is_empty();
+                }
+                b'-' => old = old.checked_sub(1)?,
+                b' ' => {
+                    old = old.checked_sub(1)?;
+                    new = new.checked_sub(1)?;
+                }
+                _ => return None,
+            }
+        }
+    }
+    (added && old == 0 && new == 0).then_some(())
+}
+
 fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
     let mut op = VerifiedOperation {
         root: root.into(),
@@ -114,6 +157,9 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
         for part in relative.iter() {
             let name = part.to_str()?.to_ascii_lowercase();
             if name.starts_with(".git")
+                || name.starts_with(".env.")
+                || name.starts_with("codex-bwrap-")
+                || (name.starts_with(".council") && name != super::WORKER_TMP)
                 || matches!(
                     name.as_str(),
                     ".codex"
@@ -125,6 +171,13 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
                         | ".svn"
                         | ".env"
                         | ".mcp.json"
+                        | "agents.md"
+                        | "claude.md"
+                        | ".npmrc"
+                        | ".netrc"
+                        | ".cargo"
+                        | ".vscode"
+                        | ".idea"
                 )
             {
                 return None;
@@ -145,12 +198,8 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
         }
         let action = match kind["type"].as_str()? {
             "add" => Action::Create,
-            "update"
-                if diff.lines().any(|l| l.starts_with("@@ "))
-                    && diff.lines().any(|l| {
-                        l.starts_with('+') && !l.starts_with("+++ ") && !l[1..].trim().is_empty()
-                    }) =>
-            {
+            "update" => {
+                edit_diff(diff)?;
                 Action::Edit
             }
             _ => return None,
@@ -170,7 +219,7 @@ fn verify(root: &Path, changes: &Value) -> Option<VerifiedOperation> {
 struct Evidence {
     changes: Value,
     operation: Option<VerifiedOperation>,
-    claimed: Option<Value>,
+    claimed: Option<(Value, Value)>,
 }
 
 #[derive(Default)]
@@ -277,7 +326,7 @@ impl Pending {
             self.items.insert(key.into(), None);
             return card;
         }
-        e.claimed = Some(req.clone());
+        e.claimed = Some((req.clone(), p.clone()));
         card["changes"] = e.changes.clone();
         if !(req.is_i64() || req.is_u64() || id(req).is_some())
             || p.as_object().unwrap().keys().any(|k| {
@@ -299,12 +348,25 @@ impl Pending {
         card
     }
 
+    pub fn resolve(&mut self, req: &Value) {
+        for slot in self.items.values_mut() {
+            if slot
+                .as_ref()
+                .and_then(|e| e.claimed.as_ref())
+                .is_some_and(|(rpc, _)| rpc == req)
+            {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn verified(&self, req: &Value, p: &Value) -> Option<&VerifiedOperation> {
         if !self.matches(p) {
             return None;
         }
         let e = self.items.get(id(&p["itemId"])?)?.as_ref()?;
-        if e.claimed.as_ref()? != req {
+        let (rpc, params) = e.claimed.as_ref()?;
+        if rpc != req || params != p {
             return None;
         }
         let op = e.operation.as_ref()?;
@@ -428,6 +490,58 @@ mod tests {
         ] {
             assert!(verify(root, &changes).is_none());
         }
+    }
+
+    #[test]
+    fn complete_edits_only_and_remote_paths_fail_closed() {
+        for diff in [
+            "@@ -1 +0,0 @@\n-gone\n",
+            "@@ -1 +1 @@\n+partial",
+            "old mode 100644\nnew mode 100755\n",
+            "@@ invalid\n+foo",
+            "untrusted\n@@ -0,0 +1 @@\n+content",
+        ] {
+            assert!(edit_diff(diff).is_none(), "{diff}");
+        }
+        assert!(edit_diff("@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -5 +5 @@\n-d\n+e\n").is_some());
+        let mut remote = pending(Some(Path::new("@host:/work")), json!([add("/work/doc")]));
+        assert_eq!(remote.claim(&json!("a"), &request())["verified"], false);
+    }
+
+    #[test]
+    fn exact_claim_expires_on_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pending(Some(dir.path()), json!([add("doc")]));
+        let rpc = json!("r");
+        assert_eq!(p.claim(&rpc, &request())["verified"], true);
+        let mut altered = request();
+        altered["grantRoot"] = json!("/");
+        assert!(p.verified(&rpc, &altered).is_none());
+        p.resolve(&rpc);
+        assert!(p.verified(&rpc, &request()).is_none());
+    }
+
+    #[test]
+    fn rejects_replay_hardlinks_and_swapped_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("source");
+        fs::write(&file, "old").unwrap();
+        fs::hard_link(&file, dir.path().join("outside")).unwrap();
+        assert!(verify(
+            &root,
+            &json!([{"path":file,"kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}])
+        )
+        .is_none());
+        let mut p = pending(Some(&root), json!([add("new")]));
+        assert_eq!(p.claim(&json!(1), &request())["verified"], true);
+        assert_eq!(p.claim(&json!(2), &request())["verified"], false);
+        assert!(p.verified(&json!(1), &request()).is_none());
+        let mut p = pending(Some(&root), json!([add("new")]));
+        fs::rename(&root, dir.path().join("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert_eq!(p.claim(&json!(1), &request())["verified"], false);
     }
 
     #[test]

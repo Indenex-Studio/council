@@ -490,6 +490,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
         }
     }
     let (req, input, file) = ctx.approvals.remove(item_id).unwrap();
+    if file { ctx.files.resolve(&req); }
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
@@ -589,11 +590,16 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if has_id && ctx.approvals.values().any(|(rpc, _, _)| rpc == &v["id"]) {
                 bail!("Codex reused a pending approval request ID");
             }
-            if m == "turn/started" && !has_id && v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref() {
-                ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
-            }
             if !has_id && m == "turn/started" {
-                ctx.files.turn(ctx.codex_thread.as_deref(), v["params"]["turn"]["id"].as_str().filter(|_| v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref()));
+                if v["params"]["threadId"].as_str() == ctx.codex_thread.as_deref() {
+                    ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+                    ctx.files.turn(ctx.codex_thread.as_deref(), ctx.codex_turn.as_deref());
+                } else {
+                    ctx.files.turn(None, None);
+                }
+            }
+            if !has_id && m == "serverRequest/resolved" {
+                ctx.files.resolve(&v["params"]["requestId"]);
             }
             ctx.files.observe(&v);
             let events = codex::parse_appserver(&v);
