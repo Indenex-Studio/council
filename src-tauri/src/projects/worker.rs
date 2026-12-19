@@ -195,6 +195,17 @@ struct Ctx {
 }
 
 impl Ctx {
+    // A timer waking is only a scheduling hint. Check the absolute deadline
+    // again when consuming a reply, including frames already in BufReader.
+    fn expire_steer(&mut self) -> bool {
+        if self.steer.as_ref().is_some_and(|s| tokio::time::Instant::now() >= s.deadline) {
+            self.steer = None;
+            self.add("error", "Codex", "No timely steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
+            return true;
+        }
+        false
+    }
+
     fn pending_turn(&self) -> bool {
         self.codex_start.is_some() || self.codex_turn.is_some() || self.steer.is_some()
     }
@@ -479,6 +490,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 ctx.set_status("idle", None);
             }
             loop {
+                ctx.expire_steer();
                 ctx.publish_completion(rx);
                 tokio::select! {
                     // A ready verification reply must never outrun a pending cancellation.
@@ -509,6 +521,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         }
                     },
                     _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
+                    _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
+                        if ctx.steer.is_some() => { ctx.expire_steer(); }
                     // Drain ready completion frames before deciding to steer.
                     line = lines.next_line() => match line {
                         Ok(Some(l)) => {
@@ -536,11 +550,6 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         }
                         _ => break,
                     },
-                    _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
-                        if ctx.steer.is_some() => {
-                        ctx.steer = None;
-                        ctx.add("error", "Codex", "No steer reply. Delivery is uncertain, so Council did not resend the message.", None, None, None);
-                    }
                     _ = std::future::ready(()), if !child.draining() && ctx.codex_thread.is_some() && ctx.codex_start.is_none()
                         && ctx.steer.is_none() && !ctx.wait_for_completion
                         && !ctx.interrupting && !ctx.queued.is_empty() => {
@@ -817,6 +826,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                     ctx.set_status("working", None);
                 }
             } else if ctx.steer.as_ref().is_some_and(|s| s.request == id) {
+                if ctx.expire_steer() { return Ok(()); }
                 let steer = ctx.steer.take().unwrap();
                 if PendingSteer::rejected(&v) {
                     // Completion and rejection can arrive in either order.

@@ -251,6 +251,13 @@ while True:
             assert turn == 1 and text == "second"
             refusal = {"id": mid, "error": {"code": -32600, "message": "no active turn"}}
             accepted = {"id": mid, "result": {"turnId": tid}}
+            if case == "overdue":
+                # Place the clock barrier, continuous output and refusal in
+                # one atomic write. The worker reads these from one buffer.
+                delta = {"method": "item/agentMessage/delta", "params": {"delta": "clock"}}
+                frames = [delta] + [{"method": "fixture/noise"}] * 50 + [done, refusal]
+                os.write(1, "".join(json.dumps(v) + "\n" for v in frames).encode())
+                continue
             if case == "cancel-retry":
                 send(refusal)
                 # A response to this unsupported request proves Council

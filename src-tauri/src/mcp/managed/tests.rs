@@ -662,16 +662,20 @@ async fn t74_interrupt_at_dispatch_boundary_sends_zero_prompts() {
 }
 
 async fn wait_for_file(path: &Path, expected: &str) {
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        while !std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .contains(expected)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("fixture did not report {expected} in {}", path.display()));
+    // The fixture is an external process. Its wall-time budget must not
+    // expire when a test advances the worker's virtual clock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .contains(expected)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture did not report {expected} in {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 async fn cancel_discovery(stop: bool) {
@@ -927,7 +931,24 @@ async fn queued_turn(case: &str, retry: bool) {
     use std::time::Duration;
     let (folder, st, t) = discovery(&format!("session-queue-{case}"));
     let dispatch = folder.path().join("dispatch");
-    projects::worker::spawn(st.clone(), st.sink(), t.id.clone(), Some("first".into()))
+    let sink: crate::chats::Sink = if case == "overdue" {
+        Arc::new(|_, event| {
+            if event["kind"] == "delta" && event["text"] == "clock" {
+                // Advance synchronously while processing the first frame.
+                // Tokio advances the clock before yielding. The rest of the
+                // burst stays readable even before timer wakes are serviced.
+                use futures_util::FutureExt;
+                tokio::time::pause();
+                let before = tokio::time::Instant::now();
+                let _ = tokio::time::advance(Duration::from_secs(11)).now_or_never();
+                assert!(before.elapsed() >= Duration::from_secs(11));
+                tokio::time::resume();
+            }
+        })
+    } else {
+        st.sink()
+    };
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("first".into()))
         .await
         .unwrap();
     wait_for_file(&dispatch, "start first").await;
@@ -992,7 +1013,7 @@ async fn queued_turn(case: &str, retry: bool) {
         .any(|i| i.kind == "error" && i.text.contains("Delivery is uncertain"));
     assert_eq!(
         uncertain,
-        matches!(case, "mixed" | "internal" | "missing"),
+        matches!(case, "mixed" | "internal" | "missing" | "overdue"),
         "{case}"
     );
 }
@@ -1365,4 +1386,9 @@ async fn t74_startup_failures_count_accepted_followups_exactly_once() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn t74_continuously_ready_stdout_cannot_replay_overdue_steer() {
+    queued_turn("overdue", false).await;
 }
