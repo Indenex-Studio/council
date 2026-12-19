@@ -45,6 +45,7 @@ class ChatStore {
   private visit = 0;
   private request = 0;
   private limit: number | undefined = PAGE;
+  private followup = false;
   private finished = new Set<string>();
   // A queued Remote event can arrive after the removal notification. Chat
   // IDs are never reused. Retain only IDs for this webview session.
@@ -110,7 +111,7 @@ class ChatStore {
     await onEvent<GroupState>("group-state", (g) => {
       if (this.removedChats.has(g.chat_id) || this.target !== g.chat_id) return;
       this.group = g;
-      if (!g.running) void this.reload();
+      if (!g.running) this.eventReload();
     });
     await onEvent<AccountLimit>("account-limit", (l) => (this.limits[l.account_id] = l));
     for (const l of await api.accountLimits()) this.limits[l.account_id] = l;
@@ -131,6 +132,7 @@ class ChatStore {
     this.expectedProject = projectId;
     this.contextReady = false;
     this.visit++;
+    this.followup = false;
     this.request++;
     this.target = id;
     this.limit = PAGE;
@@ -191,6 +193,10 @@ class ChatStore {
     this.verificationFailed = false;
     const scope = this.expectedProject ?? "";
     const request = ++this.request;
+    this.followup = false;
+    // Only a read started after completion can deliver the final text to
+    // artifact callbacks. Keep later completions for the trailing request.
+    const finished = [...this.finished];
     this.streamsDuringRead.clear();
     const expansion = this.expansion;
     const limit = expansion ? expansion.limit : this.limit;
@@ -204,9 +210,11 @@ class ChatStore {
       const v = response.unchanged && cached
         ? { ...response, messages: cached.messages, has_older: cached.has_older, unchanged: false }
         : response;
-      if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, scope, limit);
-      else if (!historyCache.get("chat", id, scope)) {
-        historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE }, scope);
+      if (!this.followup) {
+        if (limit && limit <= MAX_WINDOW) historyCache.put(id, v, scope, limit);
+        else if (!historyCache.get("chat", id, scope)) {
+          historyCache.put(id, { ...v, messages: v.messages.slice(-PAGE), revision: "", has_older: v.has_older || v.messages.length > PAGE }, scope);
+        }
       }
       const restore = anchor(expansion?.scroller);
       this.limit = limit;
@@ -218,8 +226,11 @@ class ChatStore {
         if (owner) owner.project = this.expectedProject;
         if (m.status !== "running" && !this.streamsDuringRead.has(m.id) && !this.retries.has(m.id)) this.clearStream(m.id);
       }
-      for (const message of this.finished) this.onFinished?.(message);
-      this.finished.clear();
+      for (const message of finished) {
+        if (request !== this.request) return;
+        this.finished.delete(message);
+        this.onFinished?.(message);
+      }
       if (restore) {
         await tick();
         if (request === this.request) restore();
@@ -229,6 +240,7 @@ class ChatStore {
         this.expansion = undefined;
         this.error = String(e);
         if (/no chat with id|mismatched chat|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
+          this.followup = false;
           historyCache.drop("chat", id);
           this.view = null;
           this.contextReady = false;
@@ -238,7 +250,10 @@ class ChatStore {
         }
       }
     } finally {
-      if (request === this.request) this.loading = false;
+      if (request === this.request) {
+        this.loading = false;
+        if (this.followup && id === this.target) this.eventReload();
+      }
     }
   }
 
@@ -248,9 +263,18 @@ class ChatStore {
     await this.read(this.target, this.view ?? undefined);
   }
 
+  // Matching notifications share the pending read. Publish it even under
+  // continuous traffic, then service the entire burst with one more read.
+  private eventReload() {
+    if (!this.target || this.relinking.has(this.target)) return;
+    if (this.loading) this.followup = true;
+    else void this.reload();
+  }
+
   async reload() {
+    const visit = this.visit;
     if (this.target) await this.read(this.target);
-    await this.loadRecent();
+    if (visit === this.visit && !this.loading) await this.loadRecent();
   }
 
   private clearStream(id: string) {
@@ -303,8 +327,8 @@ class ChatStore {
     }
     if (e.kind === "finished") {
       this.finished.add(e.message_id);
-      void this.reload();
-    } else if (e.kind === "changed") void this.reload();
+      this.eventReload();
+    } else if (e.kind === "changed") this.eventReload();
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {
