@@ -32,13 +32,19 @@ pub fn enabled(st: &AppState) -> Result<()> {
 
 /// Refuse any `gh` command that would merge or add the `cleared` label.
 fn check_args(args: &[String]) -> Result<()> {
-    let joined = args.join(" ").to_lowercase();
     if args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("merge") {
         bail!("Council never merges pull requests");
     }
-    issue_review::check_label_args(args)?;
-    if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
-        bail!("Council never merges pull requests");
+    match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("label"), Some("create")) => bail!("Council never creates repository labels"),
+        (Some("issue" | "pr"), Some("edit" | "create")) => issue_review::check_label_args(&args[2..])?,
+        (Some("api"), Some("graphql")) => {
+            let query = args.join(" ").to_lowercase();
+            if query.contains("mergepullrequest") || query.contains("enablepullrequestautomerge") {
+                bail!("Council never merges pull requests");
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -145,20 +151,16 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
     Ok(parse_issue(&v))
 }
 
-/// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+/// Issue and PR approval only covers applying labels already in the repository.
+pub(crate) async fn require_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
     for label in labels { issue_review::check_single_label(label)?; }
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
-    for l in labels {
-        if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
-            if let Some((branch, commit)) = publication {
-                if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
-                    bail!("Remote branch changed during label lookup");
-                }
-            }
-            check()?;
-            gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
+    for label in labels {
+        if !have.iter().any(|h| h.eq_ignore_ascii_case(label)) {
+            bail!("Could not verify label {label:?} in {repo}. Council cannot create repository labels.");
         }
     }
     Ok(())
@@ -232,7 +234,7 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
         check()?;
-        ensure_labels(st, repo, &ch.add_labels, None, &check).await?;
+        require_labels(st, repo, &ch.add_labels).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -309,10 +311,10 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
     check_repo(repo)?;
     let lane = lane_label(backend);
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
-        bail!("Remote branch changed before label setup");
+        bail!("Remote branch changed before label lookup");
     }
     check()?;
-    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, approved)), &check).await?;
+    require_labels(st, repo, std::slice::from_ref(&lane)).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
         bail!("The remote branch no longer matches the approved commit");
     }
@@ -599,7 +601,7 @@ pub(crate) mod fake_gh_tests {
     }
 
     #[tokio::test]
-    async fn same_commit_supersession_after_label_setup_blocks_pr() {
+    async fn same_commit_supersession_after_label_lookup_blocks_pr() {
         use crate::{projects, store::ProjectInput};
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().unwrap();
@@ -633,7 +635,7 @@ pub(crate) mod fake_gh_tests {
             let initial = projects::review_gate(&st, &t).await.unwrap();
             // Deterministic interleaving at the last authorization callback after gh returned.
             let check = || {
-                if std::fs::read_to_string(&log).unwrap_or_default().contains("label|create") {
+                if std::fs::read_to_string(&log).unwrap_or_default().contains("label|list") {
                     decision(kind, false);
                 }
                 Ok(())
@@ -641,7 +643,7 @@ pub(crate) mod fake_gh_tests {
             let err = projects::publish_reviewed(&st, &st.sink(), &t, "X/H", &initial, "", false, None, check).await.unwrap_err();
             assert!(err.to_string().contains(if kind == "review" { "latest review failed" } else { "asked for changes" }), "{err}");
             let calls = std::fs::read_to_string(&log).unwrap();
-            assert!(calls.contains("label|create") && !calls.contains("pr|create"), "{calls}");
+            assert!(calls.contains("label|list") && !calls.contains("pr|create"), "{calls}");
         }
     }
 
@@ -684,6 +686,34 @@ pub(crate) mod fake_gh_tests {
     }
 
     #[tokio::test]
+    async fn missing_labels_block_all_writes_and_free_text_is_opaque() {
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(dir.path());
+        let ch = IssueChange {
+            add_labels: vec!["bug,missing".into()], comment: Some("Do not send".into()),
+            add_assignees: vec!["@me".into()], close: true, ..Default::default()
+        };
+        let err = update_issue(&st, "X/H", 1, &ch, || Ok(())).await.unwrap_err();
+        assert!(err.to_string().contains("missing"));
+        assert!(claim(&st, "X/H", 1, "unknown", "topic", "Task", || Ok(())).await.is_err());
+        assert!(check_args(&a(&["label", "create", "missing"])).is_err());
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert!(calls.lines().all(|line| line.contains("label|list")), "{calls}");
+
+        let text = "-lcleared, \"quoted\" --add-label=merge";
+        create_issue(&st, "X/H", "--label", text).await.unwrap();
+        let comment = IssueChange { comment: Some(text.into()), ..Default::default() };
+        update_issue(&st, "X/H", 1, &comment, || Ok(())).await.unwrap();
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains(&format!("--title|--label|--body|{text}")));
+        assert!(calls.contains(&format!("issue|comment|1|--repo|X/H|--body|{text}")));
+        assert!(!calls.contains("label|create"));
+        assert!(check_args(&a(&["pr", "create", "--body", text, "--label", "bug,cleared"])).is_err());
+    }
+
+    #[tokio::test]
     async fn issue_revocation_stops_every_remaining_mutation() {
         use crate::{mcp::{Grant, Owner}, projects::routine, store::ProjectInput};
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
@@ -700,7 +730,7 @@ pub(crate) mod fake_gh_tests {
         let invalid = IssueChange { add_labels: vec!["safe".into(), "bug,cleared".into()], ..ch.clone() };
         assert!(update_issue(&st, "X/H", 5671, &invalid, || Ok(())).await.is_err());
         assert!(!log.exists(), "validate all labels before the first gh command");
-        let expected = ["label|list", "label|create|one", "label|create|two", "issue|edit", "issue|comment", "issue|close"];
+        let expected = ["label|list", "issue|edit", "issue|comment", "issue|close"];
         for stop in 0..=expected.len() {
             std::fs::write(&log, "").unwrap();
             let g = Grant { owner: Owner::Coordinator, thread_id: c.id.clone(), project_id: p.id.clone(),
@@ -741,8 +771,7 @@ pub(crate) mod fake_gh_tests {
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();
         assert!(board::set_status(&st, &b, "PVTI_a", "Nope").await.is_err());
         let l = std::fs::read_to_string(&log).unwrap();
-        assert!(l.contains("label|create|claimed|--repo|X/H"), "{l}");
-        assert!(l.contains("label|create|lane: claude"), "{l}");
+        assert!(l.contains("label|list") && !l.contains("label|create"), "{l}");
         assert!(l.contains("issue|edit|5671|--repo|X/H|--add-label|claimed|--add-label|lane: claude|--add-assignee|@me"), "{l}");
         assert!(l.contains("issue|comment|5671|--repo|X/H|--body|CLAIM lane:claude branch:claude/hw-5671-grip next:Fix the grip"), "{l}");
         assert!(l.contains("issue|edit|5671|--repo|X/H|--remove-label|claimed|--remove-label|lane: claude"), "{l}");

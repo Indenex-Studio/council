@@ -698,6 +698,11 @@ pub(crate) async fn publish_reviewed(
         approved.recheck(latest_approval(st, &now, &head))
     };
     check()?;
+    if !t.cloud && existing.is_none() {
+        // Refuse a missing PR label before even publishing the local branch.
+        crate::github::require_labels(st, repo, &[crate::github::lane_label(&t.backend)]).await?;
+        check()?;
+    }
     if !t.cloud {
         let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
         crate::github::push_branch(st, repo, wt, branch, &approved.commit, &check).await?;

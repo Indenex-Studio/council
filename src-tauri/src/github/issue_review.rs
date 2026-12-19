@@ -33,12 +33,18 @@ pub(super) fn check_single_label(label: &str) -> Result<()> {
 }
 
 pub(super) fn check_label_args(args: &[String]) -> Result<()> {
-    if args.first().is_some_and(|v| v == "label") && args.get(1).is_some_and(|v| v == "create") {
-        check_single_label(args.get(2).context("Missing label")?)?;
-    }
-    for (i, arg) in args.iter().enumerate() {
+    // Only called for issue/PR create and edit. Consume option values as
+    // opaque data, including values which themselves look like label flags.
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let value = match arg.as_str() {
-            "--add-label" | "--label" | "-l" => args.get(i + 1).context("Missing label")?.as_str(),
+            "--" => break,
+            "--repo" | "--title" | "--body" | "--head" | "--base" | "--remove-label"
+            | "--add-assignee" | "--remove-assignee" | "-R" | "-t" | "-b" => {
+                args.next().context("Missing GitHub option value")?;
+                continue;
+            }
+            "--add-label" | "--label" | "-l" => args.next().context("Missing label")?.as_str(),
             _ => {
                 let Some(v) = arg
                     .strip_prefix("--add-label=")
@@ -107,7 +113,20 @@ mod tests {
             }
         }
         assert!(check_label_args(&["-lbug,cleared".into()]).is_err());
-        assert!(check_label_args(&["label".into(), "create".into(), "Cleared".into()]).is_err());
+        assert!(check_label_args(&[
+            "--body".into(),
+            "-lcleared".into(),
+            "--title".into(),
+            "--label".into()
+        ])
+        .is_ok());
+        assert!(check_label_args(&[
+            "--body".into(),
+            "--title".into(),
+            "--add-label".into(),
+            "cleared".into()
+        ])
+        .is_err());
         let ch = IssueChange {
             add_labels: vec!["bug, art".into()],
             remove_labels: vec!["cleared".into()],
