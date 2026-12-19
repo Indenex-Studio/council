@@ -1,0 +1,253 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { api, BackendKind } from "./api.svelte";
+
+// Native only. There is no Remote endpoint or browser simulation for routing.
+export const nativeRouting = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export type Provider = BackendKind;
+export const profiles = ["balanced", "quality", "performance", "conservation", "custom"] as const;
+export type Scope =
+  | { scope: "global" }
+  | { scope: "provider"; provider: Provider }
+  | { scope: "project"; project_id: string; provider?: Provider }
+  | { scope: "agent"; thread_id: string; project_id?: string; provider?: Provider };
+
+export interface Policy {
+  profile?: string;
+  provider?: Provider;
+  model?: string;
+  effort?: string;
+  speed?: string;
+  pinned?: boolean;
+  preferred?: string[];
+  fallbacks?: string[];
+  denied?: string[];
+  // Optional extensions, sent only when get advertises these fields.
+  role_defaults?: Partial<Record<"coordinator" | "worker" | "reviewer", { model?: string; effort?: string }>>;
+  cross_provider_review?: "off" | "prefer" | "require";
+  max_parallel?: number;
+  max_retries?: number;
+}
+
+export interface Model {
+  provider: Provider;
+  account_id: string;
+  id: string;
+  available: boolean;
+  efforts: string[];
+  speeds: string[];
+  // Optional eligibility evidence supplied by the T192 registry.
+  verified?: boolean;
+  account_available?: boolean;
+  subscription_included?: boolean;
+  billing?: string;
+  paid?: boolean;
+  requires_credits?: boolean;
+  extra_usage?: boolean;
+  requires_extra_usage?: boolean;
+  fable?: boolean;
+  legacy?: boolean;
+  current?: boolean;
+  auto?: boolean;
+}
+
+export interface Usage {
+  provider: Provider;
+  account_id: string;
+  basis?: "session_total" | "turn";
+  remaining_pct?: number | null;
+  weekly_remaining_pct?: number | null;
+  reset_at_ms?: number | null;
+  weekly_reset_at_ms?: number | null;
+  observed_at_ms?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+}
+
+// Optional get/set extension: T194 bench::report's result, never raw runs.
+export interface BenchmarkRow {
+  config: string;
+  phase: string;
+  injection: string;
+  verified: number;
+  failed: number;
+  abandoned: number;
+  verified_ms: number | "unknown";
+}
+
+export interface Agent {
+  provider: Provider;
+  account_id: string | null;
+  thread_id: string;
+  generation?: number | null;
+  requested_model: string | null;
+  confirmed_model: string | null;
+  confirmed_effort?: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string | null;
+}
+
+// Shared by project threads and Ask/group seats. A seat ID is a thread_id
+// in the native orchestration API, even before a CLI session is confirmed.
+export interface RoutingTarget {
+  id: string;
+  backend: Provider;
+  account_id: string | null;
+  generation?: number;
+  label?: string;
+  kind?: string;
+  model?: string | null;
+}
+
+export interface Snapshot {
+  policy: Policy;
+  models: Model[];
+  usage: Usage[];
+  agents: Agent[];
+  benchmark?: BenchmarkRow[];
+  supported_policy_fields?: string[];
+}
+
+export interface Decision {
+  status: "selected" | "blocked";
+  provider: Provider | null;
+  model: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function strings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(v => typeof v === "string" && !!v.trim());
+}
+function provider(value: unknown): value is Provider {
+  return value === "claude" || value === "codex";
+}
+function supportedEffort(kind: Provider, effort: string) {
+  return ["low", "medium", "high", kind === "codex" ? "xhigh" : "max"].includes(effort);
+}
+function snapshot(value: unknown): Snapshot {
+  if (!record(value) || !record(value.policy) || !Array.isArray(value.models) ||
+      !Array.isArray(value.usage) || !Array.isArray(value.agents)) {
+    throw new Error("Invalid routing data. Refresh before editing.");
+  }
+  const p = value.policy;
+  if (["profile", "model", "effort", "speed"].some(k => k in p && typeof p[k] !== "string") ||
+      ["preferred", "fallbacks", "denied"].some(k => k in p && !strings(p[k])) ||
+      ("pinned" in p && typeof p.pinned !== "boolean") || ("provider" in p && !provider(p.provider)) ||
+      ("role_defaults" in p && (!record(p.role_defaults) || Object.values(p.role_defaults).some(r => !record(r) ||
+        [r.model, r.effort].some(v => v !== undefined && typeof v !== "string"))))) {
+    throw new Error("Unsupported routing policy. Refresh to check the stored values.");
+  }
+  return {
+    // Keep any additional fields intact. A save replaces the entire override.
+    policy: p,
+    supported_policy_fields: strings(value.supported_policy_fields) ? value.supported_policy_fields : [],
+    models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
+      typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds))
+      .map((m: Model) => ({ ...m, efforts: m.efforts.filter(e => supportedEffort(m.provider, e)) })),
+    usage: value.usage.filter(u => record(u) && provider(u.provider) && typeof u.account_id === "string"),
+    agents: value.agents.filter(a => record(a) && provider(a.provider) && typeof a.thread_id === "string"),
+    benchmark: record(value.benchmark) && value.benchmark.status === "ok" && Array.isArray(value.benchmark.rows)
+      ? value.benchmark.rows.filter(row => record(row) &&
+          [row.config, row.phase, row.injection].every(v => typeof v === "string"))
+      : undefined,
+  };
+}
+
+export async function getRouting(scope: Scope) {
+  return snapshot(await invoke("orchestration_get", { input: scope }));
+}
+
+// T191 extends the local creation request. Keep default and cloud requests
+// on the existing dispatch path, with the actual launch destination checked
+// here as well as in the picker.
+export function workerApi(base: Pick<typeof api, "threadCreate">, effort: string): Pick<typeof api, "threadCreate"> {
+  if (!effort) return base;
+  return {
+    threadCreate(req) {
+      if (req.cloud) throw new Error("Cloud workers cannot override effort.");
+      const options = { ...req, effort };
+      return base.threadCreate(options);
+    },
+  };
+}
+export async function setRouting(scope: Scope, policy: Policy) {
+  return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
+}
+export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string): Promise<Decision> {
+  const input = { ...scope, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
+  const result = await invoke<Decision>("orchestration_preview", { input });
+  if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
+      (result.status === "selected" && (result.provider !== backend ||
+        [result.model, result.effort, result.speed].some(v => v !== null && (typeof v !== "string" || !v.trim()))))) {
+    throw new Error("Invalid routing preview. Check the selected provider.");
+  }
+  return result;
+}
+
+// No CLI aliases or built-in model catalogue. Only use positive availability
+// evidence for the relevant account, even when two accounts share a provider.
+export function available(model: Model) {
+  return model.available === true && /^[a-z0-9][a-z0-9._\[\]:-]{0,159}$/i.test(model.id) &&
+    !/fable|^auto$/i.test(model.id) && model.speeds.includes("standard") &&
+    [model.verified, model.account_available, model.subscription_included].every(v => v === undefined || v === true) &&
+    [model.paid, model.requires_credits, model.extra_usage, model.requires_extra_usage, model.fable].every(v => v === undefined || v === false) &&
+    (model.billing === undefined || model.billing === "subscription");
+}
+
+export function automatic(model: Model) {
+  return available(model) && !model.legacy && model.current !== false && model.auto !== false;
+}
+
+export function policyProblem(p: Policy, models: Model[]): string {
+  if (p.max_parallel != null && (!Number.isSafeInteger(p.max_parallel) || p.max_parallel < 0 || p.max_parallel > 64)) {
+    return "Parallel workers must be a whole number from 0 to 64.";
+  }
+  if (p.max_retries != null && (!Number.isSafeInteger(p.max_retries) || p.max_retries < 0)) {
+    return "Retries must be a nonnegative whole number.";
+  }
+  for (const [role, route] of Object.entries(p.role_defaults ?? {})) {
+    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models);
+    if (problem) return role + " · " + problem;
+  }
+  if (p.profile && !profiles.some(profile => profile === p.profile)) return "Unsupported profile. Choose another profile or inherit.";
+  if (p.speed && p.speed !== "standard") return "Only standard speed is supported.";
+  if (p.pinned && !p.model) return "Choose a model to pin.";
+  const requested = [...(p.preferred ?? []), ...(p.fallbacks ?? [])];
+  if (new Set(requested).size !== requested.length) return "A model can appear only once in the routing order.";
+  const choices = models.filter(available);
+  for (const id of requested) {
+    if (!choices.some(m => m.id === id && automatic(m))) return id + " is unavailable for automatic routing.";
+  }
+  if (p.model) {
+    if (!p.pinned && choices.some(m => m.id === p.model) && !choices.some(m => m.id === p.model && automatic(m))) {
+      return "This model requires an explicit pin.";
+    }
+    requested.push(p.model);
+  }
+  for (const id of requested) {
+    if (p.denied?.includes(id)) return id + " is denied. Remove the conflict before saving.";
+    if (!choices.some(m => m.id === id)) return id + " is unavailable. Choose a supported model or remove it.";
+  }
+  if (p.effort && !choices.some(m => (!p.model || m.id === p.model) && m.efforts.includes(p.effort!))) {
+    return "Unsupported effort. Choose an available effort or inherit.";
+  }
+  return "";
+}
+
+// Preview is advisory. Never copy a substituted or unverified selection into
+// an explicit thread request, even if the backend reports it as selected.
+export function decisionProblem(d: Decision, p: Policy, models: Model[]): string {
+  if (d.status === "blocked") return d.reason || "Routing blocked.";
+  if (p.model && p.model !== d.model) return "The preview did not select the requested model.";
+  if (d.model && p.denied?.includes(d.model)) return "The preview selected a denied model.";
+  if (d.speed && d.speed !== "standard") return "The preview selected an unsupported speed.";
+  if (p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
+  if (d.model && !models.some(m => (p.model ? available(m) : automatic(m)) && m.provider === d.provider && m.id === d.model &&
+    (!d.effort || m.efforts.includes(d.effort)))) return "The selection is unverified for this account or effort.";
+  return "";
+}

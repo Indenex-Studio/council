@@ -5,6 +5,7 @@
   import { projects } from "../lib/projects.svelte";
   import { isRemote, api, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
 
   let { project = null }: { project?: Project | null } = $props();
 
@@ -116,11 +117,12 @@
   }
 </script>
 
-<div class="page" oninput={() => (edited = true)} onchange={() => (edited = true)}>
+<div class="page">
   <h1>{start ? "Project settings" : "New project"}</h1>
+  {#if project}<RoutingDialog projectId={project.id} label="Project model routing" />{/if}
   <p class="muted small">A project has standing instructions, a shared files folder, and optionally a git repository. Each worker gets its own worktree and branch in that repository.</p>
 
-  <div class="grid">
+  <div class="grid" oninput={() => (edited = true)} onchange={() => (edited = true)}>
     <label for="pn">Name</label>
     <input id="pn" type="text" bind:value={f.name} placeholder="e.g. Hearthwood" />
     <label for="ps">Short code<span class="small muted block">Goes into branch names, like claude/<b>{f.short || "hw"}</b>-t3-fix-login</span></label>

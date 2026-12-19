@@ -17,6 +17,8 @@
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
+  import WorkerModel from "../lib/WorkerModel.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -45,6 +47,7 @@
   }
   let switchTo = $state("");
   let switchModel = $state("");
+  let switchBlocked = $state(false);
   const items = $derived(timeline.view?.items ?? []);
   const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
@@ -145,7 +148,7 @@
     }
   }
   async function doSwitch() {
-    if (!switchTo) return;
+    if (!switchTo || switchBlocked) return;
     const ok = await timeline.mutate(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
     if (ok !== undefined) switching = false;
   }
@@ -189,6 +192,7 @@
       </div>
       <div class="row small muted meta">
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
+        {#if !t.cloud}<RoutingDialog projectId={t.project_id} targets={[t]} disabled={!timeline.canAct} />{/if}
         <span>· {profileLabel[t.profile]}</span>
         {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{#if v.delivery}{#if v.delivery.uncommitted || v.delivery.unpushed > 0}<span class="warn-text"> · {[v.delivery.uncommitted ? "uncommitted changes" : "", v.delivery.unpushed > 0 ? `${v.delivery.unpushed} commit${v.delivery.unpushed === 1 ? "" : "s"} ${v.delivery.pushed ? "not pushed" : "not on GitHub yet"}` : ""].filter(Boolean).join(", ")}</span>{:else if v.delivery.commits > 0} · all on GitHub{/if}{/if}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
@@ -230,10 +234,12 @@
           <span class="small">Stop and continue on</span>
           <select bind:value={switchTo} aria-label="Account">
             <option value="">choose…</option>
-            {#each app.accounts.filter((a) => a.id !== t.account_id && app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+            {#each app.accounts.filter((a) => app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}{a.id === t.account_id ? " (current)" : ""}</option>{/each}
           </select>
-          <input type="text" placeholder="model (optional)" bind:value={switchModel} class="model" aria-label="Model" />
-          <button class="primary" disabled={!timeline.canAct || !switchTo} onclick={doSwitch}>Switch</button>
+          {#key JSON.stringify([t.id, t.account_id, t.generation])}
+            <WorkerModel projectId={t.project_id} threadId={id} accountId={switchTo} bind:model={switchModel} bind:blocked={switchBlocked} />
+          {/key}
+          <button class="primary" disabled={!timeline.canAct || !switchTo || switchBlocked} onclick={doSwitch}>Switch</button>
           <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
         </div>
       {/if}
@@ -372,7 +378,7 @@
   .meta { flex-wrap: wrap; gap: 4px; }
   .actions { gap: 4px; flex-wrap: wrap; }
   .switch { flex-wrap: wrap; padding: 8px 10px; }
-  .switch select, .model { width: auto; }
+  .switch select { width: auto; }
   .link { padding: 0 2px; color: var(--accent); }
   .plan { list-style: none; margin: 4px 0; padding: 6px 10px; background: var(--hover); border-radius: 6px; }
   .plan li { display: flex; gap: 6px; }

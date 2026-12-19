@@ -9,6 +9,7 @@
   import BackupSettings from "../lib/BackupSettings.svelte";
   import DeviceSettings from "../lib/DeviceSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
+  import RoutingPanel from "../lib/RoutingPanel.svelte";
   import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import { isRemote } from "../lib/api.svelte";
@@ -51,6 +52,7 @@
     { id: "general", label: "General", icon: "⚙" },
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
+    { id: "routing", label: "Model routing", icon: "⇄" },
     { id: "rules", label: "Rules", icon: "§" },
     { id: "tools", label: "Shared tools", icon: "⛭" },
     { id: "github", label: "Git and GitHub", icon: "⑂" },
@@ -272,6 +274,8 @@
     <RemoteSettings />
   {/if}
 
+      {:else if tab === "routing"}
+        <RoutingPanel />
       {:else if tab === "voice"}
         <VoiceSettings />
       {:else if tab === "backup"}

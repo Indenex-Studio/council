@@ -1,0 +1,142 @@
+<script lang="ts">
+  import { app } from "./state.svelte";
+  import RoutingDecision from "./RoutingDecision.svelte";
+  import {
+    available, decisionProblem, getRouting, nativeRouting, previewRouting,
+    type Decision, type Policy, type Scope, type Snapshot,
+  } from "./orchestration";
+
+  let { accountId, projectId, threadId, cloud = false, model = $bindable(""), effort = $bindable(""),
+    blocked = $bindable(false) }: {
+    accountId: string;
+    projectId: string;
+    threadId?: string;
+    cloud?: boolean;
+    model: string;
+    effort?: string;
+    blocked?: boolean;
+  } = $props();
+
+  let data = $state.raw<Snapshot>();
+  let error = $state("");
+  const legacy = $derived(!nativeRouting || (!data && /command.*orchestration_get.*not found/i.test(error)));
+  let decision = $state.raw<Decision>();
+  let previewing = $state(false);
+  let reload = $state(0);
+  let request = 0;
+  const account = $derived(app.accounts.find(a => a.id === accountId));
+  const provider = $derived(account?.kind);
+  const usable = $derived(!!account && app.accountHealth(account.id) !== "signed_out");
+  const scope = $derived<Scope>(threadId
+    ? { scope: "agent", thread_id: threadId, project_id: projectId, provider }
+    : { scope: "project", project_id: projectId, provider });
+  const models = $derived(data?.models.filter(m => m.account_id === accountId && m.provider === provider) ?? []);
+  const selected = $derived(models.find(m => m.id === model && available(m)));
+  const options = $derived<Policy>({ ...(model && { model }), ...(effort && { effort }) });
+  const problem = $derived.by(() => {
+    if (!usable) return "Choose an available account.";
+    if (legacy) return /fable/i.test(model) ? "This model is disabled." : "";
+    if (!data) return "";
+    if (error) return "Preview failed. Retry or clear the selection.";
+    if (model && (!selected || data.policy.denied?.includes(model))) return "Model unavailable or denied.";
+    if (model && data.policy.pinned && data.policy.model !== model) return "This scope pins a different model.";
+    if (effort && cloud) return "Cloud workers cannot override effort. Select inherited effort to continue.";
+    if (effort && !selected?.efforts.includes(effort)) return "Choose a supported effort or inherit.";
+    if (decision && cloud && decision.effort) return "Cloud launches cannot apply the previewed effort.";
+    return decision ? decisionProblem(decision, options, models) : "";
+  });
+  $effect(() => { blocked = !!problem || previewing; });
+
+  // Never carry a selection between two accounts, even on the same backend.
+  $effect(() => {
+    void reload;
+    let active = true;
+    model = effort = error = "";
+    data = decision = undefined;
+    previewing = false;
+    if (accountId && nativeRouting && usable) {
+      void getRouting(scope).then(value => {
+        if (active) data = value;
+      }, e => {
+        if (active) error = String(e);
+      });
+    }
+    return () => { active = false; request++; };
+  });
+  $effect(() => {
+    void model; void effort; void cloud;
+    request++;
+    if (data) error = "";
+    decision = undefined;
+    previewing = false;
+  });
+
+  async function preview() {
+    if (!data || !provider || previewing) return;
+    const token = ++request;
+    previewing = true;
+    error = "";
+    decision = undefined;
+    try {
+      const policy = model ? { ...data.policy, ...options } : undefined;
+      const result = await previewRouting(scope, provider, policy, accountId);
+      if (token === request) decision = result;
+    } catch (e) {
+      if (token === request) error = String(e);
+    } finally {
+      if (token === request) previewing = false;
+    }
+  }
+</script>
+
+{#if legacy}
+  <div>
+    <input id="tm" type="text" placeholder="model (optional)" bind:value={model} aria-label="Model" />
+    {#if nativeRouting}<div class="small muted">Routing is unavailable in this build. Using the existing model field.</div>{/if}
+    {#if usable && problem}<div class="error-box small" role="alert">{problem}</div>{/if}
+  </div>
+{:else}
+  <div class="picker">
+    <div class="row">
+      <select id="tm" aria-label="Model" bind:value={model} disabled={!data}>
+        <option value="">Use defaults</option>
+        {#each models as m}
+          {@const disabled = !available(m) || data?.policy.denied?.includes(m.id) || (data?.policy.pinned && data.policy.model !== m.id)}
+          <option value={m.id} {disabled}>{m.id}{disabled ? " (unavailable)" : ""}</option>
+        {/each}
+      </select>
+      {#if !threadId}
+        <label class="row small">Effort
+          <select bind:value={effort} disabled={!model && !effort}>
+            <option value="">Inherit</option>
+            {#if effort && !selected?.efforts.includes(effort)}<option value={effort} disabled>{effort} (unsupported)</option>{/if}
+            {#each selected?.efforts ?? [] as level}<option value={level} disabled={cloud}>{level}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <button type="button" class="small" disabled={!data || previewing || (!!problem && !decision && !error)} onclick={preview}>Preview route</button>
+    </div>
+    {#if error}
+      <div class="small" role="alert">{error} <button type="button" onclick={() => reload++}>Reload models</button></div>
+    {:else if !usable}
+      <span class="small muted">Choose an available account.</span>
+    {:else if !data}
+      <span class="small muted" role="status">Checking available models…</span>
+    {:else}
+      <span class="small muted">{!models.some(available) ? "No verified model choices for this account. " : ""}Standard speed · {threadId ? "effort follows routing" : cloud ? "no cloud effort override" : "effort is independent of speed"}</span>
+    {/if}
+    {#if decision}
+      <RoutingDecision {decision} {problem} />
+      {#if threadId}<span class="small muted">Agent previews can reflect the current account and explicit thread model. The switch checks the destination account.</span>{/if}
+      <button type="button" class="ghost small" onclick={() => { model = effort = ""; decision = undefined; }}>Clear preview and use defaults</button>
+    {:else if usable && problem}
+      <div class="error-box small" role="alert">{problem}</div>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .picker { min-width: 0; display: grid; gap: 5px; overflow-wrap: anywhere; }
+  .row { flex-wrap: wrap; }
+  input, select { width: auto; max-width: min(100%, 230px); }
+</style>

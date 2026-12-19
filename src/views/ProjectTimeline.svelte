@@ -15,6 +15,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
   import ChatIndex from "../lib/ChatIndex.svelte";
   import { questionOptions } from "../lib/questions";
   import { parkMessage, saveMessage } from "../lib/knowledge";
@@ -288,6 +289,7 @@
         {#if reviewer}<button class="ghost" disabled={!timeline.canAct || !c?.reviewer_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
+    <RoutingDialog projectId={project.id} targets={[...(coordinator ? [coordinator] : []), ...(reviewer ? [reviewer] : [])]} disabled={!timeline.canAct} label="Seat models" />
     {#each ["coordinator", "reviewer"] as role}
       {@const kind = role === "coordinator" ? "coordinator" : "reviewer"}
       {@const seat = c?.[kind]}

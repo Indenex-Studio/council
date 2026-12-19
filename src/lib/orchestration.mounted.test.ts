@@ -1,0 +1,323 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import { invoke } from "@tauri-apps/api/core";
+import { app } from "./state.svelte";
+import { api, type Project } from "./api.svelte";
+import RoutingPanel from "./RoutingPanel.svelte";
+import NewThread from "../views/NewThread.svelte";
+import type { Model, Snapshot } from "./orchestration";
+
+vi.mock("@tauri-apps/api/core", async original => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn(),
+}));
+vi.mock("./orchestration", async original => ({
+  ...await original<typeof import("./orchestration")>(), nativeRouting: true,
+}));
+
+const ipc = vi.mocked(invoke);
+const target = document.createElement("main");
+const model: Model = { id: "fixture-a", provider: "codex", account_id: "first", available: true,
+  speeds: ["standard"], efforts: ["medium", "high"] };
+const data: Snapshot = {
+  policy: {}, usage: [], agents: [],
+  models: [model, { ...model, id: "fixture-b", account_id: "second", efforts: ["low"] },
+    { ...model, id: "unavailable", available: false }, { ...model, id: "credits", requires_credits: true },
+    { ...model, id: "unknown", verified: false }, { ...model, id: "fable-disabled" }],
+};
+const project = { id: "project", default_worker_accounts: ["first"], github_repo: "test/repo",
+  worker_tools: { cloud_default: false } } as Project;
+let component: ReturnType<typeof mount>;
+const settle = async () => { await new Promise(done => setTimeout(done, 0)); flushSync(); };
+const button = (text: string) => [...target.querySelectorAll("button")].find(b => b.textContent.trim() === text)!;
+const select = (label: string) => [...target.querySelectorAll("select")].find(s =>
+  s.getAttribute("aria-label") === label || s.closest("label")?.textContent.trim().startsWith(label))!;
+function change(label: string, value: string) {
+  const field = select(label);
+  field.value = value;
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+}
+function openWorker() {
+  component = mount(NewThread, { target, props: { project } });
+  flushSync();
+  for (const id of ["#tt", "#tk"]) {
+    const field = target.querySelector<HTMLInputElement>(id)!;
+    field.value = "fixture";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+function account(index: number) {
+  target.querySelectorAll<HTMLInputElement>('[name="acct"]')[index].click();
+  flushSync();
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
+beforeEach(() => {
+  document.body.append(target);
+  ipc.mockReset().mockResolvedValue(data);
+  app.accounts = ["first", "second"].map(id => ({ id, name: id, kind: "codex", folder: null }));
+});
+afterEach(async () => {
+  await unmount(component);
+  target.remove();
+  app.view = { kind: "ask" };
+  vi.restoreAllMocks();
+  app.accounts = [];
+});
+
+it("isolates late same-provider account reads and previews and clears the prior selection", async () => {
+  const old = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(old.promise);
+  openWorker();
+  account(1);
+  await settle();
+  old.resolve({ ...data, models: [model] });
+  await settle();
+  expect(select("Model").textContent).toContain("fixture-b");
+  expect(select("Model").textContent).not.toContain("fixture-a");
+  change("Model", "fixture-b");
+  change("Effort", "low");
+  const preview = deferred<unknown>();
+  ipc.mockReturnValueOnce(preview.promise);
+  button("Preview route").click();
+  account(0);
+  await settle();
+  preview.resolve({ status: "blocked", reason: "stale preview" });
+  await settle();
+  expect(target.textContent).not.toContain("stale preview");
+  expect(select("Model").value).toBe("");
+  expect(select("Effort").value).toBe("");
+  expect(button("Start worker").disabled).toBe(false);
+});
+
+it("blocks unverified, paid and unsupported options, including cloud effort and preview substitutions", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  openWorker();
+  await settle();
+  expect([...select("Model").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", model.id]);
+  change("Model", model.id);
+  change("Effort", "high");
+  target.querySelectorAll<HTMLInputElement>('[name="where"]')[0].click();
+  await settle();
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
+  expect(target.textContent).toContain("cannot override effort");
+  target.querySelectorAll<HTMLInputElement>('[name="where"]')[1].click();
+  await settle();
+  ipc.mockResolvedValueOnce({ status: "selected", model: "fixture-b", effort: "high",
+    speed: "standard", provider: "codex", reason: "substituted" });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("did not select the requested model");
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id, effort: "high" },
+  } });
+});
+
+it("preserves the old default launch and submits only explicit local overrides", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  openWorker();
+  await settle();
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[0][0].model).toBeNull();
+  expect(create.mock.calls[0][0]).not.toHaveProperty("effort");
+  change("Model", model.id);
+  change("Effort", "medium");
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[1][0]).toMatchObject({ account_id: "first", model: model.id, effort: "medium", cloud: false });
+  expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(["orchestration_get"]);
+});
+
+it("keeps project reads and in-flight saves scoped to their original project", async () => {
+  const stale = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(stale.promise);
+  app.view = { kind: "project", id: "old", section: "settings" };
+  component = mount(RoutingPanel, { target, props: {
+    get projectId() { return app.view.kind === "project" ? app.view.id : undefined; },
+  } });
+  flushSync();
+  app.view = { kind: "project", id: "next", section: "settings" };
+  await settle();
+  stale.resolve({ ...data, policy: { model: "stale-model" } });
+  await settle();
+  expect(target.textContent).not.toContain("stale-model");
+  change("Scope", "codex");
+  await settle();
+  change("Model", model.id);
+  const pending = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(pending.promise);
+  button("Save routing").click();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: {
+    scope: "project", project_id: "next", provider: "codex", policy: { model: model.id },
+  } });
+  app.view = { kind: "project", id: "third", section: "settings" };
+  await settle();
+  pending.resolve({ ...data, policy: { model: model.id } });
+  await settle();
+  expect(select("Model").value).toBe("");
+  expect(target.textContent).not.toContain("Routing saved.");
+});
+
+it("keeps token events separate from quota windows and suppresses misleading trends and benchmark times", async () => {
+  const sample = { provider: "codex", account_id: "first", observed_at_ms: 200, remaining_pct: 0,
+    weekly_remaining_pct: null, weekly_reset_at_ms: 700, reset_at_ms: 500 };
+  const row = { config: "baseline", phase: "cold", injection: "none", verified: 2, failed: 0, abandoned: 0, verified_ms: 4 };
+  ipc.mockResolvedValueOnce({ ...data, usage: [
+    { ...sample, observed_at_ms: 100, remaining_pct: 5, weekly_remaining_pct: 20, weekly_reset_at_ms: 600 },
+    { provider: "codex", account_id: "first", basis: "turn", input_tokens: 0, observed_at_ms: 300 },
+    sample,
+  ], benchmark: { status: "ok", rows: [row, { ...row, failed: 1, verified_ms: 123 }] } });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  const text = target.textContent.replace(/\s+/g, " ");
+  expect(text).toContain("Window remaining · 0%");
+  expect(text).toContain("Change · -5 pp");
+  expect(text).toContain("Weekly remaining · unknown");
+  expect(text).toContain("Change · unknown");
+  expect(text).toContain("Input tokens · 0");
+  expect(text).toContain("Output tokens · unknown");
+  expect(text).toContain("4 ms");
+  expect(text).not.toContain("123 ms");
+});
+
+it("does not report historical or requested model IDs as the current confirmation", async () => {
+  const agent = { thread_id: "seat", provider: "codex", generation: 2, account_id: "first",
+    requested_model: model.id, confirmed_model: null, reason: "waiting for runner" };
+  ipc.mockResolvedValueOnce({ ...data, agents: [
+    { ...agent, generation: 1, confirmed_model: "previous-generation" },
+    { ...agent, account_id: "second", confirmed_model: "different-account" }, agent,
+  ] });
+  component = mount(RoutingPanel, { target, props: { projectId: "project",
+    targets: [{ id: "seat", kind: "reviewer", generation: 2, backend: "codex", account_id: "first" }],
+  } });
+  await settle();
+  expect(ipc).toHaveBeenCalledExactlyOnceWith("orchestration_get", { input: {
+    scope: "agent", thread_id: "seat", project_id: "project", provider: "codex",
+  } });
+  expect(target.textContent).toContain("Confirmed · unknown");
+  expect(target.textContent).toContain("waiting for runner");
+  expect(target.textContent).not.toMatch(/previous-generation|different-account/);
+});
+
+it("disables unsupported policy extensions and never sends them with a normal save", async () => {
+  component = mount(RoutingPanel, { target });
+  await settle();
+  expect(select("Reviewer model").disabled).toBe(true);
+  expect(target.querySelector<HTMLInputElement>('input[type="number"]')?.disabled).toBe(true);
+  change("Profile", "quality");
+  change("Add to Preferred", model.id);
+  const policy = { profile: "quality", preferred: [model.id] };
+  ipc.mockResolvedValueOnce({ ...data, policy });
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "global", policy } });
+  expect(target.textContent).toContain("Routing saved.");
+});
+
+it("validates advertised role, review and planner controls and keeps zero retries", async () => {
+  const fields = ["role_defaults", "cross_provider_review", "max_parallel", "max_retries"];
+  ipc.mockResolvedValueOnce({ ...data, supported_policy_fields: fields });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Reviewer model", model.id);
+  change("Reviewer effort", "high");
+  change("Review by another provider", "require");
+  const [parallel, retries] = target.querySelectorAll<HTMLInputElement>('input[type="number"]');
+  parallel.value = "65";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  expect(button("Save routing").disabled).toBe(true);
+  parallel.value = "2";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  retries.value = "0";
+  retries.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "global", policy: {
+    role_defaults: { reviewer: { model: model.id, effort: "high" } }, cross_provider_review: "require",
+    max_parallel: 2, max_retries: 0,
+  } } });
+  expect(target.textContent).toContain("returned policy differs");
+});
+
+it("keeps the legacy worker input on desktop builds without orchestration commands", async () => {
+  ipc.mockRejectedValueOnce("Command orchestration_get not found");
+  openWorker();
+  await settle();
+  expect(target.querySelector("input#tm")).not.toBeNull();
+  expect(target.textContent).toContain("Routing is unavailable");
+  expect(button("Start worker").disabled).toBe(false);
+});
+
+it("checks previews against the selected account and keeps a failed save editable", async () => {
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "codex");
+  await settle();
+  change("Model", model.id);
+  change("Preview account", "second");
+  ipc.mockResolvedValueOnce({ provider: "codex", model: model.id, speed: "standard", effort: null,
+    reason: "explicit request", status: "selected" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "provider", provider: "codex", account_id: "second", policy: { model: model.id },
+  } });
+  expect(target.textContent).toContain("unverified for this account");
+  expect(button("Save routing").disabled).toBe(true);
+  change("Preview account", "first");
+  ipc.mockRejectedValueOnce("storage unavailable");
+  button("Save routing").click();
+  await settle();
+  expect(target.textContent).toContain("storage unavailable");
+  expect(select("Model").value).toBe(model.id);
+  expect(button("Save routing").disabled).toBe(false);
+});
+
+it("loads the dialog on demand and keeps the actual switch preview on the agent scope", async () => {
+  const { default: RoutingDialog } = await import("./RoutingDialog.svelte");
+  const { default: WorkerModel } = await import("./WorkerModel.svelte");
+  const dialog = HTMLDialogElement.prototype;
+  // jsdom has the element but no native top layer.
+  Object.defineProperties(dialog, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event("close")); } },
+  });
+  try {
+    component = mount(RoutingDialog, { target, props: { projectId: "project" } });
+    flushSync();
+    expect(ipc).not.toHaveBeenCalled();
+    button("Model routing").click();
+    await settle();
+    expect(target.querySelector("dialog")?.open).toBe(true);
+    expect(ipc).toHaveBeenCalledExactlyOnceWith("orchestration_get", { input: { scope: "project", project_id: "project" } });
+    button("Close").click();
+    await settle();
+    expect(target.querySelector("dialog")).toBeNull();
+  } finally {
+    Reflect.deleteProperty(dialog, "showModal");
+    Reflect.deleteProperty(dialog, "close");
+  }
+  await unmount(component);
+  component = mount(WorkerModel, { target, props: { projectId: "project", accountId: "first", threadId: "worker", model: "" } });
+  await settle();
+  expect(select("Effort")).toBeUndefined();
+  change("Model", model.id);
+  ipc.mockResolvedValueOnce({ status: "blocked", reason: "conflict with a pin" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "agent", thread_id: "worker", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id },
+  } });
+  expect(target.textContent).toContain("conflict with a pin");
+});
