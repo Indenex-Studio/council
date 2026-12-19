@@ -569,13 +569,14 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let backend = account.kind.as_str();
     note(&st, &sink, &thread.id, &format!("Requesting a {backend} cloud task on {} (branch `{branch}` from `{base}`).", account.name));
     if claude {
-        let result = claude_cloud::create(&st, &sink, project, &thread, account, &brief).await;
+        let result = claude_cloud::create(&st, project, &thread, account, &brief).await;
         let status = if result.is_ok() { "cloud_pending" } else { "failed" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         st.store.finish_cloud_launch(&thread.id, result.as_ref().ok().map(String::as_str), error.as_deref())?;
         emit(&sink, &thread.id, "status", json!({"status": status, "error": error}));
         status_changed(&st, &thread.id, "starting", status);
-        result?;
+        let id = result?;
+        note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
     } else {
         start_cloud(st.clone(), sink.clone(), &thread, Some(brief)).await?;
     }
@@ -1232,6 +1233,7 @@ mod tests {
         let (t, st, sink, _ev, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
+        st.store.reserve_branch(&th.id, &proj, "codex/dm-1-cloud-fix", "main").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
@@ -1297,6 +1299,14 @@ mod tests {
         }
         assert!(!worktree_dir(&st, &project.id, branch).exists());
         assert_eq!(st.store.threads(Some(&project.id)).unwrap().len(), 1);
+
+        st.store.check_branch_owner(&project, &owner.id, branch).unwrap();
+        let other = st.store.create_thread(&project.id, "Other", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+        assert!(st.store.set_thread_cloud(&other.id, None, branch, "main").is_err());
+        assert!(st.store.set_thread_worktree(&other.id, "/unused", Some(branch), Some("main")).is_err());
+        // A database from before atomic reservations may already contain a duplicate.
+        st.store.conn().execute("UPDATE threads SET branch=?1 WHERE id=?2", rusqlite::params![branch, other.id]).unwrap();
+        assert!(st.store.check_branch_owner(&project, &owner.id, branch).is_err());
 
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {

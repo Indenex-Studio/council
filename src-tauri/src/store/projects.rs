@@ -479,10 +479,26 @@ impl Store {
         Ok(())
     }
 
+    /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
+    pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
+        let unique: bool = self.conn().query_row(
+            "SELECT count(*)=1 AND count(CASE WHEN t.id=?1 AND p.id=?2 AND p.github_repo IS ?3 THEN 1 END)=1
+             FROM threads t JOIN projects p ON t.project_id=p.id
+             WHERE t.branch=?4 AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?5
+                OR (t.cloud=1 AND t.backend='claude' AND substr(t.cloud_env,1,instr(t.cloud_env,'@')-1)=?3 COLLATE NOCASE))",
+            params![id, project.id, project.github_repo, branch, project.repo_path], |r| r.get(0),
+        )?;
+        if !unique { bail!("Cannot verify exclusive ownership of branch {branch}"); }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
-        self.set_thread(id, "worktree_path", &path)?;
-        self.set_thread(id, "branch", &branch)?;
-        self.set_thread(id, "base", &base)
+        let n = self.conn().execute(
+            "UPDATE threads SET worktree_path=?2, updated_at=?5 WHERE id=?1 AND cloud=0 AND branch IS ?3 AND base IS ?4",
+            params![id, path, branch, base, now_ms()],
+        )?;
+        if n != 1 { bail!("Worker no longer owns its reserved branch"); }
+        Ok(())
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.set_thread(id, "backend", &backend)?;
@@ -622,7 +638,7 @@ impl Store {
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
     pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
         let n = self.conn().execute("UPDATE threads SET cloud=1, cloud_env=?1, branch=?2, base=?3, worktree_path=NULL
-            WHERE id=?4 AND status='starting' AND (branch=?2 OR branch IS NULL) AND session_id IS NULL", params![env, branch, base, id])?;
+            WHERE id=?4 AND status='starting' AND branch=?2 AND base=?3 AND session_id IS NULL", params![env, branch, base, id])?;
         if n != 1 { bail!("Cloud launch no longer owns this thread"); }
         Ok(())
     }

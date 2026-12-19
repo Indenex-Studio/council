@@ -93,7 +93,6 @@ fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
 
 pub async fn create(
     st: &AppState,
-    sink: &Sink,
     p: &Project,
     t: &Thread,
     account: &Account,
@@ -105,13 +104,7 @@ pub async fn create(
         t.session_id.is_none() && t.cloud_env.is_none() && t.status == "starting",
         "Refusing to repeat a Claude launch"
     );
-    ensure!(
-        !st.store
-            .threads(Some(&p.id))?
-            .iter()
-            .any(|other| other.id != t.id && other.branch == t.branch),
-        "Another worker already uses this branch"
-    );
+    st.store.check_branch_owner(p, &t.id, branch)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
     let cwd = dir.path().join("repo");
@@ -146,15 +139,13 @@ pub async fn create(
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
     let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR.\n{brief}");
-    let id = Client {
+    Client {
         program: &program,
         account,
         cwd: &cwd,
     }
     .launch(&task, |id| st.store.save_cloud_receipt(&t.id, id))
-    .await?;
-    note(st, sink, &t.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
-    Ok(id)
+    .await
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
@@ -185,6 +176,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
 pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<String>> {
     let base = pinned(p, t)?;
     let (repo, _, branch) = target(p, t)?;
+    st.store.check_branch_owner(p, &t.id, branch)?;
     let Some(head) = github::branch_head(st, repo, branch).await? else {
         return Ok(None);
     };
