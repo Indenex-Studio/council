@@ -154,6 +154,35 @@ fn check(file: &File, expected: &Identity) -> Result<u32> {
     Ok(m.mode() & 0o777)
 }
 
+// The original is opened read-only and held until publication returns. A
+// read lease cannot be acquired with an existing writable descriptor or
+// writable shared mapping. New writable opens must break the lease first.
+// Keep it on this private file description until drop, including unlink.
+fn exclude_writers(original: &File) -> bool {
+    // Linux asm-generic fcntl.h (x86_64 and aarch64). Use the ignored
+    // SIGURG for lease breaks instead of delivering SIGIO to the desktop.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const F_SETSIG: i32 = 10;
+        let fd = original.as_raw_fd();
+        // SAFETY: all commands use scalar arguments and a live descriptor.
+        unsafe {
+            libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+                && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = original;
+        false
+    }
+}
+
+fn lease_intact(original: &File) -> bool {
+    // F_GETLEASE reports the target state during a pending break.
+    unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GETLEASE) == libc::F_RDLCK }
+}
+
 struct Parent {
     relative: CString,
     pinned: File,
@@ -370,6 +399,14 @@ impl Prepared {
     }
 
     fn publish_at_exchange(self, before_exchange: impl FnOnce()) -> Result<()> {
+        self.publish_with_hooks(before_exchange, || {})
+    }
+
+    fn publish_with_hooks(
+        self,
+        before_exchange: impl FnOnce(),
+        after_validation: impl FnOnce(),
+    ) -> Result<()> {
         let dir = &self.dir;
         let bytes = &self.bytes;
         let mode = self.mode;
@@ -440,14 +477,33 @@ impl Prepared {
         };
         let old_here = same(&self.dir, &stage, original);
         let new_here = same(self.target(), &self.name, &temp);
-        if !old_here || !new_here || !unchanged(original, base) || !unchanged(&temp, bytes) {
+        let valid = old_here && new_here && unchanged(original, base) && unchanged(&temp, bytes);
+        after_validation();
+        // A writer can still hold the displaced inode even when both reads
+        // matched. Acquire exclusion, then repeat validation under the lease.
+        if !valid
+            || !exclude_writers(original)
+            || !unchanged(original, base)
+            || !same(&self.dir, &stage, original)
+            || !same(self.target(), &self.name, &temp)
+            || !unchanged(&temp, bytes)
+            || !lease_intact(original)
+        {
             if (old_here || new_here) && self.transfer(&stage, libc::RENAME_EXCHANGE).is_ok() {
                 remove(&temp);
             }
             anyhow::bail!("concurrent replacement");
         }
         self.current_parent()?;
-        remove(original);
+        ensure!(
+            same(&self.dir, &stage, original) && lease_intact(original),
+            "original retained"
+        );
+        // SAFETY: one private staging name at the pinned checkout root.
+        ensure!(
+            unsafe { libc::unlinkat(dir, stage.as_ptr(), 0) } == 0,
+            "original retained"
+        );
         Ok(())
     }
 }
@@ -465,6 +521,37 @@ mod tests {
             &json!([{"path":name,"diff":diff,"kind":{"type":kind}}]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn managed_preserves_open_writer_after_exchange_and_validation() {
+        for write_during_cleanup in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path();
+            let target = root.join("notes.md");
+            fs::write(&target, "old\n").unwrap();
+            let edit = op(root, "notes.md", "@@ -1 +1 @@\n-old\n+new\n", "update");
+            let ready = edit.prepare().unwrap();
+            let writer = fs::OpenOptions::new().write(true).open(&target).unwrap();
+            let result = ready.publish_with_hooks(
+                || {},
+                || {
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+                    if write_during_cleanup {
+                        writer.write_all_at(b"concurrent\n", 0).unwrap();
+                    }
+                },
+            );
+            assert!(result.is_err());
+            if !write_during_cleanup {
+                writer.write_all_at(b"concurrent\n", 0).unwrap();
+            }
+            assert_eq!(
+                writer.metadata().unwrap().ino(),
+                fs::metadata(&target).unwrap().ino()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "concurrent\n");
+        }
     }
 
     #[test]
