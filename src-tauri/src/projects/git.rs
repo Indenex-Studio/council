@@ -102,7 +102,7 @@ pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result
 
 /// Whether the worktree has uncommitted or untracked changes.
 pub fn is_dirty(wt: &Path) -> Result<bool> {
-    Ok(!git(wt, &["status", "--porcelain"])?.trim().is_empty())
+    Ok(!git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.trim().is_empty())
 }
 
 #[path = "git/delivery.rs"]

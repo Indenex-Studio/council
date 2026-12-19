@@ -16,7 +16,7 @@ pub struct Delivery {
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Result<Delivery> {
-    let status = git(wt, &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"])?;
+    let status = git(wt, &["status", "--porcelain=v2", "--untracked-files=normal", "--branch", "--no-ahead-behind"])?;
     let field = |prefix: &str| status.lines().find_map(|s| s.strip_prefix(prefix));
     // A switched, detached or unborn HEAD still has observable worktree state.
     // Only failure of status itself should prevent a dirty-worktree warning.
@@ -389,6 +389,24 @@ mod tests {
         assert_eq!((d.commits, d.unpushed, d.summary()), (None, None, None));
         git(r, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
         assert_eq!(check().unpushed, Some(0));
+    }
+
+    #[test]
+    fn untracked_files_warn_even_when_git_hides_them_and_history_is_unknown() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let w = r.join("worker");
+        add_worktree(r, &w, "worker", "main").unwrap();
+        let start = head_sha(&w).unwrap();
+        git(&w, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        std::fs::write(w.join("new.txt"), "new work").unwrap();
+        assert!(git(&w, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(super::super::is_dirty(&w).unwrap());
+        for pin in [None, Some(start.as_str())] {
+            let d = delivery(&w, "worker", "main", pin).unwrap();
+            assert_eq!(d.commits, pin.map(|_| 0));
+            assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+        }
     }
 
     #[test]
