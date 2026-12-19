@@ -515,7 +515,6 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    st.store.set_thread_started(&thread.id)?;
     worker::spawn(st.clone(), sink, thread.id.clone(), spec, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
@@ -849,8 +848,8 @@ async fn restart_worker(st: Arc<AppState>, sink: Sink, thread: &Thread, message:
     // Validate a pending worktree before worker_spec prepares launch permissions.
     let first = worktree::first_message(&st.store, thread, message)?;
     let spec = worker_spec(&st, thread).await?;
-    if thread.started_at.is_none() && thread.kind == "worker" {
-        st.store.set_thread_started(&thread.id)?;
+    if thread.started_at.is_none() && thread.dispatch_attempted && thread.kind == "worker" {
+        note(&st, &sink, &thread.id, "Council could not confirm delivery of the first message. The original task remains in the timeline and will not be resent automatically.");
     }
     worker::spawn(st, sink, thread.id.clone(), spec, first).await
 }
@@ -1257,6 +1256,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asynchronous_spawn_failure_keeps_task_and_rechecks_checkout() {
+        let (tmp, st, sink, _, project) = setup(true);
+        let request = new(&project, &st, BackendKind::Codex, "Fail before startup");
+        let account = st.store.account(&request.account_id).unwrap();
+        let t = st.store.create_thread(&project.id, "Fail", "original", "codex", &account.id,
+            None, "edit_in_worktree", "user").unwrap();
+        let wt = tmp.path().join("worker");
+        git::add_worktree(Path::new(project.repo_path.as_deref().unwrap()), &wt, "worker", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, wt.to_str().unwrap(), Some("worker"), Some("main")).unwrap();
+        st.store.record_thread_start(&t.id, &git::head_sha(&wt).unwrap()).unwrap();
+        let mut spec = LaunchSpec::chat_seat(tmp.path().join("nonexistent-program"), account, wt.clone());
+        spec.role = Role::Worker;
+        worker::spawn(st.clone(), sink, t.id.clone(), spec, Some(t.task.clone())).await.unwrap();
+        wait_status(&st, &t.id, &["failed"]).await;
+        let failed = st.store.thread(&t.id).unwrap();
+        assert!(failed.started_at.is_none() && !failed.dispatch_attempted);
+        git::git(&wt, &["checkout", "-qb", "other"]).unwrap();
+        assert!(worktree::first_message(&st.store, &failed, None).is_err());
+        git::git(&wt, &["checkout", "-q", "worker"]).unwrap();
+        assert_eq!(worktree::first_message(&st.store, &failed, None).unwrap().as_deref(), Some("original"));
+    }
+
+    #[tokio::test]
     async fn queued_worker_stays_pending_and_checks_device_before_launch() {
         let (_tmp, st, sink, _, project) = setup(true);
         let request = new(&project, &st, BackendKind::Codex, "Waiting");
@@ -1323,6 +1345,8 @@ mod tests {
         wait_status(&st, &th.id, &["idle"]).await;
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Finished: denied."));
 
+        let confirmed = st.store.thread(&th.id).unwrap();
+        assert!(confirmed.dispatch_attempted && confirmed.started_at.is_some());
         // Stop, then resume continues the same session.
         stop(&st, &th.id).await.unwrap();
         wait_status(&st, &th.id, &["stopped"]).await;
@@ -1358,6 +1382,8 @@ mod tests {
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let confirmed = st.store.thread(&th.id).unwrap();
+        assert!(confirmed.dispatch_attempted && confirmed.started_at.is_some());
         // The plugin server the fake refuses was dropped and the session still started; the others stay off.
         let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
         assert_eq!(mcp, ["rea", "refuse_me"]);

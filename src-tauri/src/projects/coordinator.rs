@@ -385,9 +385,9 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         let started = async {
             // The device may have changed while queued. Inspect only, before
             // preparing permissions or marking the worker as started.
-            super::worktree::device::check_pending(&t)?;
+            anyhow::ensure!(!t.dispatch_attempted, "First delivery uncertain. Resume without automatically resending the task.");
+            super::worktree::device::validate_queued(&t)?;
             let spec = super::worker_spec(st, &t).await?;
-            st.store.set_thread_started(&t.id)?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
         }
         .await;

@@ -14,7 +14,7 @@ pub(crate) struct Target {
     dir: String,
     branch: String,
     base: String,
-    pin: String,
+    pin: Option<String>,
 }
 
 fn root(thread: &Thread) -> String {
@@ -34,7 +34,24 @@ impl Target {
         // changed Settings mapping must never redirect a pending operation.
         let key = Sha256::digest(format!("{}\0{common}\0{branch}\0{pin}", d.host).as_bytes());
         let dir = format!("{}{key:x}", root(thread));
-        Ok(Self { device: d.clone(), repo, common, dir, branch, base, pin })
+        Ok(Self { device: d.clone(), repo, common, dir, branch, base, pin: Some(pin) })
+    }
+
+    fn from_saved(d: &DeviceConfig, thread: &Thread, repo: String, common: String) -> Result<Self> {
+        let branch = thread.branch.clone().context("Missing device branch")?;
+        let base = thread.base.clone().context("Missing device base")?;
+        let target = if let Some(pin) = &thread.start_sha {
+            Self::new(d, thread, repo, common, branch, base, pin.clone())?
+        } else {
+            // Before schema 16 the device path was derived from the branch.
+            // Only inspect an existing registration at that exact legacy path.
+            ensure!(!branch.is_empty() && !branch.contains("..") && branch != ".", "Invalid legacy branch");
+            ensure!(common.starts_with('/'), "Invalid device repository");
+            let dir = format!("~/.local/share/council/device-worktrees/{}/{}", thread.project_id, branch.replace('/', "-"));
+            Self { device: d.clone(), repo, common, dir, branch, base, pin: None }
+        };
+        target.verify_saved(thread)?;
+        Ok(target)
     }
 
     fn verify_saved(&self, thread: &Thread) -> Result<()> {
@@ -53,7 +70,8 @@ impl Target {
 
     fn create_with(&self, store: &Store, thread: &Thread, git: &impl Fn(&[&str]) -> Result<String>) -> Result<()> {
         let path = devices::remote_path(&self.device.name, &self.dir);
-        store.plan_device_worktree(&thread.id, &path, &self.branch, &self.base, &self.pin)?;
+        let pin = self.pin.as_deref().context("Cannot create an unpinned device worktree")?;
+        store.plan_device_worktree(&thread.id, &path, &self.branch, &self.base, pin)?;
         if let Err(e) = self.add(git) {
             let message = format!("Thread {} saved {} at {path}. Creation could not be confirmed. Resume this thread to check the device. {e:#}", thread.number, self.branch);
             store.set_thread_status(&thread.id, "failed", Some(&message))?;
@@ -64,7 +82,8 @@ impl Target {
 
     fn add(&self, git: &impl Fn(&[&str]) -> Result<String>) -> Result<()> {
         // Never reuse an existing branch or override a locked or occupied path.
-        git(&["worktree", "add", "-q", "-b", &self.branch, &self.dir, &self.pin])?;
+        let pin = self.pin.as_deref().context("Legacy device checkout is missing. Cannot reconstruct its original start.")?;
+        git(&["worktree", "add", "-q", "-b", &self.branch, &self.dir, pin])?;
         ensure!(self.registered(git)?, "New worktree was not registered");
         Ok(())
     }
@@ -122,9 +141,9 @@ impl Target {
                     cmd.extend_from_slice(args);
                     git(&cmd)
                 };
-                // Unlike ls-files, fsck verifies the index signature and checks
-                // that staged objects are reachable even outside HEAD's tree.
-                inspect(&["fsck", "--cache", "--connectivity-only", "--no-reflogs", "--no-dangling", head])
+                // Connectivity alone misses corrupt blob contents. This full
+                // check runs at setup or recovery, never on UI refresh.
+                inspect(&["fsck", "--cache", "--full", "--no-reflogs", "--no-dangling", "--no-progress", head])
                     .context("Cannot verify device index or required objects")?;
                 // A directory in place of a file is present to ls-files, but
                 // diff-files reports a deletion. Allow ordinary content edits.
@@ -135,12 +154,13 @@ impl Target {
                 let omitted = inspect(&["diff-index", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z", head, "--"])?;
                 ensure!(omitted.is_empty(), "Device index omits files from the launch checkout");
             }
-            git(&["-C", &self.dir, "merge-base", "--is-ancestor", &self.pin, "HEAD"])?;
+            let Some(pin) = self.pin.as_deref() else { return Ok(true) };
+            git(&["-C", &self.dir, "merge-base", "--is-ancestor", pin, "HEAD"])?;
             // A branch created independently at a later descendant is not this
             // launch. Check the original creation entry if the worktree advanced.
-            if head != self.pin {
+            if head != pin {
                 let log = git(&["reflog", "show", "--format=%H %gs", &branch])?;
-                let expected = format!("{} branch: Created from {}", self.pin, self.pin);
+                let expected = format!("{pin} branch: Created from {pin}");
                 ensure!(log.lines().last() == Some(expected.as_str()), "Unconfirmed device branch creation");
             }
             return Ok(true);
@@ -158,23 +178,31 @@ impl Target {
 
 fn saved(thread: &Thread, name: &str, dir: &str) -> Result<Target> {
     let d = devices::get(name)?;
-    let branch = thread.branch.clone().context("Missing device branch")?;
-    let base = thread.base.clone().context("Missing device base")?;
-    let pin = thread.start_sha.clone().context("Missing device launch commit")?;
-    let target = plan(&d, thread, branch, base, pin)?;
-    target.verify_saved(thread)?;
+    let repo = devices::repo_on(&d, &thread.project_id)?;
+    let common = devices::git_on(&d, &repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let target = Target::from_saved(&d, thread, repo, common.trim().into())?;
     ensure!(target.dir == dir, "Unexpected device target");
     Ok(target)
 }
 
 pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
     let target = saved(thread, name, dir)?;
+    if thread.dispatch_attempted {
+        ensure!(target.registered(&|args| target.git(args))?, "Dispatched device worktree is missing");
+        return Ok(());
+    }
     target.retry(&|args| target.git(args))
 }
 
 /// Background inspection must never run status in an unfinished checkout.
 /// Unlike a user retry, reading a thread must not create a missing worktree.
 pub(crate) fn check_pending(thread: &Thread) -> Result<()> {
+    let remote = thread.worktree_path.as_deref().and_then(devices::split).is_some();
+    ensure!(!remote || (thread.started_at.is_some() && thread.status != "queued"), "Device checkout awaits launch verification");
+    Ok(())
+}
+
+pub(crate) fn validate_queued(thread: &Thread) -> Result<()> {
     // Older queued rows may already have a premature start timestamp.
     if thread.started_at.is_none() || thread.status == "queued" {
         if let Some((name, dir)) = thread.worktree_path.as_deref().and_then(devices::split) {
@@ -186,9 +214,6 @@ pub(crate) fn check_pending(thread: &Thread) -> Result<()> {
 }
 
 pub(crate) fn verify_removal(thread: &Thread, name: &str, dir: &str) -> Result<DeviceConfig> {
-    if thread.started_at.is_some() && !dir.starts_with(&root(thread)) {
-        return devices::get(name); // Existing workers from before per-thread device folders.
-    }
     let target = saved(thread, name, dir)?;
     ensure!(target.inspect(&|args| target.git(args), thread.started_at.is_none())?, "Device worktree is missing");
     Ok(target.device)
@@ -200,6 +225,45 @@ mod tests {
     use crate::projects::git::{git, head_sha, tests::temp_repo};
     use crate::store::ProjectInput;
     use std::cell::Cell;
+
+    #[test]
+    fn migrated_queue_uses_the_existing_legacy_checkout_without_inventing_a_pin() {
+        let store = crate::store::legacy_queue();
+        let queued = store.queued_threads().unwrap().pop().unwrap();
+        assert!(queued.start_sha.is_none() && queued.started_at.is_none() && !queued.dispatch_attempted);
+        assert!(check_pending(&queued).is_err()); // No device or object scan on UI refresh.
+        let fixture = temp_repo();
+        let repo = fixture.path().canonicalize().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let device = DeviceConfig { name: "fake".into(), ..Default::default() };
+        let load = |t: &Thread| Target::from_saved(&device, t, repo.to_string_lossy().into_owned(),
+            repo.join(".git").to_string_lossy().into_owned());
+        let target = load(&queued).unwrap();
+        let wt = home.path().canonicalize().unwrap().join(target.dir.strip_prefix("~/").unwrap());
+        let fake = |args: &[&str]| -> Result<String> {
+            assert!(!args.starts_with(&["worktree", "add"]) && !args.starts_with(&["worktree", "remove"]));
+            let args: Vec<_> = args.iter().map(|a| if *a == target.dir.as_str() { wt.to_str().unwrap() } else { *a }).collect();
+            git(&repo, &args)
+        };
+        assert!(target.retry(&fake).is_err());
+        assert!(!wt.exists());
+        git(&repo, &["worktree", "add", "-qb", "topic/worker", wt.to_str().unwrap(), "HEAD"]).unwrap();
+        std::fs::write(wt.join("a.txt"), "staged").unwrap();
+        git(&wt, &["add", "a.txt"]).unwrap();
+        std::fs::write(wt.join("a.txt"), "dirty").unwrap();
+        assert!(target.registered(&fake).unwrap());
+        store.fail_queued_worker(&queued.id, "offline").unwrap();
+        let failed = store.thread(&queued.id).unwrap();
+        let first = super::super::first_message_with(&store, &failed, None, |t, _, _| load(t)?.retry(&fake)).unwrap();
+        assert_eq!(first.as_deref(), Some("original task"));
+        assert!(store.thread(&queued.id).unwrap().start_sha.is_none());
+        assert_eq!(git(&wt, &["show", ":a.txt"]).unwrap(), "staged");
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty");
+        git(&wt, &["checkout", "-qb", "other"]).unwrap();
+        assert!(target.inspect(&fake, false).is_err());
+        assert!(target.retry(&fake).is_err());
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty");
+    }
 
     #[test]
     fn disconnect_during_add_reconciles_only_the_saved_device_worktree() {
@@ -257,7 +321,7 @@ mod tests {
             target.verify_saved(&failed).unwrap();
             let other = DeviceConfig { host: "different-host".into(), ..device.clone() };
             let wrong = Target::new(&other, &failed, target.repo.clone(), target.common.clone(),
-                target.branch.clone(), target.base.clone(), target.pin.clone()).unwrap();
+                target.branch.clone(), target.base.clone(), pin.clone()).unwrap();
             assert!(wrong.verify_saved(&failed).is_err());
             if disconnect == Disconnect::Initializing {
                 let listing = ["worktree", "list", "--porcelain", "-z"];
@@ -299,6 +363,19 @@ mod tests {
                 assert!(target.retry(&fake).is_err());
                 assert_eq!(std::fs::read(&index).unwrap(), b"broken");
                 std::fs::write(&index, &original).unwrap();
+
+                // A loose object with the right filename but damaged contents
+                // passes connectivity-only checks even when the file is clean.
+                let oid = git(&wt, &["rev-parse", "HEAD:a.txt"]).unwrap();
+                let oid = oid.trim();
+                let blob = repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+                let bytes = std::fs::read(&blob).unwrap();
+                std::fs::remove_file(&blob).unwrap();
+                std::fs::write(&blob, b"corrupt").unwrap();
+                assert!(target.retry(&fake).is_err());
+                assert_eq!(std::fs::read(&blob).unwrap(), b"corrupt");
+                assert_eq!(std::fs::read(&index).unwrap(), original);
+                std::fs::write(&blob, bytes).unwrap();
 
                 let mut bad_checksum = original.clone();
                 *bad_checksum.last_mut().unwrap() ^= 1;

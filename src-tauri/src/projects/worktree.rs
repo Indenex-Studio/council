@@ -39,15 +39,35 @@ pub(super) fn attach(store: &Store, thread: &Thread, setup: Result<Folder>, head
 /// Recovery before the first launch only. Never use a later HEAD as the starting
 /// commit. With no creation record, keep the boundary unknown.
 pub(super) fn first_message(store: &Store, thread: &Thread, message: Option<String>) -> Result<Option<String>> {
-    if thread.cloud || thread.kind != "worker" || thread.started_at.is_some() || thread.session_id.is_some() {
+    first_message_with(store, thread, message, device::reconcile)
+}
+
+fn first_message_with(
+    store: &Store, thread: &Thread, message: Option<String>,
+    reconcile: impl FnOnce(&Thread, &str, &str) -> Result<()>,
+) -> Result<Option<String>> {
+    if thread.cloud || thread.kind != "worker" || thread.started_at.is_some() {
         return Ok(message);
     }
-    let (Some(path), Some(branch)) = (&thread.worktree_path, &thread.branch) else { return Ok(message) };
+    let path = thread.worktree_path.as_deref().ok_or_else(|| anyhow::anyhow!("Missing worker folder"))?;
     if let Some((name, dir)) = crate::devices::split(path) {
-        device::reconcile(thread, name, dir)?;
+        reconcile(thread, name, dir)?;
+    } else if let Some(branch) = &thread.branch {
+        recover_local(store, thread, Path::new(path), branch)?;
     }
-    let wt = Path::new(path);
-    ensure!(git::current_branch(wt)? == branch.as_str(), "Worker checkout is no longer on {branch}");
+    // Session creation can precede the first payload. Conversely a failed
+    // write may have delivered it without a session or acknowledgement.
+    if thread.dispatch_attempted {
+        return Ok(message);
+    }
+    Ok(Some(match message {
+        Some(extra) => format!("{}\n\nFollow-up:\n{extra}", thread.task),
+        None => thread.task.clone(),
+    }))
+}
+
+fn recover_local(store: &Store, thread: &Thread, wt: &Path, branch: &str) -> Result<()> {
+    ensure!(git::current_branch(wt)? == branch, "Worker checkout is no longer on {branch}");
     if thread.start_sha.is_none() {
         let reference = format!("refs/heads/{branch}");
         let log = git::git(wt, &["reflog", "show", "--format=%H %gs", &reference])?;
@@ -58,10 +78,7 @@ pub(super) fn first_message(store: &Store, thread: &Thread, message: Option<Stri
             }
         }
     }
-    Ok(Some(match message {
-        Some(extra) => format!("{}\n\nFollow-up:\n{extra}", thread.task),
-        None => thread.task.clone(),
-    }))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,6 +124,34 @@ mod tests {
         assert_eq!(retry.start_sha, Some(start));
         assert!(retry.started_at.is_some());
         assert_eq!(first_message(&store, &retry, None).unwrap(), None);
+    }
+
+    #[test]
+    fn session_before_send_recovers_task_but_uncertain_dispatch_only_sends_followup() {
+        let store = Store::in_memory().unwrap();
+        let t = worker(&store);
+        store.plan_device_worktree(&t.id, "@fake:~/fixture", "worker", "main", &"1".repeat(40)).unwrap();
+        store.set_thread_session(&t.id, Some("empty-session")).unwrap();
+        store.set_thread_status(&t.id, "failed", Some("failed before write")).unwrap();
+        let retry = |msg: Option<String>, ready: bool| {
+            let row = store.thread(&t.id)?;
+            first_message_with(&store, &row, msg, |_, _, _| {
+                ensure!(ready, "checkout damaged");
+                Ok(())
+            })
+        };
+        assert!(retry(None, false).is_err());
+        assert_eq!(retry(None, true).unwrap().as_deref(), Some("original task"));
+        store.confirm_worker_started(&t.id).unwrap();
+        assert!(store.thread(&t.id).unwrap().started_at.is_none());
+        store.mark_dispatch_attempted(&t.id).unwrap();
+        store.set_thread_session(&t.id, None).unwrap();
+        assert!(retry(None, false).is_err());
+        assert_eq!(retry(None, true).unwrap(), None);
+        assert_eq!(retry(Some("follow-up".into()), true).unwrap().as_deref(), Some("follow-up"));
+        store.confirm_worker_started(&t.id).unwrap();
+        assert!(store.thread(&t.id).unwrap().started_at.is_some());
+        assert_eq!(retry(None, false).unwrap(), None);
     }
 
     #[test]

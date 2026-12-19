@@ -145,6 +145,7 @@ impl Ctx {
             BackendEvent::Started { session_id, .. } => {
                 if self.kind == BackendKind::Claude && !session_id.is_empty() {
                     let _ = self.st.store.set_thread_session(&self.thread_id, Some(&session_id));
+                    let _ = self.st.store.confirm_worker_started(&self.thread_id);
                 }
             }
             BackendEvent::TextDelta { text } => emit(&self.sink, &self.thread_id, "delta", json!({"text": text})),
@@ -414,13 +415,17 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+    if ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none() {
+        ctx.queued.push(text);
+        return Ok(());
+    }
+    if ctx.spec.role == crate::backends::Role::Worker {
+        ctx.st.store.mark_dispatch_attempted(&ctx.thread_id)?;
+    }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
-            (None, _) => {
-                ctx.queued.push(text);
-                return Ok(());
-            }
+            (None, _) => unreachable!("queued until Codex has a session"),
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
@@ -519,7 +524,8 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                     }
                     bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
                 }
-                let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
+                let tid = v["result"]["thread"]["id"].as_str().filter(|s| !s.is_empty())
+                    .context("Codex did not confirm a session ID")?.to_string();
                 ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
@@ -532,13 +538,17 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
-            } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
+            } else if let Some(turn) = v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+                ctx.st.store.confirm_worker_started(&ctx.thread_id)?;
                 ctx.codex_turn = Some(turn.to_string());
             }
         }
         (Some(m), _) => {
             if m == "turn/started" {
-                ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
+                ctx.codex_turn = v["params"]["turn"]["id"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                if ctx.codex_turn.is_some() {
+                    ctx.st.store.confirm_worker_started(&ctx.thread_id)?;
+                }
             }
             let events = codex::parse_appserver(&v);
             let handled_request = events.iter().any(|e| matches!(e, BackendEvent::ApprovalNeeded { .. }));
