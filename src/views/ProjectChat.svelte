@@ -13,11 +13,25 @@
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
   import ChatIndex from "../lib/ChatIndex.svelte";
+  import { questionOptions } from "../lib/questions";
   import { parkMessage, saveMessage } from "../lib/knowledge";
 
   let { project }: { project: Project } = $props();
   let text = $state("");
   let showIndex = $state(false);
+  // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
+  const lastReply = $derived.by(() => {
+    const items = c?.items ?? [];
+    for (let k = items.length - 1; k >= 0; k--) {
+      if (items[k].kind === "user") return null;
+      if (items[k].kind === "assistant") return items[k].id;
+    }
+    return null;
+  });
+  async function pickOption(opt: string) {
+    const ok = await projects.run(() => api.projectChatSend(project.id, opt));
+    if (ok !== undefined) await projects.openChat(project.id);
+  }
   function jumpTo(id: string) {
     const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
     if (!el) return;
@@ -275,6 +289,10 @@
         <div class="assistant" data-item={i.id}>
           <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
+          {#if i.id === lastReply}
+            {@const opts = questionOptions(i.text)}
+            {#if opts.length}<div class="picks">{#each opts as o (o)}<button class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
+          {/if}
         </div>
       {:else if i.kind === "note"}
         <div class="note small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
@@ -365,6 +383,9 @@
   .irow { text-align: left; gap: 8px; padding: 4px 6px; }
   header .on { background: var(--selected); }
   header button { white-space: nowrap; }
+  .picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+  .pick { border: 1px solid var(--accent); border-radius: 999px; padding: 4px 12px; text-align: left; }
+  .pick:hover { background: var(--selected); }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
   .composer.dragging { outline: 2px dashed var(--accent); }
   .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

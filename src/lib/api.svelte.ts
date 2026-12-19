@@ -290,6 +290,10 @@ export interface AccountLimit {
   account_id: string;
   limited: boolean;
   resets_at: number | null;
+  /** 0–100: the tightest usage window, as the CLI last reported it. */
+  used_pct?: number | null;
+  usage_resets_at?: number | null;
+  checked_at?: number | null;
 }
 
 export type ArtifactKind = "html" | "md" | "code" | "svg" | "mermaid" | "csv";

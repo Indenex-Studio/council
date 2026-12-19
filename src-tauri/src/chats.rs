@@ -43,6 +43,14 @@ pub struct AccountLimit {
     pub account_id: String,
     pub limited: bool,
     pub resets_at: Option<i64>,
+    /// How much of the account's tightest usage window is used (0–100), as the CLI last reported it.
+    #[serde(default)]
+    pub used_pct: Option<f64>,
+    /// When that window resets (unix seconds), and when Council last heard (unix ms).
+    #[serde(default)]
+    pub usage_resets_at: Option<i64>,
+    #[serde(default)]
+    pub checked_at: Option<i64>,
 }
 
 /// Where events go: the Tauri window in the app, a collector in tests.
@@ -193,6 +201,9 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         if limited || out.status == TurnStatus::Done {
             set_limit(&st, &app, &account.id, limited, out.resets_at);
         }
+        if let Some(p) = out.used_pct {
+            set_usage(&st, &app, &account.id, p, out.usage_resets_at);
+        }
         Ok(out)
     }
     .await;
@@ -222,11 +233,76 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
 pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
     let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
-    let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at };
+    let prev = l.get(account_id).cloned();
+    let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at) };
     l.insert(account_id.to_string(), info.clone());
     if changed {
         send(app, "account-limit", info);
     }
+}
+
+/// The CLI said how much of the account's usage is gone (Claude Code's rate-limit events while it
+/// works; Codex's `account/rateLimits`).
+pub(crate) fn set_usage(st: &AppState, app: &Sink, account_id: &str, used_pct: f64, resets_at: Option<i64>) {
+    let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
+    let e = l.entry(account_id.to_string()).or_insert_with(|| AccountLimit { account_id: account_id.to_string(), limited: false, resets_at: None, used_pct: None, usage_resets_at: None, checked_at: None });
+    e.used_pct = Some(used_pct.clamp(0.0, 100.0));
+    e.usage_resets_at = resets_at.or(e.usage_resets_at);
+    e.checked_at = Some(crate::store::now_ms());
+    send(app, "account-limit", e.clone());
+}
+
+/// Ask each Codex account how much of its usage is gone (a short `codex app-server` call with that
+/// account's sign-in; no model turn, no usage spent).
+pub async fn refresh_codex_usage(st: &Arc<AppState>) {
+    let Ok(accounts) = st.store.accounts() else { return };
+    let s = st.settings();
+    let Ok(program) = crate::setup::find_cli(crate::backends::BackendKind::Codex, &s, &st.paths.home) else { return };
+    for a in accounts.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex) {
+        if let Ok(Some((pct, resets))) = codex_usage(&program, &a).await {
+            set_usage(st, &st.sink(), &a.id, pct, resets);
+        }
+    }
+}
+
+async fn codex_usage(program: &std::path::Path, account: &crate::backends::Account) -> Result<Option<(f64, Option<i64>)>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (env_set, env_remove) = crate::backends::account_env(account);
+    let mut c = tokio::process::Command::new(program);
+    c.args(["app-server", "--listen", "stdio://"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    for k in &env_remove {
+        c.env_remove(k);
+    }
+    for (k, v) in &env_set {
+        c.env(k, v);
+    }
+    let mut child = c.spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let msgs = [
+        crate::backends::codex::rpc_request(1, "initialize", crate::backends::codex::initialize_params()),
+        crate::backends::codex::rpc_notification("initialized", serde_json::json!({})),
+        crate::backends::codex::rpc_request(2, "account/rateLimits/read", serde_json::Value::Null),
+    ];
+    for m in msgs {
+        stdin.write_all(format!("{m}\n").as_bytes()).await?;
+    }
+    stdin.flush().await?;
+    let read = async {
+        while let Some(l) = lines.next_line().await? {
+            let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
+            if v["id"] == 2 {
+                let r = &v["result"]["rateLimits"];
+                let windows: Vec<&serde_json::Value> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| w["usedPercent"].is_number()).collect();
+                let top = windows.into_iter().max_by(|a, b| a["usedPercent"].as_f64().partial_cmp(&b["usedPercent"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+                return Ok::<_, anyhow::Error>(top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64())));
+            }
+        }
+        Ok(None)
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), read).await.unwrap_or(Ok(None));
+    let _ = child.kill().await;
+    out
 }
 
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
@@ -611,6 +687,17 @@ pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
 
 #[cfg(test)]
 mod tests {
+    /// Real (the user's default Codex sign-in): read its usage %.
+    #[tokio::test]
+    #[ignore]
+    async fn real_codex_usage() {
+        let prog = crate::paths::which("codex").expect("codex on PATH");
+        let a = crate::backends::Account { id: "x".into(), kind: crate::backends::BackendKind::Codex, name: "c".into(), folder: None };
+        let u = codex_usage(&prog, &a).await.unwrap();
+        println!("USAGE {u:?}");
+        assert!(u.is_some_and(|(p, _)| (0.0..=100.0).contains(&p)));
+    }
+
     use super::*;
     use crate::backends::turn::tests::fake_cli;
     use crate::paths::Paths;

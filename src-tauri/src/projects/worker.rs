@@ -209,9 +209,12 @@ impl Ctx {
                 let _ = self.st.store.set_thread_plan(&self.thread_id, &v);
                 emit(&self.sink, &self.thread_id, "plan", json!({"plan": v}));
             }
-            BackendEvent::RateLimit { limited, resets_at, .. } => {
+            BackendEvent::RateLimit { limited, resets_at, used_pct } => {
                 if limited {
                     crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, resets_at);
+                }
+                if let Some(p) = used_pct {
+                    crate::chats::set_usage(&self.st, &self.sink, &self.account_id, p, resets_at);
                 }
             }
             BackendEvent::Activity { text } => self.activity(&text),

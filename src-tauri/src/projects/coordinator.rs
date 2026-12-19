@@ -58,6 +58,9 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{cap}", &st.settings().max_workers.to_string())
         .replace("{repo_rules}", &repo_rules(project));
     // Added after any custom template: how review and PRs work.
+    if kind == "coordinator" {
+        out.push_str("\n\nQuestions for the user: ask every question through ask_user, never as a question in your message text. Give 2 to 4 short options (each a complete answer, e.g. \"Use this computer, one heavy job at a time\") and mark the one you'd pick as recommended; leave options out only for a free-text answer. The user answers by clicking the card. Ask one question per ask_user call. If it says the user hasn't answered yet, stop and wait: the answer arrives as a message.");
+    }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }

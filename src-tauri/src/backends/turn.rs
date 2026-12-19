@@ -27,6 +27,8 @@ pub struct TurnOutcome {
     pub message: Option<String>,
     pub elapsed_ms: u64,
     pub resets_at: Option<i64>,
+    pub used_pct: Option<f64>,
+    pub usage_resets_at: Option<i64>,
 }
 
 fn parser(kind: BackendKind) -> fn(&str) -> Vec<BackendEvent> {
@@ -118,6 +120,8 @@ struct Acc {
     error: Option<(BackendError, String)>,
     limited: bool,
     resets_at: Option<i64>,
+    used_pct: Option<f64>,
+    usage_resets_at: Option<i64>,
 }
 
 impl Acc {
@@ -139,7 +143,11 @@ impl Acc {
                     self.done = Some((*ok, error.clone(), message.clone()));
                 }
                 BackendEvent::Error { error, message } => self.error = Some((error.clone(), message.clone())),
-                BackendEvent::RateLimit { limited, resets_at, .. } => {
+                BackendEvent::RateLimit { limited, resets_at, used_pct } => {
+                    if used_pct.is_some() {
+                        self.used_pct = *used_pct;
+                        self.usage_resets_at = *resets_at;
+                    }
                     self.limited |= *limited;
                     if *limited {
                         self.resets_at = *resets_at;
@@ -152,7 +160,7 @@ impl Acc {
 
     fn finish(self, ended_by: Option<TurnStatus>, stderr: &str, elapsed: Duration) -> TurnOutcome {
         let text = self.final_text.or(self.last_message).unwrap_or(self.streamed);
-        let mut out = TurnOutcome { status: TurnStatus::Done, text, session_id: self.session_id, message: None, elapsed_ms: elapsed.as_millis() as u64, resets_at: self.resets_at };
+        let mut out = TurnOutcome { status: TurnStatus::Done, text, session_id: self.session_id, message: None, elapsed_ms: elapsed.as_millis() as u64, resets_at: self.resets_at, used_pct: self.used_pct, usage_resets_at: self.usage_resets_at };
         if let Some(s) = ended_by {
             out.status = s;
             return out;

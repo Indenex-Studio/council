@@ -97,6 +97,14 @@ pub fn run() {
                 }
                 projects::start_supervisor(st.clone());
                 projects::heartbeat::start(st.clone());
+                // Codex accounts' usage %, now and every 10 minutes (Claude's arrives as it works).
+                let su = st.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        chats::refresh_codex_usage(&su).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    }
+                });
                 backup::start(st.clone());
                 backup::watch_changes(st.clone());
                 projects::resume_interrupted(&st).await;
