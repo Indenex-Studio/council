@@ -950,3 +950,61 @@ it.each([false, true])("coalesces matching traffic without starving verification
     vi.useRealTimers();
   }
 });
+
+it.each(["ask", "group"] as const)("verifies %s during matching bursts and coalesces completions across navigation", async kind => {
+  vi.useFakeTimers();
+  const previous = chat.onFinished;
+  try {
+    await chat.init();
+    const emit = listeners.get("chat-event")!;
+    const id = "busy-" + kind;
+    const view = groupView(id);
+    view.chat.kind = kind;
+    view.revision = "first";
+    if (kind === "group") historyCache.put(id, view);
+    const first = deferred<typeof view>(), second = deferred<typeof view>(), third = deferred<typeof view>();
+    const get = vi.mocked(api.chatGet).mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise)
+      .mockResolvedValueOnce(groupView("B")).mockResolvedValueOnce({ ...view, revision: "return" });
+    const completed = vi.fn();
+    chat.onFinished = completed;
+    const opening = chat.open(id);
+    const burst = async (message_id: string) => {
+      for (let n = 0; n < 15; n++) {
+        emit({ kind: "changed", chat_id: id });
+        emit({ kind: "finished", chat_id: id, message_id });
+        if (kind === "group") listeners.get("group-state")!({ chat_id: id, running: false });
+        await vi.advanceTimersByTimeAsync(120);
+      }
+    };
+    await burst("one");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(chat.contextReady).toBe(false);
+    first.resolve({ ...view, unchanged: kind === "group" });
+    await opening;
+    expect(chat.contextReady).toBe(true);
+    expect(chat.view?.revision).toBe("first");
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(completed).not.toHaveBeenCalled();
+    await burst("two");
+    expect(get).toHaveBeenCalledTimes(2);
+    second.resolve({ ...view, revision: "second" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(chat.view?.revision).toBe("second");
+    expect(completed).toHaveBeenCalledExactlyOnceWith("one");
+    expect(get).toHaveBeenCalledTimes(3);
+    await burst("three");
+    await chat.open("B");
+    await chat.open(id);
+    third.resolve({ ...view, revision: "obsolete" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(get).toHaveBeenCalledTimes(5);
+    expect(chat.view?.revision).toBe("return");
+    expect(chat.contextReady).toBe(true);
+    expect(completed).toHaveBeenCalledTimes(1);
+  } finally {
+    chat.onFinished = previous;
+    await chat.open(null);
+    vi.useRealTimers();
+  }
+});
