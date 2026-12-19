@@ -17,6 +17,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+council-permissions = { path = "permissions" }
 base64 = "0.23"
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
@@ -46,3 +47,7 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+[workspace]
+members = ["permissions"]
+resolver = "2"

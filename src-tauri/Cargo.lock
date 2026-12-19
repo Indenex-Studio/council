@@ -515,6 +515,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "council-permissions",
  "dirs 6.0.0",
  "futures-util",
  "libc",
@@ -535,6 +536,14 @@ dependencies = [
  "uuid",
  "webkit2gtk",
  "whisper-rs",
+]
+
+[[package]]
+name = "council-permissions"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

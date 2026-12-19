@@ -1,0 +1,424 @@
+//! Council's local delegation boundary. Callers supply trusted context, never tool-supplied scope.
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub project: String,
+    pub device: String,
+    pub workspace: String,
+    pub role: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Read,
+    Edit,
+    Build,
+    Test,
+    Stage,
+    Commit,
+    Branch,
+    Server,
+    Github,
+    Browse,
+    Download,
+    Publish,
+}
+use Operation::*;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub scope: Scope,
+    pub tool: String,
+    pub operation: Operation,
+    pub argv: Vec<String>,
+    pub target: String,
+    pub expires_ms: Option<i64>,
+    pub persistent: bool,
+    pub revoked: bool,
+}
+
+impl Grant {
+    pub fn valid(&self) -> bool {
+        let s = &self.scope;
+        let tool = self.tool.as_str();
+        let worker = s.role == "worker";
+        !s.project.trim().is_empty()
+            && !s.device.trim().is_empty()
+            && Path::new(&s.workspace).is_absolute()
+            && s.workspace != "/"
+            && !s.workspace.contains("/../")
+            && (worker || s.role == "coordinator" || s.role == "reviewer")
+            && matches!(
+                (self.persistent, self.expires_ms),
+                (true, None) | (false, Some(1..))
+            )
+            && (self.argv.is_empty()
+                || matches!(tool, "Bash" | "commandExecution" | "sandbox_server"))
+            && match self.operation {
+                Github => github_read(tool) && repo(&self.target),
+                Publish => s.role == "coordinator" && tool == "open_pr" && repo(&self.target),
+                Browse => worker && tool == "mcp__browser__navigate" && domain(&self.target),
+                Download => {
+                    worker && tool == "mcp__browser__download" && host(&self.target).is_some()
+                }
+                _ => {
+                    worker
+                        && self.target.is_empty()
+                        && match self.operation {
+                            Read => matches!(tool, "Read" | "Bash" | "commandExecution"),
+                            Edit => matches!(tool, "Edit" | "Write"),
+                            Server => tool == "sandbox_server",
+                            _ => matches!(tool, "Bash" | "commandExecution"),
+                        }
+                }
+            }
+    }
+}
+
+fn repo(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(o, r)| {
+        [o, r].iter().all(|v| {
+            !v.is_empty()
+                && !v.starts_with(['.', '-'])
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    })
+}
+fn domain(s: &str) -> bool {
+    s.contains('.')
+        && s.split('.').all(|p| {
+            !p.is_empty()
+                && !p.starts_with('-')
+                && !p.ends_with('-')
+                && p.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+        && s.rsplit('.')
+            .next()
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_lowercase()))
+}
+fn host(url: &str) -> Option<&str> {
+    if url.contains('\\') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let h = url.strip_prefix("https://")?.split('/').next()?;
+    domain(h).then_some(h)
+}
+pub fn github_read(tool: &str) -> bool {
+    matches!(
+        tool,
+        "github_pr_view"
+            | "github_pr_checks"
+            | "github_actions_runs"
+            | "github_actions_logs"
+            | "github_releases_list"
+            | "github_issue_list"
+            | "github_issue_view"
+            | "board_list"
+    )
+}
+
+pub struct Context<'a> {
+    pub scope: &'a Scope,
+    pub writable: bool,
+    pub now_ms: i64,
+}
+/// Only trusted adapters can attest isolation/review. Unknown and owner-only actions have no variant.
+pub enum Request<'a> {
+    File { tool: &'a str, path: &'a str },
+    Command { tool: &'a str, argv: &'a [String] },
+    IsolatedServer { argv: &'a [String] },
+    Github { tool: &'a str, repo: &'a str },
+    Browser { tool: &'a str, url: &'a str },
+    ReviewedPublish { repo: &'a str },
+}
+
+fn confined(root: &str, path: &str, create: bool) -> bool {
+    let root = Path::new(root);
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return false;
+    }
+    let p = Path::new(path);
+    let p = p.strip_prefix(root).unwrap_or(p);
+    if p.as_os_str().is_empty() || path.contains('\\') {
+        return false;
+    }
+    let mut current = root.to_owned();
+    for c in p.components() {
+        let Component::Normal(name) = c else {
+            return false;
+        };
+        let low = name.to_string_lossy().to_lowercase();
+        if low.starts_with('.')
+            || [
+                "credentials",
+                "secret",
+                "token",
+                "id_rsa",
+                "id_ed25519",
+                ".pem",
+                ".key",
+            ]
+            .iter()
+            .any(|s| low.contains(s))
+        {
+            return false;
+        }
+        current.push(name);
+        match current.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Ok(m) if m.is_file() && !m.is_symlink() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() != 1 {
+                        return false;
+                    }
+                }
+            }
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return false,
+        }
+    }
+    current.is_file() || (create && !current.exists())
+}
+
+fn command(root: &str, argv: &[String]) -> Option<Operation> {
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["pwd"]
+        | ["git", "status" | "log" | "diff"]
+        | ["git", "status", "--short"]
+        | ["git", "diff", "--stat"] => Some(Read),
+        ["cat" | "head" | "tail" | "wc", file]
+            if !file.starts_with('-') && confined(root, file, false) =>
+        {
+            Some(Read)
+        }
+        ["cargo", "build" | "check" | "clippy"] | ["npm", "run", "build" | "check" | "lint"] => {
+            Some(Build)
+        }
+        ["cargo", "test"]
+        | ["cargo", "test", "--lib"]
+        | ["npm", "test"]
+        | ["npm", "run", "test"] => Some(Test),
+        ["git", "add", "--", files @ ..]
+            if !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| !f.contains([':', '*', '?', '[']) && confined(root, f, false)) =>
+        {
+            Some(Stage)
+        }
+        ["git", "commit", "-m", msg] if !msg.trim().is_empty() && !msg.contains(['\n', '\r']) => {
+            Some(Commit)
+        }
+        ["git", "branch", branch]
+        | ["git", "switch", "-c", branch]
+        | ["git", "checkout", "-b", branch]
+            if !branch.starts_with(['-', '/'])
+                && !branch.contains("..")
+                && branch
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+                && !matches!(*branch, "main" | "master" | "production" | "prod") =>
+        {
+            Some(Branch)
+        }
+        _ => None,
+    }
+}
+
+/// Classify first. Even exact argv cannot turn a disallowed action into a grantable one.
+pub fn evaluate(grants: &[Grant], ctx: &Context<'_>, request: Request<'_>) -> bool {
+    let root = &ctx.scope.workspace;
+    let (tool, op, target, argv): (&str, Operation, &str, &[String]) = match request {
+        Request::File { tool, path }
+            if ctx.scope.device == "this" && confined(root, path, tool == "Write") =>
+        {
+            (tool, if tool == "Read" { Read } else { Edit }, "", &[])
+        }
+        Request::Command { tool, argv } => {
+            if !matches!(tool, "Bash" | "commandExecution") {
+                return false;
+            }
+            let Some(op) = command(root, argv) else {
+                return false;
+            };
+            if ctx.scope.device != "this"
+                && (op == Stage
+                    || matches!(
+                        argv.first().map(String::as_str),
+                        Some("cat" | "head" | "tail" | "wc")
+                    ))
+            {
+                return false;
+            }
+            (tool, op, "", argv)
+        }
+        Request::IsolatedServer { argv } => {
+            let a: Vec<_> = argv.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["vite", "--host", "127.0.0.1", "--port", p, "--strictPort"]
+                    if p.parse::<u16>().is_ok_and(|n| n >= 1024) =>
+                {
+                    ()
+                }
+                _ => return false,
+            }
+            ("sandbox_server", Server, "", argv)
+        }
+        Request::Github { tool, repo } => (tool, Github, repo, &[]),
+        Request::ReviewedPublish { repo } => ("open_pr", Publish, repo, &[]),
+        Request::Browser { tool, url } => {
+            let Some(h) = host(url) else { return false };
+            if tool == "mcp__browser__navigate" {
+                (tool, Browse, h, &[])
+            } else {
+                (tool, Download, url, &[])
+            }
+        }
+        _ => return false,
+    };
+    if ctx.now_ms <= 0 || (!ctx.writable && !matches!(op, Read | Github | Publish)) {
+        return false;
+    }
+    grants.iter().any(|g| {
+        g.valid()
+            && !g.revoked
+            && &g.scope == ctx.scope
+            && g.tool == tool
+            && g.operation == op
+            && g.target == target
+            && (g.argv.is_empty() || g.argv == argv)
+            && g.expires_ms.map_or(true, |end| ctx.now_ms < end)
+    })
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Parse a single literal command. Reject expansions, redirection, nested shells and stdin.
+fn literal(mut cmd: &str, codex: bool) -> Option<Vec<String>> {
+    if codex {
+        for prefix in ["/usr/bin/bash -lc ", "/bin/bash -lc ", "/bin/sh -c "] {
+            if let Some(rest) = cmd.strip_prefix(prefix) {
+                let quote = rest.chars().next()?;
+                if !matches!(quote, '\'' | '"') {
+                    return None;
+                }
+                cmd = rest.strip_prefix(quote)?.strip_suffix(quote)?;
+                if cmd.contains(quote) {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    let mut args = vec![];
+    let mut word = String::new();
+    let mut quote = None;
+    for c in cmd.chars() {
+        if c.is_ascii_alphanumeric() || "-_./".contains(c) || (c == ' ' && quote.is_some()) {
+            word.push(c)
+        } else if c == ' ' {
+            if !word.is_empty() {
+                args.push(std::mem::take(&mut word))
+            }
+        } else if matches!(c, '\'' | '"') {
+            if quote == Some(c) && !word.is_empty() {
+                quote = None
+            } else if quote.is_none() && word.is_empty() {
+                quote = Some(c)
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if !word.is_empty() {
+        args.push(word)
+    }
+    quote.is_none().then_some(args)
+}
+
+pub fn approval(
+    grants: &[Grant],
+    ctx: &Context<'_>,
+    tool: &str,
+    input: &serde_json::Value,
+) -> bool {
+    let Some(obj) = input.as_object() else {
+        return false;
+    };
+    let keys = |allowed: &[&str]| obj.keys().all(|k| allowed.contains(&k.as_str()));
+    if ctx.scope.role != "worker" || !ctx.writable {
+        return false;
+    }
+    match tool {
+        "Read" | "Write" | "Edit" => {
+            let Some(path) = input["file_path"].as_str() else {
+                return false;
+            };
+            Path::new(path).is_absolute()
+                && keys(&[
+                    "file_path",
+                    "offset",
+                    "limit",
+                    "pages",
+                    "content",
+                    "old_string",
+                    "new_string",
+                    "replace_all",
+                ])
+                && evaluate(grants, ctx, Request::File { tool, path })
+        }
+        "mcp__browser__navigate" | "mcp__browser__download" => {
+            keys(&["url"])
+                && input["url"]
+                    .as_str()
+                    .is_some_and(|url| evaluate(grants, ctx, Request::Browser { tool, url }))
+        }
+        "Bash" | "commandExecution" => {
+            let codex = tool == "commandExecution";
+            if codex {
+                if input["cwd"].as_str() != Some(ctx.scope.workspace.as_str())
+                    || !input["networkApprovalContext"].is_null()
+                    || !input["additionalPermissions"].is_null()
+                    || !input["proposedNetworkPolicyAmendments"].is_null()
+                    || !input["kind"].is_null()
+                    || input["reason"].as_str().is_some_and(|s| {
+                        [
+                            "network",
+                            "domain",
+                            "allowlist",
+                            "internet",
+                            "proxy",
+                            "privilege",
+                            "outside",
+                        ]
+                        .iter()
+                        .any(|w| s.to_lowercase().contains(w))
+                    })
+                {
+                    return false;
+                }
+            } else if !keys(&["command", "description", "timeout", "run_in_background"])
+                || input.get("run_in_background").is_some_and(|v| v != false)
+            {
+                return false;
+            }
+            let Some(argv) = input["command"].as_str().and_then(|c| literal(c, codex)) else {
+                return false;
+            };
+            evaluate(grants, ctx, Request::Command { tool, argv: &argv })
+        }
+        _ => false,
+    }
+}
