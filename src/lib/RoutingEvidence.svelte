@@ -47,7 +47,8 @@
       <div class="sample small">
         <strong>{account(agent.account_id)} · {agent.provider}</strong> · <code>{agent.thread_id}</code>
         <div>Requested · {agent.requested_model ?? "unknown"} &nbsp; Confirmed · {agent.confirmed_model ?? "unknown"}</div>
-        <div>Effort · {agent.effort ?? "unknown"} &nbsp; Speed · {agent.speed ?? "unknown"}</div>
+        <div>Requested effort · {agent.effort ?? "unknown"} &nbsp; Confirmed effort · {agent.confirmed_effort ?? "unknown"}</div>
+        <div>Requested speed · {agent.speed ?? "unknown"}</div>
         <div class="muted">{agent.reason || "No reason reported."}</div>
       </div>
     {:else}

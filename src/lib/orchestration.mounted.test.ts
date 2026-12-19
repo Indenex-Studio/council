@@ -96,6 +96,7 @@ it("isolates late same-provider account reads and previews and clears the prior 
 });
 
 it("blocks unverified, paid and unsupported options, including cloud effort and preview substitutions", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
   openWorker();
   await settle();
   expect([...select("Model").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", model.id]);
@@ -103,7 +104,8 @@ it("blocks unverified, paid and unsupported options, including cloud effort and 
   change("Effort", "high");
   target.querySelectorAll<HTMLInputElement>('[name="where"]')[0].click();
   await settle();
-  expect(button("Start worker").disabled).toBe(true);
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
   expect(target.textContent).toContain("cannot override effort");
   target.querySelectorAll<HTMLInputElement>('[name="where"]')[1].click();
   await settle();
@@ -112,7 +114,8 @@ it("blocks unverified, paid and unsupported options, including cloud effort and 
   button("Preview route").click();
   await settle();
   expect(target.textContent).toContain("did not select the requested model");
-  expect(button("Start worker").disabled).toBe(true);
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
     scope: "project", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id, effort: "high" },
   } });
@@ -203,4 +206,46 @@ it("does not report historical or requested model IDs as the current confirmatio
   expect(target.textContent).toContain("Confirmed · unknown");
   expect(target.textContent).toContain("waiting for runner");
   expect(target.textContent).not.toMatch(/previous-generation|different-account/);
+});
+
+it("disables unsupported policy extensions and never sends them with a normal save", async () => {
+  component = mount(RoutingPanel, { target });
+  await settle();
+  expect(select("Reviewer model").disabled).toBe(true);
+  expect(target.querySelector<HTMLInputElement>('input[type="number"]')?.disabled).toBe(true);
+  change("Profile", "quality");
+  change("Add to Preferred", model.id);
+  const policy = { profile: "quality", preferred: [model.id] };
+  ipc.mockResolvedValueOnce({ ...data, policy });
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "global", policy } });
+  expect(target.textContent).toContain("Routing saved.");
+});
+
+it("validates advertised role, review and planner controls and keeps zero retries", async () => {
+  const fields = ["role_defaults", "cross_provider_review", "max_parallel", "max_retries"];
+  ipc.mockResolvedValueOnce({ ...data, supported_policy_fields: fields });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Reviewer model", model.id);
+  change("Reviewer effort", "high");
+  change("Review by another provider", "require");
+  const [parallel, retries] = target.querySelectorAll<HTMLInputElement>('input[type="number"]');
+  parallel.value = "65";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  expect(button("Save routing").disabled).toBe(true);
+  parallel.value = "2";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  retries.value = "0";
+  retries.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "global", policy: {
+    role_defaults: { reviewer: { model: model.id, effort: "high" } }, cross_provider_review: "require",
+    max_parallel: 2, max_retries: 0,
+  } } });
+  expect(target.textContent).toContain("returned policy differs");
 });

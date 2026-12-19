@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { BackendKind } from "./api.svelte";
+import type { api, BackendKind } from "./api.svelte";
 
 // Native only. There is no Remote endpoint or browser simulation for routing.
 export const nativeRouting = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -21,6 +21,11 @@ export interface Policy {
   preferred?: string[];
   fallbacks?: string[];
   denied?: string[];
+  // Optional extensions, sent only when get advertises these fields.
+  role_defaults?: Partial<Record<"coordinator" | "worker" | "reviewer", { model?: string; effort?: string }>>;
+  cross_provider_review?: "off" | "prefer" | "require";
+  max_parallel?: number;
+  max_retries?: number;
 }
 
 export interface Model {
@@ -76,6 +81,7 @@ export interface Agent {
   generation?: number | null;
   requested_model: string | null;
   confirmed_model: string | null;
+  confirmed_effort?: string | null;
   effort: string | null;
   speed: string | null;
   reason: string | null;
@@ -99,6 +105,7 @@ export interface Snapshot {
   usage: Usage[];
   agents: Agent[];
   benchmark?: BenchmarkRow[];
+  supported_policy_fields?: string[];
 }
 
 export interface Decision {
@@ -133,6 +140,7 @@ function snapshot(value: unknown): Snapshot {
   return {
     // Keep any additional fields intact. A save replaces the entire override.
     policy: p,
+    supported_policy_fields: strings(value.supported_policy_fields) ? value.supported_policy_fields : [],
     models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
       typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds)),
     usage: value.usage.filter(u => record(u) && provider(u.provider) && typeof u.account_id === "string"),
@@ -146,6 +154,20 @@ function snapshot(value: unknown): Snapshot {
 
 export async function getRouting(scope: Scope) {
   return snapshot(await invoke("orchestration_get", { input: scope }));
+}
+
+// T191 extends the local creation request. Keep default and cloud requests
+// on the existing dispatch path, with the actual launch destination checked
+// here as well as in the picker.
+export function workerApi(base: Pick<typeof api, "threadCreate">, effort: string): Pick<typeof api, "threadCreate"> {
+  if (!effort) return base;
+  return {
+    threadCreate(req) {
+      if (req.cloud) throw new Error("Cloud workers cannot override effort.");
+      const options = { ...req, effort };
+      return base.threadCreate(options);
+    },
+  };
 }
 export async function setRouting(scope: Scope, policy: Policy) {
   return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
@@ -175,6 +197,16 @@ export function automatic(model: Model) {
 }
 
 export function policyProblem(p: Policy, models: Model[]): string {
+  if (p.max_parallel != null && (!Number.isSafeInteger(p.max_parallel) || p.max_parallel < 0 || p.max_parallel > 64)) {
+    return "Parallel workers must be a whole number from 0 to 64.";
+  }
+  if (p.max_retries != null && (!Number.isSafeInteger(p.max_retries) || p.max_retries < 0)) {
+    return "Retries must be a nonnegative whole number.";
+  }
+  for (const [role, route] of Object.entries(p.role_defaults ?? {})) {
+    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models);
+    if (problem) return role + " · " + problem;
+  }
   if (p.profile && !profiles.some(profile => profile === p.profile)) return "Unsupported profile. Choose another profile or inherit.";
   if (p.speed && p.speed !== "standard") return "Only standard speed is supported.";
   if (p.pinned && !p.model) return "Choose a model to pin.";

@@ -4,7 +4,8 @@
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, profileLabel } from "../lib/projects.svelte";
-  import { api, type Profile, type Project } from "../lib/api.svelte";
+  import { api as council, type Profile, type Project } from "../lib/api.svelte";
+  import { workerApi } from "../lib/orchestration";
   import BackendMark from "../lib/BackendMark.svelte";
   import WorkerModel from "../lib/WorkerModel.svelte";
 
@@ -31,7 +32,7 @@
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
-    if (issue && !title) api.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
+    if (issue && !title) council.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
   });
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
@@ -46,11 +47,15 @@
   ];
 
   async function start() {
-    if (blocked) return;
+    if (blocked) {
+      err = "Resolve the model selection before starting a worker.";
+      return;
+    }
+    const api = workerApi(council, effort);
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, ...(effort && { effort }), issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -112,11 +117,11 @@
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
-    <WorkerModel projectId={project.id} {accountId} cloud={canCloud && cloud} bind:model bind:effort bind:blocked />
+    <WorkerModel projectId={project.id} {accountId} cloud={cloud && isCodex && !!project.github_repo && !visual} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={starting || blocked || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

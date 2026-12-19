@@ -4,6 +4,7 @@
   import ModelPolicy from "./ModelPolicy.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
   import RoutingEvidence from "./RoutingEvidence.svelte";
+  import RoutingDefaults from "./RoutingDefaults.svelte";
   import {
     decisionProblem, getRouting, policyProblem, previewRouting, setRouting,
     type Decision, type Policy, type Provider, type RoutingTarget, type Scope, type Snapshot,
@@ -83,7 +84,8 @@
       <div class="card small">
         <strong>Current run</strong>
         <div>Requested · {agent?.requested_model ?? "unknown"} &nbsp; Confirmed · {agent?.confirmed_model ?? "unknown"}</div>
-        <div>Effort · {agent?.effort ?? "unknown"} &nbsp; Speed · {agent?.speed ?? "unknown"}</div>
+        <div>Requested effort · {agent?.effort ?? "unknown"} &nbsp; Confirmed effort · {agent?.confirmed_effort ?? "unknown"}</div>
+        <div>Requested speed · {agent?.speed ?? "unknown"}</div>
         <div class="muted">{agent?.reason || "No routing decision reported."}</div>
         {#if target.model}<div>Explicit thread model {target.model} takes precedence over this policy.</div>{/if}
       </div>
@@ -93,6 +95,12 @@
     </div>
     <fieldset disabled={!!busy}>
       <ModelPolicy {policy} {models} {provider} change={edit} />
+      {#if !target}
+        <RoutingDefaults {policy} {models} fields={data.supported_policy_fields ?? []} change={edit} />
+      {/if}
+      {#if policy.profile || policy.preferred?.length || policy.fallbacks?.length}
+        <div class="small muted">Profiles and routing order need automatic routing support. Preview the route to check availability. Saving preferences alone does not enable the router.</div>
+      {/if}
       {#if problem}<div class="error-box small" role="alert">{problem}</div>{/if}
       <div class="row">
         {#if !provider && !policy.provider}
