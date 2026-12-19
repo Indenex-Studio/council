@@ -124,6 +124,17 @@ while True:
                 time.sleep(8)  # keep stdout open until Council observes EPIPE
                 sys.exit(1)
             send(request)
+            if "abort-expiry" in text:
+                assert read().get("method") == "turn/steer"
+                note("serverRequest/resolved", {**scope, "requestId": request["id"]})
+                send(request)
+                note("item/completed", {"item": {"type": "agentMessage", "id": "ack", "text": "Resolution replayed"}})
+                assert read().get("method") == "turn/steer"
+                send(request)
+                note("item/completed", {"item": {"type": "agentMessage", "id": "again", "text": "Worker still running"}})
+                assert read().get("method") == "turn/steer"
+                note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+                continue
             if "abort-insert" in text:
                 response = read()
                 assert response["id"] == request["id"] and response["result"] == {"decision": "decline"}

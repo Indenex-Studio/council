@@ -1564,6 +1564,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_aborted_expiry_reconciles_without_reopening_or_stopping() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "abort-expiry").await;
+        st.store.conn().execute_batch(
+            "CREATE TEMP TRIGGER fail_expiry BEFORE UPDATE ON thread_items
+             WHEN OLD.kind='approval' AND NEW.status='expired'
+             BEGIN SELECT RAISE(ABORT, 'private-expiry-diagnostic'); END;"
+        ).unwrap();
+        for marker in ["Resolution replayed", "Worker still running"] {
+            command(&st, &th.id, Cmd::Send("Continue".into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == marker) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(st.store.thread(&th.id).unwrap().status, "working");
+            assert!(coordinator::take_notes(&st, &proj.id).is_empty());
+            for allow in [true, false] {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                command(&st, &th.id, Cmd::Answer { item_id: card.id.clone(), allow, remember: false, delegated: false, reply }).await.unwrap();
+                assert!(result.await.unwrap().unwrap_err().to_string().contains("isn't open"));
+            }
+            if marker == "Resolution replayed" {
+                assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("open"));
+                assert!(events.lock().unwrap().iter().any(|(_, e)| e["kind"] == "item_updated"
+                    && e["item"]["id"] == card.id && e["item"]["status"] == "expired"
+                    && e["item"]["data"].is_null() && e["item"]["text"] == "Request closed. History update pending."));
+                st.store.conn().execute_batch("DROP TRIGGER fail_expiry;").unwrap();
+                // The timer must repair history while the CLI is waiting, before turn end.
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while st.store.item(&card.id).unwrap().status.as_deref() != Some("expired") {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+            }
+            assert_expired(&st, &events, &th, &card);
+        }
+        command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop_and_wait(&st, &th.id).await;
+        let items = st.store.items(&th.id, None).unwrap();
+        assert_eq!(items.iter().filter(|i| i.kind == "approval").count(), 1);
+        assert!(!items.iter().any(|i| i.kind == "error"));
+        let emitted = json!(*events.lock().unwrap()).to_string();
+        let raw = persisted_events(&st, &th.id);
+        assert!(raw.contains("serverRequest/resolved"));
+        let notes = coordinator::take_notes(&st, &proj.id).join("\n");
+        for output in [raw, emitted, json!(items).to_string(), notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
+            assert!(!output.contains("private-expiry-diagnostic"));
+        }
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_keeps_review_evidence_but_redacts_local_failures() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);

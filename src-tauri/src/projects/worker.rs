@@ -136,9 +136,9 @@ impl Ctx {
         self.expire_all();
     }
 
-    fn expire(&mut self, key: &str) -> Result<()> {
+    fn expire(&mut self, key: &str) {
         self.consume(key);
-        self.expire_card(key)
+        self.expire_card(key);
     }
 
     fn consume(&mut self, key: &str) {
@@ -148,27 +148,42 @@ impl Ctx {
         }
     }
 
-    fn expire_card(&mut self, key: &str) -> Result<()> {
-        self.pending_expiry.insert(key.to_owned());
-        if let Some(it) = self.st.store.expire_approval(&self.thread_id, key)? {
-            emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
-        } else if self.st.store.item(key).is_ok_and(|it| it.status.as_deref() == Some("open")) {
-            // A storage trigger can ignore a write without returning a SQL error.
-            bail!("The approval card could not be closed");
+    // Closing history is best-effort after retirement. Never propagate a database
+    // diagnostic to the worker loop or re-register an RPC to retry the write.
+    fn expire_card(&mut self, key: &str) {
+        match self.st.store.expire_approval(&self.thread_id, key) {
+            Ok(Some(it)) => {
+                self.pending_expiry.remove(key);
+                emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+            }
+            result => {
+                let card = self.st.store.item(key);
+                // A trigger can silently ignore an update. Confirm closure.
+                if result.is_ok() && card.as_ref().is_ok_and(|it| it.status.as_deref() != Some("open")) {
+                    self.pending_expiry.remove(key);
+                    return;
+                }
+                if self.pending_expiry.insert(key.to_owned()) {
+                    if let Ok(mut it) = card {
+                        it.status = Some("expired".into());
+                        it.text = "Request closed. History update pending.".into();
+                        it.data = None;
+                        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+                    }
+                }
+            }
         }
-        self.pending_expiry.remove(key);
-        Ok(())
     }
 
     fn reconcile_cards(&mut self) {
         for key in self.pending_expiry.clone() {
-            let _ = self.expire_card(&key);
+            self.expire_card(&key);
         }
     }
 
     fn expire_all(&mut self) {
         for key in self.approvals.keys().cloned().collect::<Vec<_>>() {
-            let _ = self.expire(&key);
+            self.expire(&key);
         }
         self.reconcile_cards();
         if !self.pending_expiry.is_empty() {
@@ -210,12 +225,12 @@ impl Ctx {
 
     /// A server resolution is terminal even if Codex keeps the turn running.
     /// Never send a reply to a request the server has already withdrawn.
-    fn server_resolved(&mut self, params: &Value) -> Result<()> {
+    fn server_resolved(&mut self, params: &Value) {
         if params.get("threadId").is_some() && params["threadId"].as_str() != self.codex_thread.as_deref() {
-            return Ok(());
+            return;
         }
-        let Some(req) = params.get("requestId") else { return Ok(()) };
-        if self.terminal_rpcs.contains(req) { return Ok(()); }
+        let Some(req) = params.get("requestId") else { return };
+        if self.terminal_rpcs.contains(req) { return; }
         let Some((key, request)) = self.approvals.iter().find(|(_, a)| &a.rpc == req) else {
             // A resolution may precede the request. Require a matching session
             // for this case, since there is no live card to corroborate it.
@@ -224,28 +239,26 @@ impl Ctx {
                 && (req.is_string() || req.is_i64() || req.is_u64()) {
                 self.terminal_rpcs.insert(req.clone());
             }
-            return Ok(());
+            return;
         };
         if ["turnId", "itemId"].iter().any(|&k| params.get(k).is_some() && params[k] != request.input[k]) {
-            return Ok(());
+            return;
         }
         let key = key.clone();
 
-        self.expire(&key)?;
+        self.expire(&key);
         self.resume_after_expiry("Codex resolved the request");
-        Ok(())
     }
 
-    fn expire_file_item(&mut self, params: &Value, item: &str) -> Result<()> {
+    fn expire_file_item(&mut self, params: &Value, item: &str) {
         let keys: Vec<_> = self.approvals.iter().filter_map(|(key, Approval { input, file, .. })| {
             (*file && input["threadId"] == params["threadId"] && input["turnId"] == params["turnId"]
                 && input["itemId"].as_str() == Some(item)).then(|| key.clone())
         }).collect();
         if !keys.is_empty() {
-            for key in keys { self.expire(&key)?; }
+            for key in keys { self.expire(&key); }
             self.resume_after_expiry("Codex changed or completed the proposed file operation");
         }
-        Ok(())
     }
 
     fn resume_after_expiry(&mut self, activity: &str) {
@@ -493,9 +506,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             // Claude prints nothing until it gets a message: it is ready and waiting.
             ctx.set_status("idle", None);
         }
+        let mut retry_expiry = tokio::time::interval(std::time::Duration::from_secs(1));
+        retry_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if !ctx.pending_expiry.is_empty() => ctx.reconcile_cards(),
+                _ = retry_expiry.tick(), if !ctx.pending_expiry.is_empty() => ctx.reconcile_cards(),
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
@@ -655,15 +670,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
             emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
         }
         _ => {
-            if ctx.expire_card(item_id).is_err() {
-                // Hide controls now even if the database is temporarily read-only.
-                if let Ok(mut it) = ctx.st.store.item(item_id) {
-                    it.status = Some("expired".into());
-                    it.text = "Decision sent. History unavailable.".into();
-                    it.data = None;
-                    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": it}));
-                }
-            }
+            ctx.expire_card(item_id);
             ctx.resume_after_expiry("Decision delivered, but its history could not be saved");
             bail!("The decision was sent to the worker. Council could not save its history. Do not retry.");
         }
@@ -776,10 +783,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
             }
             if !has_id && m == "serverRequest/resolved" {
-                ctx.server_resolved(p)?;
+                ctx.server_resolved(p);
             }
             if let Some(item) = ctx.files.observe(&v) {
-                ctx.expire_file_item(p, item)?;
+                ctx.expire_file_item(p, item);
             } else if !has_id && matches!(m, "item/started" | "item/completed")
                 && matches!(p["item"]["type"].as_str(), Some("fileChange" | "file_change")) {
                 // An unrelated item with the same ID must not affect the tool row either.
@@ -787,7 +794,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
             if has_id && m == "item/fileChange/requestApproval" {
                 if let Some(item) = p["itemId"].as_str() {
-                    ctx.expire_file_item(p, item)?;
+                    ctx.expire_file_item(p, item);
                 }
             }
             let events = codex::parse_appserver(&v);
