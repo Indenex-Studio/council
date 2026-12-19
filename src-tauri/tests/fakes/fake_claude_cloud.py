@@ -79,6 +79,7 @@ elif '--cloud' in a and '-p' in a:
 elif '--cloud' in a:
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
     assert 'private-file' not in os.listdir()
+    with open(root/'launch-paths','a') as f: print(os.getcwd(),file=f)
     sid='session_0000'+str(os.getpid())
     with open(root/'launches','a') as f: print(sid,file=f)
     if (root/'pause').exists():
@@ -89,6 +90,8 @@ elif '--cloud' in a:
             time.sleep(0.01)
         else: sys.exit('test did not release launch')
     print('View: https://claude.ai/code/'+sid, flush=True)
+    if (root/'trust-prompt').exists():
+        print('Do you trust this folder?')
     if (root/'split').exists():
         import time
         time.sleep(0.85)

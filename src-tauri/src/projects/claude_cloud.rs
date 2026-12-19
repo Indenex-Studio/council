@@ -8,7 +8,101 @@ use crate::{
     github,
 };
 use anyhow::{ensure, Context, Result};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+fn launcher_key(account: &Account, repo: &str) -> String {
+    let mut key = Sha256::new();
+    key.update(repo.to_ascii_lowercase());
+    key.update([0]);
+    key.update(&account.id);
+    key.update([0]);
+    if let Some(folder) = &account.folder {
+        key.update(folder.as_os_str().as_encoded_bytes());
+    }
+    format!("{:x}", key.finalize())
+}
+
+/// Trust belongs to a path. Serialize only the local launch, across processes,
+/// leaving each web session independent after its launcher exits.
+struct LaunchSlot {
+    _lock: File,
+    path: PathBuf,
+}
+
+impl LaunchSlot {
+    async fn acquire(data: &Path, account: &Account, repo: &str) -> Result<Self> {
+        let root = data.join("claude-launchers");
+        let slot = root.join(launcher_key(account, repo));
+        for dir in [&root, &slot] {
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+            }
+            let meta = fs::symlink_metadata(dir)?;
+            ensure!(
+                meta.is_dir() && !meta.is_symlink(),
+                "Invalid Claude launcher directory"
+            );
+        }
+        let lock = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&slot)?;
+        tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                // SAFETY: the directory descriptor remains open for the lifetime of the slot.
+                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("Claude launcher is busy. No new session requested")??;
+        Ok(Self {
+            _lock: lock,
+            path: slot.join("repo"),
+        })
+    }
+
+    fn fresh(&self) -> Result<tempfile::TempDir> {
+        // Only remove an empty placeholder. Never adopt or clear a stale clone,
+        // symlink, or files left behind by an owner or interrupted launch.
+        if let Err(e) = fs::remove_dir(&self.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                anyhow::bail!(
+                    "Inspect the nonempty or unsafe Claude launch path {} manually before retrying",
+                    self.path.display()
+                );
+            }
+        }
+        Ok(tempfile::Builder::new()
+            .prefix("repo")
+            .rand_bytes(0)
+            .tempdir_in(self.path.parent().context("Missing launcher directory")?)?)
+    }
+}
+
+impl Drop for LaunchSlot {
+    fn drop(&mut self) {
+        // The temporary checkout drops first. Leave an empty folder for owner setup.
+        let _ = fs::DirBuilder::new().mode(0o700).create(&self.path);
+    }
+}
 
 pub fn applies(t: &Thread) -> bool {
     t.cloud && t.backend == "claude"
@@ -110,8 +204,9 @@ pub async fn create(
     );
     st.store.check_branch_owner(p, &t.id, branch)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
-    let dir = tempfile::tempdir_in(&st.paths.runtime)?;
-    let cwd = dir.path().join("repo");
+    let slot = LaunchSlot::acquire(&st.paths.data, account, repo).await?;
+    let dir = slot.fresh()?;
+    let cwd = dir.path();
     github::gh(
         st,
         &[
@@ -137,8 +232,8 @@ pub async fn create(
         github::branch_head(st, repo, branch).await?.is_none(),
         "Claude worker branch already exists on GitHub"
     );
-    git::valid_branch(&cwd, branch)?;
-    clean(&cwd, repo, base, &expected)?;
+    git::valid_branch(cwd, branch)?;
+    clean(cwd, repo, base, &expected)?;
     // Pin the repository and commit before crossing the launch boundary.
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
@@ -146,8 +241,9 @@ pub async fn create(
     Client {
         program: &program,
         account,
-        cwd: &cwd,
+        cwd,
         before_dispatch: &|| {
+            clean(cwd, repo, base, &expected)?;
             st.store.check_worker_target(t, Some(repo))?;
             st.store.begin_cloud_dispatch(&t.id)
         },
@@ -162,6 +258,7 @@ pub async fn create(
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
     .await
+    .map_err(|e| anyhow::anyhow!("{e:#} Check claude.ai/code before retrying. For manual folder setup, open Claude Code as account {} in {} while idle. Council never answers trust prompts.", account.name, cwd.display()))
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
@@ -228,4 +325,46 @@ pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
     }
     note(st, sink, &t.id, &text);
     Ok(())
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stable_path_is_exclusive_and_never_adopts_stale_content() {
+        let root = tempfile::tempdir().unwrap();
+        let account = Account {
+            id: "a".into(),
+            kind: BackendKind::Claude,
+            name: "Alice".into(),
+            folder: None,
+        };
+        let acquire = || LaunchSlot::acquire(root.path(), &account, "org/demo");
+        let first = acquire().await.unwrap();
+        let path = first.path.clone();
+        let clone = first.fresh().unwrap();
+        assert_eq!(clone.path(), path);
+        fs::write(path.join("first"), "first").unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), acquire())
+            .await
+            .is_err());
+        let other = Account {
+            id: "b".into(),
+            ..account.clone()
+        };
+        for (a, r) in [(&other, "org/demo"), (&account, "org/different")] {
+            let independent = LaunchSlot::acquire(root.path(), a, r).await.unwrap();
+            assert_ne!(independent.path, path);
+        }
+        drop(clone);
+        drop(first);
+        assert!(path.is_dir());
+        let second = acquire().await.unwrap();
+        assert_eq!(second.path, path);
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        fs::write(path.join("owner-file"), "keep").unwrap();
+        assert!(second.fresh().is_err());
+        assert_eq!(fs::read_to_string(path.join("owner-file")).unwrap(), "keep");
+    }
 }

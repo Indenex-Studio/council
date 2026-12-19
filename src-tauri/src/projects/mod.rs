@@ -1607,6 +1607,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_cloud_prompt_after_link_requires_owner_setup_at_same_path() {
+        let (d, st, sink, proj) = web_fixture();
+        let launch = |title| {
+            let mut req = new(&proj, &st, BackendKind::Claude, title);
+            req.cloud = true;
+            start_thread(st.clone(), sink.clone(), req)
+        };
+        let prompt = d.path().join("trust-prompt");
+        std::fs::write(&prompt, "").unwrap();
+        let err = launch("unconfirmed").await.unwrap_err().to_string();
+        let path = std::fs::read_to_string(d.path().join("launch-paths")).unwrap();
+        assert!(err.contains("prompt") && err.contains(path.trim()), "{err}");
+        assert!(std::fs::read_dir(path.trim()).unwrap().next().is_none());
+        let t = st.store.threads(Some(&proj.id)).unwrap().remove(0);
+        assert!(t.session_id.is_none());
+        assert_eq!(t.status, "failed");
+        std::fs::remove_file(prompt).unwrap();
+        launch("separate request").await.unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("launch-paths")).unwrap(), path.repeat(2));
+    }
+
+    #[tokio::test]
     async fn claude_cloud_restart_and_delivery() {
         let (d, st, sink, proj) = web_fixture();
         let launch = |title| {

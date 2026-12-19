@@ -365,7 +365,22 @@ Choose a signed-in Claude account and **In the cloud** in New thread. Enable the
 GitHub base and [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)
 with repository access are required. The web environment controls the model and permissions.
 Only send cloud-safe tasks, house rules, project instructions and follow-ups. Council launches in
-a fresh temporary clone and supplies no Council tools, local attachments or working tree changes.
+a fresh clone of the verified GitHub base and supplies no Council tools, local attachments
+or working tree changes. The path stays fixed for that Claude account, account configuration
+folder and GitHub repository under `$XDG_DATA_HOME/council/claude-launchers/<key>/repo`
+(default data root `~/.local/share`). Same-path launches take turns until the local CLI exits.
+Their remote sessions can run concurrently. Each temporary clone is removed on normal exit.
+
+**Manual folder setup.** If Claude requests trust, first inspect claude.ai/code and any
+recovery link. A session may already exist. Wait until no launches for that account and
+repository are pending. Open a terminal in the exact empty folder shown in the launch
+error, using the selected account's configuration (`CLAUDE_CONFIG_DIR` for a custom
+account). Run interactive `claude` yourself, review the prompt, and decide whether to
+trust that repository's future checkouts at this path. Exit Claude before starting a
+new task. Never place local work there. If the folder contains files after a crash or
+manual setup, inspect and move them aside yourself. Council refuses nonempty folders,
+unrecognized terminal output, prompts and inconsistent session links. It never grants
+trust or automatically retries an uncertain launch.
 
 For MCP, use `spawn_worker` with `backend="claude"`, `cloud=true` and `edit_in_worktree`.
 Omit device and start_from_branch. Choose `cloud=false` for local tools, graphical work or review.
@@ -448,7 +463,10 @@ worktrees cannot use this isolated push path. Before pushing, Council lists open
 head branch across all bases in the destination repository. Creation requires zero matches.
 An update requires exactly one open draft with the recorded URL, repository, branch and base.
 Ready PRs, ambiguous results and lookup errors block the push. Council repeats the destination
-check after publication for local and cloud drafts. GitHub cannot lock PR state during a Git
+check after publication for local and cloud drafts. After checking the remote SHA and
+local destination again, Council updates the original checkout's `refs/remotes/origin/<branch>`
+only if its pre-push value still matches. A concurrent fetch wins. If tracking cannot be
+updated, inspect the remote and fetch origin before retrying. GitHub cannot lock PR state during a Git
 push. A PR opened or marked ready after preflight may receive the push before Council detects
 the change. Inspect GitHub before retrying a failed verification.
 

@@ -25,6 +25,8 @@ struct Receipts {
     partial: Vec<u8>,
     first: Option<String>,
     views: usize,
+    unexpected: bool,
+    resume: Option<String>,
 }
 
 impl Receipts {
@@ -41,6 +43,16 @@ impl Receipts {
                     remember(id).with_context(|| format!("Cannot save recovery link {URL}{id}"))?;
                     self.first.get_or_insert_with(|| id.to_owned());
                 }
+            } else if let Some(id) = line.trim().strip_prefix("Resume with: claude --teleport ") {
+                self.unexpected |= self.resume.replace(id.to_owned()).is_some();
+            } else if !matches!(
+                line.trim(),
+                "" | "Created cloud session"
+                    | "Created cloud session…"
+                    | "Created cloud session..."
+            ) {
+                // Even a clean exit with a link cannot authorize a prompt.
+                self.unexpected = true;
             }
             self.partial.clear();
         }
@@ -54,6 +66,8 @@ impl Receipts {
             self.views <= 1 && (tail.is_empty() || !(tail.starts_with("View:") || "View:".starts_with(tail))),
             "Ambiguous Claude receipts. Check the recovery links manually. No session was selected."
         );
+        ensure!(!self.unexpected && tail.is_empty() && (self.resume.is_none() || self.resume == self.first),
+            "Unexpected Claude prompt or launch output. Check permissions and recovery links manually.");
         self.first.context("Claude launch unconfirmed. Check permissions, sign-in and claude.ai/code before creating another worker.")
     }
 }
@@ -252,6 +266,16 @@ impl Client<'_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn resume_hint_must_match_the_only_receipt() {
+        for hint in ["session_12345678", "session_87654321"] {
+            let output=format!("Created cloud session…\r\nView: {URL}session_12345678\r\nResume with: claude --teleport {hint}\r\n");
+            let mut parser = Receipts::default();
+            parser.push(output.as_bytes(), &|_| Ok(())).unwrap();
+            assert_eq!(parser.finish().is_ok(), hint == "session_12345678");
+        }
+    }
 
     #[test]
     fn duplicate_receipts_are_ambiguous_at_every_split() {
