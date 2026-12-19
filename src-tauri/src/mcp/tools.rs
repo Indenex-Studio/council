@@ -126,9 +126,9 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
-            &["id", "passed", "summary"],
+            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Resolve the branch to a full SHA before review. Inspect that exact commit with `git diff <base>...<sha>`, then supply it as reviewed_sha. If the branch moved, review again. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
+            json!({"id": id, "reviewed_sha":{"type":"string","pattern":"^[0-9a-fA-F]{40}$","description":"Full SHA pinned before reviewing the diff"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            &["id", "reviewed_sha", "passed", "summary"],
         ));
     }
     if owner != Owner::Reviewer {
@@ -229,6 +229,21 @@ fn s<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 }
 
 /// A worker of the caller's project, by id or number.
+fn reviewed_sha(args: &Value) -> Result<String> {
+    let sha = args["reviewed_sha"].as_str().unwrap_or_default();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Supply reviewed_sha as the full 40-character SHA you reviewed");
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
+fn check_review_head(expected: &str, current: &str) -> Result<()> {
+    if expected != current {
+        bail!("Branch moved since review. Review the new commit before recording a verdict.");
+    }
+    Ok(())
+}
+
 fn worker_of(st: &AppState, g: &Grant, id: &str) -> Result<Thread> {
     let t = match id.trim().trim_start_matches('#').parse::<i64>() {
         Ok(n) => st.store.threads(Some(&g.project_id))?.into_iter().find(|t| t.number == n && t.kind == "worker"),
@@ -552,7 +567,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
-            let commit = projects::current_head(st, &t).await?;
+            let commit = reviewed_sha(args)?;
+            check_review_head(&commit, &projects::current_head(st, &t).await?)?;
             let (backend, by) = author(st, g);
             let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch, "base": t.base, "repo": st.store.project(&t.project_id)?.github_repo})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
@@ -800,6 +816,23 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_requires_the_commit_actually_inspected() {
+        let sha = "a".repeat(40);
+        for owner in [Owner::Reviewer, Owner::Worker] {
+            let tool = list(owner).into_iter().find(|v| v["name"] == "record_review").unwrap();
+            assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("reviewed_sha")));
+        }
+        for args in [json!({}), json!({"reviewed_sha":"abcdef0"}), json!({"reviewed_sha":"g".repeat(40)})] {
+            assert!(reviewed_sha(&args).is_err());
+        }
+        for passed in [true, false] {
+            let pinned = reviewed_sha(&json!({"reviewed_sha":sha.to_uppercase(),"passed":passed})).unwrap();
+            check_review_head(&pinned, &sha).unwrap();
+            assert!(check_review_head(&pinned, &"b".repeat(40)).is_err());
+        }
+    }
 
     #[test]
     fn worker_capabilities_respect_github_and_profile() {

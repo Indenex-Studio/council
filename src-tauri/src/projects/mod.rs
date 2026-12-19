@@ -220,7 +220,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             }
             s.push_str(". Never merge, and never add a `cleared` label.\n");
         }
-        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: read `git diff <its base>...<its branch>` and the changed files, run read-only checks, then call Council's `record_review` tool once with passed true/false and a short summary (for a fail, exactly what must change).\n"),
+        PermissionProfile::ReadOnly => s.push_str("- This is a read-only task: don't change files.\n- If you're reviewing another worker's branch: resolve its branch to a full SHA before review, read `git diff <its base>...<that SHA>` and the changed files, run read-only checks, then call Council's `record_review` tool once with reviewed_sha set to that exact SHA, passed true/false and a short summary (for a fail, exactly what must change).\n"),
         PermissionProfile::EditInWorktree => s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n"),
     }
     s.push_str("- Edit files with your file tools, and run shell commands one at a time (no `&&` chains or redirects): each command is checked against your allowed list, and anything else needs the user's approval.\n");
