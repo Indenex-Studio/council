@@ -283,6 +283,8 @@ const MIGRATIONS: &[&str] = &[
         UPDATE chats SET history_rev = history_rev + 1 WHERE id = old.chat_id;
     END;
     "#,
+    // A thread ID survives worker restarts and project seat account changes.
+    "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

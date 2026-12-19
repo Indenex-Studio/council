@@ -102,6 +102,7 @@ pub struct Thread {
     pub profile: String,
     pub status: String,
     pub session_id: Option<String>,
+    pub generation: i64,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
@@ -195,9 +196,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         visual: r.get(24)?,
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
+        generation: r.get(27)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -401,13 +403,39 @@ impl Store {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)
     }
+    #[cfg(test)]
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
         self.set_thread(id, "session_id", &session)
     }
-    pub fn set_thread_activity(&self, id: &str, text: &str) -> Result<()> {
-        let t: String = text.chars().take(200).collect();
-        self.set_thread(id, "last_activity", &t)
+    pub fn begin_run(&self, id: &str) -> Result<Thread> {
+        let c = self.conn();
+        c.execute("UPDATE threads SET generation=generation+1, last_activity=NULL WHERE id=?1", [id])?;
+        Ok(c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [id], thread_row)?)
     }
+
+    // A late process must never write progress into its successor's snapshot.
+    pub fn set_run_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status=?3, error=?4, updated_at=?5,
+             last_activity=CASE WHEN ?3 IN ('working','waiting_for_you') THEN last_activity ELSE NULL END
+             WHERE id=?1 AND generation=?2",
+            params![id, generation, status, error, now_ms()],
+        )? == 1)
+    }
+
+    pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
+        let col = match field {
+            "session_id" => "session_id",
+            "plan" => "plan",
+            "last_activity" => "last_activity",
+            _ => bail!("Unknown run field"),
+        };
+        Ok(self.conn().execute(
+            &format!("UPDATE threads SET {col}=?3, updated_at=?4 WHERE id=?1 AND generation=?2"),
+            params![id, generation, value, now_ms()],
+        )? == 1)
+    }
+    #[cfg(test)]
     pub fn set_thread_plan(&self, id: &str, plan: &serde_json::Value) -> Result<()> {
         self.set_thread(id, "plan", &plan.to_string())
     }
@@ -420,9 +448,12 @@ impl Store {
         self.set_thread(id, "base", &base)
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
-        self.set_thread(id, "backend", &backend)?;
-        self.set_thread(id, "account_id", &account_id)?;
-        self.set_thread(id, "model", &model)
+        self.conn().execute(
+            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=NULL, last_activity=NULL,
+             plan=NULL, error=NULL, status='idle', generation=generation+1, updated_at=?5 WHERE id=?1",
+            params![id, backend, account_id, model, now_ms()],
+        )?;
+        Ok(())
     }
     pub fn set_thread_issue(&self, id: &str, issue: i64) -> Result<()> {
         self.set_thread(id, "issue", &issue)
@@ -721,6 +752,26 @@ mod tests {
         assert!(!more);
         assert_eq!(worker.len(), 5);
         assert_eq!(worker.last().unwrap().text, "both");
+    }
+
+    #[test]
+    fn stale_run_cannot_change_a_reassigned_seat() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let id = s.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap().id;
+        let old = s.begin_run(&id).unwrap().generation;
+        assert!(s.set_run_field(&id, old, "last_activity", "old").unwrap());
+        s.set_thread_runner(&id, "codex", "a2", None).unwrap();
+        s.set_thread_runner(&id, "claude", "a1", None).unwrap();
+        let current = s.begin_run(&id).unwrap().generation;
+        assert!(current > old);
+        assert!(!s.set_run_field(&id, old, "session_id", "obsolete").unwrap());
+        assert!(!s.set_run_status(&id, old, "failed", None).unwrap());
+        assert!(s.set_run_field(&id, current, "last_activity", "current").unwrap());
+        assert!(!s.set_run_field(&id, old, "last_activity", "late").unwrap());
+        assert_eq!(s.thread(&id).unwrap().last_activity.as_deref(), Some("current"));
+        assert!(s.set_run_status(&id, current, "idle", None).unwrap());
+        assert!(s.thread(&id).unwrap().last_activity.is_none());
     }
 
     #[test]
