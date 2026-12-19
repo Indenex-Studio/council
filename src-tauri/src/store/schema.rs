@@ -337,6 +337,23 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO former_reviewers
         SELECT OLD.id, id, name FROM accounts WHERE id=OLD.reviewer_account_id;
     END;")?;
+    // A pre-history deletion leaves only the reviewer ID. Empty is not
+    // a valid account name. Keep this marker after clearing or replacing
+    // that ID, including on databases with the older reviewer_changed trigger.
+    conn.execute_batch("INSERT OR IGNORE INTO former_reviewers
+        SELECT p.id, p.reviewer_account_id, '' FROM projects p
+        WHERE p.reviewer_account_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM accounts WHERE id=p.reviewer_account_id)
+          AND NOT EXISTS (SELECT 1 FROM former_reviewers f
+                          WHERE f.project_id=p.id AND f.account_id=p.reviewer_account_id);
+    CREATE TRIGGER IF NOT EXISTS legacy_reviewer_changed BEFORE UPDATE OF reviewer_account_id ON projects
+    WHEN OLD.reviewer_account_id IS NOT NULL AND OLD.reviewer_account_id IS NOT NEW.reviewer_account_id
+      AND NOT EXISTS (SELECT 1 FROM accounts WHERE id=OLD.reviewer_account_id)
+      AND NOT EXISTS (SELECT 1 FROM former_reviewers f
+                      WHERE f.project_id=OLD.id AND f.account_id=OLD.reviewer_account_id)
+    BEGIN
+        INSERT OR IGNORE INTO former_reviewers VALUES (OLD.id, OLD.reviewer_account_id, '');
+    END;")?;
     // Keep numbered migrations identical to Studio T22 through runner generation.
     // Detect this additive field by capability so either upgrade order works.
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('seats') WHERE name='generation')", [], |r| r.get::<_, bool>(0))? {
@@ -366,6 +383,27 @@ mod tests {
         super::migrate(&c).unwrap();
         c.prepare("SELECT reply FROM messages").unwrap();
         assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), version);
+    }
+
+    #[test]
+    fn legacy_missing_reviewer_is_remembered_across_upgrade_clear_and_reopen() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in super::MIGRATIONS {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", super::MIGRATIONS.len() as i64).unwrap();
+        c.execute_batch("INSERT INTO projects(id, name, created_at, reviewer_account_id)
+                         VALUES ('legacy', 'Legacy', 0, 'missing'), ('other', 'Other', 0, NULL);").unwrap();
+        super::migrate(&c).unwrap();
+        let markers = || c.query_row(
+            "SELECT COUNT(*) FROM former_reviewers
+             WHERE project_id='legacy' AND account_id='missing' AND name=''", [], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(markers(), 1);
+        c.execute("UPDATE projects SET reviewer_account_id=NULL WHERE id='legacy'", []).unwrap();
+        super::migrate(&c).unwrap();
+        assert_eq!(markers(), 1);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM former_reviewers", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

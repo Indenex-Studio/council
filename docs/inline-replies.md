@@ -25,8 +25,9 @@ well, since T22 can omit mirrored rows during the bounded read.
 A named mention of a removed, renamed or replaced reviewer is rejected.
 Former reviewer names stay local to the project and are deleted with it.
 When an older database has a dangling reviewer ID without a recorded name,
-standalone mentions require checking the reviewer setting. Ordinary messages
-and email addresses still use the normal route.
+unrecognized standalone mentions remain blocked in that project even after
+the setting is cleared or replaced. Ordinary messages, email addresses and
+explicit mentions of the current reviewer still use the normal route.
 
 Ask prompt insertion allocates its exchange in SQLite. Answer receipts use
 the prompt ID and seat ID. Legacy answers require an unambiguous exchange

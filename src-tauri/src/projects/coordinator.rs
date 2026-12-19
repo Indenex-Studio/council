@@ -198,6 +198,23 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
     mentions_name(text, "reviewer") || reviewer_name.is_some_and(|name| mentions_name(text, name))
 }
 
+// A legacy reviewer may have been deleted before names were recorded.
+// Check each standalone handle separately, including mixed mentions.
+fn has_unresolved_mention(text: &str, current: Option<&str>) -> bool {
+    let text = text.to_lowercase();
+    let current = current.map(str::to_lowercase);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices('@').any(|(i, _)| {
+        let tail = &text[i + 1..];
+        if text[..i].chars().next_back().is_some_and(word)
+            || !tail.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            return false;
+        }
+        let matches = |name: &str| tail.strip_prefix(name).is_some_and(|rest| !rest.chars().next().is_some_and(word));
+        !matches("reviewer") && !current.as_deref().is_some_and(matches)
+    })
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 struct ProjectRoute {
     both: bool,
@@ -211,21 +228,15 @@ impl ProjectRoute {
             let name = reviewer.map(|id| store.account_name(id)).transpose()?.flatten();
             let former = store.former_reviewers(&project.id)?;
             for (id, old) in &former {
-                if mentions_name(text, old)
+                if !old.is_empty() && mentions_name(text, old)
                     && (reviewer != Some(id.as_str()) || !name.as_ref().is_some_and(|n| n.to_lowercase() == old.to_lowercase())) {
                     bail!("That reviewer changed. Check the recipient and update the mention before sending.");
                 }
             }
-            // A reviewer deleted before this migration may have no surviving
-            // name. Fail closed on a standalone handle, while allowing email.
-            if let Some(id) = reviewer {
-                if name.is_none() && !former.iter().any(|(a, _)| a == id)
-                    && text.match_indices('@').any(|(i, _)| {
-                        !text[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
-                            && text[i + 1..].chars().next().is_some_and(|c| !c.is_whitespace())
-                    }) {
-                    bail!("The configured reviewer was removed. Check the mention before sending.");
-                }
+            let unknown = former.iter().any(|(_, old)| old.is_empty())
+                || reviewer.is_some_and(|id| name.is_none() && !former.iter().any(|(a, _)| a == id));
+            if unknown && has_unresolved_mention(text, name.as_deref()) {
+                bail!("A previous reviewer was removed. Check the mention before sending.");
             }
             mentions_reviewer(text, name.as_deref())
         } else {
@@ -755,6 +766,37 @@ mod tests {
         s.remove_account(&b.id).unwrap();
         assert!(send().await.is_err());
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    }
+
+    #[test]
+    fn legacy_missing_reviewer_stays_protected_after_clear_and_replacement() {
+        use crate::store::{ProjectInput, Store};
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Third", None).unwrap();
+        let mut settings = ProjectInput {
+            name: "Legacy".into(), short: "lg".into(), coordinator_account_id: Some(a.id.clone()),
+            reviewer_account_id: Some("deleted-before-upgrade".into()), both_reply: false, ..Default::default()
+        };
+        let mut p = s.create_project(&settings).unwrap();
+        assert!(s.former_reviewers(&p.id).unwrap().is_empty());
+        for reviewer in [settings.reviewer_account_id.clone(), None, Some(b.id.clone())] {
+            settings.reviewer_account_id = reviewer;
+            p = s.update_project(&p.id, &settings).unwrap();
+            for text in ["@Second private", "only (@sEcOnD)", "@Third and @Second"] {
+                assert!(ProjectRoute::current(&s, &p, text).is_err());
+            }
+            for text in ["ordinary", "Second draft", "contact me@Second.example", "meet @ noon"] {
+                assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("coordinator", a.id.clone())]);
+            }
+        }
+        for text in ["@reviewer check", "@Third check"] {
+            assert_eq!(ProjectRoute::current(&s, &p, text).unwrap().recipients, [("reviewer", b.id.clone())]);
+        }
+        let other = s.create_project(&ProjectInput {
+            name: "Other".into(), short: "ot".into(), coordinator_account_id: Some(a.id.clone()), ..Default::default()
+        }).unwrap();
+        assert!(ProjectRoute::current(&s, &other, "@Second").is_ok());
     }
 
     #[test]
