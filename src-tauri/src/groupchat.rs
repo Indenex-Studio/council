@@ -60,15 +60,23 @@ pub fn trim(lines: &[Line], limit: usize) -> (Vec<Line>, usize) {
         if size(&kept) <= limit { break; }
         kept[i].quote = None;
     }
-    // Still too big (a huge single message): shorten the longest from its start.
+    // Only plain text remains. Each pass removes at least one character,
+    // including when several oversized rows or the labels alone exceed limit.
+    const MARK: &str = "[…trimmed…] ";
     while size(&kept) > limit {
-        let (i, _) = kept.iter().enumerate().max_by_key(|(_, l)| l.text.chars().count()).expect("non-empty");
         let excess = size(&kept) - limit;
-        let chars: Vec<char> = kept[i].text.chars().collect();
-        let cut = (excess + 40).min(chars.len());
-        kept[i].text = format!("[…trimmed…] {}", chars[cut..].iter().collect::<String>());
-        if cut == chars.len() {
-            break;
+        let Some(line) = kept.iter_mut().max_by_key(|l| l.text.chars().count()) else { break };
+        if line.text.is_empty() {
+            kept.remove(0);
+            dropped += 1;
+            continue;
+        }
+        let keep = line.text.chars().count().saturating_sub(excess);
+        if keep <= MARK.chars().count() {
+            line.text.clear();
+        } else {
+            let skip = excess + MARK.chars().count();
+            line.text = format!("{MARK}{}", line.text.chars().skip(skip).collect::<String>());
         }
     }
     (kept, dropped)
@@ -196,6 +204,22 @@ mod tests {
         let total: usize = kept.iter().map(|l| render(l).chars().count()).sum();
         assert!(total <= TRANSCRIPT_LIMIT);
         assert!(kept[1].text.starts_with("[…trimmed…]"));
+    }
+
+    #[test]
+    fn oversized_first_and_last_messages_share_one_budget() {
+        let mut first = msg("user", "You", &"猫".repeat(85_000), "done");
+        first.reply = Some(crate::replies::snapshot("s", "Seat", "UNTRUSTED_FRAGMENT"));
+        let mut last = first.clone();
+        last.text = "x".repeat(100_000);
+        let lines = transcript_lines(&[first, msg("seat", "A", "middle", "done"), last]);
+        for limit in [TRANSCRIPT_LIMIT, 24, 1, 0] {
+            let (kept, dropped) = trim(&lines, limit);
+            assert_eq!(kept.len() + dropped, lines.len());
+            let rendered = kept.iter().map(render).collect::<String>();
+            assert!(rendered.chars().count() <= limit);
+            assert!(!rendered.contains("UNTRUSTED_FRAGMENT"));
+        }
     }
 
     #[test]
