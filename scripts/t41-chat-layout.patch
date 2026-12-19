@@ -1,0 +1,875 @@
+From: Indenex <15364122+Indenex@users.noreply.github.com>
+Subject: [PATCH] Keep chat text and composers stable through streaming and snapshot replacement
+
+Adapt Council T46 to the performance integration at cc76cc9. Keep its history
+cache, draft ownership, pagination and approval gating. Run the browser test
+with python scripts/chat-layout.py against the Vite devmock on port 1420.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/scripts/chat-layout.py b/scripts/chat-layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3393772fbc81bc6317e3e6a3d18811605992f904
+--- /dev/null
++++ b/scripts/chat-layout.py
+@@ -0,0 +1,212 @@
++"""Run with Python Playwright and system Chromium against npx vite --port 1420."""
++from shutil import which
++from playwright.sync_api import sync_playwright
++
++
++def measure(browser, width):
++    page = browser.new_page(viewport={"width": width, "height": 900})
++    page.goto("http://127.0.0.1:1420")
++    page.wait_for_selector(".ask")
++    page.evaluate("""async () => {
++        if (window.__TAURI_INTERNALS__) throw Error("devmock only");
++        const loaded = path => import(performance.getEntriesByType("resource").find(e => new URL(e.name).pathname === path).name);
++        const {app} = await loaded('/src/lib/state.svelte.ts');
++        const {projects} = await loaded("/src/lib/projects.svelte.ts");
++        const {fire} = await loaded("/src/lib/devmock.ts");
++        const emit = e => fire("thread-event", e);
++        const {api} = await loaded('/src/lib/api.svelte.ts');
++        const snapshot = await api.projectChat("p1");
++        snapshot.decisions = [];
++        snapshot.coordinator.status = "working";
++        snapshot.has_older = true;
++        snapshot.items = Array.from({length: 24}, (_, i) =>
++            ({...snapshot.items[i % 2 ? 2 : 0], id: "row" + i, created_at:i}));
++        api.projectChat = async () => structuredClone(snapshot);
++        const {chat} = await loaded("/src/lib/chat.svelte.ts");
++        const worker = await api.threadGet("t1");
++        worker.items = snapshot.items.slice(0,20).map(i => ({...i, thread_id:"t1"}));
++        api.threadGet = async () => structuredClone(worker);
++        window.fixture = {projects, emit, api, snapshot, app, chat};
++        app.view = {kind: "project", id: "p1", section: "chat"};
++    }""")
++    page.wait_for_selector('[data-item="row23"]')
++    result = page.evaluate(r"""async () => {
++        const {emit, api, snapshot, app} = fixture;
++        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
++        const $ = selector => document.querySelector(selector);
++        const scroll = $(".chat .scroll"), input = $(".composer textarea");
++        const geometry = () => [input, $(".composer"), $(".sidebar")].flatMap(el => {
++            const {x,y,width,height} = el.getBoundingClientRect();
++            return [x,y,width,height];
++        });
++        const event = e => emit({thread_id:"c1", ...e});
++        await document.fonts.ready;
++        await frame();
++        const older = [...scroll.querySelectorAll("button")].find(b => b.textContent.includes("Load older"));
++        if (older) {
++            older.click();
++            await frame();
++            scroll.dispatchEvent(new Event("latest"));
++        }
++        event({kind:"delta", text:"MARKER\n\n" + "Streaming paragraph.\n\n".repeat(60)});
++        await frame();
++        const anchor = () => [...scroll.querySelectorAll(".assistant .md")].at(-1)
++            .getBoundingClientRect().top - scroll.getBoundingClientRect().top;
++        const start = anchor();
++        const screenY = start + scroll.getBoundingClientRect().top;
++        input.focus();
++        input.value = "draft";
++        input.dispatchEvent(new Event("input"));
++        input.setSelectionRange(2, 2);
++        const rect = geometry();
++        let movement = 0, lost = false, drift = 0;
++        const sample = async () => {
++            await frame();
++            movement = Math.max(movement, ...geometry().map((x,i) => Math.abs(x-rect[i])));
++            lost ||= document.activeElement !== input || input.selectionStart !== 2 || input.value !== "draft";
++            drift = Math.max(drift, Math.abs(anchor()-start),
++                Math.abs(anchor()+scroll.getBoundingClientRect().top-screenY));
++        };
++        for (const text of ["~~~js\n", "x".repeat(600), "\n~~~\n", "more\n\n".repeat(25)]) {
++            event({kind:"delta", text});
++            await sample();
++        }
++        const item = {...snapshot.items.at(-1), id:"finished", created_at:30, text:"MARKER\n\n" + "Streaming paragraph.\n\n".repeat(60) + "~~~js\n" + "x".repeat(600) + "\n~~~\n" + "more\n\n".repeat(25)};
++        fixture.projects.workers = [];
++        await sample();
++        snapshot.items.push(item);
++        snapshot.coordinator.status = "idle";
++        let release;
++        api.projectChat = () => new Promise(resolve => release = () => resolve(structuredClone(snapshot)));
++        event({kind:"item", item});
++        event({kind:"status", status:"idle"});
++        await sample();
++        const copies = () => scroll.innerText.split("MARKER").length - 1;
++        const pending = copies();
++        for (let i=0; !release && i<90; i++) await frame();
++        release();
++        await sample();
++        const final = copies();
++        scroll.scrollTop = scroll.scrollHeight - scroll.clientHeight - 90;
++        await frame();
++        const before = scroll.scrollTop;
++        event({kind:"delta", text:"Next\n\n".repeat(25)});
++        await frame();
++        const reading = scroll.scrollTop-before;
++        // Later image decode and tool insertion above the visible row.
++        const y = () => $('[data-item="finished"] .md').getBoundingClientRect().top;
++        const prevY = y();
++        const img = new Image();
++        img.src = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="85"/>');
++        $('[data-item="row0"]').append(img);
++        await img.decode();
++        const tool = {...item, id:"tool", kind:"tool", created_at:1, label:"command", text:"tool"};
++        snapshot.items.splice(2, 0, tool);
++        api.projectChat = async () => structuredClone(snapshot);
++        event({kind:"item", item:tool});
++        await new Promise(resolve => setTimeout(resolve, 220));
++        await frame();
++        const reflow = y()-prevY;
++        $(".jump [title='Latest']").click();
++        await frame();
++        const latest = scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop;
++        $(".jump [title='Your previous message']").click();
++        await new Promise(resolve => setTimeout(resolve, 750));
++        const jumped = scroll.scrollTop;
++        event({kind:"delta", text:"more\n\n".repeat(20)});
++        await frame();
++        const navigation = scroll.scrollTop-jumped;
++        const box = $(".composer").getBoundingClientRect();
++        const clipped = Math.max(0, box.bottom - innerHeight);
++        // Revisit the project while its previous request is still unresolved.
++        const project = {kind:"project", id:"p1", section:"chat"};
++        const leave = async () => { app.view = {kind:"ask"}; await frame(); };
++        const visit = async () => { app.view = project; await frame(); };
++        const relativeY = () => $('[data-item="row22"]').getBoundingClientRect().top -
++            $(".chat .scroll").getBoundingClientRect().top;
++        const beforeVisit = relativeY();
++        await leave();
++        let old;
++        api.projectChat = () => new Promise(resolve => old = resolve);
++        await visit();
++        const warm = !!$('[data-item="finished"]');
++        const cachedY = warm ? relativeY() : null;
++        await leave();
++        api.projectChat = async () => structuredClone(snapshot);
++        await visit();
++        old({...snapshot, items:[]});
++        await frame();
++        const restored = !!$('[data-item="finished"]') && (!older || (warm && Math.abs(cachedY-beforeVisit)<=1));
++        return {start, movement, lost, drift, pending, final, reading, reflow, latest,
++            navigation, clipped, restored, cachedY, beforeVisit, jumped: jumped < before};
++    }""")
++    print(width, result, flush=True)
++    surfaces = page.evaluate(r"""async () => {
++        const {app, emit, chat} = fixture;
++        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
++        const results = {};
++        for (const kind of ["ask","group","thread"]) {
++            const worker = kind === "thread";
++            const user = {speaker:"user", label:"You", status:"done", text:"Question", created_at:1};
++            const answer = {...user, speaker:"seat", label:"Claude", text:"answer"};
++            if (worker) {
++                app.view = {kind, id:"t1"};
++                for (let i=0; !document.querySelector(".thread .scroll") && i<90; i++) await frame();
++            } else {
++                app.view = {kind:"ask"};
++                chat.view = {chat:{id:kind, kind, title:"Test"}, seats:[], messages:
++                    Array.from({length:10}, (_, exchange) => [
++                        {...user, id:"q"+exchange, exchange}, {...answer, id:"a"+exchange, exchange}
++                    ]).flat()};
++            }
++            await frame();
++            const s = document.querySelector("." + kind + " .scroll");
++            const composer = s.parentElement.querySelector("textarea");
++            const text = "Paragraph\n\n".repeat(55);
++            if (worker) emit({kind:"delta", thread_id:"t1", text});
++            else {
++                chat.view = {...chat.view, messages:[...chat.view.messages, {...user, id:"q", exchange:11}, {...answer, id:"a", exchange:11, status:"running"}]};
++                chat.live.a = text;
++            }
++            await frame();
++            const selector = worker ? ".assistant:last-of-type" : '[data-item="' + (kind==="ask"?"q":"a") + '"]';
++            const pos = () => (worker ? Array.from(s.querySelectorAll(".assistant")).at(-1) : s.querySelector(selector))
++                .getBoundingClientRect().top - s.getBoundingClientRect().top;
++            const start = pos();
++            const screenY = s.getBoundingClientRect().top + start;
++            composer.focus();
++            composer.value = "typing";
++            composer.dispatchEvent(new Event("input"));
++            composer.setSelectionRange(1, 1);
++            const y = composer.getBoundingClientRect().top;
++            if (worker) emit({kind:"delta", thread_id:"t1", text:"extra"});
++            else chat.live.a += "extra";
++            await frame();
++            if (worker) emit({kind:"item", thread_id:"t1",
++                item:{kind:"assistant", thread_id:"t1", id:"result", text:text+"extra"}});
++            else chat.view = {...chat.view, messages:chat.view.messages.map(m =>
++                m.id==="a" ? {...m, status:"done", text:text+"extra"} : m)};
++            await frame();
++            results[kind] = {start, drift:pos()+s.getBoundingClientRect().top-screenY, movement:composer.getBoundingClientRect().top-y,
++                focus:document.activeElement===composer && composer.selectionStart===1};
++        }
++        return results;
++    }""")
++    print(width, surfaces, flush=True)
++    for surface in surfaces.values():
++        assert abs(surface["start"]-12) <= 1 and abs(surface["drift"]) <= 1
++        assert abs(surface["movement"]) <= 1 and surface["focus"]
++    page.close()
++    return result
++
++
++with sync_playwright() as pw:
++    browser = pw.chromium.launch(executable_path=which("chromium"))
++    results = [measure(browser, width) for width in (1440, 720)]
++    browser.close()
++    for r in results:
++        assert 0 <= r["start"] <= 80 and r["drift"] <= 1
++        assert r["movement"] <= 1 and not r["lost"]
++        assert r["pending"] == r["final"] == 1 and abs(r["reading"]) <= 1
++        assert abs(r["reflow"]) <= 1 and abs(r["latest"]) <= 1 and r["clipped"] == 0
++        assert r["restored"] and r["jumped"] and abs(r["navigation"]) <= 1
+diff --git a/src/lib/UpdateBanner.svelte b/src/lib/UpdateBanner.svelte
+index 7819dfbc69569d15213d3717ae195d0bb9512b84..5616a715502065d196531eab40c5cb6e9abb9b48 100644
+--- a/src/lib/UpdateBanner.svelte
++++ b/src/lib/UpdateBanner.svelte
+@@ -18,7 +18,8 @@
+       {:else}
+         <b>Council {version} is available</b> (you have {s.current}).
+       {/if}
+-      {#if running}Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.{/if}
++      <!-- Reserve the warning's line breaks while the worker list loads or changes. -->
++      <span class:reserved={!running}>Restarting stops {running} running worker{running === 1 ? "" : "s"}; you can resume them after.</span>
+       {#if updates.error}<span class="err">{updates.error}</span>{/if}
+     </span>
+     <button class="primary" disabled={updates.busy || s.installing} onclick={() => updates.install()}>{updates.busy ? "Restarting…" : s.ready ? "Restart now" : "Update and restart"}</button>
+@@ -28,5 +29,6 @@
+
+ <style>
+   .banner { gap: 8px; padding: 8px 12px; margin: 8px 12px 0; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); }
++  .reserved { visibility: hidden; }
+   .err { color: var(--danger, #c33); margin-left: 6px; }
+ </style>
+diff --git a/src/app.css b/src/app.css
+index a3fafe26bc9c1926329f5734ad88e07add5fab33..b28f940dd4be39255eef86258b86cb48274c3d6e 100644
+--- a/src/app.css
++++ b/src/app.css
+@@ -117,3 +117,18 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
+ /* A message the Index jumped to. */
+ .flash { animation: council-flash 2.2s ease-out; border-radius: 6px; }
+ @keyframes council-flash { 0%, 30% { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); } 100% { background: transparent; box-shadow: none; } }
++
++/* The chat fills the space left by banners. Only its timeline scrolls. */
++.centre:has(> :is(.chat, .thread, .ask, .group)) {
++  display: flex;
++  flex-direction: column;
++  overflow: clip;
++}
++.centre > :is(.chat, .thread, .ask, .group) { flex: 1; min-height: 0; }
++:is(.chat, .thread, .ask, .group) > .scroll {
++  min-height: 0;
++  scrollbar-gutter: stable;
++  overflow-anchor: none;
++}
++:is(.chat, .thread, .ask, .group) > .scroll > * { flex-shrink: 0; min-width: 0; }
++:is(.chat, .thread, .ask, .group) > :is(.composer, .controls) { flex: none; }
+diff --git a/src/lib/JumpNav.svelte b/src/lib/JumpNav.svelte
+index 07c8395c82e4eb6ec225f7e5ea4ccca380fb997a..892c57def94bbc876979d46290af1bd281238da2 100644
+--- a/src/lib/JumpNav.svelte
++++ b/src/lib/JumpNav.svelte
+@@ -8,23 +8,37 @@
+   });
+ </script>
+ <script lang="ts">
++  import { follow } from "./follow";
+   import { untrack } from "svelte";
+   import { app } from "./state.svelte";
+   // Goes inside a chat's scroll area (as its last child). Opens the chat at the bottom, and floats
+   // ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
+
+   let { scroller, mine = ".user", key = "", reveal }: { scroller: HTMLElement | undefined; mine?: string; key?: string; reveal?: () => void } = $props();
++  const conversation = $derived(key);
+   let atBottom = $state(true);
+   let hasMine = $state(false);
+-  let pinUntil = 0;
++  const bottom = () => scroller?.dispatchEvent(new Event("latest"));
+
+-  const bottom = (smooth = false) => scroller?.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+-
+-  function refresh() {
++  $effect(() => {
++    const id = conversation;
+     if (!scroller) return;
+-    atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+-    hasMine = !!scroller.querySelector(mine);
+-  }
++    const focus = untrack(() => app.focusItem);
++    if (focus) app.focusItem = null;
++    return follow(scroller, mine, focus, (bottom, any) => {
++      atBottom = bottom;
++      hasMine = any;
++    }, {
++      saved: positions.get(id),
++      reveal: () => reveal?.(),
++      save(position) {
++        positions.delete(id);
++        if (!position) return;
++        positions.set(id, position);
++        if (positions.size > 64) positions.delete(positions.keys().next().value!);
++      },
++    });
++  });
+
+   /** Your messages above (dir -1) or below (dir 1) the top of the view. */
+   function jump(dir: -1 | 1) {
+@@ -33,105 +47,27 @@
+     const els = [...scroller.querySelectorAll<HTMLElement>(mine)];
+     const pos = (el: HTMLElement) => el.getBoundingClientRect().top - top;
+     const target = dir < 0 ? els.filter((e) => pos(e) < -4).at(-1) : els.find((e) => pos(e) > 12);
++    scroller.dispatchEvent(new Event("unpin"));
+     if (target) scroller.scrollTo({ top: scroller.scrollTop + pos(target) - 8, behavior: "smooth" });
+-    else if (dir > 0) bottom(true);
+-  }
+-
+-  // Opening (or switching) a chat: stay pinned to the bottom while its messages load in, unless the
+-  // Index asked for a particular message, which is then scrolled to and highlighted.
+-  let want: string | null = null;
+-  let offset: number | undefined;
+-  let wantUntil = 0;
+-  function remember() {
+-    if (!scroller || !key || want || Date.now() < pinUntil) return;
+-    refresh();
+-    if (atBottom) {
+-      positions.delete(key);
+-      return;
+-    }
+-    const top = scroller.getBoundingClientRect().top;
+-    const el = [...scroller.querySelectorAll<HTMLElement>("[data-item]")].find(e => e.getBoundingClientRect().bottom > top);
+-    if (el?.dataset.item) {
+-      positions.delete(key);
+-      positions.set(key, { id: el.dataset.item, offset: el.getBoundingClientRect().top - top });
+-      if (positions.size > 64) positions.delete(positions.keys().next().value!);
+-    }
++    else if (dir > 0) bottom();
+   }
+-  $effect(() => {
+-    const saved = positions.get(key);
+-    const focus = untrack(() => app.focusItem);
+-    if (focus) app.focusItem = null;
+-    want = focus ?? saved?.id ?? null;
+-    offset = focus ? undefined : saved?.offset;
+-    if (want) {
+-      wantUntil = Date.now() + 10000;
+-      pinUntil = 0;
+-      queueMicrotask(() => {
+-        if (!scroller?.isConnected) return;
+-        seek();
+-        if (want) reveal?.();
+-      });
+-    } else {
+-      pinUntil = Date.now() + 2500;
+-      queueMicrotask(() => bottom());
+-    }
+-  });
+-  function seek() {
+-    if (!want || !scroller || Date.now() > wantUntil) return;
+-    const el = scroller.querySelector<HTMLElement>(`[data-item="${CSS.escape(want)}"]`);
+-    if (!el) return;
+-    want = null;
+-    if (offset !== undefined) {
+-      scroller.scrollTop += el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
+-      return;
+-    }
+-    el.scrollIntoView({ block: "center" });
+-    el.classList.add("flash");
+-    setTimeout(() => el.classList.remove("flash"), 2200);
+-  }
+-
+-  // (An effect, not onMount: the scroll element may be bound after this mounts.)
+-  $effect(() => {
+-    if (!scroller) return;
+-    const s = scroller;
+-    const stopPin = () => (pinUntil = 0);
+-    const userScroll = () => {
+-      stopPin();
+-      want = null;
+-    };
+-    const mo = new MutationObserver(() => {
+-      if (want) seek();
+-      else if (Date.now() < pinUntil) bottom();
+-      refresh();
+-    });
+-    mo.observe(s, { childList: true, subtree: true, characterData: true });
+-    s.addEventListener("scroll", remember, { passive: true });
+-    s.addEventListener("unpin", stopPin);
+-    s.addEventListener("wheel", userScroll, { passive: true });
+-    s.addEventListener("touchmove", userScroll, { passive: true });
+-    refresh();
+-    return () => {
+-      mo.disconnect();
+-      s.removeEventListener("scroll", remember);
+-      s.removeEventListener("unpin", stopPin);
+-      s.removeEventListener("wheel", userScroll);
+-      s.removeEventListener("touchmove", userScroll);
+-    };
+-  });
+ </script>
+
+-{#if hasMine || !atBottom}
+-  <div class="jump" role="group" aria-label="Jump through the conversation">
+-    {#if hasMine}
+-      <button class="ghost" onclick={() => jump(-1)} title="Your previous message" aria-label="Your previous message">▲</button>
+-      <button class="ghost" onclick={() => jump(1)} title="Your next message" aria-label="Your next message">▼</button>
+-    {/if}
+-    {#if !atBottom}<button class="ghost" onclick={() => bottom(true)} title="Latest" aria-label="Jump to the latest">⤓</button>{/if}
+-  </div>
+-{/if}
++<div class="slot">
++  {#if hasMine || !atBottom}
++    <div class="jump" role="group" aria-label="Jump through the conversation">
++      {#if hasMine}
++        <button class="ghost" onclick={() => jump(-1)} title="Your previous message" aria-label="Your previous message">▲</button>
++        <button class="ghost" onclick={() => jump(1)} title="Your next message" aria-label="Your next message">▼</button>
++      {/if}
++      {#if !atBottom}<button class="ghost" onclick={() => bottom()} title="Latest" aria-label="Jump to the latest">⤓</button>{/if}
++    </div>
++  {/if}
++</div>
+
+ <style>
+-  .jump { position: sticky; bottom: 6px; align-self: flex-end; margin-top: auto; display: flex; flex-direction: column; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 0.12); z-index: 2; opacity: 0.85; flex: none; }
++  .slot { position: sticky; bottom: 6px; align-self: flex-end; margin-top: auto; flex: none; height: 0; z-index: 2; }
++  .jump { position: absolute; bottom: 0; right: 0; display: flex; flex-direction: column; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 0.12); z-index: 2; opacity: 0.85; flex: none; }
+   .jump:hover { opacity: 1; }
+   .jump button { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-size: 12px; line-height: 1; }
+ </style>
+diff --git a/src/lib/devmock.ts b/src/lib/devmock.ts
+index 6b61ca8f5f953538d5a03fdd51f82043a4029930..2c42ffaae089ee31da19a5f26318c50f904bb046 100644
+--- a/src/lib/devmock.ts
++++ b/src/lib/devmock.ts
+@@ -39,7 +39,7 @@ export function mockListen(name: string, cb: (p: unknown) => void): () => void {
+   listeners.get(name)!.add(cb);
+   return () => listeners.get(name)?.delete(cb);
+ }
+-function fire(name: string, payload: unknown) {
++export function fire(name: string, payload: unknown) {
+   for (const cb of listeners.get(name) ?? []) cb(payload);
+ }
+ let chats: Chat[] = [];
+diff --git a/src/lib/follow.ts b/src/lib/follow.ts
+index 4c40fa4ca66f831c81285e4b76c8c28739a77e66..93cae16835518bfdc0bd537e2ad2c996748bf31b 100644
+--- a/src/lib/follow.ts
++++ b/src/lib/follow.ts
+@@ -1,22 +1,151 @@
+-// Chats: when something new arrives, bring the start of the newest message into view (near the top)
+-// and stay there while its text streams in below, instead of dragging the view down line by line. Only
+-// while you're following along: if you scrolled up to read, nothing moves.
++export type ReadingPosition = { id: string; offset: number };
++type History = {
++  saved?: ReadingPosition;
++  save: (position?: ReadingPosition) => void;
++  reveal?: () => void;
++};
+
+-const reached = new WeakMap<HTMLElement, number>();
++// One owner for opening, following and reading. Observe row sizes after layout:
++// Markdown can replace its whole subtree on every token without changing height.
++export function follow(s: HTMLElement, mine: string, focus: string | null,
++  refresh: (bottom: boolean, hasMine: boolean) => void, history?: History) {
++  const saved = focus ? undefined : history?.saved;
++  focus ??= saved?.id ?? null;
++  let reveal = history?.reveal;
++  let opening = !focus;
++  let following = !focus;
++  let typing = false;
++  let expected = s.scrollTop;
++  let newest: HTMLElement | undefined;
++  let anchor: HTMLElement | undefined;
++  let offset = 0;
++  let hasMine = false;
++  let dirty = true;
++  const top = (el: HTMLElement) => el.getBoundingClientRect().top - s.getBoundingClientRect().top;
++  const max = () => Math.max(0, s.scrollHeight - s.clientHeight);
+
+-export function follow(scroller: HTMLElement | undefined, sel = "[data-item], .live") {
+-  if (!scroller) return;
+-  const max = scroller.scrollHeight - scroller.clientHeight;
+-  const prev = reached.get(scroller);
+-  const following = max - scroller.scrollTop < 240 || (prev !== undefined && scroller.scrollTop >= prev - 40);
+-  if (!following) return;
+-  const all = scroller.querySelectorAll<HTMLElement>(sel);
+-  const newest = all[all.length - 1];
+-  let target = max;
+-  if (newest) {
+-    const top = newest.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+-    target = Math.min(max, Math.max(0, top - 12));
++  function remember() {
++    // Rows are ordered vertically. Find the first visible one without measuring history.
++    const rows = s.children;
++    let lo = 0, hi = rows.length;
++    const edge = s.getBoundingClientRect().top;
++    while (lo < hi) {
++      const mid = (lo + hi) >>> 1;
++      if (rows[mid].getBoundingClientRect().bottom <= edge) lo = mid + 1;
++      else hi = mid;
++    }
++    anchor = rows[lo] as HTMLElement | undefined;
++    if (anchor) offset = top(anchor);
+   }
+-  if (target > scroller.scrollTop) scroller.scrollTop = target;
+-  reached.set(scroller, Math.max(target, scroller.scrollTop));
++
++  function pause() {
++    typing = opening = following = false;
++    focus = null;
++    remember();
++  }
++
++  function scroll() {
++    if (Math.abs(s.scrollTop - expected) > 0.5) {
++      pause();
++      following = max() - s.scrollTop <= 1;
++      expected = s.scrollTop;
++      if (following) history?.save();
++      else if (anchor?.dataset.item) history?.save({ id: anchor.dataset.item, offset });
++    }
++    refresh(max() - s.scrollTop < 60, hasMine);
++  }
++
++  function layout() {
++    if (!s.isConnected) return;
++    const previous = newest;
++    if (dirty) {
++      dirty = false;
++      newest = Array.from(s.querySelectorAll<HTMLElement>(":scope > [data-item], :scope > .live")).at(-1);
++      hasMine = !!s.querySelector(mine);
++    }
++    const end = max();
++    let target = s.scrollTop;
++    if (focus) {
++      const el = s.querySelector<HTMLElement>(`[data-item="${CSS.escape(focus)}"]`);
++      if (el) {
++        focus = null;
++        if (saved) target += top(el) - saved.offset;
++        else {
++          target += top(el) + (el.offsetHeight - s.clientHeight) / 2;
++          el.classList.add("flash");
++          setTimeout(() => el.classList.remove("flash"), 2200);
++        }
++      } else if (reveal) {
++        // Pagination also emits unpin. Keep the requested position for that load.
++        const requested = focus;
++        reveal();
++        reveal = undefined;
++        focus = requested;
++      }
++    } else if (opening && newest && !typing) {
++      opening = false;
++      target = newest.matches(".live") ? target + top(newest) - 12 : end;
++    } else if (following && newest && !typing) {
++      // Catch up only as far as the start of this reply, even on a large first delta.
++      target += Math.max(0, top(newest) - 12);
++    } else if (anchor) {
++      // A final row can replace the live node while the reader is inside it.
++      if (!anchor.isConnected && anchor === previous && previous.matches(".live")) anchor = newest;
++      if (anchor?.isConnected) target += top(anchor) - offset;
++    }
++    target = Math.max(0, Math.min(end, target));
++    if (Math.abs(target - s.scrollTop) > 0.5) s.scrollTop = target;
++    expected = s.scrollTop;
++    if ((!following || typing) && !focus) remember();
++    refresh(end - expected < 60, hasMine);
++  }
++
++  const resize = new ResizeObserver(layout);
++  resize.observe(s);
++  for (const row of s.children) resize.observe(row);
++  const mutations = new MutationObserver(records => {
++    for (const record of records) {
++      for (const node of record.removedNodes) if (node instanceof HTMLElement) resize.unobserve(node);
++      for (const node of record.addedNodes) if (node instanceof HTMLElement) resize.observe(node);
++    }
++    dirty = true;
++    // Removals alone don't notify ResizeObserver. Re-observe the viewport
++    // to get one post-layout callback even for an equal-size replacement.
++    resize.unobserve(s);
++    resize.observe(s);
++  });
++  mutations.observe(s, { childList: true });
++
++  const events = new AbortController();
++  const options = { signal: events.signal, passive: true };
++  s.addEventListener("scroll", scroll, options);
++  s.addEventListener("unpin", pause, options);
++  s.addEventListener("wheel", e => { if (e.deltaY < 0) pause(); }, options);
++  s.addEventListener("touchmove", pause, options);
++  s.addEventListener("latest", () => {
++    focus = null;
++    typing = opening = false;
++    following = true;
++    s.scrollTop = expected = max();
++    history?.save();
++    refresh(true, hasMine);
++  }, options);
++  s.parentElement?.addEventListener("input", e => {
++    if (!(e.target instanceof HTMLTextAreaElement)) return;
++    if (!typing && e.target.value) remember();
++    typing = !!e.target.value;
++  }, options);
++  s.addEventListener("sent", () => {
++    typing = opening = false;
++    // A send can resolve after its own message was already rendered.
++    if (following) {
++      resize.unobserve(s);
++      resize.observe(s);
++    }
++  }, options);
++  return () => {
++    events.abort();
++    mutations.disconnect();
++    resize.disconnect();
++  };
+ }
+diff --git a/src/lib/projectSwitch.test.ts b/src/lib/projectSwitch.test.ts
+index 7857a2cf247c6dc875afd57bd49db147b157734f..390cfc1fa26f98b6a835ab6d9a586f3538a23c9c 100644
+--- a/src/lib/projectSwitch.test.ts
++++ b/src/lib/projectSwitch.test.ts
+@@ -32,7 +32,7 @@ function history(id: string, label = id): ProjectChat {
+
+ it("switches the shell before history arrives and ignores superseded responses", async () => {
+   HTMLElement.prototype.scrollTo = vi.fn();
+-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
++  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+   vi.spyOn(app, "load").mockResolvedValue();
+   app.view = { kind: "project_new" };
+diff --git a/src/lib/timeline.svelte.ts b/src/lib/timeline.svelte.ts
+index 951dde8a675aabe7ee81b25fc2acd37ca934d76c..77ce41527181e4b7e2ac2635772808eb41366030 100644
+--- a/src/lib/timeline.svelte.ts
++++ b/src/lib/timeline.svelte.ts
+@@ -210,6 +210,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
+     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
+       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
+       if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
++      // Expanded or evicted windows cannot be replaced by the cached tail.
++      // Publish the final item in the same flush as clearing its stream.
++      if (e.kind === "item" && e.item.kind === "assistant" && this.view &&
++          !this.view.items.some(i => i.id === e.item.id)) {
++        this.view = { ...this.view, revision: "", items: [...this.view.items, e.item] };
++      }
+     }
+     // Keep the first visible row when new items arrive while reading older history.
+     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
+diff --git a/src/lib/timeline.test.ts b/src/lib/timeline.test.ts
+index 6dc0b75825bd6d3d754090b48fb48e83e855d486..dac6d98fb19a17787a4d1f530b76bc68f0ec5674 100644
+--- a/src/lib/timeline.test.ts
++++ b/src/lib/timeline.test.ts
+@@ -595,3 +595,18 @@ it("keeps a pending post and its round scoped to A when switching to another cha
+   expect(draft.text).toBe("next");
+   expect(chat.view?.chat.id).toBe("other");
+ });
++
++it("replaces live text once in an expanded project before the next snapshot", async () => {
++  vi.mocked(api.projectChat).mockResolvedValueOnce(project("A"));
++  const timeline = new Timeline<ProjectChat>("A", false, () => undefined);
++  await timeline.older();
++  const item = { id: "final", kind: "assistant", thread_id: "A", text: "reply" } as ProjectChat["items"][number];
++  timeline.event({ kind: "delta", thread_id: "A", text: item.text });
++  expect(timeline.live.A).toBe(item.text);
++  timeline.event({ kind: "item", thread_id: "A", item });
++  expect(timeline.live.A).toBeUndefined();
++  expect(timeline.view?.items).toEqual([item]);
++  timeline.event({ kind: "item", thread_id: "A", item });
++  expect(timeline.view?.items).toEqual([item]);
++  timeline.active = false;
++});
+diff --git a/src/views/Ask.svelte b/src/views/Ask.svelte
+index 7b26e73eecfee32949b02050248c16bd3021e677..34fee9f6b5840f618103461b807a8a23966f0b11 100644
+--- a/src/views/Ask.svelte
++++ b/src/views/Ask.svelte
+@@ -55,14 +55,7 @@
+     sending = false;
+     if (ok) {
+       if (owner.text === text) owner.text = "";
+-      // Your question near the top, its answers growing below it.
+-      const id = chat.view?.chat.id;
+-      setTimeout(() => {
+-        if (chat.view?.chat.id !== id) return;
+-        const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
+-        const el = all?.[all.length - 1];
+-        if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
+-      }, 60);
++      if (!owner.text && owner === draft) scroller?.dispatchEvent(new Event("sent"));
+     }
+   }
+   function onKey(e: KeyboardEvent) {
+diff --git a/src/views/GroupChat.svelte b/src/views/GroupChat.svelte
+index daf21f7b921e0e5fb43060b76ec6e3084d49bcb8..5e6fee00fc539c99ccc5aa1a2b8c7639ad557725 100644
+--- a/src/views/GroupChat.svelte
++++ b/src/views/GroupChat.svelte
+@@ -1,6 +1,5 @@
+ <script lang="ts">
+   import { untrack } from "svelte";
+-  import { follow } from "../lib/follow";
+   import { isSend } from "../lib/enter";
+   import CopyButton from "../lib/CopyButton.svelte";
+   import JumpNav from "../lib/JumpNav.svelte";
+@@ -29,13 +28,6 @@
+   $effect(() => {
+     if (!summarizer && seats.length) summarizer = seats[0].account_id;
+   });
+-  // Follow new messages.
+-  $effect(() => {
+-    void v.messages.length;
+-    for (const m of v.messages) if (m.status === "running") void chat.live[m.id];
+-    queueMicrotask(() => follow(scroller));
+-  });
+-
+   function seatKind(seatId: string | null) {
+     return v.seats.find((s) => s.id === seatId)?.backend ?? "claude";
+   }
+@@ -53,7 +45,9 @@
+     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
+     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
+     const only = named?.id ?? (to || null);
+-    void chat.postGroup(id, only, running);
++    void chat.postGroup(id, only, running).then(() => {
++      if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
++    });
+   }
+   function onKey(e: KeyboardEvent) {
+     if (isSend(e)) {
+diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
+index 4429eca77b22d3edfec96a8744580e9b816ae0ba..bc73648c1ab7f51c9fc6ea9501eb81e372eb7ad8 100644
+--- a/src/views/ProjectTimeline.svelte
++++ b/src/views/ProjectTimeline.svelte
+@@ -2,7 +2,6 @@
+   import { Timeline } from "../lib/timeline.svelte";
+   import { projectDraft } from "../lib/projectDrafts.svelte";
+   import { onMount, tick, untrack } from "svelte";
+-  import { follow } from "../lib/follow";
+   import { isSend } from "../lib/enter";
+   import ToolRun from "../lib/ToolRun.svelte";
+   import { groupItems } from "../lib/toolrun";
+@@ -125,13 +124,6 @@
+   const openDecisions = $derived(timeline.verified ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
+   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
+
+-  $effect(() => {
+-    void c?.items.length;
+-    if (c?.coordinator) void timeline.live[c.coordinator.id];
+-    if (c?.reviewer) void timeline.live[c.reviewer.id];
+-    queueMicrotask(() => follow(scroller));
+-  });
+-
+   // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
+   function input(p: Project, over: Partial<ProjectInput>): ProjectInput {
+     return {
+@@ -150,7 +142,10 @@
+   }
+   async function send() {
+     const sent = await projects.run(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
+-    if (sent) await timeline.refresh();
++    if (sent) {
++      if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
++      await timeline.refresh();
++    }
+   }
+   function onKey(e: KeyboardEvent) {
+     if (isSend(e)) {
+@@ -168,7 +163,7 @@
+     const ok = await projects.run(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
+     if (ok !== undefined) savedItems[i.id] = true;
+   }
+-  function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
++  function seatOf(i: Pick<Item, "thread_id">): { name: string; kind: "claude" | "codex" } {
+     const isRev = c?.reviewer?.id === i.thread_id;
+     const acct = isRev ? revAcct : coordAcct;
+     const th = isRev ? c?.reviewer : c?.coordinator;
+@@ -241,8 +236,8 @@
+         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
+       </select>
+       {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
+-      {#if busy(c?.coordinator?.status)}<button class="ghost" onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
+-      {#if c?.coordinator_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
++      <button class="ghost" disabled={!busy(c?.coordinator?.status)} onclick={() => projects.run(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>
++      <button class="ghost" disabled={!c?.coordinator_running} onclick={() => projects.run(() => api.seatStop(project.id, "coordinator"))}>Stop</button>
+     </span>
+     <span class="seat row">
+       <span class="muted">Second seat</span>
+@@ -252,7 +247,7 @@
+       </select>
+       {#if project.reviewer_account_id}
+         <label class="row"><input type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
+-        {#if c?.reviewer_running}<button class="ghost" onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
++        <button class="ghost" disabled={!c?.reviewer_running} onclick={() => projects.run(() => api.seatStop(project.id, "reviewer"))}>Stop</button>
+       {/if}
+     </span>
+   </div>
+@@ -337,7 +332,11 @@
+     {/each}
+     {#each [c?.coordinator, c?.reviewer] as th, k (k)}
+       {#if th && timeline.live[th.id]}
+-        <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
++        {@const s = seatOf({ thread_id: th.id })}
++        <div class="assistant live">
++          <div class="who small row"><BackendMark kind={s.kind} size={13} /><span class="muted grow">{s.name}</span></div>
++          <Markdown streaming text={timeline.live[th.id]} />
++        </div>
+       {:else if th && th.status === "working"}
+         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
+       {/if}
+@@ -375,13 +374,17 @@
+   .menu button { text-align: left; padding: 6px 10px; }
+   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; padding: 0; }
+   .setup-tip { gap: 8px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--radius); }
+-  .seat { gap: 6px; }
+-  .seat select { width: auto; padding: 3px 6px; }
++  /* Keep the same line breaks when Interrupt and Stop become available. */
++  .seat button:disabled { visibility: hidden; }
++  .seat { gap: 6px; min-width: 0; }
++  .seat select { min-width: 0; width: auto; padding: 3px 6px; }
+   .seat button { padding: 2px 8px; }
+   .scroll { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 6px 0; }
+   .empty { padding: 30px 10px; text-align: center; }
+   .empty .setup { margin: 14px 0 6px; }
+   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
++  .assistant .who { height: 22px; }
++  .assistant .who .grow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+   .who { margin-bottom: 2px; gap: 6px; }
+   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
+   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
+diff --git a/src/views/WorkerTimeline.svelte b/src/views/WorkerTimeline.svelte
+index 548c031c0378421fcbf65901b8fed2560e4ea004..9d38cfb7ec0870bfe1b9483ebaef9987f572a116 100644
+--- a/src/views/WorkerTimeline.svelte
++++ b/src/views/WorkerTimeline.svelte
+@@ -1,7 +1,6 @@
+ <script lang="ts">
+   import { Timeline, draftFor } from "../lib/timeline.svelte";
+   import { onMount, untrack } from "svelte";
+-  import { follow } from "../lib/follow";
+   import { isSend } from "../lib/enter";
+   import ToolRun from "../lib/ToolRun.svelte";
+   import { groupItems } from "../lib/toolrun";
+@@ -82,13 +81,6 @@
+   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
+   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
+
+-  // Follow the timeline while near the bottom.
+-  $effect(() => {
+-    void v?.items.length;
+-    void (timeline.live[id] ?? "").length;
+-    queueMicrotask(() => follow(scroller));
+-  });
+-
+   async function loadChanges() {
+     changesErr = null;
+     try {
+@@ -113,7 +105,10 @@
+     if (!draft.text.trim()) return;
+     const m = draft.text;
+     const ok = await projects.run(() => api.threadSend(id, m));
+-    if (ok !== undefined && draft.text === m) draft.text = "";
++    if (ok !== undefined && draft.text === m) {
++      draft.text = "";
++      scroller?.dispatchEvent(new Event("sent"));
++    }
+   }
+   function onKey(e: KeyboardEvent) {
+     if (isSend(e)) {
