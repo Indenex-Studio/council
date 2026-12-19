@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Board, ChatView, Decision, Item, KnowledgeEntry, Parked, Visual, Project, ProjectChat, Thread, ThreadView } from "./api.svelte";
+import type { Board, Chat, ChatView, IndexData, Decision, Item, KnowledgeEntry, Parked, Visual, Project, ProjectChat, Thread, ThreadView } from "./api.svelte";
 
 it.each(["Hearthwood", "Council"])("updates only %s by project ID", async (name) => {
   vi.resetModules();
@@ -47,6 +47,7 @@ it("seeds groups from only their own project and keeps posts and artifacts separ
   const invoke = await freshMock();
   const start = (projectId: string) => invoke<string>("project_group_start", { projectId });
   const read = (id: string) => invoke<ChatView>("chat_get", { id });
+  const existing = await invoke<Chat[]>("project_group_chats", { projectId: "p1" });
   const [hw, co] = await Promise.all([start("p1"), start("p2")]);
   const [first, second] = await Promise.all([read(hw), read(co)]);
   expect(first.chat.title).toContain("Hearthwood");
@@ -63,7 +64,7 @@ it("seeds groups from only their own project and keeps posts and artifacts separ
   expect(await invoke("artifacts_list", { projectId: "p2" })).toEqual([artifact]);
   expect(await invoke("artifacts_list", { projectId: "p1" })).toEqual([]);
   await invoke("chat_delete", { id: co });
-  expect(await invoke("project_group_chats", { projectId: "p1" })).toEqual([first.chat]);
+  expect(await invoke("project_group_chats", { projectId: "p1" })).toEqual([first.chat, ...existing]);
   expect(await invoke("project_group_chats", { projectId: "p2" })).toEqual([]);
 });
 
@@ -210,9 +211,10 @@ describe("preview reference validation and event isolation", () => {
   });
 
   it("validates every Ask account before creating a chat or extending an existing one", async () => {
+    const existing = await invoke("chats_recent");
     const invalid = { prompt: "Must not persist", accountIds: ["a1", "missing"] };
     await expect(invoke("ask_send", invalid)).rejects.toThrow();
-    expect(await invoke("chats_recent")).toEqual([]);
+    expect(await invoke("chats_recent")).toEqual(existing);
     const { chat_id: id } = await invoke<{ chat_id: string }>("ask_send", { prompt: "Hello", accountIds: ["a3"] });
     await vi.runAllTimersAsync();
     const before = await invoke<ChatView>("chat_get", { id });
@@ -269,6 +271,8 @@ describe("preview reference validation and event isolation", () => {
   }
 
   it("lists only unlinked chats globally and allows only groups to change projects", async () => {
+    const recent = await invoke<Chat[]>("chats_recent");
+    const groups = await invoke<Chat[]>("project_group_chats", { projectId: "p1" });
     const id = await ask("a1", "a3");
     await vi.runAllTimersAsync();
     const before = await readChat(id);
@@ -277,14 +281,43 @@ describe("preview reference validation and event isolation", () => {
     await expect(link(id, "p1")).rejects.toThrow("Only group chats");
     await expect(link(id, null)).rejects.toThrow("Only group chats");
     expect(await readChat(id)).toEqual(before);
-    expect(await invoke("chats_recent")).toEqual([before.chat]);
+    expect(await invoke("chats_recent")).toEqual([before.chat, ...recent]);
     await link(chat.id, null);
-    expect(await invoke("chats_recent")).toEqual([{ ...chat, project_id: null }, before.chat]);
+    expect(await invoke("chats_recent")).toEqual([{ ...chat, project_id: null }, before.chat, ...recent]);
     expect(await invoke("project_group_chats", { projectId: "p2" })).toEqual([]);
     await link(chat.id, "p1");
     await expect(link(chat.id, "unknown")).rejects.toThrow();
-    expect(await invoke("project_group_chats", { projectId: "p1" })).toEqual([{ ...chat, project_id: "p1" }]);
-    expect(await invoke("chats_recent")).toEqual([before.chat]);
+    expect(await invoke("project_group_chats", { projectId: "p1" })).toEqual([{ ...chat, project_id: "p1" }, ...groups]);
+    expect(await invoke("chats_recent")).toEqual([before.chat, ...recent]);
+  });
+
+  it("opens seeded index chats and follows link changes", async () => {
+    const topics = async () => (await invoke<IndexData>("index_list", { filter: {} })).items.filter((t) => t.source_kind === "chat");
+    const seeded = await topics();
+    expect(seeded.map((t) => t.open_as)).toEqual(["ask", "group"]);
+    for (const t of seeded) {
+      const view = await readChat(t.source_id);
+      expect(view.chat).toMatchObject({ kind: t.open_as, title: t.source_label, project_id: t.project_id });
+      expect(view.messages[0].text).toBe(t.title);
+      expect(view.seats).toHaveLength(2);
+    }
+    const chatId = seeded[1].source_id;
+    await invoke("chat_set_project", { chatId, projectId: "p2" });
+    expect((await topics())[1]).toMatchObject({ project_id: "p2", project_name: "Council" });
+    await invoke("chat_delete", { id: chatId });
+    expect((await topics())[1].open_as).toBe("none");
+  });
+
+  it("moves the group receiving a post to the top of each applicable list", async () => {
+    const older = (await group("p2")).chat.id;
+    const newer = (await group("p2")).chat.id;
+    const groups = () => invoke<Chat[]>("project_group_chats", { projectId: "p2" });
+    expect((await groups())[0].id).toBe(newer);
+    await invoke("group_post", { chatId: older, text: "New message" });
+    expect((await groups())[0].id).toBe(older);
+    for (const chatId of [older, newer]) await invoke("chat_set_project", { chatId, projectId: null });
+    await invoke("group_post", { chatId: newer, text: "Updated" });
+    expect((await invoke<Chat[]>("chats_recent"))[0].id).toBe(newer);
   });
 
   it("limits recent chats to the newest 30 unlinked conversations", async () => {

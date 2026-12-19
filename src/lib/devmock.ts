@@ -61,6 +61,8 @@ const SAMPLE = [
 function addMsg(m: Partial<Message> & { chat_id: string; speaker: Message["speaker"] }): Message {
   const msg: Message = { id: crypto.randomUUID(), seat_id: null, label: "", text: "", status: "done", elapsed_ms: null, error: null, exchange: 0, created_at: Date.now(), ...m };
   messages.push(msg);
+  const chat = chats.find((c) => c.id === msg.chat_id);
+  if (chat) chat.updated_at = msg.created_at;
   return msg;
 }
 function stream(msg: Message, done?: () => void) {
@@ -187,7 +189,7 @@ const kn: KnowledgeEntry[] = [
 
 const parkedMock: Parked[] = [
   { id: "pk1", project_id: "p1", title: "Day/night cycle for the hub town", detail: "Came up while fixing lantern lighting; would change the mood a lot.", status: "parked", source_kind: "thread", source_id: "t1", source_item: null, by_label: "Caught automatically", created_at: Date.now() - 3_600_000, updated_at: Date.now() - 3_600_000 },
-  { id: "pk2", project_id: "p1", title: "Guild bank tabs", detail: "You mentioned wanting per-rank permissions later.", status: "next", source_kind: "chat", source_id: "c1", source_item: null, by_label: "Coordinator", created_at: Date.now() - 7_200_000, updated_at: Date.now() - 7_200_000 },
+  { id: "pk2", project_id: "p1", title: "Guild bank tabs", detail: "You mentioned wanting per-rank permissions later.", status: "next", source_kind: "thread", source_id: "c1", source_item: null, by_label: "Coordinator", created_at: Date.now() - 7_200_000, updated_at: Date.now() - 7_200_000 },
   { id: "pk3", project_id: "p1", title: "Check netcode budget on 100 players", detail: "", status: "doing", source_kind: null, source_id: null, source_item: null, by_label: "You", created_at: Date.now() - 9_000_000, updated_at: Date.now() - 9_000_000 },
 ];
 const indexMock: IndexTopic[] = [
@@ -196,6 +198,18 @@ const indexMock: IndexTopic[] = [
   { id: "ix3", project_id: null, source_kind: "chat", source_id: "c1", item_id: null, title: "Can Council transcribe meetings from another computer?", category: "Council", tags: ["voice"], created_at: Date.now() - 90_000_000, updated_at: 0, source_label: "Meeting ideas", project_name: null, open_as: "ask" },
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
+// Seed the actual conversations referenced by the index and parking lot.
+for (const topic of indexMock.filter((t) => t.source_kind === "chat")) {
+  const { source_id: id, project_id, created_at } = topic;
+  const kind = project_id ? "group" : "ask";
+  chats.push({ id, project_id, kind, title: topic.source_label, created_at, updated_at: created_at });
+  addMsg({ chat_id: id, speaker: "user", label: "You", text: topic.title, created_at });
+  for (const account of accounts.filter((a) => a.id === "a1" || a.id === "a3")) {
+    seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: account.id, backend: account.kind,
+      label: account.name, session_id: null, role: kind });
+  }
+}
+
 const visuals: Visual[] = [
   { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
   { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
@@ -434,6 +448,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (!chat) throw new Error("Chat not found");
         if (chat.kind !== "group") throw new Error("Only group chats can belong to a project");
         chat.project_id = scope?.id ?? null;
+        for (const topic of indexMock.filter((t) => t.source_kind === "chat" && t.source_id === chat.id)) {
+          topic.project_id = chat.project_id;
+          topic.project_name = scope?.name ?? null;
+          topic.open_as = scope ? "group" : "ask";
+        }
         return null;
       }
       case "chat_delete": {
@@ -442,9 +461,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         for (const m of messages) if (m.chat_id === chat.id) clearReplyTimer(m.id);
         messages = messages.filter((m) => m.chat_id !== chat.id);
         seats = seats.filter((s) => s.chat_id !== chat.id);
+        for (const topic of indexMock.filter((t) => t.source_kind === "chat" && t.source_id === chat.id)) {
+          topic.open_as = "none";
+          topic.source_label = "Deleted chat";
+        }
         return remove(chats);
       }
-      case "chat_rename": byId(chats).title = String(args.title); return null;
+      case "chat_rename": {
+        const chat = byId(chats);
+        chat.title = String(args.title);
+        for (const topic of indexMock.filter((t) => t.source_kind === "chat" && t.source_id === chat.id)) {
+          topic.source_label = chat.title;
+        }
+        return null;
+      }
       case "account_limits": return [];
       case "artifacts_list": return (scope ? scoped(arts) : arts).map(artView).sort((a, b) => b.updated_at - a.updated_at);
       case "artifact_create": {
@@ -574,7 +604,6 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           }
           stream(addMsg({ chat_id: chatId, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
         }
-        chat.updated_at = Date.now();
         return { chat_id: chatId };
       }
       case "reply_stop": {
