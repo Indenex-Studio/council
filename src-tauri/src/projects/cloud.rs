@@ -13,52 +13,64 @@ use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 
-pub fn launcher_dir(st: &AppState, project_id: &str) -> PathBuf {
-    st.paths.data.join("projects").join(project_id).join("cloud-launcher")
-}
-
 fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
 
-/// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
-pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
-    let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
-    let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
-    let dir = launcher_dir(st, &project.id);
+/// Each thread owns its checkout. No other launch can move HEAD between
+/// reading the revision and the CLI opening its working directory.
+pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread) -> Result<PathBuf> {
+    use crate::mcp::review;
+    static PREPARE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = PREPARE.lock().await;
+    let repo = project.github_repo.as_deref().context("Cloud workers need a GitHub repo")?;
+    crate::github::check_repo(repo)?;
+    let base = thread.base.as_deref().context("Missing cloud launch branch")?;
+    let expected = review::expected(&st.paths.data,thread,repo)?;
+    let dir = review::launcher(&st.paths.data,&project.id,&thread.id);
+    let url = format!("https://github.com/{repo}.git");
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
         let mut c = tokio::process::Command::new("git");
-        if let Some(d) = &cwd {
-            c.arg("-C").arg(d);
-        }
-        let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
+        if let Some(d) = cwd { c.current_dir(d); }
+        let out = c.args(args).env("GIT_TERMINAL_PROMPT","0").env("GIT_NO_LAZY_FETCH","1")
+            .stdin(std::process::Stdio::null()).kill_on_drop(true).output().await?;
         if !out.status.success() {
-            bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
+            bail!("Cloud launcher preparation failed: {}",String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(())
     };
     if !dir.join(".git").exists() {
         std::fs::create_dir_all(dir.parent().unwrap())?;
-        run(
-            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
-            None,
-        )
-        .await?;
-    } else {
-        let mut fetch = vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "fetch".into(), "--quiet".into(), "--depth".into(), "1".into()];
-        // Upgrade old blobless launchers so review never needs a lazy network fetch.
-        if dir.join(".git/objects/pack").read_dir()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "promisor")) {
-            if !dir.join(".git/council-full-base").exists() { fetch.push("--refetch".into()); }
-            fetch.push("--no-filter".into());
+        run(vec!["-c".into(),"credential.helper=".into(),"-c".into(),helper.clone(),
+            "clone".into(),"--quiet".into(),"--depth=1".into(),"--sparse".into(),
+            "--branch".into(),base.into(),"--".into(),url.clone(),dir.to_string_lossy().into_owned()],None).await?;
+    }
+    review::check_origin(&dir,&url)?;
+    if let Some(oid) = expected {
+        if !review::complete_tree(&dir,&oid)? {
+            run(historical_fetch(&helper,&url,&oid),Some(dir.clone())).await
+                .with_context(||format!("Cannot retrieve original base {oid} from {repo}. Capture protected. Restore the exact commit and tree in {} before Retry",dir.display()))?;
+            anyhow::ensure!(review::complete_tree(&dir,&oid)?,
+                "Historical objects unavailable for {oid}. Capture remains protected");
         }
-        fetch.extend(["origin".into(), base.clone()]);
-        run(fetch, Some(dir.clone())).await?;
-        std::fs::write(dir.join(".git/council-full-base"), b"")?;
-        run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], Some(dir.clone())).await?;
+        if review::revision(&dir)? != oid {
+            run(vec!["-c".into(),"core.hooksPath=/dev/null".into(),"checkout".into(),
+                "--quiet".into(),"-B".into(),base.into(),oid],Some(dir.clone())).await?;
+        }
+    } else {
+        let oid = review::revision(&dir)?;
+        review::record_pin(&st.paths.data,thread,repo,&oid,false)?;
     }
     Ok(dir)
+}
+
+pub(crate) fn historical_fetch(helper: &str, url: &str, oid: &str) -> Vec<String> {
+    vec!["-c".into(),"credential.helper=".into(),"-c".into(),helper.into(),
+        "-c".into(),"core.hooksPath=/dev/null".into(),"fetch".into(),"--quiet".into(),
+        "--depth=1".into(),"--refetch".into(),"--no-filter".into(),"--no-tags".into(),
+        "--no-recurse-submodules".into(),"--no-write-fetch-head".into(),"--".into(),url.into(),oid.into()]
 }
 
 /// What a cloud worker is told (its first message, before the task).

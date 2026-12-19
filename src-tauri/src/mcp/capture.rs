@@ -271,7 +271,7 @@ Repeat with the first chunk increased by the count until the end marker appears.
                 params![self.ticket,g.project_id,g.thread_id,raw])? == 1, "stale ticket");
             if exact {
                 let info = m.files.iter().find(|f| f.name == "review.bundle").context("missing Git bundle")?;
-                tx.execute("INSERT INTO isolated_reviews VALUES(?,?,?,?,?,?)",
+                tx.execute("INSERT INTO launch_reviews VALUES(?,?,?,?,?,?)",
                     params![self.ticket,m.base,m.head,self.id(&m.files[0])?,self.id(info)?,crate::store::now_ms()])?;
             }
             tx.commit()?;

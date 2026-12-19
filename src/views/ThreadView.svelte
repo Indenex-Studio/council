@@ -113,6 +113,10 @@
       void send();
     }
   }
+  async function recoverBase() {
+    const oid = prompt("Enter the full original launch SHA from independent records for this worker. Leave blank if unknown.")?.trim().toLowerCase();
+    if (oid) await projects.run(() => api.recoverCloudBase(id, oid));
+  }
   async function abandonCapture() {
     const reason = prompt("Why is this capture irrecoverable? Council keeps the reason in its audit log.")?.trim();
     if (reason) await projects.run(() => api.abandonCloudCapture(id, reason));
@@ -192,6 +196,7 @@
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
         {/if}
         {#if t.cloud && !v.running && !isRemote}
+          {#if t.session_id}<button class="ghost" onclick={recoverBase}>Recover launch base…</button>{/if}
           <button class="ghost danger" onclick={abandonCapture}>Abandon capture recovery…</button>
         {/if}
         <button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>

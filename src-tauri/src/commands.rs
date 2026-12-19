@@ -553,6 +553,39 @@ pub async fn thread_stop(st: State<'_, Shared>, id: String) -> R<()> {
     projects::stop(&st, &id).await.map_err(err)
 }
 
+/// Desktop attestation for launches predating trustworthy thread-specific pins.
+#[tauri::command]
+pub async fn recover_cloud_base(st: State<'_, Shared>, window: tauri::WebviewWindow,
+    app: AppHandle, id: String, oid: String) -> R<()> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    use crate::mcp::review;
+    if window.label() != "main" || !review::valid_oid(&oid) {
+        return Err("Use the main desktop window and the full original 40-character commit SHA".into());
+    }
+    let t = st.store.thread(&id).map_err(err)?;
+    if !t.cloud || t.session_id.is_none() || projects::is_running(&st,&id).await {
+        return Err("Requires a stopped legacy cloud session".into());
+    }
+    let repo = st.store.project(&t.project_id).map_err(err)?.github_repo.ok_or("Missing repository")?;
+    crate::github::check_repo(&repo).map_err(err)?;
+    let prompt = format!("Confirm the original launch revision of worker #{} ({}) in {repo} on {}?\n\n{oid}\n\nOnly confirm with independent records for this specific launch. Worker output and current branch tips are insufficient. This permanently pins the revision and authorizes retrieval of its tree from this repository on Resume.",t.number,t.title,t.base.as_deref().unwrap_or(""));
+    let confirmed = tokio::task::spawn_blocking(move || {
+        app.dialog().message(prompt).buttons(MessageDialogButtons::OkCancel).blocking_show()
+    }).await.map_err(err)?;
+    if !confirmed { return Ok(()); }
+    let workers = st.workers.lock().await;
+    let current = st.store.thread(&id).map_err(err)?;
+    if workers.contains_key(&id) || current.project_id != t.project_id || current.base != t.base
+        || current.session_id != t.session_id
+        || st.store.project(&t.project_id).map_err(err)?.github_repo.as_ref() != Some(&repo) {
+        return Err("Cloud launch changed during confirmation".into());
+    }
+    review::record_pin(&st.paths.data,&current,&repo,&oid,true).map_err(err)?;
+    drop(workers);
+    projects::note(&st,&st.sink(),&id,&format!("Desktop owner confirmed original launch base {oid} for {repo}. Resume to retry capture."));
+    Ok(())
+}
+
 /// Deliberately absent from Remote, MCP and the automatic approval rules.
 #[tauri::command]
 pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::WebviewWindow, app: AppHandle, id: String, reason: String) -> R<()> {

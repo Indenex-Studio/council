@@ -61,6 +61,15 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
         CREATE UNIQUE INDEX IF NOT EXISTS pending_capture ON captures(project,author) WHERE acknowledged=0;
         CREATE TABLE IF NOT EXISTS cloud_bases(
           project TEXT, author TEXT, oid TEXT NOT NULL, PRIMARY KEY(project,author));
+        -- Old cloud_bases mixed launch pins with guesses from event timing.
+        -- Never migrate those guesses or promote an old receipt automatically.
+        CREATE TABLE IF NOT EXISTS launch_pins(
+          project TEXT NOT NULL, author TEXT NOT NULL, repo TEXT NOT NULL,
+          branch TEXT NOT NULL, oid TEXT NOT NULL, provenance TEXT NOT NULL,
+          session TEXT, recorded_at INTEGER NOT NULL, PRIMARY KEY(project,author));
+        CREATE TABLE IF NOT EXISTS launch_reviews(
+          ticket TEXT PRIMARY KEY, base TEXT NOT NULL, head TEXT NOT NULL,
+          patch TEXT NOT NULL, bundle TEXT NOT NULL, verified_at INTEGER NOT NULL);
         -- Older verified_reviews may have relied on unrelated launcher objects.
         -- Keep the old evidence intact, but only isolated checks authorize review.
         CREATE TABLE IF NOT EXISTS isolated_reviews(

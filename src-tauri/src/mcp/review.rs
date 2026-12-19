@@ -11,57 +11,75 @@ use super::review_limits::Budget;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub(crate) fn pin(data: &Path, project: &str, author: &str, launcher: &Path) -> Result<()> {
-    let base = String::from_utf8(git(launcher, &["rev-parse","--verify","HEAD^{commit}"],Stdio::null())?)?;
-    private::open(data)?.execute("INSERT OR IGNORE INTO cloud_bases VALUES(?,?,?)",
-        params![project,author,base.trim()])?;
-    Ok(())
-}
-
-/// Legacy tasks predate cloud_bases. A refreshed checkout, a commit timestamp
-/// and a worker-provided merge-base are all insufficient evidence. Use the
-/// launcher's own branch updates during the original host-observed launch.
-pub(crate) fn recover_legacy_base(st: &crate::state::AppState, t: &crate::store::Thread,
-                                  launcher: &Path, repo: &str) -> Result<()> {
-    let db = private::open(&st.paths.data)?;
-    let source = Grant { project_id:t.project_id.clone(),thread_id:t.id.clone(),owner:Owner::Worker };
-    if base(&db,&source)?.is_some() { return Ok(()) }
-    let start = t.started_at.context("No original launch time")?;
-    let first: Option<i64> = st.store.conn().query_row(
-        "SELECT min(ts) FROM events WHERE owner_kind='thread' AND owner_id=?", [&t.id], |r|r.get(0))?;
-    let end = first.context("No original CLI event")?;
-    let branch = t.base.as_deref().context("Missing original base branch")?;
-    ensure!(launcher.join(".git").is_dir(), "Missing original launcher");
-    let origin = git(launcher,&["config","--local","--get","remote.origin.url"],Stdio::null())?;
-    ensure!(std::str::from_utf8(&origin)?.trim().eq_ignore_ascii_case(&format!("https://github.com/{repo}.git")),
-        "Launcher repository changed");
-    let oid = observed_base(launcher,branch,start,end)?;
-    db.execute("INSERT INTO cloud_bases VALUES(?,?,?)",params![t.project_id,t.id,oid])?;
-    Ok(())
-}
-
-fn observed_base(launcher: &Path, branch: &str, start: i64, end: i64) -> Result<String> {
-    ensure!(start > 0 && end >= start, "Invalid original launch interval");
-    let reference = format!("refs/heads/{branch}");
-    git(launcher,&["check-ref-format",&reference],Stdio::null())?;
-    let log = git(launcher,&["reflog","show","--date=raw","--format=%H%x09%gD",&reference],Stdio::null())?;
-    let mut candidate: Option<&str> = None;
-    for entry in std::str::from_utf8(&log)?.lines() {
-        let (oid,selector) = entry.split_once('\t').context("Invalid launcher reflog")?;
-        let (_,stamp) = selector.rsplit_once("@{").context("Invalid reflog selector")?;
-        let seconds: i64 = stamp.split_whitespace().next().context("Missing reflog time")?.parse()?;
-        if !(start/1000..=end/1000).contains(&seconds) { continue }
-        ensure!(candidate.map_or(true, |previous| previous == oid), "Ambiguous original launcher revisions");
-        candidate = Some(oid);
+/// A pin belongs to one worker, repository and launch branch. Buffered events,
+/// old inferred pins and the shared launcher's reflog cannot prove a launch.
+pub(crate) fn expected(data: &Path, t: &crate::store::Thread, repo: &str) -> Result<Option<String>> {
+    let db = private::open(data)?;
+    let row: Option<(String,String,String,Option<String>)> = db.query_row(
+        "SELECT repo,branch,oid,session FROM launch_pins WHERE project=? AND author=?",
+        params![t.project_id,t.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    if let Some((original,branch,oid,session)) = row {
+        ensure!(original.eq_ignore_ascii_case(repo) && Some(branch.as_str()) == t.base.as_deref()
+            && (session.is_none() || session == t.session_id), "Cloud launch identity changed");
+        ensure!(valid_oid(&oid), "Invalid launch revision");
+        return Ok(Some(oid));
     }
-    let oid = candidate.context("No launcher revision recorded at the original launch")?;
-    ensure!(oid.len()==40 && oid.bytes().all(|b| b.is_ascii_hexdigit()),"Invalid launcher revision");
-    git(launcher,&["cat-file","-e",&format!("{oid}^{{commit}}")],Stdio::null())?;
-    Ok(oid.into())
+    let prior: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
+        UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2)",
+        params![t.project_id,t.id],|r|r.get(0))?;
+    ensure!(!prior && t.session_id.is_none(),
+        "No trusted launch pin. Use Recover launch base on the desktop with independent launch evidence");
+    Ok(None)
+}
+
+pub(crate) fn valid_oid(oid: &str) -> bool {
+    oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(crate) fn record_pin(data: &Path, t: &crate::store::Thread, repo: &str, oid: &str,
+                         owner_confirmed: bool) -> Result<()> {
+    ensure!(t.cloud && t.kind == "worker" && valid_oid(oid), "Invalid cloud launch");
+    let branch = t.base.as_deref().context("Missing launch branch")?;
+    let provenance = if owner_confirmed { "desktop-owner" } else { "launch" };
+    let db = private::open(data)?;
+    ensure!(db.execute("INSERT INTO launch_pins
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE ?6='desktop-owner' OR
+        (?7 IS NULL AND NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2
+            UNION ALL SELECT 1 FROM cloud_bases WHERE project=?1 AND author=?2))",
+        params![t.project_id,t.id,repo,branch,oid,provenance,t.session_id,crate::store::now_ms()])? == 1,
+        "Cannot replace a historical launch with a new checkout");
+    Ok(())
+}
+
+pub(crate) fn launcher(data: &Path, project: &str, author: &str) -> std::path::PathBuf {
+    data.join("projects").join(project).join("cloud-launchers").join(author)
+}
+
+pub(crate) fn check_origin(dir: &Path, url: &str) -> Result<()> {
+    let origin = git(dir,&["remote","get-url","origin"],Stdio::null())?;
+    ensure!(std::str::from_utf8(&origin)?.trim().eq_ignore_ascii_case(url), "Launcher repository changed");
+    Ok(())
+}
+
+pub(crate) fn complete_tree(dir: &Path, oid: &str) -> Result<bool> {
+    ensure!(valid_oid(oid), "Invalid historical revision");
+    if git(dir,&["cat-file","-e",&format!("{oid}^{{commit}}")],Stdio::null()).is_err() {
+        return Ok(false);
+    }
+    let objects = git(dir,&["rev-list","--objects","--missing=print","--no-object-names",
+        &format!("{oid}^{{tree}}"),"--"],Stdio::null())?;
+    Ok(!objects.is_empty() && !objects.split(|b| *b == b'\n').any(|line| line.starts_with(b"?")))
+}
+
+pub(crate) fn revision(dir: &Path) -> Result<String> {
+    let bytes = git(dir,&["rev-parse","--verify","HEAD^{commit}"],Stdio::null())?;
+    let oid = std::str::from_utf8(&bytes)?.trim();
+    ensure!(valid_oid(oid), "Invalid launcher revision");
+    Ok(oid.to_owned())
 }
 
 pub(super) fn base(db: &Connection, source: &Grant) -> Result<Option<String>> {
-    Ok(db.query_row("SELECT oid FROM cloud_bases WHERE project=? AND author=?",
+    Ok(db.query_row("SELECT oid FROM launch_pins WHERE project=? AND author=?",
         params![source.project_id,source.thread_id], |r| r.get(0)).optional()?)
 }
 
@@ -100,7 +118,7 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     // Give the importer only the declared prerequisite and its tree. The
     // launcher may already contain a later checkout, even the submitted HEAD.
     // Force the same depth-one boundary regardless of the launcher's history.
-    let launcher = data.join("projects").join(&source.project_id).join("cloud-launcher");
+    let launcher = launcher(data,&source.project_id,&source.thread_id);
     ensure!(launcher.join(".git").is_dir(), "missing cloud launcher");
     let shallow = dir.join("shallow");
     std::fs::write(&shallow,format!("{trusted}\n"))?;
@@ -133,8 +151,8 @@ pub(super) fn receipt(db: &Connection, g: &Grant, author: &str) -> Result<Value>
     ensure!(g.thread_id != author, "self review is unavailable");
     let (ticket,base,head,patch,bundle,at): (String,String,String,String,String,i64) =
         db.query_row("SELECT v.ticket,v.base,v.head,v.patch,v.bundle,v.verified_at
-          FROM isolated_reviews v JOIN captures c ON c.ticket=v.ticket
-          JOIN cloud_bases b ON b.project=c.project AND b.author=c.author AND b.oid=v.base
+          FROM launch_reviews v JOIN captures c ON c.ticket=v.ticket
+          JOIN launch_pins b ON b.project=c.project AND b.author=c.author AND b.oid=v.base
           WHERE c.project=?1 AND c.author=?2 AND c.acknowledged=1
           AND c.rowid=(SELECT max(rowid) FROM captures WHERE project=?1 AND author=?2)",
           params![g.project_id,author], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))

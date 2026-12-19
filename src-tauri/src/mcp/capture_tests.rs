@@ -17,10 +17,42 @@ fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn historical_blobless_tree_requires_exact_source() -> Result<()> {
+    let host = tempfile::tempdir()?;
+    let source = host.path().join("source");
+    let launcher = host.path().join("launcher");
+    std::fs::create_dir(&source)?;
+    git(&source,&["init","-q","-b","main"]);
+    std::fs::write(source.join("model"),b"only present on historical main")?;
+    git(&source,&["add","model"]);
+    git(&source,&["commit","-qm","original"]);
+    let pin = review::revision(&source)?;
+    std::fs::write(source.join("model"),b"new tip")?;
+    git(&source,&["commit","-qam","advanced"]);
+    let url = format!("file://{}",source.display());
+    git(host.path(),&["-c","uploadpack.allowFilter=true","clone","--no-checkout",
+        "--filter=blob:none","--depth=2",&url,launcher.to_str().unwrap()]);
+    review::check_origin(&launcher,&url)?;
+    assert!(review::check_origin(&launcher,"file:///unrelated").is_err());
+    assert_ne!(review::revision(&launcher)?,pin);
+    assert!(!review::complete_tree(&launcher,&pin)?);
+    let fetch = |oid: &str| {
+        let args = crate::projects::cloud::historical_fetch("credential.helper=",&url,oid);
+        git(&launcher,&args.iter().map(String::as_str).collect::<Vec<_>>());
+    };
+    fetch(&review::revision(&launcher)?);
+    assert!(!review::complete_tree(&launcher,&pin)?);
+    fetch(&pin);
+    assert!(review::complete_tree(&launcher,&pin)?);
+    assert_ne!(review::revision(&launcher)?,pin);
+    Ok(())
+}
+
+#[test]
 fn launcher_with_unrelated_objects_cannot_complete_a_bundle() -> Result<()> {
     use std::process::Stdio;
     let host = tempfile::tempdir()?;
-    let repo = host.path().join("projects/p/cloud-launcher");
+    let repo = host.path().join("projects/p/cloud-launchers/w");
     std::fs::create_dir_all(&repo)?;
     git(&repo,&["init","-q","-b","main"]);
     std::fs::write(repo.join("base"),b"prerequisite")?;
@@ -82,36 +114,41 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     let repo = cloud.path();
     git(repo,&["init","-q","-b","main"]);
     git(repo,&["commit","--allow-empty","-qm","base"]);
-    let launcher = crate::projects::cloud::launcher_dir(&st,&p.id);
+    let launcher = review::launcher(data,&p.id,&producer.id);
     std::fs::create_dir_all(launcher.parent().unwrap())?;
     git(repo,&["clone","--no-local","--depth=1",".",launcher.to_str().unwrap()]);
-    // Simulate a legacy session, with a host-observed checkout of the original
-    // revision followed by an unrelated advance of main before recovery.
-    git(&launcher,&["remote","set-url","origin","https://github.com/example/fixture.git"]);
-    let original = String::from_utf8(git(repo,&["rev-parse","main"]))?;
-    let advance = |date: &str, args: &[&str]| -> Result<()> {
-        let status = Command::new("git").current_dir(&launcher)
-            .env("GIT_COMMITTER_DATE",date)
-            .args(["-c","user.name=Indenex","-c","user.email=15364122+Indenex@users.noreply.github.com",
-                "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null"])
-            .args(args).status()?;
-        assert!(status.success());
-        Ok(())
-    };
-    advance("1700000000 +0000",&["commit","--allow-empty","-qm","prior checkout"])?;
-    advance("1700000010 +0000",&["update-ref","refs/heads/main",original.trim()])?;
-    advance("1700000020 +0000",&["commit","--allow-empty","-qm","advanced main"])?;
-    assert_ne!(git(&launcher,&["rev-parse","HEAD"]),original.as_bytes());
+    let original = review::revision(&launcher)?;
     st.store.set_thread_session(&producer.id,Some("old-producer"))?;
+    let producer = st.store.thread(&producer.id)?;
+    // Another launch advances main before the first buffered events are flushed.
+    // Even one plausible old pin cannot prove the first task's revision.
+    let other = st.store.create_thread(&p.id,"Concurrent","Work","codex","a",None,"edit_in_worktree","user")?;
+    st.store.set_thread_cloud(&other.id,None,"concurrent","main")?;
+    let other = st.store.thread(&other.id)?;
+    let second = review::launcher(data,&p.id,&other.id);
+    assert_ne!(second,launcher);
+    std::thread::scope(|scope| -> Result<()> {
+        let advance = scope.spawn(|| -> Result<()> {
+            git(repo,&["clone","--no-local","--depth=1",".",second.to_str().unwrap()]);
+            git(&second,&["commit","--allow-empty","-qm","advanced main"]);
+            review::record_pin(data,&other,"example/fixture",&review::revision(&second)?,false)
+        });
+        assert!(review::expected(data,&producer,"example/fixture").is_err());
+        advance.join().unwrap()
+    })?;
     st.store.add_events("thread",&producer.id,&["{}".to_string()])?;
-    let mut producer = st.store.thread(&producer.id)?;
-    producer.started_at = Some(1700000010000);
-    let event_at = |ts: i64| st.store.conn().execute("UPDATE events SET ts=? WHERE owner_id=?",params![ts,producer.id]);
-    event_at(1700000021000)?;
-    assert!(review::recover_legacy_base(&st,&producer,&launcher,"example/fixture").is_err());
+    let advanced = review::revision(&second)?;
+    assert_ne!(advanced,original);
+    assert_eq!(review::revision(&launcher)?,original);
+    private::open(data)?.execute("INSERT INTO cloud_bases VALUES(?,?,?)",params![p.id,producer.id,advanced])?;
+    assert!(review::expected(data,&producer,"example/fixture").is_err());
+    assert!(review::record_pin(data,&producer,"example/fixture",&advanced,false).is_err());
     assert!(owner_recovery(data,&producer)?.is_legacy());
-    event_at(1700000012000)?;
-    review::recover_legacy_base(&st,&producer,&launcher,"example/fixture")?;
+    review::record_pin(data,&producer,"example/fixture",&original,true)?;
+    assert!(review::record_pin(data,&producer,"example/fixture",&advanced,true).is_err());
+    assert!(review::expected(data,&producer,"other/repo").is_err());
+    assert_eq!(review::expected(data,&other,"example/fixture")?,Some(advanced));
+    assert!(!crate::remote::REMOTE_COMMANDS.contains(&"recover_cloud_base"));
     let source = Grant { owner:Owner::Worker,project_id:p.id.clone(),thread_id:producer.id.clone() };
     assert_eq!(review::base(&private::open(data)?,&source)?.as_deref(),Some(original.trim()));
     git(repo,&["switch","-qc","unpublished"]);
@@ -205,7 +242,7 @@ fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
         "INSERT INTO readers VALUES('unrelated','reader')",
         "UPDATE captures SET acknowledged=-1",
         "UPDATE captures SET manifest=x'00'",
-        "UPDATE cloud_bases SET oid='changed'",
+        "UPDATE launch_pins SET oid='changed'",
         "UPDATE files SET author='other'",
         "UPDATE blocks SET bytes=x'000000'",
     ] {
@@ -219,7 +256,7 @@ fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
             "files":[{"name":"changes.patch","size":3,"sha256":sha},
                      {"name":"review.bundle","size":3,"sha256":sha}]}))?;
         let m = parse(&raw)?;
-        db.execute("INSERT INTO cloud_bases VALUES('p','w',?)",[&m.base])?;
+        db.execute("INSERT INTO launch_pins VALUES('p','w','org/repo','main',?,'launch',NULL,1)",[&m.base])?;
         db.execute("UPDATE captures SET manifest=?",[&raw])?;
         for f in &m.files { private::put(&mut db,&c.source,f,0,"YWJj")?; }
         let mut committed = false;
@@ -235,7 +272,7 @@ fn verification_allows_other_writers_and_rejects_stale_seals() -> Result<()> {
         let allowed = change.starts_with("INSERT");
         assert_eq!(outcome.is_ok(),allowed,"{change}");
         assert_eq!(c.acknowledged()?,allowed);
-        let receipt: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM isolated_reviews)",[],|r|r.get(0))?;
+        let receipt: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM launch_reviews)",[],|r|r.get(0))?;
         assert_eq!(receipt,allowed);
     }
     Ok(())
