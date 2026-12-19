@@ -52,7 +52,8 @@ export default defineConfig({
       if (id.endsWith("/historyCache")) return resolve("src/lib/historyCache.ts");
     },
     load(id) { return sources.get(id); },
-  }, svelte()],
+  // Git-backed views have no physical CSS module for a warm Vite cache.
+  }, svelte({ emitCss: false })],
   resolve: { conditions: ["browser"] },
   test: { cache: false, include: ["scripts/t22-replies.integration.mjs"], environment: "jsdom" },
 });
