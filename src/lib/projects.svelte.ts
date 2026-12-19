@@ -539,10 +539,11 @@ class ProjectStore {
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
     if (e.kind === "process" || e.kind === "status" ||
-        (e.kind === "delta" && e.message_id !== this.streams.get(id)?.messageId)) {
-      const queue = this.seatRecovery.get(id);
-      if (queue) ++queue.revision;
-      if (this.opening?.id === id || this.view?.thread.id === id) ++this.workerRecovery.revision;
+        (e.kind === "delta" && (!this.streams.has(id) || e.message_id !== this.streams.get(id)?.messageId))) {
+      const terminal = e.kind === "status" && endsReply(e) ? e : undefined;
+      const queue = this.opening?.id === id || this.view?.thread.id === id
+        ? this.workerRecovery : this.seatRecovery.get(id);
+      if (queue && !queue.advance(terminal)) return;
     }
     if (e.kind === "process") {
       // A new generation also ends the previous stream when its exit was missed.
@@ -583,14 +584,14 @@ class ProjectStore {
           const role = c.coordinator?.id === id ? "coordinator" : "reviewer";
           this.chat = { ...c, [role]: { ...c[role], status: e.status, error: e.error ?? null } };
           if (missing) {
-            this.seatQueue(id).add(missing);
+            this.seatQueue(id).complete(missing);
             this.recoverSeat(id);
           }
-        } else if (!c && this.chatReading && missing) this.seatQueue(id).add(missing);
+        } else if (!c && this.chatReading && missing) this.seatQueue(id).complete(missing);
       } else if (seat) this.scheduleChat();
       else if (!c && this.chatProject && e.kind !== "status") this.changedWhileOpening.add(id);
     }
-    if (missing && this.opening?.id === id) this.workerRecovery.add(missing);
+    if (missing && this.opening?.id === id) this.workerRecovery.complete(missing);
     this.opening?.record(e);
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
@@ -623,7 +624,7 @@ class ProjectStore {
         if (missing) {
           ++this.headerRequest;
           ++this.runningRequest;
-          this.workerRecovery.add(missing);
+          this.workerRecovery.complete(missing);
           this.recoverWorker(v);
         } else void this.refreshHeader(v, "header");
         break;

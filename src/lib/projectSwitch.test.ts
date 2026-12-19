@@ -435,6 +435,68 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
   },
 );
 
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["terminal", "duplicate", "late item", "superseded", "navigation"].map(order => ({ role, order }))))(
+  "recovers a $role completion during the last reconnect read ($order)", async ({ role, order }) => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+    vi.spyOn(app, "load").mockResolvedValue();
+    await projects.init();
+    vi.useFakeTimers();
+    const worker = role === "worker";
+    const id = role + order;
+    const projectId = "terminal-retry";
+    projects.list = [{ id: projectId, name: "Test", coordinator_account_id: "mock" } as Project];
+    const thread = { id, project_id: projectId, kind: role, backend: "claude", title: id, status: "working" } as Thread;
+    const answer = { id: "B", thread_id: id, kind: "assistant", text: "saved B", label: "Assistant" } as Item;
+    const snapshot = { thread, items: [], running: true, dirty: null, delivery: null };
+    let release!: () => void;
+    const retry = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit) => {
+      if (limit !== 0) return snapshot;
+      if (++reads === 1) reconnect();
+      else if (reads === 2) await retry;
+      else return { ...snapshot, thread: { ...thread, status: "idle" }, items: [answer] };
+      return snapshot;
+    });
+    const chat = vi.mocked(api.projectChat).mockReset().mockResolvedValue({
+      coordinator: role === "coordinator" ? thread : null, reviewer: role === "reviewer" ? thread : null,
+      coordinator_running: true, reviewer_running: true, items: [], decisions: [],
+    });
+    app.view = worker ? { kind: "thread", id, projectId } : { kind: "project", section: "chat", id: projectId };
+    const shell = mount(App, { target: document.body });
+    try {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      emit({ kind: "delta", thread_id: id, turn_id: "t", message_id: "B", text: "partial" });
+      reconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toBe(2);
+      const terminal = () => emit({ kind: "status", thread_id: id, turn_id: "t", status: "idle" });
+      terminal();
+      if (order === "duplicate") for (let i = 0; i < 10; i++) terminal();
+      if (order === "late item") emit({ kind: "item", thread_id: id, item: answer });
+      if (order === "superseded") emit({ kind: "delta", thread_id: id, turn_id: "next", message_id: "C", text: "new C" });
+      if (order === "navigation") flushSync(() => { app.view = { kind: "project_new" }; });
+      release();
+      await vi.advanceTimersByTimeAsync(750);
+      const expected = order === "late item" || order === "navigation" ? 2 : 3;
+      expect(get.mock.calls).toEqual([...(worker ? [[id]] : []), ...Array(expected).fill([id, 0, "B"])]);
+      expect(chat.mock.calls).toEqual(worker ? [] : [[projectId]]);
+      expect(document.querySelectorAll('[data-item="B"]')).toHaveLength(order === "navigation" ? 0 : 1);
+      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "superseded" ? "new C" : "");
+    } finally {
+      release();
+      await unmount(shell);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
 it.each(["opening", "mounted", "superseded", "existing PR push"])(
   "refreshes only worker delivery after a PR event (%s)", async phase => {
     HTMLElement.prototype.scrollTo = vi.fn();
