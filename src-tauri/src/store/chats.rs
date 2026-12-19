@@ -252,6 +252,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_a_group_keeps_saved_content_and_moves_only_the_index() {
+        use crate::store::{NewEntry, NewParked, NewTopic, TopicFilter};
+        let s = Store::in_memory().unwrap();
+        s.conn().execute("INSERT INTO projects(id,name,created_at) VALUES ('A','First',1),('B','Second',1)", []).unwrap();
+        let id = s.create_chat("group", "Context").unwrap().id;
+        s.set_chat_project(&id, "A").unwrap();
+        let msg = s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "user", label: "You", text: "Original", status: "done", exchange: 0 }).unwrap();
+        let park = |project| s.add_parked(NewParked {
+            project_id: project, title: "Keep", source_kind: Some("chat"), source_id: Some(&id),
+            source_item: Some(&msg.id), ..Default::default()
+        });
+        let card = park("A").unwrap().unwrap();
+        let note = s.upsert_entry(NewEntry {
+            project_id: "A", title: "Keep", kind: "note", body: "Original", source_kind: Some("chat"),
+            source_id: Some(&id), ..Default::default()
+        }).unwrap();
+        let topic = s.add_topic(NewTopic {
+            project_id: Some("A"), title: "Indexed", source_kind: "chat", source_id: &id, ..Default::default()
+        }).unwrap().unwrap();
+        s.conn().execute("INSERT INTO artifacts(id,project_id,title,kind,source_kind,source_id,chat_id,created_at)
+            VALUES ('art','A','Saved','md','message',?1,?2,1)", params![msg.id, id]).unwrap();
+        s.set_chat_project_opt(&id, Some("A")).unwrap();
+        assert!(s.set_chat_project_opt(&id, Some("missing")).is_err());
+        assert_eq!(s.parked_one(&card.id).unwrap().source_item, Some(msg.id.clone()));
+        s.set_chat_project_opt(&id, Some("B")).unwrap();
+        let saved = s.parked_one(&card.id).unwrap();
+        assert_eq!(saved.project_id, "A");
+        assert!(saved.source_kind.is_none() && saved.source_id.is_none() && saved.source_item.is_none());
+        let saved = s.entry(&note.id).unwrap();
+        assert_eq!(saved.body, "Original");
+        assert_eq!(saved.project_id, "A");
+        assert!(saved.source_kind.is_none() && saved.source_id.is_none());
+        assert!(s.conn().query_row("SELECT project_id='A' AND source_id IS NULL AND chat_id IS NULL FROM artifacts WHERE id='art'", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(s.message(&msg.id).unwrap().text, "Original");
+        let topics = |project: &str| s.topics(&TopicFilter { project_id: Some(project.into()), ..Default::default() }).unwrap();
+        assert!(topics("A").is_empty());
+        assert_eq!(topics("B")[0].id, topic.id);
+        let late = s.add_topic(NewTopic {
+            project_id: Some("A"), title: "Delayed", source_kind: "chat", source_id: &id, ..Default::default()
+        }).unwrap().unwrap();
+        assert_eq!(late.project_id.as_deref(), Some("B"));
+        assert!(park("A").is_err());
+        let other = park("B").unwrap().unwrap();
+        s.set_chat_project_opt(&id, None).unwrap();
+        assert!(s.topic(&topic.id).unwrap().project_id.is_none());
+        assert!(s.parked_one(&other.id).unwrap().source_id.is_none());
+        s.set_chat_project_opt(&id, Some("A")).unwrap();
+        assert!(s.parked_one(&card.id).unwrap().source_id.is_none());
+        let fresh = s.add_parked(NewParked {
+            project_id: "A", title: "Later", source_kind: Some("chat"), source_id: Some(&id), ..Default::default()
+        }).unwrap().unwrap();
+        s.delete_chat(&id).unwrap();
+        assert!(s.parked_one(&fresh.id).unwrap().source_id.is_none());
+        assert_eq!(s.topic(&topic.id).unwrap().title, "Indexed");
+        assert_eq!(s.entry(&note.id).unwrap().body, "Original");
+    }
+
+    #[test]
     fn chat_seat_message_lifecycle() {
         let s = Store::in_memory().unwrap();
         let c = s.create_chat("ask", "Hello").unwrap();
