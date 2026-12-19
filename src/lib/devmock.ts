@@ -355,6 +355,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (args.sourceKind !== "chat" && args.sourceKind !== "thread" && (args.sourceKind != null || args.sourceId != null)) {
           throw new Error("Invalid parking source");
         }
+        if (args.sourceKind === "chat" && !chats.some((c) => c.id === args.sourceId && c.kind === "group" && c.project_id === owner.id)) {
+          throw new Error("Source chat changed projects");
+        }
         checkSource(args.sourceKind, args.sourceId, owner.id, args.sourceItem);
         const card = {
           id: crypto.randomUUID(), project_id: owner.id, title: String(args.title), detail: String(args.detail), status: "parked",

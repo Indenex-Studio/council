@@ -8,6 +8,8 @@ mod devices;
 mod followups;
 mod knowledge;
 mod parked;
+mod scan;
+pub(crate) use scan::ScanTarget;
 mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};

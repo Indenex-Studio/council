@@ -54,8 +54,22 @@ pub async fn run(
     prompt: &str,
     cancel: CancellationToken,
     timeout: Duration,
-    mut on_event: impl FnMut(&str, &[BackendEvent]),
+    on_event: impl FnMut(&str, &[BackendEvent]),
 ) -> Result<TurnOutcome> {
+    run_checked(spec, prompt, cancel, timeout, on_event, || Ok(())).await
+}
+
+/// A queued scan can lose authorization while preparing or spawning the CLI.
+/// Check both before starting it and at the point of prompt delivery.
+pub(crate) async fn run_checked(
+    spec: &LaunchSpec,
+    prompt: &str,
+    cancel: CancellationToken,
+    timeout: Duration,
+    mut on_event: impl FnMut(&str, &[BackendEvent]),
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Result<TurnOutcome> {
+    check()?;
     let plan = plan(spec);
     let parse = parser(spec.account.kind);
     let started = Instant::now();
@@ -66,6 +80,7 @@ pub async fn run(
     let prompt = prompt.to_string();
     // Write in the background: a long prompt must not block reading stdout.
     let writer = tokio::spawn(async move {
+        if check().is_err() { return; }
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.write_all(b"\n").await;
         let _ = stdin.shutdown().await;

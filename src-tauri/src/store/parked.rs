@@ -50,6 +50,11 @@ pub fn dedupe_key(title: &str) -> String {
 impl Store {
     /// Add a card. Returns None when the same title is already on the board.
     pub fn add_parked(&self, p: NewParked) -> Result<Option<Parked>> {
+        let id = Self::insert_parked(&self.conn(), p)?;
+        id.map(|id| self.parked_one(&id)).transpose()
+    }
+
+    pub(super) fn insert_parked(db: &rusqlite::Connection, p: NewParked<'_>) -> Result<Option<String>> {
         let title: String = p.title.trim().chars().take(200).collect();
         if title.is_empty() {
             bail!("Give the idea a title");
@@ -57,14 +62,14 @@ impl Store {
         let detail: String = p.detail.trim().chars().take(4000).collect();
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
-        let n = self.conn().execute(
+        let n = db.execute(
             "INSERT OR IGNORE INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'parked', ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![id, p.project_id, title, detail, p.source_kind, p.source_id, p.source_item, p.by_label, dedupe_key(&title), now],
         )?;
         if n == 0 {
             return Ok(None);
         }
-        Ok(Some(self.parked_one(&id)?))
+        Ok(Some(id))
     }
 
     pub fn parked_one(&self, id: &str) -> Result<Parked> {

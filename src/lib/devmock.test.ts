@@ -323,6 +323,7 @@ describe("preview reference validation and event isolation", () => {
     expect((await cards())[0]).toMatchObject({ id: card.id, source_id: chatId, source_item: sourceItem });
     if (destination === "delete") await invoke("chat_delete", { id: chatId });
     else await invoke("chat_set_project", { chatId, projectId: destination });
+    await expect(invoke("parked_add", { projectId, sourceKind: "chat", sourceId: chatId, sourceItem, title: "Late" })).rejects.toThrow();
     const detached = { project_id: projectId, source_kind: null, source_id: null };
     expect((await cards())[0]).toMatchObject({ ...detached, id: card.id, title: "Keep", source_item: null });
     expect(await invoke("knowledge_get", { id: note.id, projectId })).toMatchObject({ ...detached, body: "Original" });

@@ -263,6 +263,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // migrations. Reopening an older database must not infer cloud identity.
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(include_str!("cloud_binding.sql"))?;
+    tx.execute_batch(include_str!("scan.sql"))?;
     if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('chat_sources_v1','1')", [])? == 1 {
         tx.execute_batch(include_str!("chat_sources.sql"))?;
     }

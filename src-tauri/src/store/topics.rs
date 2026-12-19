@@ -71,20 +71,25 @@ fn norm_category(c: &str) -> String {
 impl Store {
     /// Add a topic; None if the same one is already indexed for that conversation.
     pub fn add_topic(&self, t: NewTopic) -> Result<Option<Topic>> {
+        let id = Self::insert_topic(&self.conn(), t)?;
+        id.map(|id| self.topic(&id)).transpose()
+    }
+
+    pub(super) fn insert_topic(db: &rusqlite::Connection, t: NewTopic<'_>) -> Result<Option<String>> {
         let title: String = t.title.trim().chars().take(160).collect();
         if title.is_empty() {
             bail!("empty topic");
         }
         let id = uuid::Uuid::new_v4().to_string();
         let dedupe = super::parked::dedupe_key(&title);
-        let n = self.conn().execute(
+        let n = db.execute(
             "INSERT OR IGNORE INTO topics(id, project_id, source_kind, source_id, item_id, title, category, tags, dedupe, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, t.project_id, t.source_kind, t.source_id, t.item_id, title, norm_category(t.category), serde_json::to_string(&norm_tags(t.tags))?, dedupe, if t.at > 0 { t.at } else { now_ms() }, now_ms()],
         )?;
         if n == 0 {
             return Ok(None);
         }
-        Ok(Some(self.topic(&id)?))
+        Ok(Some(id))
     }
 
     pub fn topic(&self, id: &str) -> Result<Topic> {

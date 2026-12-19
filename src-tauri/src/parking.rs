@@ -10,7 +10,7 @@
 //! for an Ask chat the account of its first seat. Settings → Workers switches either part off.
 
 use crate::state::AppState;
-use crate::store::{NewParked, NewTopic};
+use crate::store::{NewParked, NewTopic, ScanTarget};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -66,14 +66,15 @@ pub fn trigger(st: &Arc<AppState>, project_id: Option<&str>, kind: &'static str,
     if !s.index_auto && !(s.parking_auto && project_id.is_some()) {
         return;
     }
+    let Ok(target) = st.store.scan_target(project_id, kind, source_id) else { return };
     if !pending().lock().unwrap_or_else(|p| p.into_inner()).insert(source_id.to_string()) {
         return;
     }
-    let (st, p, id) = (st.clone(), project_id.map(String::from), source_id.to_string());
+    let (st, id) = (st.clone(), source_id.to_string());
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
         pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-        if let Err(e) = scan(&st, p.as_deref(), kind, &id, false).await {
+        if let Err(e) = scan_target(&st, target, false).await {
             eprintln!("council: reading conversation {id} for the index: {e:#}");
         }
     });
@@ -81,7 +82,14 @@ pub fn trigger(st: &Arc<AppState>, project_id: Option<&str>, kind: &'static str,
 
 /// Returns (topics added, ideas parked).
 pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, force: bool) -> Result<(usize, usize)> {
+    let target = st.store.scan_target(project_id, kind, source_id)?;
+    scan_target(st, target, force).await
+}
+
+async fn scan_target(st: &Arc<AppState>, target: ScanTarget, force: bool) -> Result<(usize, usize)> {
     let _g = one_at_a_time().lock().await;
+    st.store.check_scan(&target)?;
+    let (project_id, kind, source_id) = (target.project.as_deref(), target.kind.as_str(), target.id.as_str());
     let settings = st.settings();
     let do_index = settings.index_auto || force;
     let do_park = project_id.is_some() && (settings.parking_auto || force);
@@ -98,13 +106,7 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     if total < MIN_CHARS {
         return Ok((0, 0));
     }
-    let project = project_id.and_then(|p| st.store.project(p).ok());
-    let account_id = project
-        .as_ref()
-        .and_then(|p| p.coordinator_account_id.clone())
-        .or_else(|| (kind == "chat").then(|| st.store.seats(source_id).ok().and_then(|s| s.first().map(|s| s.account_id.clone()))).flatten())
-        .or_else(|| st.store.accounts().ok().and_then(|a| a.first().map(|a| a.id.clone())));
-    let Some(account_id) = account_id else { return Ok((0, 0)) };
+    let project = project_id.map(|p| st.store.project(p)).transpose()?;
 
     // Newest text first when cutting to size.
     let mut convo = String::new();
@@ -154,16 +156,31 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         "You keep a solo game developer's conversations easy to find again. Below is the newest part of {where_}{in_project}.\n\nReturn only a JSON object, no prose, with:\n- {}\n\nUse [] for a list with nothing in it.\n\nConversation:\n{convo}",
         asks.join("\n- ")
     );
-    let (text, _) = crate::knowledge::quick_any(st, Some(&account_id), &prompt, Duration::from_secs(240)).await?;
-    let found = parse(&text).context("the model's answer wasn't the expected JSON")?;
-    if retitle {
-        if let Some(t) = found.chat_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            let t: String = t.trim_matches('"').chars().take(80).collect();
-            if st.store.rename_chat(source_id, &t).is_ok() {
-                crate::chats::emit_raw(st, "chat-event", serde_json::json!({"kind": "changed", "chat_id": source_id}));
-            }
-        }
+    // Background scans must not fall back to another account on errors
+    // or usage limits. The captured account owns this prompt.
+    let account = &target.account;
+    let now = crate::store::now_ms();
+    if st.limits.lock().unwrap_or_else(|p| p.into_inner()).get(&account.id)
+        .is_some_and(|l| l.limited && l.resets_at.map(|r| r > now).unwrap_or(true)) {
+        return Ok((0, 0));
     }
+    st.store.check_scan(&target)?;
+    let mut spec = crate::chats::seat_spec(st, account, st.paths.new_scratch("quick")?).await?;
+    spec.ephemeral = true;
+    let (state, expected) = (st.clone(), target.clone());
+    use crate::backends::turn::{run_checked, TurnStatus};
+    let out = run_checked(
+        &spec, &prompt, tokio_util::sync::CancellationToken::new(), Duration::from_secs(240),
+        |_, _| {}, move || state.store.check_scan(&expected),
+    ).await?;
+    if out.status == TurnStatus::UsageLimit {
+        crate::chats::set_limit(st, &st.sink(), &account.id, true, out.resets_at);
+    }
+    anyhow::ensure!(out.status == TurnStatus::Done, "Scan did not finish");
+    let found = parse(&out.text).context("the model's answer wasn't the expected JSON")?;
+    let title = found.chat_title.as_deref().filter(|_| retitle)
+        .map(|t| t.trim().trim_matches('"').chars().take(80).collect::<String>())
+        .filter(|t| !t.trim().is_empty());
 
     let find = |quote: &str, user_only: bool| -> Option<&Line> {
         let q = quote.trim().to_lowercase();
@@ -172,36 +189,32 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         }
         lines.iter().filter(|l| !user_only || l.user).find(|l| l.text.to_lowercase().contains(&q))
     };
-    let mut topics = 0;
+    let mut topics = Vec::new();
     if do_index {
-        for t in found.topics.into_iter().take(12) {
+        for t in found.topics.iter().take(12) {
             let line = find(&t.quote, true).or_else(|| find(&t.quote, false)).or_else(|| lines.iter().find(|l| l.user));
-            if st
-                .store
-                .add_topic(NewTopic { project_id, source_kind: kind, source_id, item_id: line.map(|l| l.id.as_str()), title: &t.title, category: &t.category, tags: t.tags, at: line.map(|l| l.at).unwrap_or(last_at) })?
-                .is_some()
-            {
-                topics += 1;
-            }
+            topics.push(NewTopic {
+                project_id, source_kind: kind, source_id, item_id: line.map(|l| l.id.as_str()),
+                title: &t.title, category: &t.category, tags: t.tags.clone(), at: line.map(|l| l.at).unwrap_or(last_at),
+            });
         }
     }
-    let mut ideas = 0;
+    let mut ideas = Vec::new();
     if let (true, Some(pid)) = (do_park, project_id) {
-        for i in found.ideas.into_iter().take(5) {
-            let item = find(&i.quote, false).map(|l| l.id.clone());
-            if st
-                .store
-                .add_parked(NewParked { project_id: pid, title: &i.title, detail: &i.detail, source_kind: Some(if kind == "thread" { "thread" } else { "chat" }), source_id: Some(source_id), source_item: item.as_deref(), by_label: "Caught automatically" })?
-                .is_some()
-            {
-                ideas += 1;
-            }
-        }
-        if ideas > 0 {
-            changed(st, pid);
+        for i in found.ideas.iter().take(5) {
+            ideas.push(NewParked {
+                project_id: pid, title: &i.title, detail: &i.detail, source_kind: Some(kind), source_id: Some(source_id),
+                source_item: find(&i.quote, false).map(|l| l.id.as_str()), by_label: "Caught automatically",
+            });
         }
     }
-    st.store.set_park_scan(source_id, last_at)?;
+    let (topics, ideas) = st.store.commit_scan(&target, title.as_deref(), topics, ideas, last_at)?;
+    if title.is_some() {
+        crate::chats::emit_raw(st, "chat-event", serde_json::json!({"kind": "changed", "chat_id": source_id}));
+    }
+    if let Some(pid) = project_id.filter(|_| ideas > 0) {
+        changed(st, pid);
+    }
     if topics > 0 {
         crate::chats::emit_raw(st, "index-changed", serde_json::json!({}));
     }
@@ -259,8 +272,10 @@ pub async fn scan_project(st: &Arc<AppState>, project_id: &str) -> Result<usize>
     for t in threads.iter().filter(|t| t.kind == "coordinator" || t.kind == "worker").take(30) {
         n += scan(st, Some(project_id), "thread", &t.id, true).await.map(|r| r.1).unwrap_or(0);
     }
-    for c in st.store.project_group_chats(project_id).unwrap_or_default().iter().take(10) {
-        n += scan(st, Some(project_id), "chat", &c.id, true).await.map(|r| r.1).unwrap_or(0);
+    let queued: Vec<_> = st.store.project_group_chats(project_id)?.iter().take(10)
+        .filter_map(|c| st.store.scan_target(Some(project_id), "chat", &c.id).ok()).collect();
+    for target in queued {
+        n += scan_target(st, target, true).await.map(|r| r.1).unwrap_or(0);
     }
     Ok(n)
 }
@@ -282,8 +297,11 @@ pub async fn backfill(st: &Arc<AppState>, limit: usize) -> Result<usize> {
     todo.retain(|(_, _, _, id)| st.store.park_scan(id).ok().flatten().is_none());
     todo.sort_by(|a, b| b.0.cmp(&a.0));
     let mut n = 0;
-    for (_, p, kind, id) in todo.into_iter().take(limit) {
-        match scan(st, p.as_deref(), kind, &id, true).await {
+    let queued: Vec<_> = todo.into_iter().take(limit)
+        .filter_map(|(_, p, kind, id)| st.store.scan_target(p.as_deref(), kind, &id).ok()).collect();
+    for target in queued {
+        let id = target.id.clone();
+        match scan_target(st, target, true).await {
             Ok((t, _)) => n += t,
             Err(e) => eprintln!("council: indexing {id}: {e:#}"),
         }
