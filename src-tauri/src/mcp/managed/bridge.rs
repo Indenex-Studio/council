@@ -1,0 +1,260 @@
+//! Single-owner Linux stdio transport. No caller-supplied RPC or stdin.
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+#[derive(PartialEq, Clone)]
+struct FileId(u64, u64, i64, i64);
+fn identity(path: &Path) -> Result<FileId> {
+    let m = fs::metadata(path)?;
+    Ok(FileId(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+/// Fixed, non-project cwd. Pin interpreter scripts as well as the executable.
+#[derive(PartialEq, Clone)]
+pub(super) struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    files: Vec<(PathBuf, FileId)>,
+    home: PathBuf,
+}
+impl Launch {
+    pub fn new(command: &str, args: &[String], home: &Path) -> Result<Self> {
+        let program = Path::new(command);
+        ensure!(
+            program.is_absolute() && program.is_file(),
+            "Configure an absolute Firefox MCP executable"
+        );
+        let mut files = vec![(program.to_owned(), identity(program)?)];
+        for path in args
+            .iter()
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && p.is_file())
+        {
+            files.push((path.to_owned(), identity(path)?));
+        }
+        Ok(Self {
+            program: program.to_owned(),
+            args: args.to_vec(),
+            files,
+            home: home.to_owned(),
+        })
+    }
+    fn check(&self) -> Result<()> {
+        for (path, id) in &self.files {
+            ensure!(identity(path)? == *id, "Bridge installation changed");
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq)]
+struct Process {
+    pid: u32,
+    start: u64,
+    security: Vec<String>,
+}
+impl Process {
+    fn inspect(child: &mut Child, launch: &Launch) -> Result<Self> {
+        launch.check()?;
+        ensure!(child.try_wait()?.is_none(), "Firefox bridge exited");
+        let pid = child.id().context("No Firefox bridge")?;
+        let dir = PathBuf::from(format!("/proc/{pid}"));
+        let stat = fs::read_to_string(dir.join("stat"))?;
+        let start = stat
+            .rsplit_once(')')
+            .and_then(|(_, s)| s.split_whitespace().nth(19))
+            .context("Missing process start")?
+            .parse()?;
+        ensure!(
+            identity(&dir.join("exe"))? == launch.files[0].1
+                && fs::read_link(dir.join("cwd"))? == Path::new("/"),
+            "Bridge executable or cwd changed"
+        );
+        let mut argv = launch.program.as_os_str().as_encoded_bytes().to_vec();
+        argv.push(0);
+        for arg in &launch.args {
+            argv.extend(arg.as_bytes());
+            argv.push(0);
+        }
+        ensure!(
+            fs::read(dir.join("cmdline"))? == argv,
+            "Bridge argv changed"
+        );
+        let mut security: Vec<_> = fs::read_to_string(dir.join("status"))?
+            .lines()
+            .filter(|s| {
+                ["Uid:", "Gid:", "Groups:", "Cap", "NoNewPrivs:", "Seccomp:"]
+                    .iter()
+                    .any(|k| s.starts_with(k))
+            })
+            .map(str::to_owned)
+            .collect();
+        for ns in ["user", "mnt", "net", "pid"] {
+            security.push(
+                fs::read_link(dir.join("ns").join(ns))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        security.push(fs::read_to_string(dir.join("attr/current")).unwrap_or_default());
+        Ok(Self {
+            pid,
+            start,
+            security,
+        })
+    }
+}
+
+pub(super) struct Bridge {
+    child: Child,
+    process: Process,
+    launch: Launch,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    seq: u64,
+}
+impl Bridge {
+    pub async fn start(launch: Launch) -> Result<Self> {
+        launch.check()?;
+        let mut child = Command::new(&launch.program)
+            .args(&launch.args)
+            .current_dir("/")
+            .env_clear()
+            .env("HOME", &launch.home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let process = Process::inspect(&mut child, &launch)?;
+        let mut b = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            process,
+            launch,
+            seq: 0,
+        };
+        let init=b.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Council","version":env!("CARGO_PKG_VERSION")}})).await?;
+        ensure!(
+            init["capabilities"]["tools"].is_object()
+                && matches!(
+                    init["protocolVersion"].as_str(),
+                    Some("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")
+                ),
+            "Incompatible Firefox bridge"
+        );
+        b.input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await?;
+        Ok(b)
+    }
+    fn verify(&mut self) -> Result<()> {
+        ensure!(
+            Process::inspect(&mut self.child, &self.launch)? == self.process,
+            "Bridge security context changed"
+        );
+        Ok(())
+    }
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.verify()?;
+        self.seq += 1;
+        let msg = json!({"jsonrpc":"2.0","id":self.seq,"method":method,"params":params});
+        self.input.write_all(format!("{msg}\n").as_bytes()).await?;
+        let mut line = Vec::new();
+        (&mut self.output)
+            .take(1024 * 1024)
+            .read_until(b'\n', &mut line)
+            .await?;
+        ensure!(
+            line.last() == Some(&b'\n'),
+            "Missing or oversized bridge reply"
+        );
+        let reply: Value = serde_json::from_slice(&line)?;
+        ensure!(
+            reply["jsonrpc"] == "2.0"
+                && reply["id"] == self.seq
+                && reply.get("error").is_none()
+                && reply["result"].is_object()
+                && reply["result"].get("isError").map_or(true, |e| e == false),
+            "Unexpected bridge reply"
+        );
+        self.verify()?;
+        Ok(reply["result"].clone())
+    }
+    async fn tab(&mut self, tab: u64, domain: &str) -> Result<url::Url> {
+        let r = self
+            .request(
+                "tools/call",
+                json!({"name":"tabs_context_mcp","arguments":{"createIfEmpty":false}}),
+            )
+            .await?;
+        let data = match r.get("structuredContent") {
+            Some(v) => v.clone(),
+            None => serde_json::from_str(
+                r["content"][0]["text"]
+                    .as_str()
+                    .context("No tab metadata")?,
+            )?,
+        };
+        let mut matches = data["tabs"]
+            .as_array()
+            .context("Expected Firefox tabs")?
+            .iter()
+            .filter(|t| {
+                t.get("id")
+                    .or_else(|| t.get("tabId"))
+                    .and_then(Value::as_u64)
+                    == Some(tab)
+            });
+        let t = matches.next().context("Tab unavailable")?;
+        let url = url::Url::parse(t["url"].as_str().context("No tab URL")?)?;
+        ensure!(
+            matches.next().is_none()
+                && url.scheme() == "https"
+                && url.host_str() == Some(domain)
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Tab outside approved HTTPS origin"
+        );
+        Ok(url)
+    }
+    pub async fn read(&mut self, tab: u64, domain: &str, op: Operation) -> Result<String> {
+        let before = self.tab(tab, domain).await?;
+        let r = self
+            .request("tools/call", json!({"name":op,"arguments":{"tabId":tab}}))
+            .await?;
+        ensure!(
+            self.tab(tab, domain).await? == before,
+            "Tab navigated during read"
+        );
+        let content = r["content"].as_array().context("Expected text")?;
+        ensure!(!content.is_empty(), "Missing text");
+        Ok(content
+            .iter()
+            .map(|c| {
+                ensure!(c["type"] == "text", "Expected text");
+                c["text"].as_str().context("Missing text")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("\n"))
+    }
+}
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Operation {
+    GetText,
+    ReadPage,
+}

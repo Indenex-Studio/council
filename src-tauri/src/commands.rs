@@ -51,6 +51,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     }
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
+    st.grants.revoke_managed(None);
     Ok(s)
 }
 
@@ -89,7 +90,9 @@ pub fn account_rename(st: State<'_, Shared>, id: String, name: String) -> R<Acco
 
 #[tauri::command]
 pub fn account_remove(st: State<'_, Shared>, id: String) -> R<()> {
-    st.store.remove_account(&id).map_err(err)
+    st.store.remove_account(&id).map_err(err)?;
+    st.grants.revoke_managed(None);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1199,6 +1202,7 @@ pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u1
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    st.grants.revoke_managed(None);
     crate::remote::apply(&app, st.inner());
     Ok(())
 }
@@ -1289,6 +1293,7 @@ pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: 
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    st.grants.revoke_managed(None);
     Ok(())
 }
 
@@ -1496,6 +1501,7 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
     s.save(&st.paths.settings_file()).map_err(err)?;
     crate::devices::set(&s.devices, &st.paths.runtime);
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    st.grants.revoke_managed(None);
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1508,6 +1514,7 @@ pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    st.grants.revoke_managed(None);
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1576,5 +1583,6 @@ pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
     s.validate().map_err(err)?;
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    st.grants.revoke_managed(None);
     Ok(())
 }

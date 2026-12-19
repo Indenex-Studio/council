@@ -138,7 +138,9 @@ pub fn project_input(p: &Project) -> ProjectInput {
 
 pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Project> {
     let p = normalize(st, p)?;
-    st.store.update_project(id, &p)
+    let updated = st.store.update_project(id, &p)?;
+    st.grants.revoke_managed(Some(id));
+    Ok(updated)
 }
 
 /// Delete a project's record and its Council folder (files, scratch folders, artifacts). Refuses while
@@ -290,7 +292,16 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     // The user's own tools, as the project allows (workers only; the coordinator works through Council).
     if !seat {
         spec.mcp_servers = s.mcp_servers.iter().filter(|m| m.enabled && !project.worker_tools.mcp_off.contains(&m.name)).cloned().collect();
-        spec.account_connectors = project.worker_tools.account_connectors;
+        let firefox = |m: &crate::settings::McpServer| crate::mcp::managed::reserved(&m.name);
+        if spec.mcp_servers.iter().any(firefox) && remote.is_none() {
+            if let Some(prompt) = spec.system_append.as_mut() {
+                prompt.push_str("\n- Use Council firefox_read for Firefox. Ask for the tab id and exact domain if missing. Never start a browser bridge in a terminal or use write_stdin. Finish with firefox_revoke.\n");
+            }
+        }
+        spec.mcp_servers.retain(|m| !firefox(m));
+        // Claude's account connectors can reintroduce the unfiltered local server.
+        spec.account_connectors = project.worker_tools.account_connectors
+            && !(account.kind == BackendKind::Claude && s.mcp_servers.iter().any(firefox));
         spec.allowed_sites = s.allowed_sites.clone();
     }
     match account.kind {
@@ -740,6 +751,7 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let tx = w.get(thread_id).context("This worker isn't running")?;
+    if matches!(cmd, Cmd::Stop) { st.grants.revoke_thread(thread_id); }
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 

@@ -377,6 +377,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
 
         if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
+                if crate::mcp::managed::reserved(&name) { bail!("Codex could not isolate the Firefox bridge"); }
                 spec.disable_mcp.retain(|n| *n != name);
                 // Put back the messages that were waiting, then retry.
                 while let Ok(c) = rx.try_recv() {

@@ -218,6 +218,12 @@ pub fn list(owner: Owner) -> Vec<Value> {
     t.push(tool("github_releases_list", "The project's GitHub releases, newest first.", json!({"limit": {"type": "integer", "description": "Default 20"}}), &[]));
     t.push(tool("list_files", "List the project's shared files.", json!({}), &[]));
     t.push(tool("read_file", "Read one of the project's shared files (text).", json!({"name": {"type": "string"}}), &["name"]));
+    if owner == Owner::Worker {
+        t.push(tool("firefox_read", "Read an existing Firefox tab via Council. Use the same tab and exact allowed HTTPS hostname for subsequent reads. Never use a terminal for browser access.",
+            json!({"domain":{"type":"string"},"tab_id":{"type":"integer","minimum":1},"operation":{"type":"string","enum":["get_text","read_page"]}}),
+            &["domain","tab_id","operation"]));
+        t.push(tool("firefox_revoke", "End this worker's Firefox permission and close its bridge.", json!({}), &[]));
+    }
     t
 }
 
@@ -409,6 +415,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             new.save(&st.paths.settings_file())?;
             *st.settings.write().unwrap_or_else(|p| p.into_inner()) = new;
+            st.grants.revoke_managed(None);
             sink("settings-changed", json!({}));
             Ok(format!("Saved: {}", diff.join("; ")))
         }
@@ -709,7 +716,7 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     Ok(a.starts_with("The user answered: Allow"))
 }
 
-async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
+pub(super) async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
     let question = s(args, "question")?.chars().take(2000).collect::<String>();
     let options: Vec<String> = args["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.chars().take(300).collect())).collect()).unwrap_or_default();
     if options.len() == 1 || options.len() > 4 {

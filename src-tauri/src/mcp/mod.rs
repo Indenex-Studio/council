@@ -7,6 +7,7 @@
 //! tools exist for it and which project it can touch. Unknown tokens get nothing.
 
 pub mod helper;
+pub mod managed;
 pub mod tools;
 pub mod setup;
 
@@ -33,20 +34,34 @@ pub struct Grant {
 }
 
 #[derive(Default)]
-pub struct Grants(Mutex<HashMap<String, Grant>>);
+pub struct Grants(Mutex<HashMap<String, (Grant, Arc<managed::Slot>)>>);
 
 impl Grants {
     pub fn issue(&self, g: Grant) -> String {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), g);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), (g, Default::default()));
         token
     }
     pub fn get(&self, token: &str) -> Option<Grant> {
+        self.session(token).map(|(grant, _)| grant)
+    }
+    fn session(&self, token: &str) -> Option<(Grant, Arc<managed::Slot>)> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
+    }
+    /// Policy writers can revoke active processes and outstanding approvals without ending the CLI.
+    pub fn revoke_managed(&self, project: Option<&str>) {
+        for (g, slot) in self.0.lock().unwrap_or_else(|p| p.into_inner()).values() {
+            if project.map_or(true, |id| id == g.project_id) {
+                slot.revoke();
+            }
+        }
     }
     /// Revoke every token of a session that ended.
     pub fn revoke_thread(&self, thread_id: &str) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, g| g.thread_id != thread_id);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (g, slot)| {
+            if g.thread_id == thread_id { slot.close(); return false; }
+            true
+        });
     }
 }
 
@@ -101,7 +116,7 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
     };
     let msg = &v["msg"];
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let Some(grant) = v["token"].as_str().and_then(|t| st.grants.get(t)) else {
+    let Some((grant, slot)) = v["token"].as_str().and_then(|t| st.grants.session(t)) else {
         return json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "Unauthorized: unknown or expired session token"}});
     };
     let params = &msg["params"];
@@ -117,7 +132,11 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match tools::call(st, &grant, name, &args).await {
+            let reply = match name {
+                "firefox_read" | "firefox_revoke" => slot.call(st, &grant, name, &args).await,
+                _ => tools::call(st, &grant, name, &args).await,
+            };
+            match reply {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                 Err(e) => json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true}),
             }
