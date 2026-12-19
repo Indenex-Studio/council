@@ -388,3 +388,11 @@ test("seat control API never transfers a stale Stop to a replacement mock runner
   expect((await api.projectChat(id)).coordinator_running).toBe(true);
   await api.seatStop(id, "coordinator", replacement);
 });
+
+test("generic controls reject project seats and still accept workers", async () => {
+  const { api } = await import("./api.svelte");
+  for (const control of [api.threadStop, api.threadInterrupt]) {
+    for (const id of ["c1", "r1"]) await expect(control(id)).rejects.toThrow("Only workers");
+    await expect(control("t1")).resolves.toBeNull();
+  }
+});

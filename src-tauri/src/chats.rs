@@ -1015,7 +1015,7 @@ mod tests {
         project_group_to_coordinator(st.clone(), sink.clone(), chat_id.clone()).await.unwrap();
         let sent = st.store.items(&c.id, None).unwrap();
         assert!(sent.iter().any(|i| i.kind == "user" && i.text.starts_with("Summary of the group chat \"Hearthwood: Plan the bridge level\"")), "{sent:?}");
-        crate::projects::stop(&st, &c.id).await.ok();
+        crate::projects::seat_control::stop_fixture(&st, &c.project_id).await;
 
         st.store.update_project(&p.id, &{ let mut i = crate::projects::project_input(&p); i.reviewer_account_id = None; i }).unwrap();
         assert!(project_group_start(st.clone(), sink, p.id.clone(), vec![]).await.unwrap_err().to_string().contains("two models"));

@@ -47,6 +47,14 @@ pub async fn control(st: &AppState, project: &str, kind: &str, runner: Runner, c
 }
 
 #[cfg(test)]
+pub(crate) async fn stop_fixture(st: &AppState, project: &str) {
+    let [(_, runner), _] = snapshot(st, project).await.unwrap();
+    if let Some(runner) = runner {
+        let _ = control(st, project, "coordinator", runner, Cmd::Stop).await;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{backends::BackendKind, paths::Paths, projects::coordinator, store::{ProjectInput, Store}};

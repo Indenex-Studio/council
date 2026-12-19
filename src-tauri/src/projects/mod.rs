@@ -738,6 +738,14 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
     Ok(())
 }
 
+fn require_worker(st: &AppState, id: &str) -> Result<Thread> {
+    let t = st.store.thread(id)?;
+    if t.kind != "worker" {
+        bail!("This command is only for workers. Use the project seat controls instead.");
+    }
+    Ok(t)
+}
+
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     command_checked(st, thread_id, cmd, || Ok(())).await
 }
@@ -745,6 +753,11 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 async fn command_checked(st: &AppState, thread_id: &str, cmd: Cmd, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let w = st.workers.lock().await;
     let (owner, generation, tx) = w.get(thread_id).context("This worker isn't running")?;
+    // ID-only controls cannot identify a previous project seat runner.
+    // Check while holding the same registry lock used for dispatch.
+    if matches!(&cmd, Cmd::Stop | Cmd::Interrupt) {
+        require_worker(st, thread_id)?;
+    }
     if matches!(&cmd, Cmd::Send(_)) {
         check()?;
         crate::outgoing::authorize(&st.store, thread_id, owner)?;
@@ -763,7 +776,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, reply_to: Option<&crate::replies::Target>, send_id: Option<&str>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Thread(thread_id), reply_to)?;
     crate::chats::validate_prompt(text)?;
-    let thread = st.store.thread(thread_id)?;
+    let thread = require_worker(&st, thread_id)?;
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
@@ -807,7 +820,10 @@ pub async fn stop(st: &AppState, thread_id: &str) -> Result<()> {
     command(st, thread_id, Cmd::Stop).await
 }
 
-async fn stop_and_wait(st: &AppState, thread_id: &str) {
+async fn stop_and_wait(st: &AppState, thread_id: &str) -> Result<()> {
+    // Callers must not proceed with a switch, removal or status change
+    // when an ID-only stop would target a project seat.
+    require_worker(st, thread_id)?;
     if command(st, thread_id, Cmd::Stop).await.is_ok() {
         for _ in 0..100 {
             if !is_running(st, thread_id).await {
@@ -816,6 +832,7 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
+    Ok(())
 }
 
 /// Start the session again (after Stop, a failure, or an app restart).
@@ -839,7 +856,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         r.push(thread_id.to_string());
     }
     let _guard = Guard(thread_id.to_string());
-    let thread = st.store.thread(thread_id)?;
+    let thread = require_worker(&st, thread_id)?;
     let msg = message.filter(|m| !m.trim().is_empty());
     if let Some(m) = &msg {
         let label = st.settings().user_name;
@@ -866,7 +883,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     if st.store.thread(thread_id)?.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }
-    stop_and_wait(&st, thread_id).await;
+    stop_and_wait(&st, thread_id).await?;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
@@ -910,7 +927,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 }
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    stop_and_wait(st, thread_id).await?;
     let old = st.store.thread(thread_id)?.status;
     st.store.set_thread_status(thread_id, "done", None)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
@@ -933,7 +950,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
         (t, _) if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !t.is_empty() => t.to_string(),
         _ => bail!("Unknown tool"),
     };
-    let mut thread = st.store.thread(thread_id)?;
+    let mut thread = require_worker(&st, thread_id)?;
     if thread.backend != "claude" {
         bail!("Only Claude workers deny actions without asking");
     }
@@ -942,7 +959,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
         st.store.set_thread_extra_allow(thread_id, &thread.extra_allow)?;
     }
     st.store.update_item(item_id, None, None, Some("approved"))?;
-    stop_and_wait(&st, thread_id).await;
+    stop_and_wait(&st, thread_id).await?;
     let what = cmd.unwrap_or(tool);
     resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
 }
@@ -950,7 +967,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    stop_and_wait(st, thread_id).await?;
     let thread = st.store.thread(thread_id)?;
     let project = st.store.project(&thread.project_id)?;
     // A worker on another computer: remove its worktree there.
@@ -1175,7 +1192,7 @@ mod tests {
         assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty());
         // It was started with the notes (the fake CLI then asks for an approval).
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
-        let _ = stop(&st, &c.id).await;
+        seat_control::stop_fixture(&st, &c.project_id).await;
     }
 
     #[tokio::test]

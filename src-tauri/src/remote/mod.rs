@@ -446,6 +446,43 @@ async fn pair_script() -> Response {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn desktop_and_remote_id_only_controls_reject_seat_replacements_but_stop_workers() {
+        use crate::{backends::BackendKind, commands, paths::Paths, projects::worker::Cmd, state::AppState, store::{ProjectInput, Store}};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = Arc::new(AppState::new(Paths::under(root), Store::in_memory().unwrap(), Default::default()));
+        app.manage(st.clone());
+        let db = &st.store;
+        let account = db.add_account(BackendKind::Claude, "Fixture", None).unwrap();
+        let p = db.create_project(&ProjectInput {
+            name: "Controls".into(), short: "ctrl".into(), coordinator_account_id: Some(account.id.clone()),
+            reviewer_account_id: Some(account.id.clone()), ..Default::default()
+        }).unwrap();
+        for kind in ["coordinator", "reviewer", "worker"] {
+            let row = db.create_thread_kind(&p.id, kind, "-", "claude", &account.id, None, "read_only", "user", kind).unwrap();
+            let old = db.begin_run(&row, &account.id).unwrap();
+            let delayed = json!({"id": old.id});
+            let current = db.begin_run(&old, &account.id).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(current.id.clone(), (account.id.clone(), current.generation, tx));
+            let allowed = kind == "worker";
+            assert_eq!(commands::thread_interrupt(app.state(), old.id.clone()).await.is_ok(), allowed);
+            assert_eq!(commands::thread_stop(app.state(), old.id.clone()).await.is_ok(), allowed);
+            for name in ["thread_interrupt", "thread_stop"] {
+                assert_eq!(dispatch::worker_control(app.handle(), name, delayed.clone()).await.is_ok(), allowed);
+            }
+            if allowed {
+                for _ in 0..2 {
+                    assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+                    assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+                }
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn pairing_codes_are_single_use() {
         let (code, _) = new_pairing_code();

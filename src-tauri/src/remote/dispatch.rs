@@ -8,6 +8,15 @@ use tauri::{AppHandle, Manager};
 /// Commands a paired device may call.
 pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_answer", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "chat_image_add", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm", "parked_list", "parked_add", "parked_update", "parked_delete", "parked_scan", "index_list", "index_update", "index_delete", "index_backfill", "devices_default", "runners_overview", "runners_set", "runners_move"];
 
+// Keep this part of the real dispatch usable with Tauri's mock runtime.
+pub(super) async fn worker_control<R: tauri::Runtime>(app: &AppHandle<R>, cmd: &str, a: Value) -> Result<Value, String> {
+    match cmd {
+        "thread_interrupt" => res(commands::thread_interrupt(app.state(), arg(&a, "id")?).await),
+        "thread_stop" => res(commands::thread_stop(app.state(), arg(&a, "id")?).await),
+        _ => Err("Unknown worker control".into()),
+    }
+}
+
 pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String> {
     match cmd {
         "app_info" => ok(commands::app_info(app.state())),
@@ -52,8 +61,8 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "thread_get" => res(commands::thread_get(app.state(), arg(&a, "id")?).await),
         "thread_send" => res(commands::thread_send(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "text")?, arg(&a, "replyTo")?, arg(&a, "sendId")?).await),
         "thread_answer" => res(commands::thread_answer(app.state(), arg(&a, "id")?, arg(&a, "itemId")?, arg(&a, "allow")?, arg(&a, "remember")?).await),
-        "thread_interrupt" => res(commands::thread_interrupt(app.state(), arg(&a, "id")?).await),
-        "thread_stop" => res(commands::thread_stop(app.state(), arg(&a, "id")?).await),
+        "thread_interrupt" => worker_control(app, cmd, a).await,
+        "thread_stop" => worker_control(app, cmd, a).await,
         "thread_resume" => res(commands::thread_resume(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "message")?).await),
         "thread_switch" => res(commands::thread_switch(app.state(), app.clone(), arg(&a, "id")?, arg(&a, "accountId")?, arg(&a, "model")?).await),
         "thread_mark_done" => res(commands::thread_mark_done(app.state(), app.clone(), arg(&a, "id")?).await),
