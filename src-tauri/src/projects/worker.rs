@@ -22,10 +22,30 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    Notes(Vec<super::coordinator::PendingNote>),
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool, delegated: bool, reply: tokio::sync::oneshot::Sender<Result<()>> },
     Interrupt,
     Stop,
+}
+
+impl Cmd {
+    /// Called only when the destination process and its input are ready.
+    pub(super) fn dispatch_text(self, st: &AppState, destination: &str) -> Option<String> {
+        match self {
+            Self::Send(text) => Some(text),
+            Self::Notes(notes) => {
+                let thread = st.store.thread(destination).ok()?;
+                if thread.kind != "coordinator" || thread.cloud
+                    || st.store.seat_thread(&thread.project_id, "coordinator").ok()??.id != destination {
+                    return None;
+                }
+                let lines = super::coordinator::render_notes(st, &thread.project_id, &notes);
+                (!lines.is_empty()).then(|| lines.join("\n"))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>;
@@ -44,6 +64,10 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    spawn_command(st, sink, thread_id, spec, first.map(Cmd::Send)).await
+}
+
+pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<Cmd>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
@@ -54,7 +78,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
+        let _ = tx.send(m);
     }
     let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
     st.store.set_thread_status(&thread_id, "starting", None)?;
@@ -134,6 +158,7 @@ struct Ctx {
     // Codex turn IDs are opaque. Remember completed and superseded IDs for
     // this process instead of trying to order them by string or timestamp.
     retired_turns: HashSet<String>,
+    before_ready: Vec<Cmd>,
     queued: Vec<String>,
     spec: LaunchSpec,
 }
@@ -495,6 +520,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             codex_thread: None,
             codex_turn: None,
             retired_turns: HashSet::new(),
+            before_ready: vec![],
             queued: vec![],
             spec: spec.clone(),
         };
@@ -565,7 +591,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         terminate(pid);
                         break;
                     }
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(msg @ (Cmd::Send(_) | Cmd::Notes(_))) => send(&mut ctx, &mut stdin, msg).await?,
                     Some(Cmd::Answer { item_id, allow, remember, delegated, reply }) => {
                         let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember, delegated).await;
                         if result.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
@@ -593,13 +619,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                 spec.disable_mcp.retain(|n| *n != name);
                 // Put back the messages that were waiting, then retry.
                 while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
+                    if matches!(c, Cmd::Send(_) | Cmd::Notes(_)) {
+                        ctx.before_ready.push(c);
                     }
                 }
                 let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
+                for q in ctx.before_ready.drain(..) {
+                    let _ = tx2.send(q);
                 }
                 if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
                     *e = tx2;
@@ -624,14 +650,20 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, msg: Cmd) -> Result<()> {
+    if ctx.kind == BackendKind::Codex && ctx.codex_thread.is_none() {
+        ctx.before_ready.push(msg);
+        return Ok(());
+    }
+    // No awaits between rechecking revocation and starting the pipe write.
+    let Some(text) = msg.dispatch_text(&ctx.st, &ctx.thread_id) else {
+        if ctx.status == "starting" { ctx.set_status("idle", None); }
+        return Ok(());
+    };
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
-            (None, _) => {
-                ctx.queued.push(text);
-                return Ok(());
-            }
+            (None, _) => unreachable!("checked before rendering"),
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
@@ -779,12 +811,8 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                         }
                     }
                 }
-                ctx.set_status("working", None);
-                if ctx.queued.is_empty() {
-                    ctx.set_status("idle", None);
-                }
-                let queued: Vec<String> = ctx.queued.drain(..).collect();
-                for q in queued {
+                if ctx.before_ready.is_empty() { ctx.set_status("idle", None); }
+                for q in std::mem::take(&mut ctx.before_ready) {
                     send(ctx, stdin, q).await?;
                 }
             } else if v.get("error").is_some() {
@@ -1009,6 +1037,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         retired_turns: HashSet::new(),
+        before_ready: vec![],
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
@@ -1036,7 +1065,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
                     continue;
                 }
-                Some(Cmd::Answer { .. }) => continue,
+                Some(Cmd::Answer { .. } | Cmd::Notes(_)) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -1223,7 +1252,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Answer { .. }) => {}
+                Some(Cmd::Answer { .. } | Cmd::Notes(_)) => {}
             }
         }
     }

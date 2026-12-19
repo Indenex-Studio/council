@@ -167,12 +167,16 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
+    dispatch(st, sink, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+}
+
+async fn dispatch(st: &Arc<AppState>, sink: &Sink, thread_id: &str, cmd: super::worker::Cmd) -> Result<()> {
     if super::is_running(st, thread_id).await {
-        super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+        super::command(st, thread_id, cmd).await
     } else {
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        super::worker::spawn_command(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(cmd)).await
     }
 }
 
@@ -204,14 +208,15 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     let me = st.settings().user_name;
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
-        let pending = drain_notes(&st, project_id);
-        let notes = render_notes(&st, project_id, &pending);
-        let sent = if notes.is_empty() { format!("{text}{marks}") } else { format!("{}\n\n{text}{marks}", notes.join("\n")) };
+        let mut pending = drain_notes(&st, project_id);
         for n in public_notes(&pending) {
             let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
             emit_item(&sink, &it);
         }
-        deliver(&st, &sink, &c.id, "user", &me, text, &sent, Some(chat.clone())).await?;
+        let it = st.store.add_item(&c.id, "user", &me, text, Some(&chat), None, None)?;
+        emit_item(&sink, &it);
+        pending.push(PendingNote::Text(format!("{text}{marks}")));
+        dispatch(&st, &sink, &c.id, super::worker::Cmd::Notes(pending)).await?;
     }
     if to_reviewer {
         let r = seat(&st, &project, "reviewer")?;
@@ -230,6 +235,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
 }
 
 // Queue only an ID and a revocable handle for a review. A coordinator may be asleep for hours.
+#[derive(Clone, Debug)]
 pub enum PendingNote {
     Text(String),
     ApprovalReview(String, std::sync::Weak<()>),
@@ -239,7 +245,7 @@ fn drain_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
     st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default()
 }
 
-fn render_notes(st: &AppState, project_id: &str, notes: &[PendingNote]) -> Vec<String> {
+pub(super) fn render_notes(st: &AppState, project_id: &str, notes: &[PendingNote]) -> Vec<String> {
     notes.iter().filter_map(|n| match n {
         PendingNote::Text(text) => Some(text.clone()),
         PendingNote::ApprovalReview(id, live) => {
@@ -298,14 +304,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     }
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
-        let notes = render_notes(st, &t.project_id, &pending);
-        if notes.is_empty() { return Ok(()); }
-        let text = notes.join("\n");
         for n in public_notes(&pending) {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+        super::worker::spawn_command(st.clone(), sink.clone(), t.id.clone(), spec, Some(super::worker::Cmd::Notes(pending.clone()))).await
     }
     .await;
     if let Err(e) = started {
@@ -317,8 +320,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     let pending = drain_notes(st, &coordinator.project_id);
-    let notes = render_notes(st, &coordinator.project_id, &pending);
-    if notes.is_empty() {
+    if pending.is_empty() {
         return;
     }
     for n in public_notes(&pending) {
@@ -326,7 +328,7 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
             emit_item(sink, &it);
         }
     }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n"))).await;
+    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Notes(pending)).await;
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {

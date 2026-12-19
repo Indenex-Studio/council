@@ -1623,6 +1623,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_review_dispatch_rechecks_delegation_after_enqueue() {
+        let (_dir, st, sink, _, proj) = setup(true);
+        let mut project = enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "dispatch").await;
+        let c = st.store.seat_thread(&proj.id, "coordinator").unwrap().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), tx);
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
+        coordinator::wake(&st, &sink, &c).await;
+        let Cmd::Notes(mut pending) = rx.try_recv().unwrap() else { panic!("expected queued IDs") };
+        assert!(Cmd::Notes(pending.clone()).dispatch_text(&st, &th.id).is_none());
+        project.worker_tools.coordinator_approves = false;
+        st.store.update_project(&proj.id, &project).unwrap();
+        assert!(Cmd::Notes(pending.clone()).dispatch_text(&st, &c.id).is_none());
+        pending.push(coordinator::PendingNote::Text("Keep this message".into()));
+        assert_eq!(Cmd::Notes(pending).dispatch_text(&st, &c.id).as_deref(), Some("Keep this message"));
+        answer(&st, &th.id, &card.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop_and_wait(&st, &th.id).await;
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_only_sends_live_evidence_to_the_authorized_session() {
         for mode in ["abort", "ignore"] {
             let (dir, st, sink, events, proj) = setup(true);
@@ -1633,7 +1655,10 @@ mod tests {
             st.workers.lock().await.insert(c.id.clone(), tx);
             st.store.set_thread_status(&c.id, "idle", None).unwrap();
             coordinator::wake(&st, &sink, &c).await;
-            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("no review") };
+            let queued = rx.try_recv().unwrap();
+            assert!(!format!("{queued:?}").contains("Expected contents"));
+            let Cmd::Notes(notes) = queued else { panic!("no review") };
+            let prompt = Cmd::Notes(notes.clone()).dispatch_text(&st, &c.id).unwrap();
             assert!(prompt.contains(&card.id) && prompt.contains("docs/test.md") && prompt.contains("Expected contents"));
             let owner = thread_view(&st, &th.id).await.unwrap();
             assert!(owner.items.contains(&card));
@@ -1648,6 +1673,7 @@ mod tests {
             command(&st, &th.id, Cmd::Send("Withdraw".into())).await.unwrap();
             wait_status(&st, &th.id, &["working"]).await;
             assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("open"));
+            assert!(Cmd::Notes(notes).dispatch_text(&st, &c.id).is_none());
             let db = dir.path().join("restart.sqlite");
             st.store.snapshot_to(&db).unwrap();
             let restart = AppState::new(Paths::under(dir.path()), Store::open(&db).unwrap(), Settings::default());
