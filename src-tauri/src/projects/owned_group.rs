@@ -11,6 +11,27 @@ use tokio::io::AsyncWrite;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio_util::sync::CancellationToken;
 
+/// A pipe hangup can precede Tokio's next readiness notification. Once
+/// observed, drain the remaining frames without sending more prompts.
+pub(super) fn output_closed(stdout: &ChildStdout) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stdout.as_raw_fd(),
+        events: 0, // HUP and errors are always reported
+        revents: 0,
+    };
+    loop {
+        // SAFETY: the borrowed pipe stays open throughout this nonblocking poll.
+        if unsafe { libc::poll(&mut fd, 1, 0) } >= 0 {
+            return Ok(fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 pub(super) struct OwnedGroup {
     child: Child,
     draining: CancellationToken,

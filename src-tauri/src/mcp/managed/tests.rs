@@ -1508,3 +1508,73 @@ async fn t74_conflicting_steer_replies_in_either_order_cancel_only_the_retry() {
         queued_turn(case, false).await;
     }
 }
+
+#[tokio::test]
+async fn t74_claude_eof_reports_accepted_unsent_followups_without_replay() {
+    use crate::projects::{self, worker::Cmd};
+    use std::time::Duration;
+    let (folder, st, t) = discovery("claude-eof");
+    let a = st
+        .store
+        .add_account(BackendKind::Claude, "Fixture", None)
+        .unwrap();
+    st.store
+        .set_thread_runner(&t.id, "claude", &a.id, None)
+        .unwrap();
+    st.settings.write().unwrap().claude_path = fake_codex();
+    let sink: crate::chats::Sink = {
+        let st = st.clone();
+        let id = t.id.clone();
+        let closed = folder.path().join("closed");
+        Arc::new(move |_, v| {
+            if v["kind"] == "delta" && v["text"] == "last Claude frame" {
+                // Inject accepted work in the same worker poll as the last
+                // frame. The launcher closes stdout but keeps stdin open.
+                let workers = st.workers.try_lock().unwrap();
+                let tx = workers.get(&id).unwrap();
+                tx.send(Cmd::Send("second".into())).unwrap();
+                tx.send(Cmd::Send("third".into())).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !closed.exists() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        })
+    };
+    projects::worker::spawn(st.clone(), sink, t.id.clone(), Some("first".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while projects::is_running(&st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    assert_eq!(t.status, "failed");
+    let warning = t.error.unwrap();
+    assert!(
+        warning.contains("Claude output ended unexpectedly"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("2 queued messages were not sent"),
+        "{warning}"
+    );
+    assert!(!warning.contains("uncertain"));
+    assert_eq!(
+        st.store
+            .items(&t.id, None)
+            .unwrap()
+            .iter()
+            .filter(|i| i.kind == "error" && i.text == warning)
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("after-eof")).unwrap(),
+        ""
+    );
+}

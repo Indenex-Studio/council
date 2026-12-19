@@ -7,7 +7,7 @@
 //!
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
-use super::{owned_group::{GroupInput, OwnedGroup}, status};
+use super::{owned_group::{output_closed, GroupInput, OwnedGroup}, status};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -260,6 +260,15 @@ impl Ctx {
         self.queued.len() + usize::from(self.retry.is_some())
     }
 
+    fn ready_to_send(&self) -> bool {
+        if self.unsent() == 0 { return false; }
+        // Claude streams user input directly. Only Codex needs a verified
+        // thread and must wait for turn IDs and interrupt acknowledgements.
+        self.kind == BackendKind::Claude || (self.codex_thread.is_some()
+            && self.codex_start.is_none() && self.steer.is_none()
+            && (self.retry.is_none() || self.codex_turn.is_none()) && !self.interrupting)
+    }
+
     fn pending_turn(&self) -> bool {
         self.codex_start.is_some() || self.codex_turn.is_some() || self.steer.is_some()
     }
@@ -307,7 +316,7 @@ impl Ctx {
 
     fn apply(&mut self, e: BackendEvent) {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
-            if self.kind == BackendKind::Codex && matches!(e, BackendEvent::TurnDone { .. })
+            if matches!(e, BackendEvent::TurnDone { .. })
                 && matches!(s, "idle" | "failed") {
                 self.completion = Some(s);
             } else if !(self.status == "waiting_for_you" && s == "working") {
@@ -540,6 +549,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
 
             let mut lines = BufReader::new(stdout).lines();
+            let mut closing = false;
             if account.kind == BackendKind::Claude && !has_first {
                 // Claude prints nothing until it gets a message: it is ready and waiting.
                 ctx.set_status("idle", None);
@@ -556,8 +566,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             ctx.stopping = true;
                             break;
                         }
-                        Some(Cmd::Send(text)) if codex_worker => ctx.queued.push(text),
-                        Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                        Some(Cmd::Send(text)) => ctx.queued.push(text),
                         Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
                         Some(Cmd::Interrupt) => {
                             if codex_worker && ctx.codex_thread.is_none() {
@@ -581,7 +590,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                     _ = refused.cancelled() => bail!("Codex refused MCP isolation. Worker stopped without retrying."),
                     _ = async { tokio::time::sleep_until(ctx.steer.as_ref().unwrap().deadline).await },
                         if ctx.steer.is_some() => { ctx.expire_steer(); }
-                    // Drain ready completion frames before deciding to steer.
+                    // Observe ready completion frames and EOF before writing more prompts.
                     line = lines.next_line() => match line {
                         Ok(Some(l)) => {
                             ctx.raw.push(l.clone());
@@ -608,15 +617,14 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         }
                         _ => break,
                     },
-                    _ = std::future::ready(()), if !child.draining() && ctx.codex_thread.is_some() && ctx.codex_start.is_none()
-                        && ctx.steer.is_none() && (ctx.retry.is_none() || ctx.codex_turn.is_none())
-                        && !ctx.interrupting && ctx.unsent() > 0 => {
+                    _ = std::future::ready(()), if !closing && !child.draining() && ctx.ready_to_send() => {
                         // recv can yield for Tokio's cooperative budget with commands pending.
                         if !rx.is_empty() {
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        if !child.can_dispatch()? { continue; }
+                        closing = output_closed(lines.get_ref().get_ref())?;
+                        if closing || !child.can_dispatch()? { continue; }
                         let text = ctx.retry.take().map(|(_, text)| text).unwrap_or_else(|| ctx.queued.remove(0));
                         send(&mut ctx, &mut stdin, text).await?;
                     }
@@ -678,9 +686,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             if ctx.codex_thread.is_none() {
                 bail!("Codex exited before session verification.{warning}");
             }
-            if report {
-                bail!("Codex output ended unexpectedly.{warning}");
-            }
+        }
+        if !ctx.stopping && report {
+            let backend = if codex_worker { "Codex" } else { "Claude" };
+            bail!("{backend} output ended unexpectedly.{warning}");
         }
 
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
@@ -730,7 +739,10 @@ async fn send(ctx: &mut Ctx, stdin: &mut GroupInput<'_>, text: String) -> Result
     stdin.begin_prompt();
     ctx.writing_prompt = true;
     match ctx.kind {
-        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
+        BackendKind::Claude => {
+            ctx.completion = None;
+            write_line(stdin, &claude::user_message_line(&text)).await?;
+        }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => bail!("Codex session has not been verified"),
             (Some(t), Some(turn)) => {

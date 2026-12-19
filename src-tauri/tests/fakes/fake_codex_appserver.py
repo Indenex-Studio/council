@@ -176,6 +176,13 @@ def read():
         sys.exit(0)
     return json.loads(line)
 
+if mode == "claude-eof":
+    # Use the same isolated pipe fixture with Claude's stream-json protocol.
+    assert read()["type"] == "user"
+    send({"type": "stream_event", "event": {"type": "content_block_delta",
+          "delta": {"type": "text_delta", "text": "last Claude frame"}}})
+    close_output()
+
 if mode == "held-cloud-output":
     assert sys.argv[1] == "exec"
     fork_descendant(False)
