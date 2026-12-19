@@ -328,10 +328,17 @@ pub async fn inspect(
     let d = crate::devices::get(device)?;
     let repo = crate::devices::repo_on(&d, &p.id)?;
     let req = json!({"op":"capabilities","program":kind.as_str(),"cwd":cwd.unwrap_or(&repo),"off":off,"required":required});
-    let bytes = tokio::task::spawn_blocking(move || {
-        crate::devices::run_blocking(&d, &req, Duration::from_secs(40))
-    })
-    .await?
+    // Keep the SSH child owned by the discovery future. Dropping a blocking
+    // task on cancellation would leave the device probe running.
+    let plan = crate::devices::node_plan(&d, &req, &[]);
+    let mut cmd = plan.to_command();
+    cmd.stdin(std::process::Stdio::piped());
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(40),
+        discovery::output(&mut cmd, plan.preamble.as_deref()),
+    )
+    .await
+    .context("Device discovery timed out")?
     .with_context(|| {
         format!("Cannot verify MCP on {device}. Check the device and its Council version")
     })?;

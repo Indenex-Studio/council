@@ -3,7 +3,66 @@
 use super::Inventory;
 use anyhow::{bail, Context, Result};
 use std::{path::Path, process::Stdio, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+// Keep ownership until wait completes. On timeout or cancellation kill the
+// private process group while its leader's PID still belongs to this child.
+// Tokio reaps a dropped kill_on_drop child.
+pub(super) struct ProbeChild(pub(super) tokio::process::Child);
+
+impl ProbeChild {
+    pub(super) fn spawn(cmd: &mut Command) -> Result<Self> {
+        Ok(Self(
+            cmd.process_group(0)
+                .kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?,
+        ))
+    }
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.id() {
+            // SAFETY: spawn created an isolated group led by this child.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+pub(super) async fn output(cmd: &mut Command, input: Option<&str>) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 2 << 20;
+    let mut child = ProbeChild::spawn(cmd)?;
+    if let Some(request) = input {
+        child
+            .0
+            .stdin
+            .take()
+            .context("Missing discovery input")?
+            .write_all(request.as_bytes())
+            .await?;
+    }
+    let mut bytes = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .context("Missing discovery output")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > LIMIT {
+        bail!("Discovery output too large");
+    }
+    if !child.0.wait().await?.success() {
+        bail!("Worker discovery failed. Cannot enforce connector policy.");
+    }
+    Ok(bytes)
+}
 
 fn command(exe: &Path, folder: Option<&Path>, cwd: Option<&Path>) -> Command {
     let mut c = Command::new(exe);
@@ -30,14 +89,10 @@ pub(super) async fn discover(
         let mut c = command(exe, folder, cwd);
         c.args(args);
         async move {
-            let out = tokio::time::timeout(Duration::from_secs(8), c.output())
+            tokio::time::timeout(Duration::from_secs(8), output(&mut c, None))
                 .await
                 .context("Codex worker discovery timed out")?
-                .context("Cannot run Codex worker discovery")?;
-            if !out.status.success() {
-                bail!("Codex worker discovery failed. Cannot enforce connector policy.");
-            }
-            Ok::<_, anyhow::Error>(out.stdout)
+                .context("Cannot run Codex worker discovery")
         }
     };
     let features = run(&["features", "list"]).await?;
@@ -189,6 +244,24 @@ mod tests {
                 .is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_closes_output_even_with_input_held_open() -> Result<()> {
+        // Echo a byte first so the fixture is definitely running. A dropped
+        // probe must close stdout without relying on EOF from the parent.
+        let mut child = ProbeChild::spawn(Command::new("/usr/bin/cat").stdin(Stdio::piped()))?;
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = child.0.stdout.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async move {
+            input.write_all(b"x").await?;
+            assert_eq!(output.read_u8().await?, b'x');
+            drop(child);
+            assert_eq!(output.read(&mut [0; 1]).await?, 0);
+            drop(input);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     #[tokio::test]

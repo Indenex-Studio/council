@@ -28,7 +28,10 @@ pub enum Cmd {
     Stop,
 }
 
-pub type Workers = tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>;
+mod startup;
+pub use startup::{spawn, Commands};
+use tokio_util::sync::CancellationToken;
+pub type Workers = tokio::sync::Mutex<HashMap<String, Commands>>;
 
 pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
     let mut v = json!({"thread_id": thread_id, "kind": kind});
@@ -40,45 +43,6 @@ pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
 
 pub fn emit_item(sink: &Sink, item: &Item) {
     emit(sink, &item.thread_id, "item", json!({"item": item}));
-}
-
-/// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
-    let has_first = first.is_some();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let old;
-    {
-        let mut w = st.workers.lock().await;
-        if w.contains_key(&thread_id) {
-            bail!("This worker is already running");
-        }
-        // No fallible operation between registering the sender and spawning
-        // its receiver. A failed store write must not leave a phantom worker.
-        old = st.store.thread(&thread_id)?.status;
-        st.store.set_thread_status(&thread_id, "starting", None)?;
-        w.insert(thread_id.clone(), tx.clone());
-    }
-    if let Some(m) = first {
-        let _ = tx.send(Cmd::Send(m));
-    }
-    emit(&sink, &thread_id, "status", json!({"status": "starting"}));
-    super::status_changed(&st, &thread_id, &old, "starting");
-    tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
-        st.workers.lock().await.remove(&thread_id);
-        st.grants.revoke_thread(&thread_id);
-        if let Err(e) = r {
-            let msg = format!("{e:#}");
-            let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-            let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
-            super::status_changed(&st, &thread_id, &old, "failed");
-            if let Ok(it) = st.store.add_item(&thread_id, "error", "Council", &msg, None, None, None) {
-                emit_item(&sink, &it);
-            }
-            emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
-        }
-    });
-    Ok(())
 }
 
 struct Ctx {
@@ -111,8 +75,8 @@ impl Ctx {
             return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
-        super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        super::status_changed(&self.st, &self.thread_id, &old, s);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }
 
@@ -260,7 +224,7 @@ impl Ctx {
     }
 }
 
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
+async fn write_line(stdin: &mut (impl tokio::io::AsyncWrite + Unpin), line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
@@ -276,7 +240,7 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, startup: CancellationToken) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // One immutable plan. A refused restriction must never lead to a weaker launch.
@@ -303,7 +267,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
-        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        let Some(child) = startup::until(&startup, plan.spawn_piped()).await else {
+            ctx.set_status("stopped", None);
+            return Ok(());
+        };
+        let mut child = child.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -325,22 +293,25 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
             }
         });
 
-        if account.kind == BackendKind::Codex {
-            ctx.rpc_next = 1;
-            ctx.init_id = 1;
-            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
-        }
-
         let mut lines = BufReader::new(stdout).lines();
-        if account.kind == BackendKind::Claude {
-            crate::capabilities::session::verify(&ctx.spec, None, &mut stdin, &mut lines).await?;
+        let started = startup::session(&mut ctx, &mut stdin, &mut lines, &mut rx, &startup).await;
+        if !matches!(started, Ok(true)) {
+            terminate(pid);
+            ctx.stopping = startup.is_cancelled();
         }
-        if account.kind == BackendKind::Claude && !has_first {
-            // Claude prints nothing until it gets a message: it is ready and waiting.
-            ctx.set_status("idle", None);
-        }
-        loop {
+        while matches!(started, Ok(true)) {
             tokio::select! {
+                biased;
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Stop) | None => {
+                        ctx.stopping = true;
+                        terminate(pid);
+                        break;
+                    }
+                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
+                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
+                    Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
+                },
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
@@ -351,21 +322,11 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                codex_line(&mut ctx, &mut stdin, &mut lines, v).await?;
+                                codex_line(&mut ctx, &mut stdin, v).await?;
                             }
                         }
                     }
                     _ => break,
-                },
-                cmd = rx.recv() => match cmd {
-                    Some(Cmd::Stop) | None => {
-                        ctx.stopping = true;
-                        terminate(pid);
-                        break;
-                    }
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?,
-                    Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
                 },
             }
         }
@@ -383,6 +344,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                 bail!("Codex refused MCP policy for {name}. No restrictions were removed.");
             }
         }
+        started?;
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -413,19 +375,16 @@ async fn rejected_mcp_policy_cannot_retry_without_restrictions() {
     spec.env_extra.push(("COUNCIL_FAKE_REJECT_POLICY".into(), "1".into()));
     let (_tx, rx) = mpsc::unbounded_channel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5),
-        run(st.clone(), st.sink(), t.id.clone(), spec, rx, false)).await.unwrap();
+        run(st.clone(), st.sink(), t.id.clone(), spec, rx, CancellationToken::new())).await.unwrap();
     assert!(result.unwrap_err().to_string().contains("refused MCP policy for refuse_me"));
     assert!(st.store.thread(&t.id).unwrap().session_id.is_none());
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+async fn send(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: String) -> Result<()> {
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
-            (None, _) => {
-                ctx.queued.push(text);
-                return Ok(());
-            }
+            (None, _) => bail!("Cannot dispatch before Codex session verification"),
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
@@ -492,7 +451,7 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), v: Value) -> Result<()> {
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -529,18 +488,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                     }
                     bail!("Codex couldn't start a session: {}", err["message"].as_str().unwrap_or("error"));
                 }
-                let tid = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
-                ctx.st.store.set_thread_session(&ctx.thread_id, Some(&tid))?;
-                crate::capabilities::session::verify(&ctx.spec, Some(&tid), stdin, lines).await?;
-                ctx.codex_thread = Some(tid);
-                ctx.set_status("working", None);
-                if ctx.queued.is_empty() {
-                    ctx.set_status("idle", None);
-                }
-                let queued: Vec<String> = ctx.queued.drain(..).collect();
-                for q in queued {
-                    send(ctx, stdin, q).await?;
-                }
+                let tid = v["result"]["thread"]["id"].as_str().filter(|s| !s.is_empty()).context("Missing Codex thread id")?;
+                ctx.st.store.set_thread_session(&ctx.thread_id, Some(tid))?;
+                ctx.codex_thread = Some(tid.to_owned());
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
@@ -631,7 +581,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
+        w.insert(thread_id.clone(), Commands::new(tx, CancellationToken::new()));
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;

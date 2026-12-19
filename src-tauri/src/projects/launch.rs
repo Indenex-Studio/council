@@ -6,6 +6,17 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::{future::Future, sync::Arc};
 
+// An owned startup task can outlive its original caller. It records the
+// failure itself and returns this context to prevent duplicate events.
+#[derive(Debug)]
+pub(super) struct Reported(pub String);
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 pub(super) async fn attempt<T>(
     st: &AppState,
     sink: &Sink,
@@ -14,6 +25,7 @@ pub(super) async fn attempt<T>(
 ) -> Result<T> {
     let error = match launch.await {
         Ok(value) => return Ok(value),
+        Err(error) if error.is::<Reported>() => return Err(error),
         Err(error) => error,
     };
     let workers = st.workers.lock().await;
@@ -45,8 +57,15 @@ pub(super) async fn local(
     t: &Thread,
     first: Option<String>,
 ) -> Result<()> {
-    let spec = super::worker_spec(st, t).await?;
-    worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, first).await
+    let (state, thread) = (st.clone(), t.clone());
+    worker::spawn(
+        st.clone(),
+        sink.clone(),
+        t.id.clone(),
+        async move { super::worker_spec(&state, &thread).await.map(Some) },
+        first,
+    )
+    .await
 }
 
 pub(super) async fn restart(
@@ -163,6 +182,14 @@ mod tests {
         assert_eq!(st.store.thread(&queued.id)?.status, "queued");
         coordinator::on_status(&st, &sink, &change).await;
         assert_eq!(st.store.thread(&queued.id)?.status, "failed");
+        assert_eq!(
+            st.store
+                .items(&queued.id, None)?
+                .iter()
+                .filter(|i| i.kind == "error")
+                .count(),
+            1
+        );
         assert!(st
             .store
             .thread(&queued.id)?

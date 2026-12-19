@@ -24,7 +24,7 @@ enum Transport {
     #[cfg(test)]
     Script(std::collections::VecDeque<(&'static str, Value)>),
     Pipe(
-        tokio::process::Child,
+        super::discovery::ProbeChild,
         BufReader<tokio::process::ChildStdout>,
     ),
     Http(reqwest::Client, reqwest::Url, Option<HttpSession>),
@@ -33,15 +33,13 @@ enum Transport {
 impl Transport {
     fn open(m: &McpServer) -> Result<Self> {
         if let Some(cmd) = &m.command {
-            let mut child = tokio::process::Command::new(cmd)
-                .args(&m.args)
-                .envs(&m.env)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            let reader = BufReader::new(child.stdout.take().context("missing stdout")?);
+            let mut child = super::discovery::ProbeChild::spawn(
+                tokio::process::Command::new(cmd)
+                    .args(&m.args)
+                    .envs(&m.env)
+                    .stdin(Stdio::piped()),
+            )?;
+            let reader = BufReader::new(child.0.stdout.take().context("missing stdout")?);
             Ok(Self::Pipe(child, reader))
         } else {
             let url = reqwest::Url::parse(m.url.as_deref().context("missing endpoint")?)?;
@@ -115,6 +113,7 @@ impl Transport {
             }
             Self::Pipe(child, reader) => {
                 child
+                    .0
                     .stdin
                     .as_mut()
                     .context("missing stdin")?
@@ -518,7 +517,7 @@ async fn relay_io(
         output.flush().await?;
         if ready {
             if let Transport::Pipe(child, reader) = &mut io {
-                let writer = child.stdin.as_mut().context("missing stdin")?;
+                let writer = child.0.stdin.as_mut().context("missing stdin")?;
                 tokio::select! {
                     r = tokio::io::copy(&mut input,writer) => { r?; }
                     r = tokio::io::copy(reader,&mut output) => { r?; }

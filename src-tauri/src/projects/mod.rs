@@ -412,10 +412,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let target = n.device.clone().unwrap_or_else(|| if n.visual { s.visual_device.clone() } else { s.default_device.clone() });
     let required = crate::capabilities::requirements(&n.task)?;
     if n.cloud && !required.is_empty() { bail!("Codex cloud cannot inject device MCP tools. Choose a worker device and cloud=false."); }
-    if !n.cloud && (account.kind == BackendKind::Codex || !target.is_empty() || !required.is_empty()) {
-        if (!target.is_empty() || !required.is_empty()) && st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
-        crate::capabilities::inspect(&st, &project, &account, &target, None, Some(required.clone())).await?.require(&required)?;
-    }
+    if (!target.is_empty() || !required.is_empty()) && !n.cloud && st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
     if n.issue.is_some_and(|i| i <= 0) { bail!("Issue numbers are positive"); }
     if n.cloud {
         if account.kind != BackendKind::Codex { bail!("Cloud workers run on Codex accounts"); }
@@ -423,7 +420,23 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         if n.visual { bail!("Graphical work needs Council's image tools and your apps on a worker device"); }
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.map(String::as_str), &n.profile, &n.created_by)?;
-    launch::attempt(&st, &sink, &thread.id, prepare_thread(st.clone(), sink.clone(), n, project, account, target, &thread)).await
+    if n.cloud {
+        return launch::attempt(&st, &sink, &thread.id, prepare_thread(st.clone(), sink.clone(), n, project, account, target, &thread)).await;
+    }
+    let id = thread.id.clone();
+    let first = thread.task.clone();
+    let (state, events) = (st.clone(), sink.clone());
+    let prepare = async move {
+        // Register Stop/Interrupt before even the pre-worktree discovery.
+        if account.kind == BackendKind::Codex || !target.is_empty() || !required.is_empty() {
+            crate::capabilities::inspect(&state, &project, &account, &target, None, Some(required.clone())).await?.require(&required)?;
+        }
+        let t = prepare_thread(state.clone(), events, n, project, account, target, &thread).await?;
+        if t.status == "queued" { return Ok(None); }
+        worker_spec(&state, &t).await.map(Some)
+    };
+    launch::attempt(&st, &sink, &id, worker::spawn(st.clone(), sink.clone(), id.clone(), prepare, Some(first))).await?;
+    st.store.thread(&id)
 }
 
 // From insertion onward the thread owns a slot. Keep its task and worktree
@@ -515,7 +528,6 @@ async fn prepare_thread(st: Arc<AppState>, sink: Sink, n: NewThread, project: Pr
         emit(&sink, &thread.id, "status", json!({"status": "queued"}));
         return st.store.thread(&thread.id);
     }
-    launch::local(&st, &sink, &thread, Some(thread.task.clone())).await?;
     st.store.thread(&thread.id)
 }
 

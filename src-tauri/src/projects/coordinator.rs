@@ -171,8 +171,7 @@ pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind
         super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
     } else {
         let t = st.store.thread(thread_id)?;
-        let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        super::launch::restart(st, sink, &t, Some(sent.to_string())).await
     }
 }
 
@@ -263,12 +262,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     }
     let text = notes.join("\n");
     let started = async {
-        let spec = super::worker_spec(st, &t).await?;
         for n in &notes {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+        super::launch::restart(st, sink, &t, Some(text.clone())).await
     }
     .await;
     if let Err(e) = started {
