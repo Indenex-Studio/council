@@ -2,6 +2,16 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
+# Deterministic barriers for replacing an approval during a provider operation.
+if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
+    import time
+    (root/'waiting').touch()
+    for _ in range(1000):
+        if (root/'release').exists():
+            break
+        time.sleep(.01)
+    else:
+        sys.exit('test barrier timed out')
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
 if a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])

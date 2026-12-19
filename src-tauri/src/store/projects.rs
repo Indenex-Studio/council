@@ -730,8 +730,43 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_thread_pr(&self, id: &str, url: &str) -> Result<()> {
-        self.set_thread(id, "pr_url", &url)
+    /// Recheck the exact decisions and both immutable destinations in one SQLite snapshot.
+    /// Final publication also writes the URL and timeline entry in this transaction.
+    pub(crate) fn publication_checkpoint(&self, t: &Thread, repo: &str, review: &Item, signoff: Option<&Item>,
+        finish: Option<(&str, &str)>) -> Result<Option<Item>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
+        let branch = t.branch.as_deref().context("Missing worker branch")?;
+        let unique: bool = tx.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND reserved_repo=?3 COLLATE NOCASE AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, repo, project.repo_path, t.id], |r| r.get(0),
+        )?;
+        let now = tx.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&t.id], thread_row)?;
+        if !unique || project.github_repo.as_deref() != Some(repo) || t.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main"))
+            || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
+            || now.visual != t.visual || now.profile != t.profile || now.worktree_path != t.worktree_path || now.pr_url != t.pr_url
+            || now.backend != t.backend || now.cloud != t.cloud || now.session_id != t.session_id || now.cloud_env != t.cloud_env {
+            bail!("The publication target or branch reservation changed. Review again.");
+        }
+        let latest = |kind: &str| tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
+            params![t.id, kind], item_row).optional();
+        if latest("review")?.as_ref() != Some(review) || t.visual != signoff.is_some()
+            || (t.visual && latest("signoff")?.as_ref() != signoff) {
+            bail!("Review or visual sign-off changed during publication. Confirm again.");
+        }
+        let item = if let Some((url, text)) = finish {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute("UPDATE threads SET pr_url=?2,updated_at=?3 WHERE id=?1", params![t.id, url, now_ms()])?;
+            tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES (?1,?2,'system','Council',?3,?4)",
+                params![id, t.id, text, now_ms()])?;
+            Some(tx.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+        } else { None };
+        tx.commit()?;
+        Ok(item)
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {

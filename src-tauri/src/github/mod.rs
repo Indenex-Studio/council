@@ -3,12 +3,13 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+pub(crate) mod publication;
 
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Labels and words Council must never apply or run.
@@ -51,6 +52,7 @@ pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
     c.args(args)
+        .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -148,11 +150,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str, &(dyn Fn() -> Result<()> + Sync))>) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
+            if let Some((branch, commit, check)) = publication {
+                if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
+                    bail!("Remote branch changed during label lookup");
+                }
+                check()?;
+            }
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -206,7 +214,7 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels).await?;
+        ensure_labels(st, repo, &ch.add_labels, None).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -276,35 +284,45 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 
 /// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
 /// Keep the PR a draft even after verification. Council never marks it ready.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str) -> Result<String> {
+pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    if reviewed.len() != 40 || !reviewed.bytes().all(|b| b.is_ascii_hexdigit())
-        || branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
-        bail!("Branch changed before draft creation. Review the current head again.");
+    if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
+        bail!("Remote branch changed before label setup");
     }
+    check()?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed, &check))).await?;
+    if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
+        bail!("The remote branch no longer matches the reviewed commit");
+    }
+    check()?;
     let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     let url = out.lines().last().unwrap_or("").trim();
-    verify_cloud_draft(st, repo, branch, base, url, reviewed).await
+    verify_pr(st, repo, branch, base, url, Some(reviewed), true).await
         .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
     Ok(url.into())
 }
 
-pub async fn verify_cloud_draft(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: &str) -> Result<()> {
-    enabled(st)?;
+pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {
     check_repo(repo)?;
     let prefix = format!("https://github.com/{repo}/pull/");
     if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].bytes().all(|c| c.is_ascii_digit())
         || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
-        bail!("Unexpected GitHub draft URL");
+        bail!("Unexpected GitHub pull request URL");
     }
+    Ok(())
+}
+
+pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: Option<&str>, draft: bool) -> Result<()> {
+    enabled(st)?;
+    check_pr_url(repo, url)?;
     let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
     let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
-    if v["url"] != url || v["state"] != "OPEN" || v["isDraft"] != true || v["isCrossRepository"] != false
-        || v["headRefName"] != branch || v["baseRefName"] != base || v["headRefOid"] != reviewed {
-        bail!("Draft {url} does not match the reviewed branch and SHA {reviewed}. Do not mark it ready.");
+    if v["url"] != url || v["state"] != "OPEN" || (draft && v["isDraft"] != true) || v["isCrossRepository"] != false
+        || v["headRefName"] != branch || v["baseRefName"] != base || reviewed.is_some_and(|sha| v["headRefOid"] != sha) {
+        bail!("PR {url} does not match the expected publication target or reviewed commit. Inspect it manually.");
     }
     Ok(())
 }
@@ -321,35 +339,6 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
         Err(e) if e.to_string().contains("Branch not found") || e.to_string().contains("404") => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
-    enabled(st)?;
-    check_repo(repo)?;
-    push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
-pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
-    enabled(st)?;
-    let gh_path = gh_program(st)?;
-    let helper = format!("!{} auth git-credential", gh_path.display());
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 // ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----
