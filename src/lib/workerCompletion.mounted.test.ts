@@ -74,6 +74,10 @@ it("keeps live worker progress and the draft when a delayed older page commits",
   expect(get).toHaveBeenLastCalledWith(identity.thread_id, 2 * PAGE);
   emit({ ...identity, kind: "activity", text: "latest command" });
   emit({ ...identity, kind: "plan", plan: [{ text: "latest step", status: "in_progress" }] });
+  for (const invalid of [{ generation: 6 }, { project_id: "other" }, { account_id: "replaced" }]) {
+    emit({ ...identity, ...invalid, kind: "activity", text: "wrong command" });
+    emit({ ...identity, ...invalid, kind: "plan", plan: [{ text: "wrong step", status: "pending" }] });
+  }
   const check = () => {
     expect(target.querySelector(".working")?.textContent).toContain("latest command");
     expect(target.querySelector(".plan")?.textContent).toContain("latest step");

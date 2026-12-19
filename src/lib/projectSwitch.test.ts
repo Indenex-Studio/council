@@ -5,7 +5,7 @@ import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
 import { api, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
-import { PAGE } from "./historyCache";
+import { forgetHistory, PAGE } from "./historyCache";
 
 let reconnect: () => void;
 let emit: (e: ThreadEvent) => void;
@@ -327,6 +327,101 @@ it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
     }
   },
 );
+
+it("keeps both seats live during cold reads, pagination and cached A–B–A revalidation", async () => {
+  vi.useFakeTimers();
+  HTMLElement.prototype.scrollTo = vi.fn();
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+  vi.spyOn(app, "load").mockResolvedValue();
+  forgetHistory(null);
+  const a = "seats-A", b = "seats-B";
+  const roles = ["coordinator", "reviewer"] as const;
+  projects.list = [a, b].map(id => ({
+    id, name: id, coordinator_account_id: "coordinator", reviewer_account_id: "reviewer",
+  })) as Project[];
+  projects.workers = [];
+  const reads: ((snapshot: ProjectChat) => void)[] = [];
+  const get = vi.mocked(api.projectChat).mockReset().mockImplementation(
+    () => new Promise(resolve => reads.push(resolve)));
+  const settle = async () => { await vi.advanceTimersByTimeAsync(0); flushSync(); };
+  function visit(id: string) {
+    app.view = { kind: "project", section: "chat", id };
+    flushSync();
+  }
+  async function reply(index: number, id: string, unchanged = false) {
+    expect(get.mock.calls[index][0]).toBe(id);
+    const seat = (kind: typeof roles[number]) => ({
+      id: id + kind, project_id: id, kind, account_id: kind, generation: 5,
+      backend: "claude", status: "working", last_activity: "snapshot",
+    } as Thread);
+    reads[index]({ coordinator: seat("coordinator"), reviewer: seat("reviewer"),
+      coordinator_running: true, reviewer_running: true, decisions: [], items: [],
+      revision: id, unchanged, has_older: true });
+    await settle();
+  }
+  function activity(id: string, label: string) {
+    for (const role of roles) {
+      const event = { kind: "activity" as const, project_id: id, thread_id: id + role,
+        thread_kind: role, account_id: role, generation: 5, text: label + " " + role };
+      emit(event);
+      emit({ ...event, generation: 4, text: "previous run" });
+      emit({ ...event, project_id: id === a ? b : a, text: "wrong project" });
+      emit({ ...event, account_id: "replaced", text: "wrong account" });
+    }
+    flushSync();
+  }
+  function visible(label: string) {
+    expect([...document.querySelectorAll("main .working")].map(e => e.textContent.trim()))
+      .toEqual([`Coordinator: ${label} coordinator`, `Reviewer: ${label} reviewer`]);
+  }
+  function older() {
+    [...document.querySelectorAll<HTMLButtonElement>("main button")]
+      .find(button => button.textContent === "Load older messages")!.click();
+    flushSync();
+  }
+  visit(a);
+  const shell = mount(App, { target: document.body });
+  try {
+    await settle();
+    activity(a, "opening");
+    await reply(0, a);
+    visible("opening");
+    activity(a, "standalone");
+    visible("standalone");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(get).toHaveBeenCalledTimes(1);
+    older();
+    activity(a, "paging");
+    visible("paging");
+    await reply(1, a);
+    visible("paging");
+
+    visit(b);
+    activity(b, "second");
+    activity(a, "offscreen");
+    await reply(2, b);
+    visible("second");
+    older();
+    visit(a);
+    visible("offscreen");
+    activity(a, "returning");
+    activity(b, "background");
+    visible("returning");
+    await reply(3, b);
+    visible("returning");
+    await reply(4, a, true);
+    await vi.advanceTimersByTimeAsync(350);
+    visible("returning");
+    expect(get.mock.calls).toEqual([[a, PAGE], [a, PAGE * 2], [b, PAGE], [b, PAGE * 2], [a, PAGE * 2, a]]);
+  } finally {
+    await unmount(shell);
+    forgetHistory(null);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("keeps a pending WebFetch approval on its original request and generation after navigation", async () => {
   HTMLElement.prototype.scrollTo = vi.fn();
