@@ -302,7 +302,14 @@ impl Store {
 
     /// Put a finished reply back into the running state (Retry).
     pub fn restart_message(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE messages SET text = '', status = 'running', elapsed_ms = NULL, error = NULL WHERE id = ?1", params![id])?;
+        // Also protect the interval between initial insertion and registration.
+        let changed = self.conn().execute(
+            "UPDATE messages SET text='', status='running', elapsed_ms=NULL, error=NULL
+             WHERE id=?1 AND status!='running'", [id],
+        )?;
+        if changed != 1 {
+            bail!("That reply is still running or no longer exists");
+        }
         Ok(())
     }
 

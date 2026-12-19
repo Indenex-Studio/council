@@ -149,7 +149,7 @@ enum Mode {
 }
 
 /// Run one reply for one seat into an existing "running" message. Returns the final status.
-async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) -> TurnStatus {
+async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, owner: Arc<CancellationToken>) -> TurnStatus {
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
@@ -178,7 +178,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         }
         let mut raw = Vec::new();
         let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());
-        let out = turn::run(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
+        let out = turn::run(&spec, &prompt, owner.as_ref().clone(), TURN_TIMEOUT, |line, events| {
             raw.push(line.to_string());
             for e in events {
                 match e {
@@ -209,18 +209,22 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     }
     .await;
 
-    let status = match result {
-        Ok(out) => {
-            let status = status_str(out.status);
-            let _ = st.store.finish_message(&message_id, &out.text, status, Some(out.elapsed_ms as i64), out.message.as_deref());
-            out.status
-        }
-        Err(e) => {
-            let _ = st.store.finish_message(&message_id, "", "failed", None, Some(&format!("{e:#}")));
-            TurnStatus::Failed
-        }
+    let Some(status) = finish_owned(&st, &message_id, &owner, || {
+        let status = match result {
+            Ok(out) => {
+                let status = status_str(out.status);
+                let _ = st.store.finish_message(&message_id, &out.text, status, Some(out.elapsed_ms as i64), out.message.as_deref());
+                out.status
+            }
+            Err(e) => {
+                let _ = st.store.finish_message(&message_id, "", "failed", None, Some(&format!("{e:#}")));
+                TurnStatus::Failed
+            }
+        };
+        status
+    }).await else {
+        return TurnStatus::Stopped;
     };
-    st.replies.lock().await.remove(&message_id);
     // Ask chats: index the exchange once the other seats have had time to finish too.
     if let Ok(c) = st.store.chat(&chat_id) {
         if c.kind == "ask" {
@@ -381,15 +385,41 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
         }
         st.store.account(&a.id)?;
         let m = st.store.insert_message(&receipt, NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange }, None)?;
-        start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, CancellationToken::new()).await;
+        start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, false).await?;
     }
     emit(&app, ChatEvent::Changed { chat_id: chat.id.clone() });
     Ok(AskSent { chat_id: chat.id })
 }
 
-async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, cancel: CancellationToken) {
-    st.replies.lock().await.insert(message_id.clone(), cancel.clone());
-    tokio::spawn(run_reply(st, app, seat, message_id, prompt, mode, cancel));
+// Keep the vacant entry locked through the restart. An error leaves the
+// message unclaimed and there is no await between reservation and spawn.
+async fn reserve_reply(st: &AppState, id: &str, cancel: CancellationToken, restart: bool) -> Result<Arc<CancellationToken>> {
+    let mut replies = st.replies.lock().await;
+    let std::collections::hash_map::Entry::Vacant(slot) = replies.entry(id.to_owned()) else {
+        bail!("That reply is still running");
+    };
+    if restart {
+        st.store.restart_message(id)?;
+    }
+    let owner = Arc::new(cancel);
+    slot.insert(owner.clone());
+    Ok(owner)
+}
+
+async fn finish_owned<T>(st: &AppState, id: &str, owner: &Arc<CancellationToken>, finish: impl FnOnce() -> T) -> Option<T> {
+    let mut replies = st.replies.lock().await;
+    if !replies.get(id).is_some_and(|current| Arc::ptr_eq(current, owner)) {
+        return None;
+    }
+    let result = finish();
+    replies.remove(id);
+    Some(result)
+}
+
+async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: String, mode: Mode, restart: bool) -> Result<()> {
+    let owner = reserve_reply(&st, &message_id, CancellationToken::new(), restart).await?;
+    tokio::spawn(run_reply(st, app, seat, message_id, prompt, mode, owner));
+    Ok(())
 }
 
 pub async fn stop_reply(st: &AppState, message_id: &str) -> Result<()> {
@@ -429,13 +459,9 @@ pub async fn retry_reply(st: Arc<AppState>, app: Sink, message_id: String) -> Re
     if chat.kind != "ask" || m.speaker != "seat" {
         bail!("Only Ask replies can be retried");
     }
-    if st.replies.lock().await.contains_key(&message_id) {
-        bail!("That reply is still running");
-    }
     let seat = st.store.seat(m.seat_id.as_deref().context("reply has no seat")?)?;
     let prompt = ask_retry_prompt(&st.store, &m)?;
-    st.store.restart_message(&message_id)?;
-    start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, CancellationToken::new()).await;
+    start_reply(st.clone(), app.clone(), seat, message_id, prompt, Mode::Ask, true).await?;
     emit(&app, ChatEvent::Changed { chat_id: chat.id });
     Ok(())
 }
@@ -562,9 +588,14 @@ pub async fn group_run(st: Arc<AppState>, app: Sink, chat_id: String, rounds: u3
                     }
                 };
                 emit(&app, ChatEvent::Changed { chat_id: chat_id.clone() });
-                let turn_cancel = cancel.child_token();
-                st.replies.lock().await.insert(m.id.clone(), turn_cancel.clone());
-                let status = run_reply(st.clone(), app.clone(), seat.clone(), m.id.clone(), prompt, Mode::Fresh, turn_cancel).await;
+                let owner = match reserve_reply(&st, &m.id, cancel.child_token(), false).await {
+                    Ok(owner) => owner,
+                    Err(e) => {
+                        g.error = Some(e.to_string());
+                        break 'outer;
+                    }
+                };
+                let status = run_reply(st.clone(), app.clone(), seat.clone(), m.id.clone(), prompt, Mode::Fresh, owner).await;
                 match status {
                     TurnStatus::Done => {}
                     TurnStatus::Stopped => break 'outer,
@@ -719,7 +750,7 @@ pub async fn group_summarize(st: Arc<AppState>, app: Sink, chat_id: String, acco
     };
     let m = st.store.add_message(NewMessage { chat_id: &chat_id, seat_id: Some(&seat.id), speaker: "summary", label: &seat.label, text: "", status: "running", exchange: 0 })?;
     emit(&app, ChatEvent::Changed { chat_id });
-    start_reply(st, app, seat, m.id, prompt, Mode::Fresh, CancellationToken::new()).await;
+    start_reply(st, app, seat, m.id, prompt, Mode::Fresh, false).await?;
     Ok(())
 }
 
@@ -744,7 +775,7 @@ pub async fn chat_view(st: &AppState, id: &str) -> Result<ChatView> {
     })
 }
 
-pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
+pub type Replies = tokio::sync::Mutex<HashMap<String, Arc<CancellationToken>>>;
 
 #[cfg(test)]
 mod tests {
@@ -765,6 +796,67 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn concurrent_retries_launch_one_fake_cli_and_only_owner_can_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        paths.ensure().unwrap();
+        let mut settings = Settings::default();
+        settings.index_auto = false;
+        settings.parking_auto = false;
+        settings.claude_path = format!("{}/../scripts/fixtures/ask-retry.py", env!("CARGO_MANIFEST_DIR"));
+        let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), settings));
+        let db = &st.store;
+        let a = db.add_account(BackendKind::Claude, "Fake", None).unwrap();
+        let chat = db.create_chat("ask", "Retry").unwrap();
+        let seat = db.add_seat(&chat.id, &a.id, "claude", "Fake", "ask").unwrap();
+        let exchange = db.insert_ask_prompt("send-fixture", &chat.id, "You", "original", None).unwrap();
+        let id = format!("send-fixture-{}", seat.id);
+        db.insert_message(&id, NewMessage {
+            chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: "Fake",
+            text: "", status: "running", exchange,
+        }, None).unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |_, v| { let _ = tx.send(v); });
+        let retry = || retry_reply(st.clone(), sink.clone(), id.clone());
+        // A new row may already exist before the initial sender registers.
+        assert!(retry().await.is_err());
+        assert!(st.replies.lock().await.is_empty());
+        db.finish_message(&id, "old", "done", None, None).unwrap();
+
+        // Queue both real retry futures on the lock before either may claim
+        // the row. With separate check/insert locks both checks used to pass.
+        let gate = st.replies.lock().await;
+        let (one, two, ()) = tokio::join!(biased; retry(), retry(), async move { drop(gate) });
+        assert_ne!(one.is_ok(), two.is_ok());
+        let owner = st.replies.lock().await[&id].clone();
+        let wait_delta = async {
+            while let Some(v) = events.recv().await {
+                if v["kind"] == "delta" {
+                    assert_eq!(v["text"], "original");
+                    return;
+                }
+            }
+            panic!("missing fake CLI delta");
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait_delta).await.unwrap();
+        assert!(retry().await.is_err());
+        stop_reply(&st, &id).await.unwrap();
+        settle(&st, &chat.id).await;
+        assert_eq!(db.message(&id).unwrap().status, "stopped");
+        assert_eq!(db.event_count(&seat.id), 1);
+
+        // A delayed completion of the previous attempt cannot write a
+        // result or remove the replacement's stop handle.
+        retry().await.unwrap();
+        assert!(finish_owned(&st, &id, &owner, || false).await.is_none());
+        assert_eq!(db.message(&id).unwrap().status, "running");
+        stop_reply(&st, &id).await.unwrap();
+        settle(&st, &chat.id).await;
+        assert_eq!(db.message(&id).unwrap().status, "stopped");
+        assert!(st.replies.lock().await.is_empty());
+    }
 
     #[test]
     fn simultaneous_ask_prompts_keep_distinct_exchanges_and_retry_their_own_text() {
