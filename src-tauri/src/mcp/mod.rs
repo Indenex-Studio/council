@@ -56,6 +56,11 @@ impl Grants {
             }
         }
     }
+    pub fn revoke_managed_thread(&self, thread_id: &str) {
+        for (g, slot) in self.0.lock().unwrap_or_else(|p| p.into_inner()).values() {
+            if g.thread_id == thread_id { slot.revoke(); }
+        }
+    }
     /// Revoke every token of a session that ended.
     pub fn revoke_thread(&self, thread_id: &str) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (g, slot)| {

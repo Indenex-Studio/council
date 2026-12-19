@@ -751,7 +751,11 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let tx = w.get(thread_id).context("This worker isn't running")?;
-    if matches!(cmd, Cmd::Stop) { st.grants.revoke_thread(thread_id); }
+    match cmd {
+        Cmd::Stop => st.grants.revoke_thread(thread_id),
+        Cmd::Interrupt => st.grants.revoke_managed_thread(thread_id),
+        _ => {}
+    }
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
@@ -916,6 +920,9 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
     }
     let tool = it.data.as_ref().and_then(|d| d["tool"].as_str()).unwrap_or("").to_string();
     let cmd = it.data.as_ref().and_then(|d| d["input"]["command"].as_str()).map(String::from);
+    if it.data.as_ref().is_some_and(|d| routine::terminal_input(&d["input"])) {
+        bail!("Terminal input cannot be remembered");
+    }
     let rule = match (&tool[..], &cmd) {
         ("Bash", Some(c)) if !c.contains([',', '\n', '(', ')']) => format!("Bash({c})"),
         ("Bash", _) => bail!("This command can't be approved as a single rule; run it yourself or change the profile"),

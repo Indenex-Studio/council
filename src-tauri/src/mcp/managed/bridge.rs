@@ -34,6 +34,35 @@ impl Launch {
             program.is_absolute() && program.is_file(),
             "Configure an absolute Firefox MCP executable"
         );
+        let resolved = program.canonicalize()?;
+        let binary = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Bad executable name")?;
+        ensure!(
+            !matches!(
+                binary,
+                "sh" | "bash"
+                    | "dash"
+                    | "zsh"
+                    | "fish"
+                    | "ksh"
+                    | "env"
+                    | "busybox"
+                    | "sudo"
+                    | "doas"
+                    | "pkexec"
+            ),
+            "A shell or launcher cannot be a Firefox bridge"
+        );
+        if binary == "node" || binary == "nodejs" || binary.starts_with("python") {
+            ensure!(
+                args.first()
+                    .map(Path::new)
+                    .is_some_and(|p| p.is_absolute() && p.is_file()),
+                "Use an absolute bridge script path"
+            );
+        }
         let mut files = vec![(program.to_owned(), identity(program)?)];
         for path in args
             .iter()
@@ -122,6 +151,7 @@ pub(super) struct Bridge {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     seq: u64,
+    tools: Value,
 }
 impl Bridge {
     pub async fn start(launch: Launch) -> Result<Self> {
@@ -137,6 +167,16 @@ impl Bridge {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
+        // exec can close the spawn handshake before procfs exposes the argument block.
+        // Wait only at startup, before any bytes are sent or identity is accepted.
+        let pid = child.id().context("Missing bridge pid")?;
+        for _ in 0..25 {
+            if !fs::read(format!("/proc/{pid}/cmdline"))?.is_empty() {
+                break;
+            }
+            ensure!(child.try_wait()?.is_none(), "Bridge exited during startup");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         let process = Process::inspect(&mut child, &launch)?;
         let mut b = Self {
             input: child.stdin.take().unwrap(),
@@ -145,8 +185,17 @@ impl Bridge {
             process,
             launch,
             seq: 0,
+            tools: Value::Null,
         };
-        let init=b.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Council","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let init = b
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion":"2025-06-18", "capabilities":{},
+                    "clientInfo":{"name":"Council","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
         ensure!(
             init["capabilities"]["tools"].is_object()
                 && matches!(
@@ -158,7 +207,24 @@ impl Bridge {
         b.input
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .await?;
+        b.tools = b.catalog().await?;
         Ok(b)
+    }
+
+    async fn catalog(&mut self) -> Result<Value> {
+        let result = self.request("tools/list", json!({})).await?;
+        let list = result["tools"].as_array().context("No Firefox tool list")?;
+        ensure!(
+            result["nextCursor"].is_null(),
+            "Incomplete Firefox tool list"
+        );
+        for name in ["tabs_context_mcp", "get_text", "read_page"] {
+            ensure!(
+                list.iter().filter(|tool| tool["name"] == name).count() == 1,
+                "Missing or duplicate Firefox tool {name}"
+            );
+        }
+        Ok(result["tools"].clone())
     }
     fn verify(&mut self) -> Result<()> {
         ensure!(
@@ -232,6 +298,7 @@ impl Bridge {
         Ok(url)
     }
     pub async fn read(&mut self, tab: u64, domain: &str, op: Operation) -> Result<String> {
+        ensure!(self.catalog().await? == self.tools, "Firefox tools changed");
         let before = self.tab(tab, domain).await?;
         let r = self
             .request("tools/call", json!({"name":op,"arguments":{"tabId":tab}}))

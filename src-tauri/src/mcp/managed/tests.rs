@@ -151,7 +151,7 @@ async fn t74_changed_scope_or_policy_drops_grant() {
         "operation",
         "stdin",
         "argv",
-        "profile",
+        "session",
         "revoke",
     ] {
         let ok = decide(&st, &token, "Allow").await;
@@ -163,7 +163,7 @@ async fn t74_changed_scope_or_policy_drops_grant() {
             "argv" => st.settings.write().unwrap().mcp_servers[0]
                 .args
                 .push("new".into()),
-            "profile" => st
+            "session" => st
                 .store
                 .set_thread_session(&g.thread_id, Some("next"))
                 .unwrap(),
@@ -185,7 +185,7 @@ async fn t74_changed_scope_or_policy_drops_grant() {
 }
 #[tokio::test]
 async fn fail_closed_on_navigation_process_or_protocol_change() {
-    for mode in ["navigate", "cwd", "exit", "wrong-id"] {
+    for mode in ["navigate", "cwd", "exit", "wrong-id", "tools"] {
         let (st, token, _) = fixture(mode);
         let response = decide(&st, &token, "Allow").await;
         assert_eq!(response["result"]["isError"], true, "{mode}: {response}");
@@ -214,5 +214,68 @@ fn exact_origin_and_worker_only() {
         "app.example.org:444",
     ] {
         assert!(!allowed(host, &sites));
+    }
+}
+
+#[tokio::test]
+async fn revoke_while_awaiting_user_closes_decision() {
+    let (st, token, g) = fixture("normal");
+    let revoke = async {
+        while st.decision_waiters.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        st.grants.revoke_managed_thread(&g.thread_id);
+    };
+    let (reply, ()) = tokio::join!(call(&st, &token, "firefox_read", args()), revoke);
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(st.store.open_decisions().unwrap().is_empty());
+    assert!(st.decision_waiters.lock().await.is_empty());
+}
+
+#[test]
+fn shell_and_interpreter_input_are_never_bridge_launches() {
+    for program in ["/bin/sh", "/usr/bin/python3"] {
+        assert!(Launch::new(program, &["-c".into(), "unused".into()], Path::new("/")).is_err());
+    }
+}
+
+#[tokio::test]
+async fn worker_launch_routes_both_clis_through_council() {
+    let (mut st, _, g) = fixture("normal");
+    let st = Arc::get_mut(&mut st).unwrap();
+    st.mcp_helper = Some("/fake/council".into());
+    let mut t = st.store.thread(&g.thread_id).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    crate::projects::git::git(folder.path(), &["init", "-q"]).unwrap();
+    t.worktree_path = Some(folder.path().to_string_lossy().into_owned());
+    st.store
+        .add_account(BackendKind::Claude, "Fake Claude", None)
+        .unwrap();
+    for kind in [BackendKind::Claude, BackendKind::Codex] {
+        let account = st
+            .store
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.kind == kind)
+            .unwrap();
+        t.account_id = Some(account.id);
+        t.backend = kind.as_str().into();
+        {
+            let mut s = st.settings.write().unwrap();
+            s.claude_path = "/usr/bin/true".into();
+            s.codex_path = "/usr/bin/true".into();
+        }
+        *st.codex_worker_env.lock().await = Some((
+            "/usr/bin/true".into(),
+            vec![],
+            vec!["claude-in-firefox".into()],
+        ));
+        let spec = crate::projects::worker_spec(st, &t).await.unwrap();
+        assert!(spec.mcp.is_some() && spec.mcp_servers.is_empty());
+        assert!(spec.system_append.unwrap().contains("firefox_read"));
+        if kind == BackendKind::Codex {
+            assert!(spec.disable_mcp.contains(&"claude-in-firefox".into()));
+        }
     }
 }

@@ -489,7 +489,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let (_, label) = author(st, g);
             let question = s(args, "question")?.chars().take(2000).collect::<String>();
             let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
-            wait_decision(st, g, d, &question).await
+            wait_decision(st, g, d, &question, None).await
         }
         "record_review" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -716,7 +716,7 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     Ok(a.starts_with("The user answered: Allow"))
 }
 
-pub(super) async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
+async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String> {
     let question = s(args, "question")?.chars().take(2000).collect::<String>();
     let options: Vec<String> = args["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.chars().take(300).collect())).collect()).unwrap_or_default();
     if options.len() == 1 || options.len() > 4 {
@@ -725,11 +725,17 @@ pub(super) async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Res
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
     let (_, label) = author(st, g);
     let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)?;
-    wait_decision(st, g, d, &question).await
+    wait_decision(st, g, d, &question, None).await
+}
+
+pub(super) async fn approve_process(st: &Arc<AppState>, g: &Grant, question: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<bool> {
+    let (_, label) = author(st, g);
+    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, question, &["Allow".into(), "Deny".into()], None)?;
+    Ok(wait_decision(st, g, d, question, Some(cancel)).await? == "The user answered: Allow")
 }
 
 /// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
-async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
+async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str, cancel: Option<&tokio_util::sync::CancellationToken>) -> Result<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();
@@ -739,13 +745,24 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
     projects::status_changed(st, &g.thread_id, &before, "waiting_for_you");
     sink("decision", json!({"decision": d}));
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
-    let answer = tokio::time::timeout(ASK_WAIT, rx).await;
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(ASK_WAIT, rx) => Some(answer),
+        _ = async { if let Some(c) = cancel { c.cancelled().await } else { std::future::pending::<()>().await } } => None,
+    };
     st.decision_waiters.lock().await.remove(&d.id);
+    if cancel.is_some() && !matches!(answer, Some(Ok(Ok(_)))) {
+        if let Ok(closed) = st.store.answer_decision(&d.id, "Expired") {
+            sink("decision", json!({"decision": closed}));
+        }
+    }
+    if cancel.is_some() && st.store.thread(&g.thread_id)?.status != "waiting_for_you" {
+        bail!("Worker no longer waiting for permission");
+    }
     let _ = st.store.set_thread_status(&g.thread_id, "working", None);
     emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
     projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
     match answer {
-        Ok(Ok(a)) => Ok(format!("The user answered: {a}")),
+        Some(Ok(Ok(a))) => Ok(format!("The user answered: {a}")),
         _ => Ok("The user hasn't answered yet. Their answer will be sent to you as a message when they reply. Stop here and wait for it.".into()),
     }
 }

@@ -118,6 +118,11 @@ struct Session {
     bridge: Bridge,
     cancel: CancellationToken,
 }
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 #[derive(Default)]
 pub(super) struct Slot {
     session: tokio::sync::Mutex<Option<Session>>,
@@ -165,17 +170,17 @@ impl Slot {
         } else {
             let cancel = self.closed.child_token();
             *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
-            let question=format!("Allow this worker to use Firefox tab {} on https://{} for up to 15 minutes? Council will start {:?} with arguments {:?} in / and use only tabs_context_mcp, get_text and read_page. Stop the worker to revoke.",policy.tab,policy.domain,policy.launch.program,policy.launch.args);
+            let question = format!(
+                "Allow this worker to read Firefox tab {} on https://{} for up to 15 minutes? \
+                 Council will start {:?} with arguments {:?} in / and use only tabs_context_mcp, \
+                 get_text and read_page. Stop the worker to revoke.",
+                policy.tab, policy.domain, policy.launch.program, policy.launch.args
+            );
             ensure!(question.len() <= 2000, "Bridge command too long to review");
             ensure!(!cancel.is_cancelled(), "Session closed");
-            let answer = super::tools::ask_user(
-                st,
-                g,
-                &json!({"question":question,"options":["Allow","Deny"]}),
-            )
-            .await?;
             ensure!(
-                answer == "The user answered: Allow" && !cancel.is_cancelled(),
+                super::tools::approve_process(st, g, &question, &cancel).await?
+                    && !cancel.is_cancelled(),
                 "Firefox permission denied or expired"
             );
             ensure!(

@@ -14,6 +14,11 @@ for line in sys.stdin:
         continue
     if method == "initialize":
         result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+    elif method == "tools/list":
+        names = ["tabs_context_mcp", "get_text", "read_page"]
+        if mode == "tools" and req["id"] > 2:
+            names.append("unexpected")
+        result = {"tools": [{"name": n} for n in names]}
     else:
         assert method == "tools/call"
         tool = req["params"]["name"]
