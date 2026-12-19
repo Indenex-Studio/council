@@ -251,6 +251,19 @@ function counts(values: string[]): [string, number][] {
 
 const files = [{ project_id: "p1", name: "design.md", size: 2048, modified: Date.now(), kind: "markdown", content: "# Design\n\nThe plan." }];
 
+// Keep project notes and saved content with their owners when a conversation
+// leaves. Only the index follows the conversation to its new project.
+function detachChatSources(id: string, destination?: string | null) {
+  for (const row of [...parkedMock, ...kn]) {
+    if (row.source_kind !== "chat" || row.source_id !== id || row.project_id === destination) continue;
+    row.source_kind = row.source_id = null;
+    if ("source_item" in row) row.source_item = null;
+  }
+  for (const art of arts) {
+    if (art.chat_id === id && art.project_id !== destination) art.chat_id = art.source_id = null;
+  }
+}
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -447,7 +460,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const chat = chats.find((c) => c.id === args.chatId);
         if (!chat) throw new Error("Chat not found");
         if (chat.kind !== "group") throw new Error("Only group chats can belong to a project");
-        chat.project_id = scope?.id ?? null;
+        const destination = scope?.id ?? null;
+        if (chat.project_id !== destination) detachChatSources(chat.id, destination);
+        chat.project_id = destination;
         for (const topic of indexMock.filter((t) => t.source_kind === "chat" && t.source_id === chat.id)) {
           topic.project_id = chat.project_id;
           topic.project_name = scope?.name ?? null;
@@ -457,6 +472,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "chat_delete": {
         const chat = byId(chats);
+        detachChatSources(chat.id);
         engines.delete(chat.id);
         for (const m of messages) if (m.chat_id === chat.id) clearReplyTimer(m.id);
         messages = messages.filter((m) => m.chat_id !== chat.id);

@@ -308,6 +308,30 @@ describe("preview reference validation and event isolation", () => {
     expect((await topics())[1].open_as).toBe("none");
   });
 
+  it.each(["p2", null, "delete"])("detaches old project sources on chat change to %s", async (destination) => {
+    const chatId = "c2";
+    const projectId = "p1";
+    const sourceItem = (await readChat(chatId)).messages[0].id;
+    const card = await invoke<Parked>("parked_add", { projectId, title: "Keep", detail: "", sourceKind: "chat", sourceId: chatId, sourceItem });
+    const note = await invoke<KnowledgeEntry>("knowledge_save", { entry: {
+      project_id: projectId, kind: "note", title: "Keep", body: "Original", source_kind: "chat", source_id: chatId,
+    } });
+    await invoke("artifact_create", { req: { title: "Saved", kind: "md", content: "Original", message_id: sourceItem } });
+    const cards = () => invoke<Parked[]>("parked_list", { projectId });
+    await invoke("chat_set_project", { chatId, projectId });
+    await expect(invoke("chat_set_project", { chatId, projectId: "missing" })).rejects.toThrow();
+    expect((await cards())[0]).toMatchObject({ id: card.id, source_id: chatId, source_item: sourceItem });
+    if (destination === "delete") await invoke("chat_delete", { id: chatId });
+    else await invoke("chat_set_project", { chatId, projectId: destination });
+    const detached = { project_id: projectId, source_kind: null, source_id: null };
+    expect((await cards())[0]).toMatchObject({ ...detached, id: card.id, title: "Keep", source_item: null });
+    expect(await invoke("knowledge_get", { id: note.id, projectId })).toMatchObject({ ...detached, body: "Original" });
+    expect(await invoke("artifacts_list", { projectId })).toMatchObject([{ title: "Saved", chat_id: null, source_id: null }]);
+    for (const cmd of ["parked_list", "knowledge_list", "artifacts_list"]) {
+      expect(await invoke(cmd, { projectId: "p2" })).toEqual([]);
+    }
+  });
+
   it("moves the group receiving a post to the top of each applicable list", async () => {
     const older = (await group("p2")).chat.id;
     const newer = (await group("p2")).chat.id;
