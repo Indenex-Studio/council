@@ -44,7 +44,8 @@
   }
   let switchTo = $state("");
   let switchModel = $state("");
-  const blocks = $derived(groupItems(timeline.view?.items ?? []));
+  const items = $derived(timeline.view?.items ?? []);
+  const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
   let prOpen = $state(false);
   let prTitle = $state("");
@@ -84,7 +85,7 @@
 
   // Follow the timeline while near the bottom.
   $effect(() => {
-    void v?.items.length;
+    void items;
     void (timeline.live[id] ?? "").length;
     queueMicrotask(() => follow(scroller));
   });
@@ -103,7 +104,7 @@
   // Refresh the diff when the worker edits or runs something.
   $effect(() => {
     if (tab !== "changes") return;
-    const n = v?.items.filter((i) => i.kind === "tool" && i.status !== "running").length;
+    const n = items.filter((i) => i.kind === "tool" && i.status !== "running").length;
     void n;
     const h = setTimeout(loadChanges, 400);
     return () => clearTimeout(h);

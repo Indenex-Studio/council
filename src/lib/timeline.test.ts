@@ -359,6 +359,84 @@ it("keeps failed posts retryable and never runs a deleted group's pending round"
   expect(api.groupRun).not.toHaveBeenCalled();
 });
 
+function seats(id: string): ProjectChat {
+  return { ...project(id + "-c", id), reviewer: project(id + "-r", id).coordinator };
+}
+
+it.each(["cold", "warm"])("keeps both project seats current across a delayed %s read", async mode => {
+  const original = seats("A");
+  if (mode === "warm") historyCache.put("A", original);
+  const pending = deferred<ProjectChat>();
+  const get = vi.mocked(api.projectChat).mockReturnValueOnce(pending.promise);
+  const t = new Timeline<ProjectChat>("A", false, () => undefined);
+  const read = t.refresh();
+  const plan = [{ text: "check", status: "done" }];
+  t.event({ kind: "activity", thread_id: "A-c", text: "first" });
+  t.event({ kind: "plan", thread_id: "A-r", plan });
+  t.event({ kind: "activity", thread_id: "A-r", text: "reviewing" });
+  t.event({ kind: "activity", thread_id: "A-c", text: "latest" });
+  t.event({ kind: "activity", thread_id: "B-c", text: "foreign" });
+  const expected = { coordinator: { last_activity: "latest" }, reviewer: { last_activity: "reviewing", plan } };
+  if (mode === "warm") expect(t.view).toMatchObject(expected);
+  else expect(t.view).toBeNull();
+  pending.resolve({ ...original, unchanged: mode === "warm" });
+  await read;
+  expect(t.view).toMatchObject(expected);
+  expect(t.view?.items).toBe(original.items);
+  expect(historyCache.get("project", "A")).toMatchObject(expected);
+  expect(get).toHaveBeenCalledTimes(1);
+  get.mockResolvedValueOnce(original);
+  await t.refresh();
+  expect(t.view?.coordinator?.last_activity).toBeUndefined();
+  expect(t.view?.reviewer?.plan).toBeUndefined();
+});
+
+it("isolates offscreen seat progress on A-B-A and ignores a disposed read and replaced seat", async () => {
+  const a = seats("A");
+  const b = seats("B");
+  historyCache.put("A", a);
+  historyCache.put("B", b);
+  const late = deferred<ProjectChat>();
+  const current = deferred<ProjectChat>();
+  const replacement = deferred<ProjectChat>();
+  const get = vi.mocked(api.projectChat).mockReturnValueOnce(late.promise)
+    .mockReturnValueOnce(current.promise).mockReturnValueOnce(replacement.promise);
+  const first = new Timeline<ProjectChat>("A", false, () => undefined);
+  const leave = first.start();
+  const emit = (thread_id: string, text: string) => listeners.get("thread-event")!({ kind: "activity", thread_id, text });
+  emit("A-c", "initial");
+  leave();
+  const second = new Timeline<ProjectChat>("B", false, () => undefined);
+  const stop = second.start();
+  emit("B-r", "B only");
+  const before = second.view;
+  emit("A-c", "offscreen");
+  emit("A-r", "reviewing");
+  expect(second.view).toBe(before);
+  current.resolve(b);
+  await current.promise;
+  expect(second.view?.reviewer?.last_activity).toBe("B only");
+  expect(second.view?.coordinator?.last_activity).toBeUndefined();
+  stop();
+  const back = new Timeline<ProjectChat>("A", false, () => undefined);
+  const finish = back.start();
+  expect(back.view?.coordinator?.last_activity).toBe("offscreen");
+  expect(back.view?.reviewer?.last_activity).toBe("reviewing");
+  expect(back.view?.items).toBe(a.items);
+  emit("A-r", "old seat");
+  emit("replacement", "new seat");
+  expect(back.view?.reviewer?.last_activity).toBe("old seat");
+  replacement.resolve({ ...a, reviewer: project("replacement", "A").coordinator });
+  await replacement.promise;
+  late.resolve(a);
+  await late.promise;
+  emit("A-r", "obsolete");
+  expect(back.view?.reviewer?.last_activity).toBe("new seat");
+  expect(historyCache.get<ProjectChat>("project", "A")?.reviewer?.last_activity).toBe("new seat");
+  expect(get.mock.calls).toEqual([["A", PAGE, "r1"], ["B", PAGE, "r1"], ["A", PAGE, "r1"]]);
+  finish();
+});
+
 it.each(["cold", "warm"])("merges newer plan and activity over a delayed %s worker snapshot", async mode => {
   const worker = {
     thread: { id: "W", project_id: "P", last_activity: "stale", plan: [] },
