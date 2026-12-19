@@ -741,8 +741,10 @@ export const api = {
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
-  seatStop: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_stop", { projectId, kind }),
-  seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_interrupt", { projectId, kind }),
+  seatStop: (projectId: string, kind: "coordinator" | "reviewer", seat: Thread) =>
+    invoke<void>("seat_stop", { projectId, kind, id: seat.id, accountId: seat.account_id, generation: seat.generation }),
+  seatInterrupt: (projectId: string, kind: "coordinator" | "reviewer", seat: Thread) =>
+    invoke<void>("seat_interrupt", { projectId, kind, id: seat.id, accountId: seat.account_id, generation: seat.generation }),
   githubIssues: (projectId: string, search: string | null = null) => invoke<Issue[]>("github_issues", { projectId, search }),
   githubIssue: (projectId: string, number: number) => invoke<Issue>("github_issue", { projectId, number }),
   githubIssueUpdate: (projectId: string, number: number, change: IssueChange) => invoke<void>("github_issue_update", { projectId, number, change }),

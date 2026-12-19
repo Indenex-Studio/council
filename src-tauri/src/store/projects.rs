@@ -378,6 +378,22 @@ impl Store {
             .with_context(|| format!("no thread with id {id}"))
     }
 
+    // Caller holds the runner registry lock through dispatch.
+    pub fn check_seat(&self, project: &str, kind: &str, id: &str, account: &str, generation: i64) -> Result<()> {
+        let current: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
+             WHERE t.project_id=?1 AND t.kind=?2 AND t.id=?3 AND t.account_id=?4 AND t.generation=?5
+             AND CASE t.kind WHEN 'coordinator' THEN p.coordinator_account_id
+                             WHEN 'reviewer' THEN p.reviewer_account_id END = ?4
+             AND t.rowid=(SELECT max(rowid) FROM threads WHERE project_id=?1 AND kind=?2))",
+            params![project, kind, id, account, generation], |row| row.get(0),
+        )?;
+        if !current {
+            bail!("That project seat changed. Refresh before trying again.");
+        }
+        Ok(())
+    }
+
     /// The project's coordinator or reviewer thread, if it has one.
     pub fn seat_thread(&self, project_id: &str, kind: &str) -> Result<Option<Thread>> {
         Ok(self
@@ -772,14 +788,19 @@ mod tests {
         config.coordinator_account_id = Some("a1".into());
         let p = s.create_project(&config).unwrap();
         let id = s.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap().id;
+        s.check_seat(&p.id, "coordinator", &id, "a1", 0).unwrap();
+        assert!(s.check_seat(&p.id, "reviewer", &id, "a1", 0).is_err());
         config.coordinator_account_id = Some("a2".into());
         s.update_project(&p.id, &config).unwrap();
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0).is_err());
         assert!(s.begin_run(&id, "a1", 0).is_err());
         config.coordinator_account_id = Some("a1".into());
         s.update_project(&p.id, &config).unwrap();
         assert!(s.begin_run(&id, "a2", 0).is_err());
         let old = s.begin_run(&id, "a1", 0).unwrap().generation;
         assert_eq!(old, 1);
+        assert!(s.check_seat(&p.id, "coordinator", &id, "a1", 0).is_err());
+        s.check_seat(&p.id, "coordinator", &id, "a1", old).unwrap();
         assert!(s.set_run_field(&id, old, "last_activity", "old").unwrap());
         s.set_thread_runner(&id, "codex", "a2", None).unwrap();
         s.set_thread_runner(&id, "claude", "a1", None).unwrap();

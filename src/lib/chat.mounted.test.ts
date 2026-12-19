@@ -246,7 +246,7 @@ it("blocks worker mutations through failed verification and retries without losi
 it("gates reply choices, menu actions, seat changes and Enter while project history is cached", async () => {
   const project = { id: "P", coordinator_account_id: "c", reviewer_account_id: "r" } as Project;
   const view = {
-    coordinator: { id: "c", project_id: "P", status: "working" }, coordinator_running: true,
+    coordinator: { id: "c", account_id: "c", generation: 1, project_id: "P", status: "working" }, coordinator_running: true,
     items: [{ thread_id: "c", id: "m", kind: "assistant", text: "Choose?\n- First\n- Second" }],
     decisions: [], revision: "p",
   } as unknown as ProjectChat;
@@ -360,5 +360,22 @@ it("never exposes a cold stale WebFetch grant and delegates live validation to t
     action("Always allow example.org").click();
     expect(allow).toHaveBeenCalledExactlyOnceWith("W", "new", 7, "example.org");
     expect(persist).not.toHaveBeenCalled();
+  } finally { await unmount(component); }
+});
+
+it("keeps the history but removes controls for both replaced project accounts", async () => {
+  const project = { id: "P", coordinator_account_id: "new", reviewer_account_id: "new2" } as Project;
+  const seat = (id: string) => ({ id, account_id: "old", project_id: "P", generation: 3, status: "working", last_activity: "old activity" });
+  const view = {
+    coordinator: seat("c"), reviewer: seat("r"), coordinator_running: true, reviewer_running: true,
+    items: [{ thread_id: "c", id: "m", kind: "assistant", text: "Choose?\n- First\n- Second" }], decisions: [],
+  } as unknown as ProjectChat;
+  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  const component = mount(ProjectChatView, { target, props: { project } });
+  try {
+    await vi.waitFor(() => expect(target.textContent).toContain("Choose?"));
+    expect(target.textContent).not.toContain("old activity");
+    expect(target.querySelector(".seats .dot")).toBeNull();
+    expect([...target.querySelectorAll("button")].map(b => b.textContent?.trim()).filter(t => ["Interrupt", "Stop", "First"].includes(t!))).toEqual([]);
   } finally { await unmount(component); }
 });

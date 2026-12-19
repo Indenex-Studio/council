@@ -114,6 +114,10 @@
   }
 
   const c = $derived(timeline.view);
+  let changingSeat = $state(false);
+  const coordinator = $derived(!changingSeat && project.coordinator_account_id && c?.coordinator?.account_id === project.coordinator_account_id ? c.coordinator : null);
+  const reviewer = $derived(!changingSeat && project.reviewer_account_id && c?.reviewer?.account_id === project.reviewer_account_id ? c.reviewer : null);
+  const currentSeat = (id: string) => coordinator?.id === id || reviewer?.id === id;
   const coordinatorId = $derived(c?.coordinator?.id);
   const reviewerId = $derived(c?.reviewer?.id);
   const seatIds = $derived([coordinatorId, reviewerId].filter((x): x is string => !!x));
@@ -128,9 +132,7 @@
     }).catch(e => { if (active) timeline.error = String(e); });
     return () => { active = false; searchItems = null; };
   });
-  const coordAcct = $derived(app.accounts.find((a) => a.id === project.coordinator_account_id));
-  const revAcct = $derived(app.accounts.find((a) => a.id === project.reviewer_account_id));
-  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id) : []);
+  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
   const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
 
   $effect(() => {
@@ -149,11 +151,15 @@
   }
   async function saveSeat(over: Partial<ProjectInput>) {
     await timeline.mutate(async () => {
-      const fresh = await api.projectGet(project.id);
-      if (!timeline.canAct) return;
-      await api.projectUpdate(project.id, input(fresh, over));
-      await projects.load();
-      await timeline.refresh();
+      if (changingSeat) return;
+      changingSeat = true;
+      try {
+        const fresh = await api.projectGet(project.id);
+        if (!timeline.canAct) return;
+        await api.projectUpdate(project.id, input(fresh, over));
+        await projects.load();
+        await timeline.refresh();
+      } finally { changingSeat = false; }
     });
   }
   async function send() {
@@ -179,7 +185,7 @@
   }
   function seatOf(i: Item): { name: string; kind: "claude" | "codex" } {
     const isRev = c?.reviewer?.id === i.thread_id;
-    const acct = isRev ? revAcct : coordAcct;
+    const acct = app.accounts.find(a => a.id === (isRev ? c?.reviewer : c?.coordinator)?.account_id);
     const th = isRev ? c?.reviewer : c?.coordinator;
     return { name: isRev ? `Reviewer · ${acct?.name ?? ""}` : `Coordinator · ${acct?.name ?? ""}`, kind: (th?.backend ?? acct?.kind ?? "claude") as "claude" | "codex" };
   }
@@ -247,23 +253,23 @@
   <div class="seats row wrap small">
     <span class="seat row">
       <span class="muted">Coordinator</span>
-      <select disabled={!timeline.canAct} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
+      <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
         <option value="">pick an account…</option>
         {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
-      {#if c?.coordinator}<span class="dot {statusInfo[c.coordinator.status]?.dot}" title={statusInfo[c.coordinator.status]?.label}></span>{/if}
-      {#if busy(c?.coordinator?.status)}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator"))}>Interrupt</button>{/if}
-      {#if c?.coordinator_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator"))}>Stop</button>{/if}
+      {#if coordinator}<span class="dot {statusInfo[coordinator.status]?.dot}" title={statusInfo[coordinator.status]?.label}></span>{/if}
+      {#if coordinator && busy(coordinator.status)}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
+      {#if coordinator && c?.coordinator_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
     </span>
     <span class="seat row">
       <span class="muted">Second seat</span>
-      <select disabled={!timeline.canAct} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
+      <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
         <option value="">none</option>
         {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
       </select>
       {#if project.reviewer_account_id}
         <label class="row"><input disabled={!timeline.canAct} type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if c?.reviewer_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer"))}>Stop</button>{/if}
+        {#if reviewer && c?.reviewer_running}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
   </div>
@@ -306,7 +312,7 @@
     {/if}
     {#each blocks as b, bi (b.id)}
       {#if b.tools}
-        <ToolRun tools={b.tools} active={bi === blocks.length - 1 && !!(c?.coordinator_running || c?.reviewer_running)} />
+        <ToolRun tools={b.tools} active={bi === blocks.length - 1 && !!((coordinator && c?.coordinator_running) || (reviewer && c?.reviewer_running))} />
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
@@ -316,7 +322,7 @@
         <div class="assistant" data-item={i.id}>
           <div class="who small row"><BackendMark kind={s.kind} size={13} /> <span class="muted grow">{s.name}</span><span class="save"><CopyButton text={i.text} /></span><button class="ghost tiny save" onclick={() => saveItem(i)} disabled={!timeline.canAct || savedItems[i.id]} title="Save this reply to Knowledge">{savedItems[i.id] ? "Saved" : "Save to Knowledge"}</button><button class="ghost tiny save" onclick={() => parkItem(i)} disabled={!timeline.canAct || parkedItems[i.id]} title="Put this on the parking lot">{parkedItems[i.id] ? "Parked" : "Park"}</button></div>
           <Markdown text={i.text} />
-          {#if i.id === lastReply}
+          {#if i.id === lastReply && currentSeat(i.thread_id)}
             {@const opts = questionOptions(i.text)}
             {#if opts.length}<div class="picks">{#each opts as o (o)}<button disabled={!timeline.canAct} class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
           {/if}
@@ -332,7 +338,7 @@
         <div class="card appr">
           <div class="small muted">The coordinator wants to do something outside its permissions</div>
           <b>{i.text}</b>
-          {#if i.status === "open" && c?.coordinator}
+          {#if timeline.canApprove(i) && currentSeat(i.thread_id)}
             <div class="row">
               <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(i.thread_id, i.id, true))}>Approve</button>
               <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(i.thread_id, i.id, false))}>Deny</button>
@@ -346,12 +352,10 @@
       {/if}
       {/if}
     {/each}
-    {#each [c?.coordinator, c?.reviewer] as th, k (k)}
-      {@const selected = k === 0 ? project.coordinator_account_id : project.reviewer_account_id}
-      {@const current = th && (th.account_id === undefined || th.account_id === selected)}
-      {#if th && current && timeline.live[th.id]}
+    {#each [coordinator, reviewer] as th, k (k)}
+      {#if th && timeline.live[th.id]}
         <div class="assistant live"><Markdown streaming text={timeline.live[th.id]} /></div>
-      {:else if th && current && th.status === "working"}
+      {:else if th && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>
       {/if}
     {/each}
