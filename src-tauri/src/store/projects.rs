@@ -105,6 +105,14 @@ pub struct CloudMonitor {
     pub disconnected: bool,
 }
 
+impl CloudMonitor {
+    /// Only an observed provider item counts. Neither a local check nor an
+    /// active-turn rejection establishes when the task last made progress.
+    pub fn progress_age_minutes(&self, now: i64) -> Option<i64> {
+        self.last_activity.filter(|&at| at > 0 && at <= now).map(|at| (now - at) / 60_000)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
     pub cloud_monitor: Option<CloudMonitor>,

@@ -1449,6 +1449,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn five_cloud_monitors_keep_provider_age_across_restarts() {
+        use crate::mcp::{tools::call, Grant, Owner};
+        use crate::store::{now_ms, CloudMonitor};
+        use serde_json::{json, Value};
+
+        let (_dir, st, sink, _, project) = setup(false);
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        st.settings.write().unwrap().codex_path = fake("fake_codex_cloud.sh");
+        st.settings.write().unwrap().resume_after_restart = true;
+        let cwd = cloud::launcher_dir(&st, &project.id);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let log = cwd.join("calls");
+        let grant = Grant { owner: Owner::Coordinator, project_id: project.id.clone(), thread_id: "fixture".into() };
+
+        // Anchor 22:53 UTC at the test clock. Four different observations
+        // from 21:00 through 21:03, plus a legacy row with only local text.
+        let at = |h: i64, m: i64| (60 * h + m) * 60_000;
+        let midnight = now_ms() - at(22, 53);
+        let restart = midnight + at(22, 5);
+        let mut ids = vec![];
+        for n in 0..5 {
+            let t = st.store.create_thread(&project.id, "Synthetic", "fixture", "codex", &account.id, None, "edit_in_worktree", "user").unwrap();
+            st.store.set_thread_cloud(&t.id, None, &format!("codex/test-{n}"), "main").unwrap();
+            st.store.set_thread_session(&t.id, Some(&format!("cloud-thread-{n}"))).unwrap();
+            st.store.set_run_field(&t.id, t.generation, "last_activity", "busy for 0 min").unwrap();
+            if n < 4 {
+                let progress = midnight + at(21, n);
+                let monitor = CloudMonitor {
+                    last_activity: Some(progress), activity: Some("Command".into()), last_event: Some(progress),
+                    since: progress, last_check: Some(restart), last_busy: Some(restart), ..Default::default()
+                };
+                assert_eq!(monitor.progress_age_minutes(restart), Some(65 - n));
+                st.store.save_cloud_monitor(&t.id, t.generation, &monitor).unwrap();
+            }
+            ids.push(t.id);
+        }
+        for pass in 0..2 {
+            for id in &ids {
+                if pass > 0 { stop_and_wait(&st, id).await; }
+                st.store.set_thread_status(id, "working", None).unwrap();
+            }
+            *st.interrupted.lock().unwrap() = st.store.mark_threads_interrupted().unwrap();
+            resume_interrupted(&st).await;
+            for id in &ids { wait_status(&st, id, &["working"]).await; }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ids[..4].iter().all(|id| st.store.thread(id).unwrap().cloud_monitor.unwrap().warned) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(!log.exists(), "passive restore must not submit a turn");
+        }
+        // Only explicit follow-ups may generate a busy reply. Each is
+        // rejected four times, without an item or a progress reset.
+        for id in &ids { send(st.clone(), sink.clone(), id, "always-busy", "Council").await.unwrap(); }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !ids.iter().all(|id| st.store.items(id, None).unwrap().iter().any(|i| i.text.contains("three retries"))) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 20);
+        let list: Value = serde_json::from_str(&call(&st, &grant, "list_workers", &json!({})).await.unwrap()).unwrap();
+        for (n, id) in ids.iter().enumerate() {
+            let task = format!("cloud-thread-{n}");
+            assert_eq!(calls.matches(&format!("{task} always-busy")).count(), 4);
+            let summary = list.as_array().unwrap().iter().find(|r| r["id"] == *id).unwrap();
+            let detail: Value = serde_json::from_str(&call(&st, &grant, "read_worker", &json!({"id": id})).await.unwrap()).unwrap();
+            for row in [summary, &detail] {
+                assert_eq!(row["cloud_task"], task);
+                assert_eq!(row["local_status"], "working");
+                assert_eq!(row["status"], if n < 4 { "stale" } else { "unknown" });
+                assert!(row["cloud_monitor"]["last_busy"].as_i64().unwrap() > restart);
+                assert!(row["cloud_monitor"]["last_check"].as_i64().unwrap() > restart);
+                if n < 4 {
+                    assert_eq!(row["provider_progress_age_minutes"], 113 - n);
+                    assert_eq!(row["cloud_monitor"]["last_activity"], midnight + at(21, n as i64));
+                } else {
+                    assert!(row["provider_progress_age_minutes"].is_null() && row["last_activity"].is_null());
+                }
+            }
+            let t = st.store.thread(id).unwrap();
+            let warnings = st.store.items(id, None).unwrap().into_iter().filter(|i| i.text.starts_with("No new cloud progress")).count();
+            assert_eq!(warnings, usize::from(n < 4));
+            assert!(heartbeat::findings(&[(t, None, 0)], now_ms(), 5).is_empty());
+        }
+        // Resolve only the first rejected message. Other workers stay paused.
+        std::fs::write(cwd.join("ready"), "").unwrap();
+        let first = &ids[0];
+        let item = st.store.cloud_head(first).unwrap().unwrap();
+        recover_cloud(&st, &sink, first, st.store.thread(first).unwrap().generation, &item.id, "cloud_rejected").await.unwrap();
+        wait_status(&st, first, &["idle"]).await;
+        let recovered = st.store.thread(first).unwrap().cloud_monitor.unwrap();
+        assert_eq!(recovered.state, "completed");
+        assert_eq!(recovered.progress_age_minutes(now_ms()), Some(0));
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 21);
+        for id in &ids { stop_and_wait(&st, id).await; }
+    }
+
+    #[tokio::test]
     async fn cloud_worker_runs_reconnects_and_takes_follow_ups() {
         let (t, st, sink, _ev, proj) = setup(false);
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
@@ -1480,6 +1579,7 @@ mod tests {
         // Restore an aged snapshot in a fresh worker generation without an exec turn.
         stop_and_wait(&st, &th.id).await;
         monitor.since -= 46 * 60_000;
+        monitor.last_activity = Some(monitor.since);
         st.store.save_cloud_monitor(&th.id, snapshot().generation, &monitor).unwrap();
         st.store.set_thread_status(&th.id, "working", None).unwrap();
         *st.interrupted.lock().unwrap() = st.store.mark_threads_interrupted().unwrap();

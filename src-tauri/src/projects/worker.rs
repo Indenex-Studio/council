@@ -981,7 +981,7 @@ fn publish(ctx: &Ctx, monitor: &CloudMonitor) -> Result<()> {
 fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
     let now = now_ms();
     if monitor.since == 0 {
-        monitor.since = now;
+        monitor.since = monitor.last_activity.filter(|&at| at > 0 && at <= now).unwrap_or(now);
     }
     if transport {
         monitor.transport_error = Some(now);
@@ -1005,9 +1005,9 @@ async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
     monitor.warned = true;
     monitor.state = "stale".into();
     publish(ctx, monitor)?;
-    let mins = (now_ms() - monitor.since).max(0) / 60_000;
-    let text = format!("No new cloud progress observed for {mins} minutes. Current task status unknown. Check chatgpt.com/codex before sending a follow-up or starting another task.");
-    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": mins})), None, None);
+    let now = now_ms();
+    let text = super::heartbeat::cloud_silence(monitor, now);
+    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": monitor.progress_age_minutes(now)})), None, None);
     if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
         super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker {}. {text}", t.number)).await;
     }

@@ -249,6 +249,31 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+// The thread lifecycle describes Council's local process. A running
+// monitor alone is no evidence that the remote task is still working.
+fn with_cloud_progress(t: &Thread, mut row: Value, now: i64) -> Value {
+    if t.cloud && t.backend == "codex" {
+        let monitor = t.cloud_monitor.as_ref();
+        let age = monitor.and_then(|m| m.progress_age_minutes(now));
+        row["local_status"] = json!(t.status);
+        if t.status == "working" {
+            row["status"] = json!(match monitor.map(|m| m.state.as_str()) {
+                Some("live") => "live",
+                Some("busy") => "busy_at_last_attempt",
+                Some("stale") => "stale",
+                _ => "unknown",
+            });
+        }
+        row["cloud_task"] = json!(t.session_id);
+        row["provider_progress_age_minutes"] = json!(age);
+        row["last_activity"] = json!(age.map(|mins| {
+            let label = monitor.and_then(|m| m.activity.as_deref()).unwrap_or("Codex progress");
+            format!("{label} ({mins} min ago)")
+        }));
+    }
+    row
+}
+
 pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
     let allowed = list(g.owner).iter().any(|t| t["name"] == name);
     if !allowed {
@@ -274,6 +299,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
         }
         "list_workers" => {
+            let now = crate::store::now_ms();
             let rows: Vec<Value> = st
                 .store
                 .threads(Some(&g.project_id))?
@@ -281,8 +307,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
-                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
+                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}), now)
                 })
                 .collect();
             Ok(serde_json::to_string_pretty(&rows)?)
@@ -301,7 +327,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "files_changed": changed, "items": recent}))?)
+            Ok(serde_json::to_string_pretty(&with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "files_changed": changed, "items": recent}), crate::store::now_ms()))?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;

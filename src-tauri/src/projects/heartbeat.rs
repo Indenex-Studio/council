@@ -47,6 +47,16 @@ pub fn start(st: Arc<AppState>) {
     });
 }
 
+/// Cloud monitors own their persistent warning flag. Keep them out of
+/// the local stall detector so a heartbeat cannot send a duplicate alert.
+pub(super) fn cloud_silence(monitor: &crate::store::CloudMonitor, now: i64) -> String {
+    let progress = match monitor.progress_age_minutes(now) {
+        Some(mins) => format!("No new cloud progress observed for {mins} minutes."),
+        None => "Time of last cloud progress unknown.".to_string(),
+    };
+    format!("{progress} Current task status unknown. Check chatgpt.com/codex before sending a follow-up or starting another task.")
+}
+
 /// The notes this heartbeat has for one project's coordinator (pure, for tests).
 pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minutes: u32) -> Vec<(String, String, String)> {
     let mut out = vec![];
@@ -84,7 +94,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                 .threads(Some(&p.id))
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| t.kind == "worker" && t.status != "done")
+                .filter(|t| t.kind == "worker" && t.status != "done" && !(t.cloud && t.backend == "codex"))
                 .map(|t| {
                     let last_item = st.store.items(&t.id, None).ok().and_then(|i| i.last().map(|i| i.created_at)).unwrap_or(0);
                     let last = last_item.max(t.updated_at.unwrap_or(0));
