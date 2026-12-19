@@ -400,17 +400,33 @@ class ChatStore {
     }
   }
 
-  async send(prompt: string, accountIds: string[]) {
-    if (this.target && !this.contextReady) return false;
+  async send(prompt: string, accountIds: string[], displayed?: () => void) {
+    if (this.target && (!this.contextReady || this.view?.chat.kind !== "ask")) return false;
     const visit = this.visit;
-    const chatId = this.view?.chat.kind === "ask" ? this.view.chat.id : null;
-    const r = await this.run(() => api.askSend(chatId, prompt, accountIds));
-    if (visit !== this.visit) return false;
-    if (r) {
-      if (this.target === r.chat_id) await this.read(r.chat_id);
-      else await this.open(r.chat_id);
-    }
-    return !!r;
+    const chatId = this.target;
+    const owner = draftFor("ask:" + (chatId ?? "new"));
+    if (owner.posting) return false;
+    const revision = owner.revision;
+    owner.posting = true;
+    this.error = null;
+    try {
+      const r = await api.askSend(chatId, prompt, accountIds);
+      // Acceptance belongs to the submitted revision even after navigation.
+      if (owner.revision === revision && owner.text === prompt) owner.text = "";
+      if (visit !== this.visit) return true;
+      const read = this.target === r.chat_id ? this.read(r.chat_id) : this.open(r.chat_id);
+      const destination = this.visit;
+      await read;
+      if (displayed && destination === this.visit && this.view?.chat.id === r.chat_id) {
+        setTimeout(() => {
+          if (destination === this.visit && this.view?.chat.id === r.chat_id) displayed();
+        }, 60);
+      }
+      return true;
+    } catch (e) {
+      if (visit === this.visit) this.error = String(e);
+      return false;
+    } finally { owner.posting = false; }
   }
 }
 
