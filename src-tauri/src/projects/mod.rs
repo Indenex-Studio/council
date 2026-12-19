@@ -435,7 +435,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     }
     let thread = st.store.thread(&thread.id)?;
     if n.cloud {
-        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
+        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by, n.start_from.as_deref()).await;
     }
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
@@ -528,7 +528,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
 }
 
 /// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
-async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, start_from: Option<&str>) -> Result<Thread> {
     let fail = |e: anyhow::Error| -> Result<Thread> {
         let _ = st.store.delete_thread(&thread.id);
         Err(e)
@@ -545,12 +545,8 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
     let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
-    let cwd = match cloud::prepare_launcher(&st, project).await {
-        Ok(dir) => dir,
-        Err(e) => return fail(e),
-    };
-    let start = match git::head_sha(&cwd) {
-        Ok(sha) => sha,
+    let (cwd, start) = match cloud::prepare_launcher(&st, project, start_from).await {
+        Ok(launch) => launch,
         Err(e) => return fail(e),
     };
     st.store.record_thread_start(&thread.id, &start)?;
@@ -582,7 +578,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
-    let cwd = cloud::prepare_launcher(&st, &project).await?;
+    let (cwd, _) = cloud::prepare_launcher(&st, &project, None).await?;
     launch_cloud(st, sink, thread, first, cwd).await
 }
 
