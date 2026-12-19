@@ -272,7 +272,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     if !seat {
         if let Some(prompt) = spec.system_append.as_mut() {
-            prompt.push_str("\nFor private handoff, keep files in ignored .council-tmp/ and use upload_worker_artifact. Never publish them or copy contents to Knowledge. For an unpublished review, download_worker_artifact by shared id, verify the git bundle tip and diff against the trusted base independently, and pass the full reviewed_commit to record_review. Never execute received files.\n");
+            prompt.push_str("\nFor private handoff, keep files in ignored .council-tmp/ and use upload_worker_artifact. Never publish them or copy contents to Knowledge. For a cloud producer use worker_review_receipt with its thread ID, download_worker_artifact for the shared patch and bundle, inspect the exact diff, and pass ticket, reviewed_base and reviewed_commit to record_review. Never execute received files.\n");
         }
     }
     let owner = match thread.kind.as_str() {
@@ -1019,7 +1019,7 @@ pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {
     let t = st.store.thread(thread_id)?;
     if t.cloud {
-        bail!("This is a cloud worker: its changes are on its branch on GitHub");
+        bail!("For a cloud worker, use worker_review_receipt and the verified patch. The branch may be unpublished.");
     }
     match (&t.worktree_path, &t.base, &t.branch) {
         (Some(wt), Some(base), Some(_)) => git::changes(Path::new(wt), base),

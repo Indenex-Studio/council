@@ -137,7 +137,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
+            "Record an independent verdict as a read-only worker or second seat. For cloud work inspect both shared files from worker_review_receipt and pass its ticket, base and head as ticket, reviewed_base and reviewed_commit. This does not publish or authorize a push.",
             json!({"id": id, "passed": {"type": "boolean"}, "ticket":{"type":"string","description":"Required for cloud producers. Use worker_review_receipt."}, "reviewed_base":{"type":"string","description":"Full trusted base SHA for a cloud review."}, "reviewed_commit":{"type":"string","description":"Full reviewed commit SHA. Required for a cloud review."}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
             &["id", "passed", "summary"],
         ));

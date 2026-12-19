@@ -5,6 +5,7 @@ use super::{private, Grant, Owner};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest,Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -55,6 +56,7 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     let objects = data.join("projects").join(&source.project_id).join("cloud-launcher/.git/objects").canonicalize()?;
     let path = objects.to_str().context("invalid launcher path")?;
     ensure!(!path.contains(['\n','\r']), "invalid launcher path");
+    std::fs::create_dir_all(dir.join("objects/info"))?;
     std::fs::write(dir.join("objects/info/alternates"),format!("{path}\n"))?;
     std::fs::write(dir.join("shallow"),format!("{trusted}\n"))?;
     run(&["cat-file","-e",&format!("{trusted}^{{commit}}")])?;
@@ -66,7 +68,7 @@ pub(super) fn verify(data: &Path, source: &Grant, trusted: &str, head: &str, pat
     let index = git(dir,&["show-index"],std::fs::File::open(idx)?.into())?;
     ensure!(std::str::from_utf8(&index)?.lines().any(|l| l.split_whitespace().nth(1) == Some(head)),
         "claimed HEAD missing from bundle");
-    ensure!(run(&["cat-file","-t",head])? == b"commit\n", "HEAD is not a commit");
+    ensure!(run(&["cat-file","-t",head])?.as_slice() == b"commit\n", "HEAD is not a commit");
     run(&["merge-base","--is-ancestor",trusted,head])?;
     let diff = run(&["diff","--no-ext-diff","--no-textconv","--binary","--full-index","--no-color",
         "--no-renames","--no-relative","--src-prefix=a/","--dst-prefix=b/",trusted,head,"--"])?;
@@ -89,6 +91,18 @@ pub(super) fn receipt(db: &Connection, g: &Grant, author: &str) -> Result<Value>
     for id in [&patch,&bundle] {
         let listed = private::list(db,g,Some(id),0)?;
         ensure!(listed[0]["author"].as_str() == Some(author), "both review files must be shared with this reviewer");
+        let info = &listed[0]["file"];
+        let mut stmt = db.prepare("SELECT pos,bytes FROM blocks WHERE file=? ORDER BY pos")?;
+        let mut rows = stmt.query([id])?;
+        let mut pos = 0u64;
+        let mut hash = Sha256::new();
+        while let Some(row) = rows.next()? {
+            ensure!(row.get::<_,u64>(0)? == pos,"review file has missing blocks");
+            let bytes = row.get_ref(1)?.as_blob()?;
+            pos += bytes.len() as u64;
+            hash.update(bytes);
+        }
+        ensure!(info["size"] == pos && info["sha256"] == format!("{:x}",hash.finalize()), "review file damaged");
     }
     Ok(json!({"ticket":ticket,"base":base,"head":head,"patch":patch,"bundle":bundle,"verified_at":at}))
 }
