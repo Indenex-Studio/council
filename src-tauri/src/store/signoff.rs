@@ -162,16 +162,22 @@ impl Store {
         );
         let c = self.conn();
         check_request(&c, &t.project_id, &t.id, &d.images, head)?;
+        // Only images on this exact decision count. A previously approved
+        // final elsewhere on the worker cannot upgrade a later concept card.
+        let mut has_final = false;
         for image in &d.images {
-            ensure!(
-                c.query_row(
-                    "SELECT status='approved' FROM visuals WHERE id=?1",
-                    [image],
-                    |r| r.get::<_, bool>(0)
-                )?,
-                "These visuals require a fresh approval"
-            );
+            let (approved, is_final) = c.query_row(
+                "SELECT status='approved', kind='final' FROM visuals WHERE id=?1",
+                [image],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )?;
+            ensure!(approved, "These visuals require a fresh approval");
+            has_final |= is_final;
         }
+        ensure!(
+            has_final,
+            "Publication requires owner approval of a final visual on this commit"
+        );
         Ok(())
     }
 }
@@ -226,6 +232,48 @@ mod tests {
             &t.id,
             sha,
         )
+    }
+
+    #[test]
+    fn only_the_latest_approved_set_with_a_final_covers_publication() {
+        let s = Store::in_memory().unwrap();
+        let (t, requester) = fixture(&s);
+        for kind in ["concept", "progress"] {
+            s.add_visual(NewVisual {
+                id: kind,
+                project_id: &t.project_id,
+                thread_id: Some(&t.id),
+                kind,
+                caption: kind,
+                file: kind,
+                mime: "image/png",
+                by_label: "Worker",
+                by_backend: "claude",
+            })
+            .unwrap();
+        }
+        let approve = |ids: &[&str]| {
+            let card = ask(&s, &t, &requester, A, ids).unwrap();
+            let (_, item) = s.resolve_signoff(&card.id, "Approve", Some(A)).unwrap();
+            assert_eq!(item.unwrap().status.as_deref(), Some("approved"));
+        };
+        approve(&["first"]);
+        s.require_visual_approval(&t, A).unwrap();
+        for ids in [
+            &["concept"][..],
+            &["progress"][..],
+            &["concept", "progress"][..],
+        ] {
+            approve(ids);
+            assert!(s
+                .require_visual_approval(&t, A)
+                .unwrap_err()
+                .to_string()
+                .contains("final visual"));
+        }
+        approve(&["concept", "second"]);
+        s.require_visual_approval(&t, A).unwrap();
+        assert!(s.require_visual_approval(&t, B).is_err());
     }
 
     #[test]

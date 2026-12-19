@@ -185,7 +185,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "request_visual_signoff",
-            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Waits for the answer. Workers may only ask about their own work (leave id out).",
+            "Ask the user to approve a worker's visuals (concept art before building, or the finished look before its PR), showing the images. Publication requires at least one final image in the approved set. Waits for the answer. Workers may only ask about their own work (leave id out).",
             json!({"id": id, "question": {"type": "string", "description": "What to approve, e.g. 'Approve this concept for the bridge?'"}, "images": {"type": "array", "items": {"type": "string"}, "description": "Visual ids from share_media; default: the worker's images not yet approved"}}),
             &["question"],
         ));
