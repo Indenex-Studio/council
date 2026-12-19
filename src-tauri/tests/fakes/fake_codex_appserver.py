@@ -6,13 +6,13 @@ the answer, reports it, and completes. `thread/resume` keeps the same thread id.
 "steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
 print fixed answers.
 """
-import json, sys
+import json, os, sys
 
 if sys.argv[1:3] == ["features", "list"]:
     print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
 if sys.argv[1:3] == ["mcp", "list"]:
     print(json.dumps([{"name": "rea", "enabled": True}, {"name": "refuse_me", "enabled": True}, {"name": "off", "enabled": False}])); sys.exit(0)
-if "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
+if os.environ.get("COUNCIL_FAKE_REJECT_POLICY") and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
     sys.stderr.write("Error: invalid transport\nin `mcp_servers.refuse_me`\n"); sys.exit(1)
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -31,6 +31,8 @@ while True:
     if meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
+    elif meth == "mcpServerStatus/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"data": []}})
     elif meth == "turn/interrupt":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "turn/start":

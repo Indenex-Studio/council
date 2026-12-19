@@ -247,8 +247,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
     let required = if thread.kind == "worker" { crate::capabilities::requirements(&thread.task)? } else { vec![] };
     let device = remote.as_ref().map(|(dev, _)| dev.as_str()).unwrap_or("");
-    let inventory = if remote.is_some() || !required.is_empty() {
-        crate::capabilities::inspect(st, &project, account.kind, device, Some(required.clone())).await?
+    let inventory = if account.kind == BackendKind::Codex || remote.is_some() || !required.is_empty() {
+        let dir = remote.as_ref().map(|(_, dir)| dir.as_str()).or(cwd.to_str());
+        crate::capabilities::inspect(st, &project, &account, device, dir, Some(required.clone())).await?
     } else { Default::default() };
     let program = if remote.is_some() { PathBuf::from(account.kind.as_str()) } else { crate::setup::find_cli(account.kind, &s, &st.paths.home)? };
     if remote.is_none() && !cwd.is_dir() {
@@ -308,9 +309,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = if remote.is_some() {
-                (inventory.features, inventory.native)
-            } else { codex_worker_env(st, &program).await };
+            let (known, codex_servers) = (inventory.features, inventory.native);
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -325,11 +324,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             spec.disable_mcp = codex_servers
                 .iter()
                 .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !inventory.servers.iter().any(|m| &m.name == *n))
+                .filter(|n| remote.is_none() || !inventory.servers.iter().any(|m| &m.name == *n))
                 .filter(|n| tools.mcp_off.contains(*n) || !(tools.codex_browser && browser_backends.contains(&n.as_str())))
                 .cloned()
                 .collect();
-            spec.mcp_servers.retain(|m| required.contains(&m.name) || !codex_servers.contains(&m.name));
+            spec.mcp_servers.retain(|m| required.contains(&m.name) || !inventory.configured.contains(&m.name));
             if seat {
                 spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
                 spec.disable_mcp = codex_servers.clone();
@@ -371,7 +370,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         spec.extra_dirs.clear();
-        let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).collect() };
+        let servers = if seat { vec![] } else { inventory.servers.into_iter().map(|m| m.name).filter(|n| required.contains(n) || !inventory.configured.contains(n)).collect() };
         let github = crate::mcp::tools::worker_github(st, project.github_repo.as_deref());
         for tool in crate::mcp::tools::worker_tools(github, &thread.profile, thread.branch.is_some()) {
             let name = tool["name"].as_str().unwrap_or_default();
@@ -381,35 +380,10 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         }
         spec.remote = Some(crate::backends::RemoteTarget { device: d, servers, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
-    crate::capabilities::wrap_required(&mut spec)?;
+    crate::capabilities::wrap_required(&mut spec, &inventory.configured)?;
     Ok(spec)
 }
 
-/// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
-async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
-    if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
-        if p == program {
-            return (f.clone(), m.clone());
-        }
-    }
-    let run = |args: &'static [&'static str]| {
-        let program = program.to_path_buf();
-        async move {
-            tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-        }
-    };
-    let features = codex::parse_feature_names(&run(&["features", "list"]).await);
-    let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
-        .filter_map(|x| x["name"].as_str().map(String::from))
-        .collect();
-    *st.codex_worker_env.lock().await = Some((program.to_path_buf(), features.clone(), mcp.clone()));
-    (features, mcp)
-}
 
 pub struct NewThread {
     pub project_id: String,
@@ -444,9 +418,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let target = n.device.clone().unwrap_or_else(|| if n.visual { s.visual_device.clone() } else { s.default_device.clone() });
     let required = crate::capabilities::requirements(&n.task)?;
     if n.cloud && !required.is_empty() { bail!("Codex cloud cannot inject device MCP tools. Choose a worker device and cloud=false."); }
-    if !n.cloud && (!target.is_empty() || !required.is_empty()) {
-        if st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
-        crate::capabilities::inspect(&st, &project, account.kind, &target, Some(required.clone())).await?.require(&required)?;
+    if !n.cloud && (account.kind == BackendKind::Codex || !target.is_empty() || !required.is_empty()) {
+        if (!target.is_empty() || !required.is_empty()) && st.mcp_helper.is_none() { bail!("Council MCP helper unavailable"); }
+        crate::capabilities::inspect(&st, &project, &account, &target, None, Some(required.clone())).await?.require(&required)?;
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
     if let Some(i) = n.issue {
@@ -1303,9 +1277,6 @@ mod tests {
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
-        // The plugin server the fake refuses was dropped and the session still started; the others stay off.
-        let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
-        assert_eq!(mcp, ["rea", "refuse_me"]);
         let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
         assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
         assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");

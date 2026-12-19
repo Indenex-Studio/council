@@ -12,7 +12,7 @@ pub async fn verify(
     stdin: &mut (impl AsyncWrite + Unpin),
     lines: &mut Lines<impl AsyncBufRead + Unpin>,
 ) -> Result<()> {
-    if spec.required_probes.is_empty() {
+    if spec.required_probes.is_empty() && spec.disable_mcp.is_empty() {
         return Ok(());
     }
     let mut last = "CLI did not return its MCP inventory".to_string();
@@ -54,6 +54,22 @@ pub async fn verify(
                 if !rows.is_array() {
                     bail!("CLI cannot report effective MCP tools. Check the CLI version on this device.");
                 }
+                if spec.account.kind == BackendKind::Codex && !spec.disable_mcp.is_empty() {
+                    if !v["result"]["nextCursor"].is_null() {
+                        bail!("Incomplete Codex inventory. Cannot verify worker restrictions.");
+                    }
+                    for row in rows.as_array().unwrap() {
+                        let name = row["name"]
+                            .as_str()
+                            .context("Unnamed server in Codex inventory")?;
+                        if spec.disable_mcp.iter().any(|s| s == name)
+                            && !row["tools"].as_object().is_some_and(|t| t.is_empty())
+                            && !row["tools"].as_array().is_some_and(|t| t.is_empty())
+                        {
+                            bail!("Codex did not enforce MCP restrictions for {name}");
+                        }
+                    }
+                }
                 match super::verify_session(rows, &spec.required_probes) {
                     Ok(()) => return Ok(()),
                     Err(e) => last = e.to_string(),
@@ -75,6 +91,43 @@ mod tests {
     use super::*;
     use crate::backends::Account;
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn ignored_disable_or_incomplete_inventory_stops_before_work() {
+        let account = Account {
+            id: "test".into(),
+            kind: BackendKind::Codex,
+            name: "Test".into(),
+            folder: None,
+        };
+        let mut spec = LaunchSpec::chat_seat("unused".into(), account, "/fixture".into());
+        spec.disable_mcp = vec!["blocked".into()];
+        for (result, ok) in [
+            (
+                json!({"data":[{"name":"blocked","tools":{"read":{}}}]}),
+                false,
+            ),
+            (json!({"data":[],"nextCursor":"page2"}), false),
+            (json!({"data":[{"name":"blocked"}]}), false),
+            (json!({"data":[{"name":"blocked","tools":{}}]}), true),
+            (json!({"data":[]}), true),
+        ] {
+            let input = format!("{}\n", json!({"id":1000001,"result":result}));
+            let mut lines = BufReader::new(input.as_bytes()).lines();
+            let mut out = Vec::new();
+            assert_eq!(
+                verify(&spec, Some("thread"), &mut out, &mut lines)
+                    .await
+                    .is_ok(),
+                ok
+            );
+            assert_eq!(spec.disable_mcp, ["blocked"]);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out).unwrap()["method"],
+                "mcpServerStatus/list"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn both_cli_sessions_must_confirm_tools_before_work() {

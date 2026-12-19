@@ -273,11 +273,11 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for _attempt in 0..8 {
+    // One immutable plan. A refused restriction must never lead to a weaker launch.
+    {
         let mut ctx = Ctx {
             st: st.clone(),
             sink: sink.clone(),
@@ -329,8 +329,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         }
 
         let mut lines = BufReader::new(stdout).lines();
-        let mut initialized = account.kind == BackendKind::Claude;
-        if initialized {
+        if account.kind == BackendKind::Claude {
             crate::capabilities::session::verify(&ctx.spec, None, &mut stdin, &mut lines).await?;
         }
         if account.kind == BackendKind::Claude && !has_first {
@@ -349,9 +348,6 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
-                                    initialized = true;
-                                }
                                 codex_line(&mut ctx, &mut stdin, &mut lines, v).await?;
                             }
                         }
@@ -378,29 +374,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ctx.flush_raw();
 
-        if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
+        let _ = st.store.close_open_approvals(&thread_id);
+        if account.kind == BackendKind::Codex && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
-                if spec.remote.is_some() { bail!("Device Codex refused MCP policy for {name}. Check device configuration."); }
-                spec.disable_mcp.retain(|n| *n != name);
-                // Put back the messages that were waiting, then retry.
-                while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
-                    }
-                }
-                let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
-                }
-                if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
-                    *e = tx2;
-                }
-                rx = rx2;
-                continue;
+                bail!("Codex refused MCP policy for {name}. No restrictions were removed.");
             }
         }
-
-        let _ = st.store.close_open_approvals(&thread_id);
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -412,9 +391,28 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             ctx.add("error", "Council", w, None, None, None);
         }
         ctx.set_status(final_status, why.as_deref());
-        return Ok(());
+        Ok(())
     }
-    bail!("Codex refused to start with Council's settings (see the thread's raw events)")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_mcp_policy_cannot_retry_without_restrictions() {
+    use crate::{backends::Role, paths::Paths, store::{ProjectInput, Store}};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let st = Arc::new(AppState::new(Paths::under(root), Store::in_memory().unwrap(), Default::default()));
+    let a = st.store.add_account(BackendKind::Codex, "Fixture", None).unwrap();
+    let p = st.store.create_project(&ProjectInput { name:"Fixture".into(), short:"fx".into(), ..Default::default() }).unwrap();
+    let t = st.store.create_thread(&p.id, "Denied", "No work", "codex", &a.id, None, "read_only", "user").unwrap();
+    let mut spec = LaunchSpec::chat_seat(root.join("tests/fakes/fake_codex_appserver.py"), a, root.into());
+    spec.role = Role::Worker;
+    spec.disable_mcp = vec!["refuse_me".into(), "other".into()];
+    spec.env_extra.push(("COUNCIL_FAKE_REJECT_POLICY".into(), "1".into()));
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5),
+        run(st.clone(), st.sink(), t.id.clone(), spec, rx, false)).await.unwrap();
+    assert!(result.unwrap_err().to_string().contains("refused MCP policy for refuse_me"));
+    assert!(st.store.thread(&t.id).unwrap().session_id.is_none());
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
@@ -499,6 +497,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
             if id == ctx.init_id {
+                if v.get("error").is_some() { bail!("Codex rejected initialization. Worker policy remains in force."); }
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
                 ctx.thread_req_id = ctx.rpc_next;
@@ -512,6 +511,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines
                 }
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
+                    let reason = err["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    if ["mcp", "override", "permission", "policy", "sandbox"].iter().any(|s| reason.contains(s)) {
+                        bail!("Codex rejected worker policy. No restrictions were removed.");
+                    }
                     if ctx.resuming {
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;

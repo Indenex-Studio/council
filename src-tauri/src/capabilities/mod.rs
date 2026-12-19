@@ -1,4 +1,5 @@
 //! Device-local MCP selection. Only names and probe outcomes cross the SSH boundary.
+mod discovery;
 mod probe;
 
 pub mod session;
@@ -38,10 +39,10 @@ pub fn checked_connector() -> i32 {
 
 /// Route required connectors through a fresh checked connection for this launch.
 /// The CLI must still report the exact tool after applying its own filters.
-pub fn wrap_required(spec: &mut crate::backends::LaunchSpec) -> Result<()> {
+pub fn wrap_required(spec: &mut crate::backends::LaunchSpec, configured: &[String]) -> Result<()> {
     let required: Vec<_> = spec
         .required_probes
-        .iter()
+        .iter_mut()
         .filter(|(n, _)| n != "council")
         .collect();
     if required.is_empty() {
@@ -55,16 +56,54 @@ pub fn wrap_required(spec: &mut crate::backends::LaunchSpec) -> Result<()> {
         .to_str()
         .context("Invalid helper path")?;
     for (name, probe) in required {
-        if let Some(r) = &mut spec.remote {
+        let selected = if let Some(r) = &mut spec.remote {
+            let found = r.servers.contains(name);
             r.servers.retain(|s| s != name);
+            found
+        } else {
+            spec.mcp_servers
+                .iter()
+                .any(|m| &m.name == name && m.enabled)
+        };
+        if !selected {
+            bail!("Required MCP '{name}' excluded by worker policy");
         }
         spec.mcp_servers.retain(|m| m.name != *name);
+        let source = name.clone();
+        if spec.account.kind == BackendKind::Codex && configured.contains(name) {
+            // Codex merges individual overrides with native transport fields. Never
+            // write a command over a URL, or inherit native stdio args/env. Keep
+            // the original disabled and verify the replacement by its own name.
+            if !spec.disable_mcp.contains(name) {
+                spec.disable_mcp.push(source.clone());
+            }
+            let mut n = 0;
+            loop {
+                let alias = format!("council_checked_{n}");
+                if !configured.contains(&alias)
+                    && !spec.mcp_servers.iter().any(|m| m.name == alias)
+                    && !spec
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.servers.contains(&alias))
+                {
+                    *name = alias;
+                    break;
+                }
+                n += 1;
+            }
+            if let Some(prompt) = spec.system_append.as_mut() {
+                prompt.push_str(&format!(
+                    "\nUse MCP server {name} for {source} in this session.\n"
+                ));
+            }
+        }
         spec.mcp_servers.push(McpServer {
             name: name.clone(),
             command: Some(helper.into()),
             url: None,
             enabled: true,
-            args: vec!["checked-mcp".into(), name.clone(), probe.clone()],
+            args: vec!["checked-mcp".into(), source, probe.clone()],
             env: Default::default(),
         });
     }
@@ -80,6 +119,7 @@ pub struct Inventory {
     pub helper: PathBuf,
     pub features: Vec<String>,
     pub native: Vec<String>,
+    pub configured: Vec<String>,
     pub servers: Vec<probe::Status>,
 }
 
@@ -184,51 +224,21 @@ async fn scan(
 
 pub async fn device_inventory(
     program: String,
+    cwd: String,
     off: Vec<String>,
     required: Option<Vec<String>>,
 ) -> Result<Inventory> {
     let kind = BackendKind::parse(&program)?;
     let exe = crate::node::find(&program).context("Worker CLI missing on device")?;
-    let mut i = Inventory {
-        home: crate::node::expand("~"),
-        helper: std::env::current_exe()?,
-        checked_mcp: true,
-        ..Default::default()
+    // Remote app-server deliberately uses the device default, never a host path.
+    let mut i = if kind == BackendKind::Codex {
+        discovery::discover(&exe, None, Some(&crate::node::expand(&cwd))).await?
+    } else {
+        Inventory::default()
     };
-    if kind == BackendKind::Codex {
-        let run = |args: &[&str]| {
-            let mut c = tokio::process::Command::new(&exe);
-            c.args(args)
-                .env_remove("CODEX_HOME")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            async move {
-                let out = tokio::time::timeout(Duration::from_secs(8), c.output()).await??;
-                if !out.status.success() {
-                    bail!("Cannot inspect device Codex configuration");
-                }
-                Ok::<_, anyhow::Error>(out.stdout)
-            }
-        };
-        i.features = codex::parse_feature_names(&String::from_utf8_lossy(
-            &run(&["features", "list"]).await?,
-        ));
-        let native: Vec<Value> = serde_json::from_slice(&run(&["mcp", "list", "--json"]).await?)?;
-        for item in native {
-            let name = item["name"].as_str().context("Unnamed Codex MCP")?;
-            if name.is_empty()
-                || name == "council"
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
-            {
-                bail!("Conflicting device Codex MCP name");
-            }
-            if item["enabled"] == true {
-                i.native.push(name.to_string());
-            }
-        }
-    }
+    i.home = crate::node::expand("~");
+    i.helper = std::env::current_exe()?;
+    i.checked_mcp = true;
     i.servers = scan(selected(settings()?, &off)?, required).await?;
     Ok(i)
 }
@@ -236,20 +246,32 @@ pub async fn device_inventory(
 pub async fn inspect(
     st: &AppState,
     p: &Project,
-    kind: BackendKind,
+    account: &crate::backends::Account,
     device: &str,
+    cwd: Option<&str>,
     required: Option<Vec<String>>,
 ) -> Result<Inventory> {
     let off = &p.worker_tools.mcp_off;
+    let kind = account.kind;
     if device.is_empty() {
-        return Ok(Inventory {
-            servers: scan(selected(st.settings(), off)?, required).await?,
-            ..Default::default()
-        });
+        let settings = st.settings();
+        let exe = crate::setup::find_cli(kind, &settings, &st.paths.home)?;
+        let mut i = if kind == BackendKind::Codex {
+            discovery::discover(
+                &exe,
+                account.folder.as_deref(),
+                cwd.or(p.repo_path.as_deref()).map(std::path::Path::new),
+            )
+            .await?
+        } else {
+            Inventory::default()
+        };
+        i.servers = scan(selected(settings, off)?, required).await?;
+        return Ok(i);
     }
     let d = crate::devices::get(device)?;
-    crate::devices::repo_on(&d, &p.id)?;
-    let req = json!({"op":"capabilities","program":kind.as_str(),"off":off,"required":required});
+    let repo = crate::devices::repo_on(&d, &p.id)?;
+    let req = json!({"op":"capabilities","program":kind.as_str(),"cwd":cwd.unwrap_or(&repo),"off":off,"required":required});
     let bytes = tokio::task::spawn_blocking(move || {
         crate::devices::run_blocking(&d, &req, Duration::from_secs(40))
     })
@@ -257,7 +279,8 @@ pub async fn inspect(
     .with_context(|| {
         format!("Cannot verify MCP on {device}. Check the device and its Council version")
     })?;
-    let inventory: Inventory = serde_json::from_slice(&bytes)?;
+    let inventory: Inventory = serde_json::from_slice(&bytes)
+        .context("Invalid device inventory. Update Council on the device.")?;
     if !inventory.checked_mcp && required.as_ref().is_none_or(|names| !names.is_empty()) {
         bail!("Update Council on {device} to verify injected MCP tools before assignment");
     }

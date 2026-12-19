@@ -22,7 +22,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     let mut t = vec![];
     if owner == Owner::Coordinator {
         t.push(tool("worker_capabilities", "Check a worker device before assignment. Reports eligible Shared tools and harmless probe results, plus Council tools subject to session verification and review gates. Account pairing alone does not count.",
-            json!({"device":{"type":"string","description":"Device name, this, or omit for default"},"visual":{"type":"boolean"},"backend":{"type":"string","enum":["claude","codex"]},"permission_profile":{"type":"string","enum":["read_only","edit_in_worktree","edit_and_push"]}}), &["backend"]));
+            json!({"account":{"type":"string","description":"Same worker account as spawn_worker. Remote devices use their own default."},"device":{"type":"string","description":"Device name, this, or omit for default"},"visual":{"type":"boolean"},"backend":{"type":"string","enum":["claude","codex"]},"permission_profile":{"type":"string","enum":["read_only","edit_in_worktree","edit_and_push"]}}), &["backend"]));
         t.push(tool(
             "spawn_worker",
             "Start a worker (a Claude Code or Codex session) on one task, in its own git worktree and branch. Give it a self-contained brief. Returns its id. If too many workers are running it is queued.",
@@ -292,12 +292,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 "this" | "here" => "",
                 d => d,
             };
-            if device.is_empty() { crate::setup::find_cli(kind, &settings, &st.paths.home)?; }
-            let inventory = crate::capabilities::inspect(st, &p, kind, device, None).await?;
+            let account = projects::coordinator::pick_account(st, &p, kind.as_str(), args["account"].as_str())?;
+            let inventory = crate::capabilities::inspect(st, &p, &account, device, None, None).await?;
             let github = worker_github(st, p.github_repo.as_deref());
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree");
             let tools: Vec<_> = worker_tools(github, profile, !device.is_empty() || p.repo_path.is_some()).into_iter().map(|v| v["name"].clone()).collect();
-            Ok(json!({"device":if device.is_empty() {"this"} else {device}, "backend":kind, "shared":inventory.servers,
+            Ok(json!({"device":if device.is_empty() {"this"} else {device}, "backend":kind, "account":if device.is_empty() {account.name.as_str()} else {"device default"}, "shared":inventory.servers,
                 "council_if_connected":if st.mcp_helper.is_some() {tools} else {vec![]},
                 "github_enabled_for_project":github, "github_auth":"not probed", "cloud":false,
                 "gates":"Only shared servers with a successful probe can be required. open_pr requires current review, visual approval when applicable and configured confirmation."}).to_string())

@@ -384,7 +384,7 @@ mod tests {
                 forwards: vec![("/device/fwd".into(), "/host/mcp".into())],
             });
             s.required_probes = vec![("firefox".into(), "list_tabs".into()), ("council".into(), "share_media".into())];
-            crate::capabilities::wrap_required(&mut s).unwrap();
+            crate::capabilities::wrap_required(&mut s, &[]).unwrap();
             let p = plan(&s);
             let request = p.preamble.unwrap();
             assert!(request.contains("checked-mcp") && request.contains("list_tabs"));

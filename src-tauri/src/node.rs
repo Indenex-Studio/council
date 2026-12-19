@@ -24,7 +24,7 @@ const MAX_READ: u64 = 500 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Hello,
-    Capabilities { program: String, off: Vec<String>, required: Option<Vec<String>> },
+    Capabilities { program: String, cwd: String, off: Vec<String>, required: Option<Vec<String>> },
     Run {
         program: String,
         #[serde(default)]
@@ -94,9 +94,9 @@ fn serve() -> Result<()> {
     std::mem::forget(fd0); // stdin stays open for the program
     let req: Request = serde_json::from_slice(&raw).context("not a request")?;
     match req {
-        Request::Capabilities { program, off, required } => {
+        Request::Capabilities { program, cwd, off, required } => {
             let inventory = tokio::runtime::Builder::new_current_thread().enable_all().build()?
-                .block_on(crate::capabilities::device_inventory(program, off, required))?;
+                .block_on(crate::capabilities::device_inventory(program, cwd, off, required))?;
             println!("{}", serde_json::to_string(&inventory)?);
             Ok(())
         }
