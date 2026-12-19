@@ -1895,7 +1895,8 @@ mod tests {
             if mode == "answer" {
                 let notes = coordinator::take_notes(&st, &proj.id);
                 assert!(notes.iter().any(|n| n.contains("cargo test confidential-argv") && n.contains(&card.id)));
-                answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+                let token = fixture_coordinator(&st, &proj);
+                assert!(approve_fixture(&st, &token, &th, &card).await);
             } else {
                 st.store.conn().execute_batch(if mode == "abort" {
                     "CREATE TRIGGER fail_close BEFORE UPDATE ON thread_items WHEN NEW.status='expired'
@@ -1999,6 +2000,38 @@ mod tests {
         }}});
         let result = crate::mcp::handle_line(st, &msg.to_string()).await;
         result["result"]["isError"] == false
+    }
+
+    #[tokio::test]
+    async fn managed_queued_denial_requires_current_coordinator_issuance() {
+        let (_dir, st, sink, _, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let token = fixture_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "managed-create").await;
+        let mut msg = json!({"token":token, "msg":{"id":1, "method":"tools/call", "params":{
+            "name":"approve_worker_request", "arguments":{"id":th.id,"request":card.id,"allow":false}
+        }}});
+        // Capture the actual queued command before it reaches the worker.
+        let (gate, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let worker = st.workers.lock().await.insert(th.id.clone(), gate).unwrap();
+        let state = st.clone();
+        let input = msg.to_string();
+        let first = tokio::spawn(async move { crate::mcp::handle_line(&state, &input).await });
+        let queued = tokio::time::timeout(Duration::from_secs(3), pending.recv()).await.unwrap().unwrap();
+        assert!(matches!(&queued, Cmd::Answer { allow:false, delegated:true, lease:Some(_), .. }));
+        let prior = st.grants.get(&token).unwrap();
+        st.grants.revoke_thread(&prior.thread_id);
+        msg["token"] = json!(fixture_coordinator(&st, &proj));
+        st.workers.lock().await.insert(th.id.clone(), worker.clone());
+        worker.send(queued).unwrap();
+        assert_eq!(first.await.unwrap()["result"]["isError"], true);
+        assert_eq!(open_approval(&st, &th.id), card);
+        let current = crate::mcp::handle_line(&st, &msg.to_string()).await;
+        assert_eq!(current["result"]["isError"], false);
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("denied"));
+        assert!(!PathBuf::from(th.worktree_path.unwrap()).join("test.md").exists());
+        stop_and_wait(&st, &th.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -2269,7 +2302,8 @@ mod tests {
         assert!(err.to_string().contains("write-time containment"));
         std::os::unix::fs::symlink(&outside, root.join("docs")).unwrap();
         assert!(answer(&st, &th.id, &card.id, true, false).await.is_err());
-        answer_request(&st, &th.id, &card.id, false, false, true).await.unwrap();
+        assert!(answer_request(&st, &th.id, &card.id, false, false, true).await.is_err());
+        answer(&st, &th.id, &card.id, false, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("approval decline")));
         assert!(!outside.join("test.md").exists());

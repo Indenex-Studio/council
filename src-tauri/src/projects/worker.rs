@@ -823,10 +823,9 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &m
         bail!("The exact command is unavailable");
     }
     if delegated {
-        if *file && allow {
-            let grant = lease.context("An active coordinator grant is required for write-time containment.")?;
-            ctx.st.grants.while_current(grant, |_| Ok(()))?;
-            if !can_delegate_file(&ctx.st, &review) { bail!("Worker file policy does not permit this request"); }
+        let grant = lease.context("An active coordinator grant is required for write-time containment.")?;
+        if *file && !can_delegate_file(&ctx.st, &review) {
+            bail!("Worker file policy does not permit this request");
         }
         if super::coordinator::approval_routine(&review).is_none() {
             bail!("This request requires owner review");
@@ -835,6 +834,15 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, lines: &m
         if t.kind != "worker" || !ctx.st.store.project(&t.project_id)?.worker_tools.coordinator_approves {
             bail!("Worker delegation is disabled");
         }
+        // Even a queued denial consumes a live decision. Recheck the exact
+        // issuance, project and coordinator seat when the worker dispatches.
+        let coordinator = ctx.st.store.seat_thread(&t.project_id, "coordinator")?
+            .context("Coordinator seat unavailable")?;
+        ctx.st.grants.while_current(grant, |active| {
+            anyhow::ensure!(active.project_id == t.project_id && active.thread_id == coordinator.id
+                && !coordinator.cloud, "Coordinator grant is out of scope");
+            Ok(())
+        })?;
     }
     if *file && allow {
         let t = ctx.st.store.thread(&ctx.thread_id)?;

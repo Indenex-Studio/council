@@ -38,7 +38,9 @@ pub struct Grants(Mutex<HashMap<String, Arc<Grant>>>);
 impl Grants {
     pub fn issue(&self, g: Grant) -> String {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone(), Arc::new(g));
+        let mut grants = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        grants.retain(|_, prior| prior.thread_id != g.thread_id);
+        grants.insert(token.clone(), Arc::new(g));
         token
     }
     pub fn get(&self, token: &str) -> Option<Arc<Grant>> {

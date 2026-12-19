@@ -555,7 +555,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let it = projects::worker::inspect(st, it);
             let managed = allow && it.label == "fileChange";
             projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
-            let lease = managed.then(|| st.grants.lease(g)).transpose()?;
+            let lease = Some(st.grants.lease(g)?);
             projects::answer_with_lease(st, &t.id, &it.id, allow, false, true, lease).await?;
             if managed {
                 projects::note(st, &sink, &t.id, "Council applied the reviewed change and declined the duplicate Codex write.");
