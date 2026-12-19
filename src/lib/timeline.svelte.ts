@@ -293,8 +293,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     this.gitPending = true;
     this.gitReady = false;
     try {
-      const { dirty, delivery } = await api.threadGet(this.id, 0);
+      const { thread, dirty, delivery, git_error } = await api.threadGet(this.id, 0);
       if (!this.active || request !== this.gitRequest) return;
+      if (thread.id !== this.id || (this.projectId && thread.project_id !== this.projectId)) throw new Error("Mismatched Git metadata");
+      if (git_error) throw new Error(git_error);
+      if (thread.branch && !thread.cloud && (typeof dirty !== "boolean" || !delivery)) {
+        throw new Error("Git metadata unavailable");
+      }
       this.git = { dirty, delivery };
       if (this.view) this.view = { ...this.view, ...this.git };
       this.gitReady = true;

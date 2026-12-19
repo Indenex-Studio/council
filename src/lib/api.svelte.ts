@@ -521,6 +521,7 @@ export interface ThreadView {
   items: Item[];
   running: boolean;
   dirty: boolean | null;
+  git_error: string | null;
   /** Where a local worker's commits stand. */
   delivery: { uncommitted: boolean; unpushed: number; pushed: boolean; commits: number } | null;
 }
