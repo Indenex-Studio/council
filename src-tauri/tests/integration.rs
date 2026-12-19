@@ -220,11 +220,12 @@ async fn coordinator_runs_workers_through_mcp() {
     let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &coord.id).unwrap();
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": false, "summary": "Missing tests for the login path."}));
+    let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Looks good; tests pass."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -239,7 +240,11 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("new commits since the review"), "{out}");
     // Graphical work also needs the user's visual sign-off of the current commit.
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Re-reviewed."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Stale review."}));
+    assert!(err && out.contains("expected_sha"), "{out}");
+    assert_eq!(st.store.items(&w1id, None).unwrap().into_iter().filter(|i| i.kind == "review").count(), 2);
+    let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Re-reviewed."}));
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));

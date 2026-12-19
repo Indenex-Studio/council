@@ -14,6 +14,15 @@ pub fn require_head(expected: &str, observed: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Same contract as the scoped permissions publication gate.
+pub fn verify_review(expected: Option<&str>, current: &str) -> Result<()> {
+    ensure!(
+        current.len() == 40 && !current.contains(char::is_uppercase) && expected == Some(current),
+        "expected_sha must be the full SHA inspected before review. Review again."
+    );
+    require_head(current, expected)
+}
+
 pub fn worker_branch(branch: &str, base: &str) -> Result<()> {
     ensure!(
         !branch.is_empty()
@@ -70,6 +79,23 @@ pub fn verify_pr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_requires_original_snapshot() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        assert!(verify_review(Some(&a), &a).is_ok());
+        assert!(verify_review(Some(&a), &b).is_err());
+        assert!(verify_review(None, &b).is_err());
+        for bad in [
+            "a".repeat(8),
+            "0".repeat(40),
+            "A".repeat(40),
+            "z".repeat(40),
+        ] {
+            assert!(verify_review(Some(&bad), &bad).is_err());
+        }
+    }
+
     #[test]
     fn divergent_refs_fail_and_push_source_survives_branch_movement() {
         let dir = tempfile::tempdir().unwrap();
