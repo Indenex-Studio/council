@@ -4,6 +4,7 @@ import { tick } from "svelte";
 import { anchor, draftFor, PAGE } from "./timeline.svelte";
 import { historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
 import { projects } from "./projects.svelte";
+import { refreshLinkedGroups, type Relink } from "./groupLists";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
@@ -106,8 +107,11 @@ class ChatStore {
     if (this.started) return;
     this.started = true;
     await onEvent<Removal>("history-removed", forgetHistory);
-    await onEvent<{ chat_id: string; project_id: string | null; association_generation?: number }>("chat-relinked", e => {
+    await onEvent<Relink>("chat-relinked", e => {
+      if (this.removedChats.has(e.chat_id)) return;
       const generation = e.association_generation;
+      if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation > generation) return;
+      if (!refreshLinkedGroups(e, projects.groupChats, id => void projects.loadGroupChats(id))) return;
       this.observeProject(e.chat_id, e.project_id, generation);
       this.sidebar?.relinked.add(e.chat_id);
       if (e.project_id) this.recent = this.recent.filter(c => c.id !== e.chat_id);

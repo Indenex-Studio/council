@@ -186,7 +186,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (engines.has(chat.id)) throw new Error("Wait for the group chat to finish");
         if (chat.project_id !== args.projectId) chat.association_generation++;
         chat.project_id = args.projectId as string | null;
-        fire("chat-relinked", { chat_id: chat.id, project_id: chat.project_id, association_generation: chat.association_generation });
+        fire("chat-relinked", { chat_id: chat.id, previous_project_id: args.expectedProject, project_id: chat.project_id, association_generation: chat.association_generation });
         return null;
       }
     }

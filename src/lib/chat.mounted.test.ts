@@ -736,3 +736,71 @@ it.each(["missing", "mismatch", "relinked", "offline"])("offers explicit recover
     expect(chat.verificationFailed).toBe(false);
   } finally { await unmount(component); }
 });
+
+it.each([false, true])("moves the mounted sidebar group A to B across a relink burst (pending reads %s)", async pending => {
+  vi.useFakeTimers();
+  vi.spyOn(api, "accountLimits").mockResolvedValue([]);
+  vi.spyOn(api, "chatsRecent").mockResolvedValue([]);
+  await chat.init();
+  const group = (project_id: string, association_generation: number) =>
+    ({ id: "moved", kind: "group", title: "Synthetic group", project_id, association_generation } as Chat);
+  const old = group("A", 1), moved = group("B", 2);
+  projects.list = ["A", "B", "C"].map(id => ({ id, name: id } as Project));
+  projects.groupChats = { A: [old], B: [], C: [] };
+  const delayed = deferred<void>();
+  const reads: string[] = [];
+  const original = devmock.mockInvoke;
+  vi.spyOn(devmock, "mockInvoke").mockImplementation(async (cmd, args) => {
+    if (cmd !== "project_group_chats") return original(cmd, args);
+    const id = String(args?.projectId);
+    reads.push(id);
+    if (pending && reads.length <= 2) {
+      await delayed.promise;
+      return id === "A" ? [old] : [];
+    }
+    return id === "B" ? [moved] : [];
+  });
+  const show = (id: string) => { app.view = { kind: "project", id, section: "chat" }; };
+  show("A");
+  const sidebar = mount(Sidebar, { target });
+  const button = () => target.querySelector<HTMLButtonElement>('button[title="Synthetic group"]');
+  try {
+    await tick();
+    expect(button()).toBeTruthy();
+    if (pending) {
+      void projects.loadGroupChats("A");
+      void projects.loadGroupChats("B");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads.sort()).toEqual(["A", "B"]);
+    }
+    const relink = events.get("chat-relinked")!;
+    for (let i = 0; i < 100; ++i) relink({
+      chat_id: "moved", previous_project_id: "A", project_id: "B", association_generation: 2,
+    });
+    // A delayed event for the previous association arrives while both
+    // lists are empty, before either guarded read has returned.
+    relink({ chat_id: "moved", previous_project_id: "B", project_id: "A", association_generation: 1 });
+    delayed.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(button()).toBeNull();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(projects.groupChats.A).toEqual([]);
+    expect(projects.groupChats.B).toEqual([moved]);
+    show("B");
+    await tick();
+    expect(button()).toBeTruthy();
+    relink({ chat_id: "moved", previous_project_id: "B", project_id: "A", association_generation: 1 });
+    events.get("history-removed")!({ kind: "project", id: "A" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(projects.groupChats.A).toBeUndefined();
+    expect(button()).toBeTruthy();
+    expect(reads.sort()).toEqual(pending ? ["A", "A", "B", "B"] : ["A", "B"]);
+    button()!.click();
+    expect(app.view).toEqual({ kind: "project", id: "B", section: "group", chat: "moved" });
+  } finally {
+    await unmount(sidebar);
+    projects.list = [];
+    projects.groupChats = {};
+    vi.useRealTimers();
+  }
+});
