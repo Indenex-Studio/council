@@ -147,17 +147,20 @@ pub fn update_project(st: &AppState, id: &str, p: ProjectInput) -> Result<Projec
 /// any worktree still exists, so no uncommitted work is ever thrown away here; the repo and branches
 /// are never touched.
 pub async fn delete_project(st: &AppState, id: &str) -> Result<()> {
+    let _lifecycle = st.cloud_lifecycle.lock().await;
     let threads = st.store.threads(Some(id))?;
     if threads.iter().any(|t| t.worktree_path.as_deref().map(|w| (crate::devices::split(w).is_some() || Path::new(w).exists()) && t.branch.is_some()).unwrap_or(false)) {
         bail!("Remove this project's threads first (their worktrees still exist)");
     }
-    if st.workers.lock().await.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
+    let workers = st.workers.lock().await;
+    if workers.keys().any(|k| threads.iter().any(|t| &t.id == k)) {
         bail!("Stop this project's workers first");
     }
     for thread in &threads {
         require_cloud_receipt(st,thread)?;
     }
     st.store.delete_project(id)?;
+    drop(workers);
     let dir = st.paths.data.join("projects").join(id);
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
@@ -431,13 +434,20 @@ pub struct NewThread {
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
-    let model = n.model.filter(|m| !m.trim().is_empty());
+    let model = n.model.as_deref().filter(|m| !m.trim().is_empty());
     if let Some(m) = &model {
         if !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)) {
             bail!("Model name {m:?} has unexpected characters");
         }
     }
-    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    if n.cloud {
+        let thread = {
+            let _lifecycle = st.cloud_lifecycle.lock().await;
+            cloud_delivery::create(&st,&project,&account,&n,model)?
+        };
+        return start_cloud_thread(st,sink,&project,&account,thread).await;
+    }
+    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model, &n.profile, &n.created_by)?;
     if let Some(i) = n.issue {
         if i <= 0 {
             st.store.delete_thread(&thread.id)?;
@@ -449,9 +459,6 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         st.store.set_thread_visual(&thread.id, true)?;
     }
     let thread = st.store.thread(&thread.id)?;
-    if n.cloud {
-        return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
-    }
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
     let s = st.settings();
@@ -540,30 +547,10 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
 }
 
 /// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
-async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
-    let fail = |e: anyhow::Error| -> Result<Thread> {
-        let _ = st.store.delete_thread(&thread.id);
-        Err(e)
-    };
-    if account.kind != BackendKind::Codex {
-        return fail(anyhow::anyhow!("Cloud workers run on Codex accounts for now (Claude Code can't start cloud sessions from a script)"));
-    }
-    if let Err(e) = cloud::check_cloud_ok(project) {
-        return fail(e);
-    }
-    if thread.visual {
-        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your apps, so it runs on one of your computers, not in the cloud"));
-    }
-    let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
-    let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
-    let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
-    st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
-    let thread = st.store.thread(&thread.id)?;
-    let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
-    let message = cloud::brief(project,&thread,&house_rules(&st.settings(),&thread));
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread) -> Result<Thread> {
+    let base = thread.base.clone().context("Missing launch base")?;
+    let branch = thread.branch.clone().context("Missing worker branch")?;
     let result: Result<()> = async {
-        crate::mcp::capture::prepare_initial(&st.paths.data,&thread,
-            project.github_repo.as_deref().context("Missing cloud repository")?,&label,&message)?;
         cloud_delivery::reconcile(&st,&sink,&thread.id)?;
         st.store.set_thread_started(&thread.id)?;
         note(&st, &sink, &thread.id, &format!("Preparing a Codex cloud task on {} (branch `{branch}` from `{base}`). It runs in the cloud environment, not on this computer.", account.name));
@@ -606,6 +593,7 @@ tokio::task_local! {
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    cloud_delivery::finish_creation(st.as_ref(),thread)?;
     crate::mcp::capture::dispatchable(&st.paths.data,thread)?;
     #[cfg(test)]
     if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
@@ -1300,6 +1288,80 @@ mod tests {
         remove_thread(&st,&t.id,false,false).await?;
         delete_project(&st,&project.id).await?;
         assert!(capture::abandoned(&st.paths.data,&project.id,&t.id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_removal_excludes_cloud_creation_from_its_snapshot() -> Result<()> {
+        let (_root,st,sink,_,p) = setup(false);
+        st.store.conn().execute("UPDATE projects SET github_repo='example/fixture' WHERE id=?",[&p.id])?;
+        // Prevent even fixture deletion. Stall the removal after its snapshot.
+        st.store.conn().execute_batch("CREATE TEMP TRIGGER protect_fixture BEFORE DELETE ON projects
+            BEGIN SELECT RAISE(ABORT,'fixture protected'); END;")?;
+        let workers = st.workers.lock().await;
+        let deletion = delete_project(&st,&p.id);
+        tokio::pin!(deletion);
+        tokio::select! { biased;
+            _ = &mut deletion => panic!("removal skipped registry"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut request = new(&p,&st,BackendKind::Codex,"Concurrent creation");
+        request.cloud = true;
+        let creation = OFFLINE_LAUNCH.scope(None,start_thread(st.clone(),sink,request));
+        tokio::pin!(creation);
+        tokio::select! { biased;
+            _ = &mut creation => panic!("creation skipped lifecycle lock"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(st.store.threads(Some(&p.id))?.iter().all(|t|!t.cloud));
+        drop(workers);
+        assert!(deletion.await.unwrap_err().to_string().contains("fixture protected"));
+        let t = creation.await?;
+        assert!(t.cloud);
+        assert!(delete_project(&st,&p.id).await.unwrap_err().to_string().contains("capture"));
+        assert!(st.store.thread(&t.id)?.cloud);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_ticket_failure_preserves_exactly_one_unsent_request() -> Result<()> {
+        use crate::mcp::capture;
+        let (root,st,sink,_,p) = setup_disk(false,true);
+        st.store.conn().execute("UPDATE projects SET github_repo='example/fixture' WHERE id=?",[&p.id])?;
+        let make = || {
+            let mut n = new(&p,&st,BackendKind::Codex,"Durable creation");
+            n.cloud = true;
+            n
+        };
+        st.store.conn().execute_batch("CREATE TEMP TRIGGER reject_creation BEFORE INSERT ON cloud_creation
+            BEGIN SELECT RAISE(ABORT,'creation failed'); END;")?;
+        assert!(OFFLINE_LAUNCH.scope(None,start_thread(st.clone(),sink.clone(),make())).await.is_err());
+        assert!(st.store.threads(Some(&p.id))?.iter().all(|t|t.kind!="worker"));
+        st.store.conn().execute_batch("DROP TRIGGER reject_creation")?;
+        capture::fixture_db(&st.paths.data)?.execute_batch("CREATE TRIGGER fail_ticket BEFORE INSERT ON cloud_initial
+            BEGIN SELECT RAISE(ABORT,'ticket failed'); END;")?;
+        let t = OFFLINE_LAUNCH.scope(None,start_thread(st.clone(),sink.clone(),make())).await?;
+        assert_eq!(t.status,"failed");
+        assert!(capture::pending(&st.paths.data,&p.id,&t.id)?.is_none());
+        assert!(require_cloud_receipt(&st,&t).is_err());
+        let saved: (String,String) = st.store.conn().query_row("SELECT item,message FROM cloud_creation WHERE thread_id=?",
+            [&t.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        capture::fixture_db(&st.paths.data)?.execute_batch("DROP TRIGGER fail_ticket")?;
+        // Fail the main DB commit after the private ticket was saved.
+        st.store.conn().execute_batch("CREATE TEMP TRIGGER keep_marker BEFORE DELETE ON cloud_creation
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+        assert!(cloud_delivery::finish_creation(&st,&t).is_err());
+        let pending = capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap();
+        let settings = st.settings();
+        drop(st);
+        let st = Arc::new(AppState::new(Paths::under(root.path()),Store::open(&root.path().join("fixture.db"))?,settings));
+        let err = OFFLINE_LAUNCH.scope(None,resume(st.clone(),sink.clone(),&t.id,None)).await.unwrap_err();
+        assert!(err.to_string().contains("fixture launcher unavailable"));
+        assert_eq!(capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap().ticket(),pending.ticket());
+        assert_eq!(pending.prepared()?,Some((saved.1,Some(saved.0.clone()))));
+        assert_eq!(cloud_delivery::next(&st.store,&t.id)?.unwrap().id,saved.0);
+        assert_eq!(st.store.items(&t.id,None)?.iter().filter(|i|i.kind=="user").count(),1);
+        assert_eq!(st.store.conn().query_row("SELECT count(*) FROM cloud_creation",[],|r|r.get::<_,i64>(0))?,0);
         Ok(())
     }
 

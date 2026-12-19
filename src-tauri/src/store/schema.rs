@@ -249,6 +249,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // 16: Only freshly created cloud workers receive a one-use unsent request.
+    r#"
+    CREATE TABLE cloud_creation (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        item TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, branch TEXT NOT NULL,
+        base TEXT NOT NULL, label TEXT NOT NULL, message TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

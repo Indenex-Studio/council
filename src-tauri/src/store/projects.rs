@@ -343,6 +343,13 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
+        self.create_initialized(project_id,title,task,backend,account_id,model,profile,created_by,kind,|_,_|Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_initialized(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str,
+        model: Option<&str>, profile: &str, created_by: &str, kind: &str,
+        initialize: impl FnOnce(&rusqlite::Transaction<'_>, Thread) -> Result<()>) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -358,15 +365,19 @@ impl Store {
         }
         self.project(project_id)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let c = self.conn();
+        let mut db = self.conn();
+        let c = db.transaction()?;
         // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
         let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
             "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
             params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
         )?;
-        drop(c);
-        self.thread(&id)
+        let select = format!("SELECT {THREAD_COLS} FROM threads WHERE id=?");
+        initialize(&c,c.query_row(&select,[&id],thread_row)?)?;
+        let thread = c.query_row(&select,[&id],thread_row)?;
+        c.commit()?;
+        Ok(thread)
     }
 
     pub fn thread(&self, id: &str) -> Result<Thread> {

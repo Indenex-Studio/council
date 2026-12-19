@@ -45,6 +45,8 @@ pub struct AppState {
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes starting queued workers.
     pub queue_lock: tokio::sync::Mutex<()>,
+    /// Serialize the first visible cloud row with project removal's receipt checks.
+    pub cloud_lifecycle: tokio::sync::Mutex<()>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -73,6 +75,7 @@ impl AppState {
             pending_notes: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
+            cloud_lifecycle: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

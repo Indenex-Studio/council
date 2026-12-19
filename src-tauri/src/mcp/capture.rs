@@ -88,12 +88,19 @@ pub(crate) fn prepare(data: &Path, project: &str, thread: &str, first: bool,
 
 /// Commit the request, queue ID and target before any launcher operation.
 /// Legacy queue rows alone can never create this evidence.
-pub(crate) fn prepare_initial(data: &Path,t: &crate::store::Thread,repo: &str,label: &str,message: &str) -> Result<()> {
+pub(crate) fn prepare_initial(data: &Path,t: &crate::store::Thread,repo: &str,label: &str,message: &str,item: &str) -> Result<()> {
     ensure!(t.cloud && t.session_id.is_none(),"Invalid new cloud worker");
-    let item = uuid::Uuid::new_v4().to_string();
+    if let Some(c) = pending(data,&t.project_id,&t.id)? {
+        ensure!(private::open(data)?.query_row("SELECT EXISTS(SELECT 1 FROM awaiting_launch_pin a
+            JOIN cloud_dispatch d USING(ticket) JOIN cloud_initial i USING(ticket)
+            WHERE a.ticket=? AND a.repo=? AND a.branch=? AND a.base=? AND d.item=? AND d.unsent=? AND i.label=?)",
+            params![c.ticket,repo,t.branch,t.base,item,message,label],|r|r.get::<_,bool>(0))?,
+            "A different or attempted cloud dispatch is already protected");
+        return Ok(());
+    }
     let target = (repo,t.base.as_deref().context("Missing launch base")?,
         t.branch.as_deref().context("Missing worker branch")?,label);
-    prepare_work(data,&t.project_id,&t.id,true,Some(&item),message,Some(target))?;
+    prepare_work(data,&t.project_id,&t.id,true,Some(item),message,Some(target))?;
     Ok(())
 }
 
@@ -118,6 +125,9 @@ fn prepare_work(data: &Path, project: &str, thread: &str, first: bool,
     Ok(Capture { data:data.into(),ticket,confirmation_revision:None,source:Grant {
         owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
 }
+
+#[cfg(test)]
+pub(crate) fn fixture_db(data: &Path) -> Result<Connection> { private::open(data) }
 
 #[cfg(test)]
 pub(crate) fn begin(data: &Path, project: &str, thread: &str) -> Result<Capture> {

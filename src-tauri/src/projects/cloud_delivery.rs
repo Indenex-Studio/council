@@ -2,9 +2,57 @@
 //! Reserve before starting the CLI. Ambiguous delivery is never replayed.
 use super::worker::{emit,emit_item};
 use crate::{chats::Sink, state::AppState, store::{Item,Store,Thread}};
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use rusqlite::{params,OptionalExtension};
 use serde_json::json;
+
+/// Never expose an intermediate local worker or a cloud worker without
+/// evidence that the initial message has not crossed the CLI boundary.
+pub(super) fn create(st: &AppState, project: &super::Project, account: &super::Account,
+    n: &super::NewThread, model: Option<&str>) -> Result<Thread> {
+    ensure!(account.kind==super::BackendKind::Codex,"Cloud workers require a Codex account");
+    ensure!(!n.visual,"Graphical work needs a local computer");
+    ensure!(n.issue.map_or(true,|i|i>0),"Issue numbers are positive");
+    super::cloud::check_cloud_ok(project)?;
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    let settings = st.settings();
+    let label = if n.created_by=="user" { settings.user_name.as_str() } else { "Coordinator" };
+    st.store.create_initialized(&project.id,&n.title,&n.task,account.kind.as_str(),&account.id,
+        model,&n.profile,&n.created_by,"worker",|tx,mut t| {
+            t.cloud = true;
+            t.issue = n.issue;
+            t.base = Some(project.base_branch.clone().unwrap_or_else(||"main".into()));
+            t.branch = Some(super::git::branch_name(&settings.codex_branch_pattern,&project.short,t.number,t.issue,&t.title));
+            let env = project.worker_tools.codex_cloud_env.trim();
+            t.cloud_env = (!env.is_empty()).then(||env.to_owned());
+            let message = super::cloud::brief(project,&t,&super::house_rules(&settings,&t));
+            tx.execute("UPDATE threads SET cloud=1,issue=?,base=?,branch=?,cloud_env=? WHERE id=?",
+                params![t.issue,t.base,t.branch,t.cloud_env,t.id])?;
+            tx.execute("INSERT INTO cloud_creation(thread_id,item,repo,branch,base,label,message)
+                VALUES(?,?,?,?,?,?,?)",params![t.id,uuid::Uuid::new_v4().to_string(),repo,t.branch,t.base,label,message])?;
+            Ok(())
+        })
+}
+
+/// The main DB commits first. Keep its one-use request until the private
+/// ticket commits. Reopening in between must match that exact ticket.
+pub(super) fn finish_creation(st: &AppState,t: &Thread) -> Result<()> {
+    let mut db = st.store.conn();
+    let tx = db.transaction()?;
+    let row = tx.query_row("SELECT item,repo,branch,base,label,message FROM cloud_creation WHERE thread_id=?",
+        [&t.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+    if let Some((item,repo,branch,base,label,message)) = row {
+        ensure!(t.branch.as_ref()==Some(&branch) && t.base.as_ref()==Some(&base)
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND github_repo=?)",
+                params![t.project_id,repo],|r|r.get::<_,bool>(0))?,"Original cloud target changed");
+        crate::mcp::capture::prepare_initial(&st.paths.data,t,&repo,&label,&message,&item)?;
+        ensure!(tx.execute("DELETE FROM cloud_creation WHERE thread_id=? AND item=?",
+            params![t.id,item])?==1,"Creation request changed");
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 pub(super) fn enqueue(st: &AppState, sink: &Sink, thread: &str, label: &str, text: &str, brief: bool) -> Result<()> {
     let data = json!({"cloud_brief":brief});
@@ -48,6 +96,7 @@ pub(super) fn finish(store: &Store, sink: &Sink, id: &str, ticket: &str, status:
 
 pub(super) fn reconcile(st: &AppState, sink: &Sink, thread: &str) -> Result<()> {
     let t = st.store.thread(thread)?;
+    finish_creation(st,&t)?;
     if let Some(c) = crate::mcp::capture::pending(&st.paths.data,&t.project_id,thread)? {
         if let Some((_,Some(id))) = c.prepared()? {
             // The private ticket commits first. A crash before the timeline
