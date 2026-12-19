@@ -140,10 +140,28 @@ fn finish_stream(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> R
 
 /// Run one request to completion (blocking, with a time limit) and return its stdout.
 pub fn run_blocking(d: &DeviceConfig, request: &Value, timeout: Duration) -> Result<Vec<u8>> {
-    run_checked(d, request, timeout, false)
+    run_checked(d, request, timeout, OutputCheck::Normal)
 }
 
-fn run_checked(d: &DeviceConfig, request: &Value, timeout: Duration, require_quiet: bool) -> Result<Vec<u8>> {
+enum OutputCheck { Normal, RefListing, MissingRef }
+
+pub(crate) fn require_missing_ref(code: Option<i32>, stdout: &[u8], stderr: &str) -> Result<()> {
+    // show-ref --exists reserves 2 for absence. Other errors (including
+    // transport failures) cannot establish that the ref is missing.
+    if code != Some(2) || !stdout.is_empty() || stderr.trim() != "error: reference does not exist" {
+        bail!("Could not confirm that the ref is absent");
+    }
+    Ok(())
+}
+
+pub(crate) fn confirm_missing_ref(device: &str, cwd: &str, name: &str) -> Result<()> {
+    let request = json!({"op": "run", "program": "git", "args": ["show-ref", "--exists", name],
+        "cwd": cwd, "env_set": [["LC_ALL", "C"], ["GIT_TERMINAL_PROMPT", "0"]]});
+    run_checked(&get(device)?, &request, Duration::from_secs(120), OutputCheck::MissingRef)?;
+    Ok(())
+}
+
+fn run_checked(d: &DeviceConfig, request: &Value, timeout: Duration, check: OutputCheck) -> Result<Vec<u8>> {
     let plan = node_plan(d, request, &[]);
     let mut c = std::process::Command::new(&plan.program);
     c.args(&plan.args).current_dir(&plan.cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -174,6 +192,10 @@ fn run_checked(d: &DeviceConfig, request: &Value, timeout: Duration, require_qui
     let stdout = finish_stream(reader)?;
     let stderr = finish_stream(ereader)?;
     let stderr = String::from_utf8_lossy(&stderr);
+    if matches!(check, OutputCheck::MissingRef) {
+        require_missing_ref(status.code(), &stdout, &stderr)?;
+        return Ok(stdout);
+    }
     if !status.success() {
         let msg = stderr.trim();
         if let Some(m) = tailscale_check(msg) {
@@ -190,7 +212,7 @@ fn run_checked(d: &DeviceConfig, request: &Value, timeout: Duration, require_qui
         }
         bail!("{} ({}): {}", d.name, d.host, if msg.is_empty() { "failed" } else { msg });
     }
-    checked_output(stdout, &stderr, require_quiet)
+    checked_output(stdout, &stderr, matches!(check, OutputCheck::RefListing))
 }
 
 fn checked_output(stdout: Vec<u8>, stderr: &str, require_quiet: bool) -> Result<Vec<u8>> {
@@ -212,7 +234,7 @@ pub(crate) fn git_on(d: &DeviceConfig, cwd: &str, args: &[&str]) -> Result<Strin
         env.push(["GIT_NO_LAZY_FETCH", "1"]);
     }
     let out = run_checked(d, &json!({"op": "run", "program": "git", "args": args, "cwd": cwd, "env_set": env}),
-        Duration::from_secs(120), args.first() == Some(&"for-each-ref"))?;
+        Duration::from_secs(120), if args.first() == Some(&"for-each-ref") { OutputCheck::RefListing } else { OutputCheck::Normal })?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -259,6 +281,15 @@ pub(crate) fn remove_worktree(d: &DeviceConfig, project_id: &str, dir: &str, for
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_absence_is_evidence() {
+        let missing = "error: reference does not exist\n";
+        assert!(require_missing_ref(Some(2), b"", missing).is_ok());
+        assert!(require_missing_ref(Some(2), b"", "").is_err());
+        assert!(require_missing_ref(Some(255), b"", missing).is_err());
+        assert!(require_missing_ref(Some(0), b"", "").is_err());
+    }
 
     #[test]
     fn successful_device_listing_with_warnings_is_incomplete() {

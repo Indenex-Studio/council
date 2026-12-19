@@ -19,6 +19,17 @@ pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Res
     delivery_with_refs(wt, branch, base, start, |args| git(wt, args))
 }
 
+// for-each-ref silently omits dangling symbolic refs. Only accept an
+// omission after an exact lookup, which also detects a concurrently added ref.
+fn confirm_missing(wt: &Path, name: &str) -> Result<()> {
+    if let Some((device, path)) = wt.to_str().and_then(crate::devices::split) {
+        return crate::devices::confirm_missing_ref(device, path, name);
+    }
+    let out = std::process::Command::new("git").arg("-C").arg(wt)
+        .args(["show-ref", "--exists", name]).env("LC_ALL", "C").output()?;
+    crate::devices::require_missing_ref(out.status.code(), &out.stdout, &String::from_utf8_lossy(&out.stderr))
+}
+
 fn delivery_with_refs(
     wt: &Path, branch: &str, base: &str, start: Option<&str>,
     read_refs: impl FnOnce(&[&str]) -> Result<String>,
@@ -50,6 +61,11 @@ fn delivery_with_refs(
         return Ok(result);
     }
     let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
+    for name in [&published, &upstream, &local] {
+        if lookup(name).is_none() && confirm_missing(wt, name).is_err() {
+            return Ok(result);
+        }
+    }
     let pushed = lookup(&published);
     result.pushed = Some(pushed.is_some());
     if base.is_empty() || field("# branch.head ") != Some(branch) {
@@ -232,10 +248,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["worker", "main"] {
             let path = dir.join(name);
-            std::fs::write(&path, "broken\n").unwrap();
-            let d = delivery(r, "worker", "main", Some(&start)).unwrap();
-            assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
-            assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+            for contents in ["broken\n", "ref: refs/heads/missing\n"] {
+                std::fs::write(&path, contents).unwrap();
+                let d = delivery(r, "worker", "main", Some(&start)).unwrap();
+                assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
+                assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+            }
             std::fs::remove_file(&path).unwrap();
         }
     }
