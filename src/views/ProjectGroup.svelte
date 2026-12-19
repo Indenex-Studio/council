@@ -15,7 +15,7 @@
 </script>
 
 {#if projectId && chat.view?.chat.id === chatId && chat.view.chat.project_id === projectId && chat.view.chat.kind === "group"}
-  {#key projectId + ":" + chatId}<GroupChat />{/key}
+  {#key projectId + ":" + chatId + ":" + chat.view.chat.association_generation}<GroupChat />{/key}
 {:else}
   <div class="page small muted">{chat.error || "Loading…"} {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}</div>
 {/if}

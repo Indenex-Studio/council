@@ -103,8 +103,8 @@ it("rejects a round after A-B-A before any relink notification reaches the clien
   const sending = chat.postGroup(id, null, false);
   await stored.promise;
   draft.text = "new draft";
-  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "A", projectId: "B" });
-  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "B", projectId: "A" });
+  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "A", expectedGeneration: 1, projectId: "B" });
+  await mockInvoke("chat_set_project", { chatId: id, expectedProject: "B", expectedGeneration: 2, projectId: "A" });
   expect(chat.view?.chat.association_generation).toBe(1);
   release.resolve();
   await sending;
@@ -114,6 +114,13 @@ it("rejects a round after A-B-A before any relink notification reaches the clien
   const current = await read();
   expect(current.chat.association_generation).toBe(3);
   expect(current.running_group).toBe(false);
+  const stale = { id, chatId: id, expectedProject: "A", expectedGeneration: 1, projectId: "B" };
+  for (const cmd of ["group_summarize", "project_group_to_coordinator", "group_stop", "chat_set_project", "chat_delete"]) {
+    await expect(mockInvoke(cmd, stale)).rejects.toThrow("changed projects");
+  }
+  await expect(mockInvoke("knowledge_save", { entry: { source_kind: "chat", source_id: id, project_id: "A" }, expectedGeneration: 1 })).rejects.toThrow();
+  await expect(mockInvoke("parked_add", { sourceKind: "chat", sourceId: id, projectId: "A", expectedGeneration: 1 })).rejects.toThrow();
+  expect((await read()).chat.association_generation).toBe(3);
   expect(current.messages.filter(m => m.text === "original post")).toHaveLength(1);
   await expect(mockInvoke("group_post", { chatId: id, text: "stale", expectedProject: "A", expectedGeneration: 1 })).rejects.toThrow("changed projects");
 });
@@ -147,10 +154,10 @@ it("keeps cached group actions unavailable until verification and passes the ver
     for (const label of ["Save to Knowledge", "Park", "Round", "Delete"]) expect(button(label)?.disabled).toBe(false);
     button("Save to Knowledge")!.click();
     button("Park")!.click();
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({ source_kind: "chat", source_id: "G", project_id: "A" }));
-    expect(park).toHaveBeenCalledWith("A", "answer", "answer", { kind: "chat", id: "G", item: "m" }, true);
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ source_kind: "chat", source_id: "G", project_id: "A" }), 2);
+    expect(park).toHaveBeenCalledWith("A", "answer", "answer", { kind: "chat", id: "G", item: "m" }, true, 2);
     button("Delete")!.click();
-    expect(remove).toHaveBeenCalledExactlyOnceWith("G", "A");
+    expect(remove).toHaveBeenCalledExactlyOnceWith("G", "A", 2);
   } finally {
     await unmount(component);
   }

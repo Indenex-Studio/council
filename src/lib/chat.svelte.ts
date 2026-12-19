@@ -141,6 +141,7 @@ class ChatStore {
     const from = this.expectedProject;
     if (!this.contextReady || this.view?.chat.id !== id || this.view.chat.kind !== "group" ||
         from === project || groupDraft(id, from).posting) return false;
+    const generation = this.view.chat.association_generation;
     const visit = this.visit;
     this.relinking.add(id);
     this.request++;
@@ -150,7 +151,7 @@ class ChatStore {
     historyCache.drop("chat", id);
     let failure: string | undefined;
     try {
-      await api.chatSetProject(id, project, from);
+      await api.chatSetProject(id, project, from, generation);
     } catch (e) {
       failure = String(e);
     } finally {

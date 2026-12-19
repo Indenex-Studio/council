@@ -706,7 +706,7 @@ it("evicts before relink, ignores a late read and waits for fresh destination co
   await chat.open("G", "A");
   const reload = chat.reload();
   const relink = chat.relink("G", "B");
-  expect(api.chatSetProject).toHaveBeenCalledExactlyOnceWith("G", "B", "A");
+  expect(api.chatSetProject).toHaveBeenCalledExactlyOnceWith("G", "B", "A", 1);
   expect(chat.view).toBeNull();
   expect(historyCache.get("chat", "G", "A")).toBeUndefined();
   old.resolve(linkedView("A"));

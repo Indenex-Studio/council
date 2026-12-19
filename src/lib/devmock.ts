@@ -168,18 +168,18 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     if (cmd === "chat_delete" || cmd === "reply_stop") {
       const id = cmd === "chat_delete" ? args.id : messages.find(m => m.id === args.messageId)?.chat_id;
       const chat = chats.find(c => c.id === id);
-      if (!chat || chat.project_id !== args.expectedProject) throw new Error("Chat project changed");
+      if (!chat || chat.project_id !== args.expectedProject || args.expectedGeneration !== chat.association_generation) throw new Error("The chat changed projects");
     }
     const entry = args.entry as KnowledgeEntry | undefined;
     const source = cmd === "knowledge_save" ? entry?.source_kind : cmd === "parked_add" ? args.sourceKind : null;
     if (source === "chat") {
       const chat = chats.find(c => c.id === (entry?.source_id ?? args.sourceId));
-      if (!chat || chat.kind !== "group" || chat.project_id !== (entry?.project_id ?? args.projectId)) throw new Error("Group project changed");
+      if (!chat || chat.kind !== "group" || args.expectedGeneration !== chat.association_generation || chat.project_id !== (entry?.project_id ?? args.projectId)) throw new Error("Group project changed");
     }
     if (["group_stop", "group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
       const chat = chats.find(c => c.id === args.chatId);
       if (!chat || chat.kind !== "group" || chat.project_id !== args.expectedProject) throw new Error("Group project changed");
-      if ((cmd === "group_post" || cmd === "group_run") && args.expectedGeneration !== chat.association_generation) {
+      if (args.expectedGeneration !== chat.association_generation) {
         throw new Error("The group chat changed projects");
       }
       if (cmd === "chat_set_project") {

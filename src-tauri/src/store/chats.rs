@@ -104,34 +104,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn check_chat_project(&self, id: &str, expected: Option<&str>) -> Result<()> {
-        if self.chat(id)?.project_id.as_deref() != expected {
-            bail!("The chat's project changed. Reopen it before continuing.");
+    // GROUP_LINK is held through dispatch on desktop and Remote. A project
+    // ID alone cannot distinguish a delayed action after an A-B-A relink.
+    pub fn check_chat_project(&self, id: &str, expected: Option<&str>, generation: i64) -> Result<Chat> {
+        let chat = self.chat(id)?;
+        if chat.project_id.as_deref() != expected || chat.association_generation != generation {
+            bail!("The chat changed projects. Reopen it before continuing.");
         }
-        Ok(())
+        Ok(chat)
     }
 
-    pub fn check_chat_source(&self, kind: Option<&str>, id: Option<&str>, project: &str) -> Result<()> {
+    pub fn check_chat_source(&self, kind: Option<&str>, id: Option<&str>, project: &str, generation: Option<i64>) -> Result<()> {
         if kind == Some("chat") {
-            self.check_group_project(id.context("Missing source chat")?, Some(project))?;
+            self.check_group_dispatch(id.context("Missing source chat")?, Some(project), generation.context("Missing chat generation")?)?;
         }
         Ok(())
     }
 
-    pub fn check_group_project(&self, id: &str, expected: Option<&str>) -> Result<()> {
-        let chat = self.chat(id)?;
-        if chat.kind != "group" || chat.project_id.as_deref() != expected {
-            bail!("The group chat's project changed. Reopen it before sending.");
-        }
-        Ok(())
-    }
-
-    // Called under GROUP_LINK through dispatch, including Remote. Both the
-    // post and its subsequent round must match the original verified snapshot.
     pub fn check_group_dispatch(&self, id: &str, project: Option<&str>, generation: i64) -> Result<()> {
-        let chat = self.chat(id)?;
-        if chat.kind != "group" || chat.project_id.as_deref() != project || chat.association_generation != generation {
-            bail!("The group chat changed projects. Reopen it before starting a round.");
+        if self.check_chat_project(id, project, generation)?.kind != "group" {
+            bail!("Not a group chat");
         }
         Ok(())
     }
@@ -140,8 +132,13 @@ impl Store {
         Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ?1 AND status = 'running')", [id], |r| r.get(0))?)
     }
 
-    pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>) -> Result<()> {
-        self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
+    pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>, expected: Option<&str>, generation: i64) -> Result<()> {
+        if self.conn().execute(
+            "UPDATE chats SET project_id=?1 WHERE id=?2 AND kind='group' AND project_id IS ?3 AND association_generation=?4",
+            params![project_id, id, expected, generation],
+        )? != 1 {
+            bail!("The group chat changed projects. Reopen it before continuing.");
+        }
         Ok(())
     }
 
@@ -179,12 +176,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_chat(&self, id: &str) -> Result<()> {
-        let c = self.conn();
-        c.execute("DELETE FROM events WHERE owner_kind = 'seat' AND owner_id IN (SELECT id FROM seats WHERE chat_id = ?1)", params![id])?;
-        if c.execute("DELETE FROM chats WHERE id = ?1", params![id])? == 0 {
-            bail!("no chat with id {id}");
+    pub fn delete_chat(&self, id: &str, expected: Option<&str>, generation: i64) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM events WHERE owner_kind = 'seat' AND owner_id IN (SELECT id FROM seats WHERE chat_id = ?1)", params![id])?;
+        if tx.execute("DELETE FROM chats WHERE id=?1 AND project_id IS ?2 AND association_generation=?3", params![id, expected, generation])? != 1 {
+            bail!("The chat changed projects or was deleted. Reopen it before continuing.");
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -343,11 +342,15 @@ mod tests {
         s.set_chat_project(&id, "A").unwrap();
         let posted = s.chat(&id).unwrap().association_generation;
         s.check_group_dispatch(&id, Some("A"), posted).unwrap();
-        s.set_chat_project_opt(&id, Some("B")).unwrap();
-        s.set_chat_project_opt(&id, Some("A")).unwrap();
+        s.set_chat_project_opt(&id, Some("B"), Some("A"), posted).unwrap();
+        s.set_chat_project_opt(&id, Some("A"), Some("B"), posted + 1).unwrap();
         assert!(s.check_group_dispatch(&id, Some("A"), posted).is_err());
         s.check_group_dispatch(&id, Some("A"), posted + 2).unwrap();
-        s.set_chat_project_opt(&id, None).unwrap();
+        assert!(s.delete_chat(&id, Some("A"), posted).is_err());
+        assert!(s.set_chat_project_opt(&id, None, Some("A"), posted).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", Some(posted)).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", None).is_err());
+        s.set_chat_project_opt(&id, None, Some("A"), posted + 2).unwrap();
         assert!(s.check_group_dispatch(&id, None, 0).is_err());
         s.check_group_dispatch(&id, None, posted + 3).unwrap();
     }
@@ -356,22 +359,21 @@ mod tests {
     fn group_actions_require_the_current_association_including_unlinked() {
         let s = Store::in_memory().unwrap();
         let id = s.create_chat("group", "Context").unwrap().id;
-        s.check_group_project(&id, None).unwrap();
-        assert!(s.check_group_project(&id, Some("A")).is_err());
+        s.check_group_dispatch(&id, None, 0).unwrap();
+        assert!(s.check_group_dispatch(&id, Some("A"), 0).is_err());
         s.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'Test', 1)", []).unwrap();
-        s.set_chat_project_opt(&id, Some("A")).unwrap();
-        assert!(s.check_group_project(&id, None).is_err());
-        assert!(s.check_group_project(&id, Some("B")).is_err());
-        s.check_group_project(&id, Some("A")).unwrap();
-        s.check_chat_project(&id, Some("A")).unwrap();
-        s.check_chat_source(Some("chat"), Some(&id), "A").unwrap();
-        assert!(s.check_chat_source(Some("chat"), None, "A").is_err());
-        assert!(s.check_chat_source(Some("chat"), Some(&id), "B").is_err());
-        assert!(s.check_chat_project(&id, None).is_err());
-        s.set_chat_project_opt(&id, None).unwrap();
-        assert!(s.check_chat_project(&id, Some("A")).is_err());
-        assert!(s.check_chat_source(Some("chat"), Some(&id), "A").is_err());
-        s.check_chat_project(&s.create_chat("ask", "Ask").unwrap().id, None).unwrap();
+        s.set_chat_project_opt(&id, Some("A"), None, 0).unwrap();
+        assert!(s.check_group_dispatch(&id, None, 1).is_err());
+        assert!(s.check_group_dispatch(&id, Some("B"), 1).is_err());
+        s.check_group_dispatch(&id, Some("A"), 1).unwrap();
+        s.check_chat_source(Some("chat"), Some(&id), "A", Some(1)).unwrap();
+        assert!(s.check_chat_source(Some("chat"), None, "A", Some(1)).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "B", Some(1)).is_err());
+        assert!(s.check_chat_project(&id, None, 1).is_err());
+        s.set_chat_project_opt(&id, None, Some("A"), 1).unwrap();
+        assert!(s.check_chat_project(&id, Some("A"), 2).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", Some(2)).is_err());
+        s.check_chat_project(&s.create_chat("ask", "Ask").unwrap().id, None, 0).unwrap();
         assert!(!s.has_running_message(&id).unwrap());
         s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "summary", label: "", text: "", status: "running", exchange: 0 }).unwrap();
         assert!(s.has_running_message(&id).unwrap());
@@ -424,7 +426,7 @@ mod tests {
         assert_eq!(s.recent_chats(10).unwrap().len(), 1);
         s.set_chat_kind(&c.id, "group").unwrap();
         assert_eq!(s.chat(&c.id).unwrap().kind, "group");
-        s.delete_chat(&c.id).unwrap();
+        s.delete_chat(&c.id, None, 0).unwrap();
         assert!(s.chat(&c.id).is_err());
         assert!(s.messages(&c.id).unwrap().is_empty(), "messages cascade");
         assert_eq!(s.event_count(&seat.id), 0);

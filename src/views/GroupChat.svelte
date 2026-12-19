@@ -22,7 +22,8 @@
   // callbacks must still point at the same draft after the component unmounts.
   const id = untrack(() => v.chat.id);
   const association = untrack(() => v.chat.project_id);
-  const ready = $derived(chat.contextReady && v.chat.id === id && v.chat.project_id === association);
+  const generation = untrack(() => v.chat.association_generation);
+  const ready = $derived(chat.contextReady && v.chat.association_generation === generation && v.chat.id === id && v.chat.project_id === association);
   const draft = groupDraft(id, association);
   const onDictation = $derived(draft.capture(joinText));
   let summarizer = $state<string>("");
@@ -67,7 +68,7 @@
   async function remove() {
     if (!ready || !confirm(`Delete “${v.chat.title}”? This can't be undone.`)) return;
     const id = v.chat.id;
-    if ((await chat.run(() => api.chatDelete(id, association))) !== undefined) {
+    if ((await chat.run(() => api.chatDelete(id, association, generation))) !== undefined) {
       await chat.loadRecent();
     }
   }
@@ -91,14 +92,14 @@
     const pid = v.chat.project_id;
     const last = v.latest_summary;
     if (!ready || !pid || !last) return;
-    const ok = await chat.run(() => saveMessage(pid, last, "summary", "chat", v.chat.id));
+    const ok = await chat.run(() => saveMessage(pid, last, "summary", "chat", v.chat.id, generation));
     if (ok !== undefined) summarySaved = true;
   }
   async function toCoordinator() {
     const pid = v.chat.project_id;
     if (!ready || !pid) return;
     const id = v.chat.id;
-    const ok = await chat.run(() => api.projectGroupToCoordinator(id, pid));
+    const ok = await chat.run(() => api.projectGroupToCoordinator(id, pid, generation));
     if (ok !== undefined && chat.view?.chat.id === id) app.view = { kind: "project", id: pid, section: "chat" };
   }
 </script>
@@ -131,7 +132,7 @@
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
-        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} {ready} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
+        <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} {ready} {generation} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
     <JumpNav {scroller} reveal={() => v.has_older && chat.older(undefined, true)} key={"chat:" + v.chat.id} mine=".user" />
@@ -153,7 +154,7 @@
           {#if chat.group?.speaker}Round {chat.group.round} of {chat.group.rounds} · {chat.group.speaker} is replying{:else}Working…{/if}
         </span>
         <span class="grow"></span>
-        <button class="primary" onclick={() => chat.run(() => api.groupStop(id, association))}>Stop</button>
+        <button class="primary" onclick={() => chat.run(() => api.groupStop(id, association, generation))}>Stop</button>
       {:else}
         <button onclick={() => chat.run(() => api.groupRun(id, 1, null, association, v.chat.association_generation))} title="Each model replies once">Round</button>
         <span class="row small">
@@ -164,7 +165,7 @@
         </span>
         <span class="grow"></span>
         <span class="row small">
-          <button onclick={() => chat.run(() => api.groupSummarize(id, summarizer, association))}>Summarize with</button>
+          <button onclick={() => chat.run(() => api.groupSummarize(id, summarizer, association, generation))}>Summarize with</button>
           <select bind:value={summarizer} aria-label="Model that summarizes" class="who-sel">
             {#each seats as s (s.id)}<option value={s.account_id}>{s.label}</option>{/each}
           </select>

@@ -8,13 +8,13 @@
   import { artifacts } from "./artifacts.svelte";
   import { parkMessage, saveMessage } from "./knowledge";
 
-  let { m, kind, account, compact = false, retry = true, ready = true, projectId = null, chatId = null }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; ready?: boolean; projectId?: string | null; chatId?: string | null } = $props();
+  let { m, kind, account, compact = false, retry = true, ready = true, projectId = null, chatId = null, generation = 0 }: { m: Message; kind: BackendKind; account: string; compact?: boolean; retry?: boolean; ready?: boolean; projectId?: string | null; chatId?: string | null; generation?: number } = $props();
   let saved = $state(false);
   let parked = $state(false);
   async function park() {
     if (!ready || !projectId || !chatId) return;
     try {
-      await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id });
+      await parkMessage(projectId, text, { kind: "chat", id: chatId, item: m.id }, generation);
       parked = true;
     } catch (e) {
       chat.error = String(e);
@@ -23,7 +23,7 @@
   async function save() {
     if (!ready || !projectId) return;
     try {
-      await saveMessage(projectId, text, m.speaker === "summary" ? "summary" : "note", "chat", chatId);
+      await saveMessage(projectId, text, m.speaker === "summary" ? "summary" : "note", "chat", chatId, generation);
       saved = true;
     } catch (e) {
       chat.error = String(e);
@@ -101,7 +101,7 @@
 
   <footer class="row small">
     {#if running}
-      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id, projectId))} disabled={!ready}>Stop</button>
+      <button class="ghost" onclick={() => chat.run(() => api.replyStop(m.id, projectId, generation))} disabled={!ready}>Stop</button>
     {:else}
       <button class="ghost" onclick={copy} disabled={!text}>{copied ? "Copied" : "Copy"}</button>
       {#if ready && retry}<button class="ghost" onclick={() => chat.retry(m.id)}>Retry</button>{/if}
