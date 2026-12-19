@@ -440,6 +440,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         }
         (ctx, paused, err_text)
     };
+    // Fence any outstanding MCP reads before publishing the terminal status.
+    st.grants.revoke_thread(&thread_id);
     let _ = st.store.close_open_approvals(&thread_id);
     let final_status = status::after_exit(&ctx.status, ctx.stopping);
     let why = if final_status == "failed" {

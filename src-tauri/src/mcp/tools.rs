@@ -558,8 +558,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let (_, label) = author(st, g);
             let question = s(args, "question")?.chars().take(2000).collect::<String>();
-            let d = st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)?;
-            wait_decision(st, g, d, &question).await
+            wait_decision(st, g, &question, || st.store.add_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id)).await
         }
         "record_review" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -711,7 +710,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let status = s(args, "status")?;
             let key = board_key.context("No board")?;
             let repo = repo_of(st, g)?;
-            let b = board_of(st, &key, false).await?;
+            let b = initial_board(st, g, &key, board_of(st, &key, false)).await?;
             let card = b.issue_card(&repo, n)?;
             if !confirm(st, g, &format!("Move {repo}#{n} “{}” to {status} on board {}", card.title, key.board)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
@@ -786,6 +785,19 @@ fn repo_of(st: &AppState, g: &Grant) -> Result<String> {
     st.store.project(&g.project_id)?.github_repo.context("This project has no GitHub repo set (Project → Settings)")
 }
 
+async fn initial_board(st: &AppState, g: &Grant, key: &crate::store::BoardKey,
+    refresh: impl std::future::Future<Output = Result<crate::github::board::Board>>,
+) -> Result<crate::github::board::Board> {
+    let board = refresh.await?;
+    decision_write(st, g, || {
+        if !st.settings().github_enabled || key.project != g.project_id {
+            bail!("The board is no longer available");
+        }
+        key.current(&st.store.conn())?;
+        Ok(board)
+    })
+}
+
 /// Confirmation applies only to the original session, board and issue. The
 /// refresh may outlive the worker or a grant, so check again after it resolves.
 async fn finish_board_move(
@@ -843,27 +855,44 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
     }
     let recommended = args["recommended"].as_i64().filter(|r| (*r as usize) < options.len());
     let (_, label) = author(st, g);
-    let d = st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)?;
-    wait_decision(st, g, d, &question).await
+    wait_decision(st, g, &question, || st.store.add_decision(&g.project_id, &g.thread_id, &label, &question, &options, recommended)).await
 }
 
-/// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
-async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
+fn decision_write<T>(st: &AppState, g: &Grant, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    routine::with_current(st, &g.thread_id, &g.policy, || st.grants.with_active(g, write))
+}
+
+/// Acquire the waiter map before creating the card. An outstanding read or lock
+/// wait must never give a retired session a chance to update its replacement.
+async fn wait_decision(st: &Arc<AppState>, g: &Grant, question: &str,
+    create: impl FnOnce() -> Result<crate::store::Decision>) -> Result<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    st.decision_waiters.lock().await.insert(d.id.clone(), tx);
+    let mut waiters = st.decision_waiters.lock().await;
+    let (d, before) = decision_write(st, g, || {
+        let t = st.store.thread(&g.thread_id)?;
+        if t.project_id != g.project_id || !matches!(t.status.as_str(), "starting" | "working" | "idle") {
+            bail!("The requesting session is no longer available");
+        }
+        let d = create()?;
+        st.store.set_thread_status(&g.thread_id, "waiting_for_you", None)?;
+        Ok((d, t.status))
+    })?;
+    waiters.insert(d.id.clone(), tx);
+    drop(waiters);
     let sink = st.sink();
-    let before = st.store.thread(&g.thread_id).map(|t| t.status).unwrap_or_default();
-    let _ = st.store.set_thread_status(&g.thread_id, "waiting_for_you", None);
     emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you"}));
     projects::status_changed(st, &g.thread_id, &before, "waiting_for_you");
     sink("decision", json!({"decision": d}));
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
     let answer = tokio::time::timeout(ASK_WAIT, rx).await;
     st.decision_waiters.lock().await.remove(&d.id);
-    if !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy) {
-        bail!("The session expired while waiting for confirmation");
-    }
-    let _ = st.store.set_thread_status(&g.thread_id, "working", None);
+    decision_write(st, g, || {
+        let n = st.store.conn().execute(
+            "UPDATE threads SET status='working', updated_at=?1 WHERE id=?2 AND status='waiting_for_you'",
+            rusqlite::params![crate::store::now_ms(), g.thread_id])?;
+        if n != 1 { bail!("The requesting session is no longer waiting"); }
+        Ok(())
+    })?;
     emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
     projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
     match answer {
@@ -949,7 +978,7 @@ mod github_tool_tests {
     #[tokio::test]
     async fn board_move_rechecks_session_and_policy_after_refresh() {
         let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
-        for transition in ["session", "grant", "policy"] {
+        for transition in ["session", "grant", "policy", "initial-stop", "initial-replace", "initial-policy"] {
             let dir = tempfile::tempdir().unwrap();
             let (st, log) = crate::github::fake_gh_tests::state_with_fake_gh(dir.path());
             let p = st.store.create_project(&ProjectInput {
@@ -978,6 +1007,35 @@ mod github_tool_tests {
                 resume.await.unwrap();
                 Ok(board.clone())
             };
+            if transition.starts_with("initial-") {
+                let st = Arc::new(st);
+                let pending = async {
+                    initial_board(&st, &g, &key, refresh).await?;
+                    confirm(&st, &g, "Move issue").await
+                };
+                let change = async {
+                    waiting.await.unwrap();
+                    if transition == "initial-policy" {
+                        routine::invalidate(&st, Some(&p.id)).unwrap();
+                    } else {
+                        st.grants.revoke_thread(&c.id);
+                        if transition == "initial-replace" {
+                            st.grants.issue(Grant { session: "replacement".into(), ..g.clone() });
+                        }
+                    }
+                    let status = if transition == "initial-stop" { "stopped" } else { "working" };
+                    st.store.set_thread_status(&c.id, status, None).unwrap();
+                    complete.send(()).unwrap();
+                    status
+                };
+                let (result, status) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(pending, change) }).await.unwrap();
+                assert!(result.is_err());
+                assert_eq!(st.store.thread(&c.id).unwrap().status, status);
+                assert!(st.store.decisions(&p.id).unwrap().is_empty());
+                assert!(st.decision_waiters.lock().await.is_empty());
+                assert!(!std::fs::read_to_string(log).unwrap().contains("item-edit"));
+                continue;
+            }
             let pending = finish_board_move(&st, &g, &key, "X/H", &board, 5671, "In Progress", refresh);
             let change = async {
                 waiting.await.unwrap();

@@ -87,6 +87,12 @@ pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&data)?)))
 }
 
+pub(crate) fn with_current<T>(st: &AppState, id: &str, expected: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _lock = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    ensure!(current(st, id, expected), "The session policy expired while waiting for confirmation");
+    write()
+}
+
 pub fn current(st: &AppState, id: &str, expected: &str) -> bool {
     st.store
         .thread(id)

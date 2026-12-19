@@ -46,6 +46,14 @@ impl Grants {
     pub fn active(&self, session: &Grant) -> bool {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).values().any(|g| g.session == session.session && g.thread_id == session.thread_id)
     }
+    /// Serialize short decision writes with token revocation and seat replacement.
+    pub(super) fn with_active<T>(&self, g: &Grant, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tokens = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(tokens.values().any(|v| v.session == g.session && v.thread_id == g.thread_id
+            && v.project_id == g.project_id && v.owner == g.owner && v.policy == g.policy),
+            "The session expired while waiting for confirmation");
+        write()
+    }
     pub fn get(&self, token: &str) -> Option<Grant> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).get(token).cloned()
     }
