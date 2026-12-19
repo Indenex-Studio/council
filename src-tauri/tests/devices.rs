@@ -76,6 +76,15 @@ async fn worker_runs_on_another_computer() {
     let laptop = DeviceConfig { name: "laptop".into(), host: "laptop".into(), council: String::new(), repos: [(project.id.clone(), "~/Hearthwood/".to_string())].into() };
     devices::set(&[laptop.clone()], &p.runtime);
 
+    // A traversal can point at a real checkout. Reject it before fetch or worktree creation.
+    let mut invalid = laptop.clone();
+    invalid.repos.insert(project.id.clone(), "~/Hearthwood/../Hearthwood".into());
+    assert!(devices::add_worktree(&invalid, &project.id, "must-not-exist", "main").is_err());
+    let git_dir = lap_home.join("Hearthwood/.git");
+    assert!(!git_dir.join("FETCH_HEAD").exists());
+    assert!(!git_dir.join("refs/heads/must-not-exist").exists());
+    assert!(!git_dir.join("worktrees").exists());
+
     // What's there.
     let hello = devices::hello(laptop.clone()).await.unwrap();
     assert_eq!(hello["home"].as_str().unwrap(), lap_home.to_str().unwrap());

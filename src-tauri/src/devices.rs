@@ -13,6 +13,7 @@
 //! work unchanged.
 
 use crate::backends::CommandPlan;
+use crate::projects::workspace::check_path;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,9 +65,7 @@ pub fn validate(d: &DeviceConfig) -> Result<()> {
         bail!("Council's path on the device may only use letters, digits and . _ / ~ -");
     }
     for p in d.repos.values() {
-        if !(p.starts_with('/') || p.starts_with("~/")) || p.contains('\n') {
-            bail!("Repo folders on a device are full paths (or start with ~/)");
-        }
+        check_path(p).context("invalid device repository folder")?;
     }
     Ok(())
 }
@@ -214,8 +213,11 @@ pub fn repo_on(d: &DeviceConfig, project_id: &str) -> Result<String> {
 /// Make the worker's worktree on the device: fetch the base branch and branch off what's on GitHub
 /// (the device's checkout may be behind). Returns the folder there.
 pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str) -> Result<String> {
+    // Stored settings may predate path validation. Check both paths before even fetching.
+    validate(d)?;
     let repo = repo_on(d, project_id)?;
     let dir = format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"));
+    check_path(&dir)?;
     let _ = git(&d.name, &repo, &["fetch", "-q", "origin", base]);
     let start = if git(&d.name, &repo, &["rev-parse", "-q", "--verify", &format!("origin/{base}")]).is_ok() { format!("origin/{base}") } else { base.to_string() };
     git(&d.name, &repo, &["worktree", "add", "-q", "-b", branch, &dir, &start]).with_context(|| format!("making the worktree on {}", d.name))?;
@@ -224,6 +226,8 @@ pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str
 
 pub fn remove_worktree(device: &str, project_id: &str, dir: &str, force: bool) -> Result<()> {
     let d = get(device)?;
+    validate(&d)?;
+    check_path(dir)?;
     let repo = repo_on(&d, project_id)?;
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -252,6 +256,23 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn malformed_device_paths_fail_before_git() {
+        // No registered device or SSH needed. Getting as far as git would fail with "No device".
+        let mut d = DeviceConfig { name: "fixture".into(), host: "fixture".into(), ..Default::default() };
+        for path in ["~/repo/../other", "/repo/./other", "~/@laptop:~/repo", "~/~/repo", "/repo//other", "~//repo"] {
+            d.repos.insert("p".into(), path.into());
+            assert!(validate(&d).is_err(), "{path}");
+            let error = add_worktree(&d, "p", "worker", "main").unwrap_err();
+            assert!(error.to_string().contains("invalid device repository folder"), "{error:#}");
+        }
+        d.repos.clear();
+        d.repos.insert("../escape".into(), "~/repo/".into());
+        validate(&d).unwrap();
+        let error = add_worktree(&d, "../escape", "worker", "main").unwrap_err();
+        assert!(error.to_string().contains("malformed device path"), "{error:#}");
     }
 
     #[test]
