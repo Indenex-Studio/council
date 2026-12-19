@@ -43,21 +43,13 @@
 
   /** Who answers the next message: "" = everyone, else a seat id. */
   let to = $state("");
-  async function post() {
-    if (!draft.text.trim()) return;
-    const owner = draft;
-    const id = v.chat.id;
-    const t = owner.text;
+  function post() {
+    const t = draft.text;
     // "@Claude …" (a seat's name, or its first word) is for that model only.
     const at = t.match(/^\s*@([\w.-]+)/)?.[1]?.toLowerCase();
     const named = at ? seats.find((s) => s.label.toLowerCase() === at || s.label.toLowerCase().split(/[\s(]/)[0] === at) : undefined;
     const only = named?.id ?? (to || null);
-    const ok = await chat.run(() => api.groupPost(v.chat.id, t));
-    if (ok === undefined) return;
-    if (owner.text === t) owner.text = "";
-    if (chat.view?.chat.id !== id) return;
-    // Posting while idle starts a round; while running, the message joins the next turns.
-    if (!running) await chat.run(() => api.groupRun(id, 1, only));
+    void chat.postGroup(v.chat.id, only, running);
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -133,6 +125,7 @@
     <div class="small notice">The {chat.group.trimmed} oldest messages are no longer sent to the models (the conversation is over about 60,000 characters). Your first message is always kept.</div>
   {/if}
   {#if chat.group?.error}<div class="error-box small">Stopped: {chat.group.error}</div>{/if}
+  {#if draft.postError}<div class="error-box small">{draft.postError}</div>{/if}
   {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
 
   <div class="controls card">
@@ -172,7 +165,7 @@
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
       </select>
-      <button class="primary" onclick={post} disabled={!draft.text.trim()}>Send</button>
+      <button class="primary" onclick={post} disabled={draft.posting || !draft.text.trim()}>Send</button>
     </div>
   </div>
 </div>

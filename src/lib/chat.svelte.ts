@@ -1,7 +1,7 @@
 // The open chat (Ask or group) and live updates from the Rust side.
 import { api, onEvent, type ChatEvent, type ChatView, type GroupState, type Chat, type AccountLimit } from "./api.svelte";
 import { tick } from "svelte";
-import { anchor, PAGE } from "./timeline.svelte";
+import { anchor, draftFor, PAGE } from "./timeline.svelte";
 import { historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
 import { Flash } from "./flash.svelte";
 
@@ -162,6 +162,34 @@ class ChatStore {
     } catch (e) {
       this.error = String(e);
       return undefined;
+    }
+  }
+
+  // A post belongs to the originating chat even if the composer unmounts. Keep
+  // the lock on its draft so a quick return cannot submit the same post twice.
+  async postGroup(id: string, only: string | null, running: boolean) {
+    const draft = draftFor("group:" + id);
+    if (draft.posting || !draft.text.trim()) return;
+    const revision = draft.revision;
+    const project = this.view?.chat.project_id;
+    let removed = false;
+    const stop = onForget(removal => {
+      if (!removal || (removal.kind === "chat" && removal.id === id) ||
+          (removal.kind === "project" && removal.id === project)) removed = true;
+    });
+    draft.posting = true;
+    draft.postError = "";
+    try {
+      await api.groupPost(id, draft.text);
+      if (removed) return;
+      if (draft.revision === revision) draft.text = "";
+      // An active round already picks up the posted message.
+      if (!running) await api.groupRun(id, 1, only);
+    } catch (e) {
+      if (!removed) draft.postError = String(e);
+    } finally {
+      draft.posting = false;
+      stop();
     }
   }
 
