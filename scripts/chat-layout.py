@@ -248,24 +248,38 @@ async def measure(browser, width):
         for (const thread_id of ["c1","r1"]) emit({kind:"status", thread_id, status:"idle"});
         await settle();
         const samples = [];
-        for (const layout of ["same","separate"]) for (const first of ["c1","r1"])
-        for (const reading of ["c1","r1","auto"]) {
+        // A long reply permits an unambiguous manual read 510px into it.
+        // Exercise each seat as the short sibling, including a bottom-clamped
+        // reviewer whose first line cannot yet reach the usual 12px inset.
+        const cases = [];
+        for (const short of ["r1","c1",null]) {
+            for (const layout of ["same","separate"]) for (const first of ["r1","c1"]) {
+                cases.push({short,layout,first,reading:"auto",pending:false});
+                for (const reading of ["c1","r1"]) {
+                    if (reading === short) continue;
+                    for (const pending of [true,false]) cases.push({short,layout,first,reading,pending});
+                }
+            }
+        }
+        for (const scenario of cases) {
+            const {short,layout,first,reading,pending} = scenario;
             const round = samples.length;
             const replies = {};
             s.dispatchEvent(new Event("latest"));
             await frame();
             input.focus();
             const auto = reading==="auto";
-            if (!auto) await typeDraft("compose", 3);
+            const typing = !auto && !pending;
+            if (typing) await typeDraft("compose", 3);
             const held = s.scrollTop;
             for (const thread_id of ["c1","r1"]) {
-                const id = thread_id+"-reply-"+round;
-                const text = id+"\n\n"+"streaming text\n\n".repeat(55);
+                const id = thread_id+"-reply-"+round+"!";
+                const text = thread_id===short ? id : id+"\n\n"+"streaming text\n\n".repeat(55);
                 replies[thread_id] = {kind:"assistant", thread_id, id, text, label:"Seat", data:null};
                 emit({kind:"delta", thread_id, text});
                 await frame();
             }
-            const typingDrift = auto ? 0 : s.scrollTop-held;
+            const typingDrift = typing ? s.scrollTop-held : 0;
             const marker = replies[auto ? "r1" : reading].id;
             const y = () => {
                 const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.includes(marker));
@@ -273,11 +287,14 @@ async def measure(browser, width):
                 return rows[0].getBoundingClientRect().top;
             };
             if (!auto) s.scrollTop += y()-s.getBoundingClientRect().top+510;
-            await frame();
+            // Pending cases must finish within the scrollTop assignment's task.
+            if (!pending) await frame();
             const before = y();
             const start = before-s.getBoundingClientRect().top;
-            if (auto ? start < 0 || start > 80 : Math.abs(start+510) > 1)
-                throw Error("Wrong initial anchor: "+start);
+            const validStart = auto
+                ? short==="r1" ? start > 80 && start < s.clientHeight : start >= 0 && start <= 80
+                : Math.abs(start+510) <= 1;
+            if (!validStart) throw Error("Wrong initial anchor: "+JSON.stringify({scenario,start}));
             let drift = 0;
             const finish = id => {
                 const item = {...replies[id], created_at:100+snapshot.items.length};
@@ -296,14 +313,19 @@ async def measure(browser, width):
             if (layout==="separate") await measureFinish();
             finish(first==="c1"?"r1":"c1");
             await measureFinish();
-            samples.push({layout,first,reading,drift,typingDrift,focus:document.activeElement===input &&
-                (auto || (input.selectionStart===3 && input.value==="compose"))});
+            samples.push({...scenario,start,drift,typingDrift,focus:document.activeElement===input &&
+                (!typing || (input.selectionStart===3 && input.value==="compose"))});
         }
         return samples;
     }""")
-    print(width, seats, flush=True)
+    for mode in ("same", "separate"):
+        batch = [row for row in seats if row["layout"] == mode]
+        print(width, mode, len(batch), "worst", max(batch, key=lambda row: row["drift"]),
+              "pending", max(row["drift"] for row in batch if row["pending"]),
+              "short reviewer", next(row for row in batch if row["short"]=="r1" and row["reading"]=="auto"),
+              flush=True)
     assert abs(surfaces["ask"]["nested"]) <= 1
-    assert len(seats) == 12
+    assert len(seats) == 44
     for sample in seats:
         assert sample["drift"] <= 1 and abs(sample["typingDrift"]) <= 1 and sample["focus"]
     for surface in surfaces.values():
@@ -316,7 +338,7 @@ async def measure(browser, width):
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=which("chromium"))
-        results = [await measure(browser, width) for width in (1440, 720)]
+        results = await asyncio.gather(*(measure(browser, width) for width in (1440, 720)))
         await browser.close()
     for r in results:
         assert 0 <= r["start"] <= 80 and r["drift"] <= 1
