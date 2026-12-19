@@ -36,7 +36,7 @@ Nested creates require an existing pinned parent. Council resolves it with `open
 
 ## Cleanup and recovery
 
-Linux does not provide an atomic unlink conditioned on the inode Council reviewed. A read lease cannot prevent a name from being replaced. Council therefore performs no named deletion on either success or failure. The former edit exchange would have left a displaced original needing unsafe cleanup, so managed edits remain disabled.
+Linux does not provide an atomic unlink conditioned on the inode Council reviewed. A read lease cannot prevent a name from being replaced. Council therefore performs no named deletion on either success or failure. The former edit exchange would have left a displaced original needing unsafe cleanup, so managed edits remain disabled. This applies to both owner and delegated approvals at every depth. If an editor atomically saves a new inode at the target, Council never exchanges names to restore an earlier version. A failed final create check reports a conflict and leaves the editor’s save at the visible target, even when the saved bytes match the proposal. There is no fallback to a provider write.
 
 If a nested transfer or post-publication check fails after staging, Council expires the request and reports that automatic cleanup was unsafe. Inspect the target and any `.council-patch-*` entry at the checkout root before retrying or committing. The staging name may point to another writer’s file, or the writer may already have moved it. Do not blindly delete or stage it. A concurrent rename within the pinned checkout can still change which name refers to an inode. A failure does not establish whether publication occurred. There is no automatic rollback or retry.
 

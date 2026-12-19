@@ -474,6 +474,89 @@ mod tests {
     }
 
     #[test]
+    fn managed_atomic_save_after_transfer_never_rolls_back_visible_target() {
+        // Inject at the boundary between transfer and final target validation.
+        // The root-only fixture exercises the post-check without assuming
+        // Landlock support or enabling an edit exchange.
+        for saved in ["editor saved\n", "reviewed\n"] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path();
+            let target = root.join("notes.md");
+            let scratch = root.join("editor.tmp");
+            let patch = op(root, "notes.md", "reviewed\n", "add").prepare().unwrap();
+            let temp = patch.anonymous().unwrap();
+            fs::write(&scratch, saved).unwrap();
+            let editor = File::open(&scratch).unwrap();
+            let mut retained = None;
+            let failure = patch
+                .publish_staged(&temp, |name| {
+                    let stage = root.join(name.to_str().unwrap());
+                    fs::rename(&stage, &target)?;
+                    assert_eq!(fs::metadata(&target)?.ino(), temp.metadata()?.ino());
+                    // Another writer now owns the former staging name. A stale
+                    // rollback would swap that file with the editor's fresh inode.
+                    fs::write(&stage, "unrelated\n")?;
+                    let prior = File::open(&stage)?;
+                    retained = Some((stage, prior));
+                    std::thread::scope(|s| {
+                        s.spawn(|| fs::rename(&scratch, &target)).join().unwrap()
+                    })?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(failure.is::<StagingFailure>());
+            let (stage, prior) = retained.unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().ino(),
+                editor.metadata().unwrap().ino()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), saved);
+            assert_eq!(
+                fs::metadata(&stage).unwrap().ino(),
+                prior.metadata().unwrap().ino()
+            );
+            assert_eq!(fs::read_to_string(stage).unwrap(), "unrelated\n");
+            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn managed_atomic_save_during_edit_review_keeps_editor_inode_visible() {
+        let d = tempfile::tempdir().unwrap();
+        for name in [
+            "notes.md",
+            "docs/api/notes.md",
+            "src/lib/code.rs",
+            "tests/fixtures/data.json",
+        ] {
+            let root = d.path();
+            let target = root.join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, "1\n").unwrap();
+            let edit = op(root, name, "@@ -1 +1 @@\n-1\n+2\n", "update");
+            let preview = edit.read_patch().unwrap();
+            let scratch = target.with_extension("tmp");
+            fs::write(&scratch, "3\n").unwrap();
+            let editor = File::open(&scratch).unwrap();
+            fs::rename(&scratch, &target).unwrap();
+            assert!(!edit.supported());
+            assert!(edit.policy_request().is_none());
+            assert!(edit.prepare().is_err());
+            assert!(preview.publish().is_err());
+            assert_eq!(
+                fs::metadata(&target).unwrap().ino(),
+                editor.metadata().unwrap().ino()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "3\n");
+            assert!(!fs::read_dir(root).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".council-patch-")));
+        }
+    }
+
+    #[test]
     fn managed_failed_transfer_preserves_stage_and_reports_cleanup() {
         // Run the real staging code. Inject a failed syscall and race its
         // return, precisely where the former cleanup would unlink by name.
