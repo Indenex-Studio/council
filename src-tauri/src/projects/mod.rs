@@ -1156,6 +1156,22 @@ mod tests {
         assert_eq!(st.store.answer_batch(&t.id).unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn stale_approval_clicks_never_reach_the_replacement_session() {
+        let (_dir, st, _, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id, "Worker", "Task", "codex", "a", None, "read_only", "user").unwrap();
+        let card = st.store.add_item(&t.id, "approval", "Bash", "Run?", None, Some("open"), None).unwrap();
+        st.store.expire_approvals(&t.id).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), tx);
+        for (allow, remember) in [(true, false), (true, true), (false, false)] {
+            let err = answer(&st, &t.id, &card.id, allow, remember).await.unwrap_err();
+            assert!(err.to_string().contains("isn't open"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("expired"));
+    }
+
     fn setup(with_repo: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Events, Project) {
         let t = tempfile::tempdir().unwrap();
         let p = Paths::under(t.path());

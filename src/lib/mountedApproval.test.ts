@@ -1,0 +1,74 @@
+// @vitest-environment jsdom
+import { expect, test, vi } from "vitest";
+import { mount, tick, unmount } from "svelte";
+import ProjectChat from "../views/ProjectChat.svelte";
+import { projects } from "./projects.svelte";
+import { api, type Item, type Project, type ProjectChat as Chat, type Thread, type ThreadEvent } from "./api.svelte";
+
+const events = vi.hoisted(() => new Map<string, (e: ThreadEvent) => void>());
+vi.mock("./api.svelte", async original => ({
+  ...await original<typeof import("./api.svelte")>(),
+  onEvent: async (name: string, listener: (e: ThreadEvent) => void) => events.set(name, listener),
+}));
+vi.mock("./state.svelte", () => ({ app: { accounts: [], settings: null } }));
+
+test("mounted chat and cached timeline expire before refresh and stay expired after a stale fetch", async () => {
+  vi.useFakeTimers();
+  HTMLElement.prototype.scrollTo = vi.fn();
+  const project = { id: "p", name: "Demo", coordinator_account_id: "account" } as Project;
+  const thread = { id: "seat", project_id: project.id, status: "waiting_for_you", kind: "coordinator" } as Thread;
+  const card: Item = { id: "request", thread_id: thread.id, kind: "approval", label: "Bash",
+    text: "Run?", status: "open", ref: null, data: null, created_at: 1 };
+  const snapshot = (): Chat => ({ coordinator: { ...thread }, reviewer: null, coordinator_running: true,
+    reviewer_running: false, decisions: [], items: [{ ...card }] });
+  vi.spyOn(api, "projectsList").mockResolvedValue([]);
+  vi.spyOn(api, "workersList").mockResolvedValue([]);
+  vi.spyOn(api, "decisionsOpen").mockResolvedValue([]);
+  const chat = vi.spyOn(api, "projectChat").mockImplementation(async () => snapshot());
+  const get = vi.spyOn(api, "threadGet").mockImplementation(async () => ({
+    thread: { ...thread }, items: [{ ...card }], running: true, delivery_paused: false, delivery: null, dirty: null,
+  }));
+  await projects.init();
+  await projects.openThread(thread.id);
+  const component = mount(ProjectChat, { target: document.body, props: { project } });
+  try {
+    await tick();
+    await tick();
+    const buttons = () => document.querySelectorAll(".appr button");
+    expect(buttons()).toHaveLength(2);
+    const dispatch = events.get("thread-event")!;
+    dispatch({ kind: "item_updated", thread_id: thread.id, item: { ...card, status: "expired" } });
+    await tick();
+    expect(buttons()).toHaveLength(0);
+    expect(document.querySelector(".appr")?.textContent).toContain("expired");
+    expect(projects.chat?.items[0].status).toBe("expired");
+    expect(projects.view?.items[0].status).toBe("expired");
+    expect(chat).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(projects.chat?.items[0].status).toBe("expired");
+    expect(buttons()).toHaveLength(0);
+
+    // Simulate a missed update for a second request. A status refresh must
+    // repair both caches without dropping a newer streamed item.
+    const second = { ...card, id: "second" };
+    projects.chat!.items.push({ ...second });
+    projects.view!.items.push({ ...second }, { ...card, id: "newer", kind: "assistant" });
+    await tick();
+    expect(buttons()).toHaveLength(2);
+    get.mockResolvedValueOnce({ thread: { ...thread, status: "stopped" },
+      items: [{ ...second, status: "expired" }], running: false, delivery_paused: true, dirty: null, delivery: null });
+    dispatch({ kind: "status", thread_id: thread.id, status: "stopped" });
+    await tick();
+    await tick();
+    expect(buttons()).toHaveLength(0);
+    expect(projects.chat?.items[1].status).toBe("expired");
+    expect(projects.view?.items[1].status).toBe("expired");
+    expect(projects.view?.items[2].id).toBe("newer");
+    expect(projects.view?.running).toBe(false);
+  } finally {
+    await unmount(component);
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});

@@ -102,7 +102,18 @@ class ProjectStore {
   async openChat(projectId: string | null) {
     this.chatProject = projectId;
     this.chatLive = {};
-    this.chat = projectId ? await api.projectChat(projectId) : null;
+    if (!projectId) {
+      this.chat = null;
+      return;
+    }
+    const chat = await api.projectChat(projectId);
+    if (this.chatProject === projectId) this.replaceChat(chat);
+  }
+
+  private replaceChat(chat: ProjectChat) {
+    this.approvals.reconcile(chat.items);
+    this.chat = chat;
+    if (this.view) this.approvals.reconcile(this.view.items);
   }
 
   private scheduleChat() {
@@ -112,7 +123,7 @@ class ProjectStore {
       if (!this.chatProject) return;
       const id = this.chatProject;
       const c = await api.projectChat(id);
-      if (this.chatProject === id) this.chat = c;
+      if (this.chatProject === id) this.replaceChat(c);
     }, 150);
   }
 
@@ -122,11 +133,22 @@ class ProjectStore {
 
   async openThread(id: string | null) {
     this.live = "";
-    this.view = id ? await api.threadGet(id) : null;
+    const view = id ? await api.threadGet(id) : null;
+    if (view) this.approvals.reconcile(view.items);
+    this.view = view;
+    if (this.chat) this.approvals.reconcile(this.chat.items);
   }
 
   private onEvent(e: ThreadEvent) {
-    if (e.kind === "item_updated") this.approvals.update(e.item);
+    if (e.kind === "item_updated") {
+      this.approvals.reconcile([e.item]);
+      // Patch mounted timelines immediately, before the debounced chat fetch.
+      for (const items of [this.chat?.items, this.view?.items]) {
+        if (!items) continue;
+        const index = items.findIndex(i => i.id === e.item.id && i.thread_id === e.thread_id);
+        if (index >= 0) items[index] = e.item;
+      }
+    }
     // Workers pane and sidebar: refresh soon, at most a few times a second.
     if (e.kind === "status" || e.kind === "activity") this.scheduleRefresh();
     // Project chat seats.
@@ -146,18 +168,16 @@ class ProjectStore {
         v.items.push(e.item);
         if (e.item.kind === "assistant") this.live = "";
         break;
-      case "item_updated": {
-        const i = v.items.findIndex((x) => x.id === e.item.id);
-        if (i >= 0) v.items[i] = e.item;
-        break;
-      }
       case "status":
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
         if (!["working", "starting", "waiting_for_you"].includes(e.status)) this.live = "";
-        // Running state may have changed (process ended): reload the header data.
+        // Recover missed expiry events without replacing newer streamed items.
         void api.threadGet(v.thread.id).then((nv) => {
+          this.approvals.reconcile(nv.items);
+          if (this.chat) this.approvals.reconcile(this.chat.items);
           if (this.view?.thread.id === nv.thread.id) {
+            this.approvals.reconcile(this.view.items);
             this.view.running = nv.running;
             this.view.delivery_paused = nv.delivery_paused;
             this.view.dirty = nv.dirty;
