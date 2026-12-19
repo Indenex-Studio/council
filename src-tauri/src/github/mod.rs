@@ -151,14 +151,15 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
     Ok(parse_issue(&v))
 }
 
-/// Issue and PR approval only covers applying labels already in the repository.
-pub(crate) async fn require_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+/// Verify both directions against one repository snapshot. Only additions
+/// are subject to the forbidden-label policy. Removing cleared is allowed.
+pub(crate) async fn require_labels(st: &AppState, repo: &str, additions: &[String], removals: &[String]) -> Result<()> {
     enabled(st)?;
     check_repo(repo)?;
-    for label in labels { issue_review::check_single_label(label)?; }
+    for label in additions { issue_review::check_single_label(label)?; }
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
-    for label in labels {
+    for label in additions.iter().chain(removals) {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(label)) {
             bail!("Could not verify label {label:?} in {repo}. Council cannot create repository labels.");
         }
@@ -232,9 +233,9 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
     check_repo(repo)?;
     let ch = ch.normalized()?;
     let n = number.to_string();
-    if !ch.add_labels.is_empty() {
+    if !ch.add_labels.is_empty() || !ch.remove_labels.is_empty() {
         check()?;
-        require_labels(st, repo, &ch.add_labels).await?;
+        require_labels(st, repo, &ch.add_labels, &ch.remove_labels).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -314,7 +315,7 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
         bail!("Remote branch changed before label lookup");
     }
     check()?;
-    require_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    require_labels(st, repo, std::slice::from_ref(&lane), &[]).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
         bail!("The remote branch no longer matches the approved commit");
     }
@@ -711,6 +712,41 @@ pub(crate) mod fake_gh_tests {
         assert!(calls.contains(&format!("issue|comment|1|--repo|X/H|--body|{text}")));
         assert!(!calls.contains("label|create"));
         assert!(check_args(&a(&["pr", "create", "--body", text, "--label", "bug,cleared"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_removals_block_edits_comments_closes_and_release() {
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(dir.path());
+        let update = IssueChange {
+            remove_labels: vec!["bug, missing".into()], add_assignees: vec!["@me".into()],
+            comment: Some("Must not post".into()), close: true, ..Default::default()
+        };
+        for add_labels in [vec![], vec!["one".into()]] {
+            let change = IssueChange { add_labels, ..update.clone() };
+            let err = update_issue(&st, "X/H", 1, &change, || Ok(())).await.unwrap_err();
+            assert!(err.to_string().contains("missing"));
+        }
+        // claimed exists, but the lane label does not.
+        assert!(release(&st, "X/H", 1, "unknown", "Stopped", || Ok(())).await.is_err());
+        let forbidden = IssueChange { add_labels: vec!["bug,cleared".into()], ..Default::default() };
+        assert!(update_issue(&st, "X/H", 1, &forbidden, || Ok(())).await.is_err());
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 3);
+        assert!(calls.lines().all(|l| l.contains("label|list")), "{calls}");
+
+        let remove = IssueChange { remove_labels: vec!["cleared".into()], ..Default::default() };
+        update_issue(&st, "X/H", 1, &remove, || Ok(())).await.unwrap();
+        assert!(std::fs::read_to_string(&log).unwrap().contains("issue|edit|1|--repo|X/H|--remove-label|cleared"));
+        std::fs::write(&log, "").unwrap();
+        let revoked = || {
+            if std::fs::read_to_string(&log)?.contains("label|list") { bail!("revoked"); }
+            Ok(())
+        };
+        let err = release(&st, "X/H", 1, "claude", "Stopped", revoked).await.unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+        assert!(std::fs::read_to_string(&log).unwrap().lines().all(|l| l.contains("label|list")));
     }
 
     #[tokio::test]

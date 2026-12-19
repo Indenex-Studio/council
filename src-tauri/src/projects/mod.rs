@@ -740,7 +740,7 @@ pub(crate) async fn publish_reviewed(
     check()?;
     if !t.cloud && existing.is_none() {
         // Refuse a missing PR label before even publishing the local branch.
-        crate::github::require_labels(st, repo, &[crate::github::lane_label(&t.backend)]).await?;
+        crate::github::require_labels(st, repo, &[crate::github::lane_label(&t.backend)], &[]).await?;
         check()?;
     }
     if !t.cloud {

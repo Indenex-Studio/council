@@ -13,7 +13,7 @@ case "$1 $2" in
   "issue list") echo '[{"number":5671,"title":"Weapon grip","state":"OPEN","url":"https://github.com/X/H/issues/5671","labels":[],"assignees":[]},{"number":12,"title":"Taken","state":"OPEN","url":"u","labels":[{"name":"claimed"}],"assignees":[]}]' ;;
   "issue view") echo '{"number":5671,"title":"Weapon grip","state":"OPEN","url":"https://github.com/X/H/issues/5671","labels":[],"assignees":[],"body":"Make the grip follow the haft.","comments":[]}' ;;
   "api repos/X/H/branches/topic") echo '0123456789012345678901234567890123456789' ;;
-  "label list") echo '[{"name":"bug"},{"name":"one"},{"name":"two"},{"name":"claimed"},{"name":"lane: claude"},{"name":"lane: codex"}]' ;;
+  "label list") echo '[{"name":"bug"},{"name":"one"},{"name":"two"},{"name":"cleared"},{"name":"claimed"},{"name":"lane: claude"},{"name":"lane: codex"}]' ;;
   "issue create") echo 'https://github.com/X/H/issues/9000' ;;
   "pr create") echo 'https://github.com/X/H/pull/77' ;;
   "pr view") echo '{"state":"OPEN","url":"https://github.com/X/H/pull/77"}' ;;
