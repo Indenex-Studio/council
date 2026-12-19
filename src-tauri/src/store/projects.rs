@@ -428,16 +428,6 @@ impl Store {
         self.conn().execute("UPDATE threads SET start_sha = ?1 WHERE id = ?2 AND start_sha IS NULL", params![sha, id])?;
         Ok(())
     }
-    /// Commit the complete device intent before SSH can create anything.
-    pub fn plan_device_worktree(&self, id: &str, path: &str, branch: &str, base: &str, sha: &str) -> Result<()> {
-        let changed = self.conn().execute(
-            "UPDATE threads SET worktree_path = ?1, branch = ?2, base = ?3, start_sha = ?4, updated_at = ?5
-             WHERE id = ?6 AND worktree_path IS NULL AND start_sha IS NULL AND started_at IS NULL",
-            params![path, branch, base, sha, now_ms(), id],
-        )?;
-        anyhow::ensure!(changed == 1, "Missing or already initialized device thread");
-        Ok(())
-    }
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         let changed = self.conn().execute(
             "UPDATE threads SET worktree_path = ?1, branch = ?2, base = ?3, updated_at = ?4 WHERE id = ?5",
@@ -556,12 +546,6 @@ impl Store {
         let rows = st.query_map(params![thread_id, since.unwrap_or(0)], item_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-
-    /// Open approvals left over when a process died can't be answered any more.
-    pub fn close_open_approvals(&self, thread_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -591,30 +575,6 @@ impl Store {
             "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
             params![project_id, data, now_ms()],
         )?;
-        Ok(())
-    }
-
-    /// Reserve before the command can transmit its argv. The user's retry
-    /// confirmation applies only to the specific attempt they saw.
-    pub fn reserve_cloud_launch(&self, id: &str, expected: i64) -> Result<()> {
-        let changed = self.conn().execute(
-            "UPDATE threads SET cloud_attempt = cloud_attempt + 1, dispatch_attempted = 1
-             WHERE id = ?1 AND cloud = 1 AND session_id IS NULL AND cloud_attempt = ?2
-               AND status != 'done' AND start_sha IS NOT NULL AND start_branch IS NOT NULL",
-            params![id, expected],
-        )?;
-        anyhow::ensure!(changed == 1, "Cloud launch changed or already reserved. Refresh the thread.");
-        Ok(())
-    }
-
-    pub fn confirm_cloud_session(&self, id: &str, attempt: i64, session: &str) -> Result<()> {
-        anyhow::ensure!(attempt > 0 && !session.trim().is_empty(), "Invalid cloud session");
-        let changed = self.conn().execute(
-            "UPDATE threads SET session_id = ?1, started_at = COALESCE(started_at, ?2)
-             WHERE id = ?3 AND cloud = 1 AND cloud_attempt = ?4 AND session_id IS NULL",
-            params![session, now_ms(), id, attempt],
-        )?;
-        anyhow::ensure!(changed == 1, "Cloud launch changed before the session was confirmed");
         Ok(())
     }
 
@@ -813,7 +773,7 @@ mod tests {
         assert_eq!(s.item_by_ref(&t1.id, "tool", "toolu_1").unwrap().unwrap().id, it.id);
         s.update_item(&it.id, None, Some(&serde_json::json!({"output": "clean"})), Some("ok")).unwrap();
         s.add_item(&t1.id, "approval", "Bash", "touch x", None, Some("open"), Some("r1")).unwrap();
-        s.close_open_approvals(&t1.id).unwrap();
+        s.begin_local_launch(&t).unwrap().close_open_approvals(&s).unwrap();
         let items = s.items(&t1.id, None).unwrap();
         assert_eq!(items[0].status.as_deref(), Some("ok"));
         assert_eq!(items[1].status.as_deref(), Some("expired"));

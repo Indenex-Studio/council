@@ -156,7 +156,7 @@ mod tests {
     fn session_before_send_recovers_task_but_uncertain_dispatch_only_sends_followup() {
         let store = Store::in_memory().unwrap();
         let t = worker(&store);
-        store.plan_device_worktree(&t.id, "@fake:~/fixture", "worker", "main", &"1".repeat(40)).unwrap();
+        store.plan_device_worktree(&t.id, "@fake:~/fixture", "worker", "main", &"1".repeat(40)).unwrap().finish_setup(&store, None).unwrap();
         store.set_thread_session(&t.id, Some("empty-session")).unwrap();
         store.set_thread_status(&t.id, "failed", Some("failed before write")).unwrap();
         let retry = |msg: Option<String>, ready: bool| {

@@ -78,6 +78,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, prepared: &Thread, spec: Launc
             let old = st.store.thread(&thread_id).ok()?.status;
             launch.status(&st.store, "failed", Some(&msg)).ok()?.then_some((old, msg))
         });
+        let _ = launch.close_open_approvals(&st.store);
         let _ = launch.release(&st.store);
         workers.remove(&thread_id);
         st.grants.revoke_thread(&thread_id);
@@ -115,7 +116,7 @@ struct Ctx {
     codex_turn: Option<String>,
     queued: Vec<String>,
     reserve_first: bool,
-    local: Option<LocalLaunch>,
+    owner: LocalLaunch,
     spec: LaunchSpec,
 }
 
@@ -124,12 +125,8 @@ impl Ctx {
         if self.status == s && error.is_none() {
             return;
         }
-        if let Some(launch) = &self.local {
-            if !launch.status(&self.st.store, s, error).unwrap_or(false) {
-                return;
-            }
-        } else {
-            let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        if !self.owner.status(&self.st.store, s, error).unwrap_or(false) {
+            return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
         super::status_changed(&self.st, &self.thread_id, &old, s);
@@ -167,10 +164,8 @@ impl Ctx {
         match e {
             BackendEvent::Started { session_id, .. } => {
                 if self.kind == BackendKind::Claude && !session_id.is_empty() {
-                    if let Some(launch) = &self.local {
-                        if launch.session(&self.st.store, &session_id).is_ok() {
-                            let _ = launch.confirm(&self.st.store);
-                        }
+                    if self.owner.session(&self.st.store, &session_id).is_ok() {
+                        let _ = self.owner.confirm(&self.st.store);
                     }
                 }
             }
@@ -325,7 +320,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             codex_turn: None,
             queued: vec![],
             reserve_first,
-            local: Some(launch.clone()),
+            owner: launch.clone(),
             spec: spec.clone(),
         };
         let plan = crate::backends::plan(&spec);
@@ -426,7 +421,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             }
         }
 
-        let _ = st.store.close_open_approvals(&thread_id);
+        launch.check(&st.store)?;
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -448,7 +443,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
         ctx.queued.push(text);
         return Ok(());
     }
-    let launch = ctx.local.as_ref().context("Missing local launch")?;
+    let launch = &ctx.owner;
     if ctx.reserve_first {
         let current = ctx.st.store.thread(&ctx.thread_id)?;
         super::worktree::validate_execution(&current, &ctx.spec)?;
@@ -561,7 +556,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 }
                 let tid = v["result"]["thread"]["id"].as_str().filter(|s| !s.is_empty())
                     .context("Codex did not confirm a session ID")?.to_string();
-                ctx.local.as_ref().context("Missing local launch")?.session(&ctx.st.store, &tid)?;
+                ctx.owner.session(&ctx.st.store, &tid)?;
                 ctx.codex_thread = Some(tid);
                 ctx.set_status("working", None);
                 if ctx.queued.is_empty() {
@@ -574,7 +569,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if let Some(err) = v.get("error") {
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
-                ctx.local.as_ref().context("Missing local launch")?.confirm(&ctx.st.store)?;
+                ctx.owner.confirm(&ctx.st.store)?;
                 ctx.codex_turn = Some(turn.to_string());
             }
         }
@@ -582,7 +577,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().filter(|s| !s.is_empty()).map(String::from);
                 if ctx.codex_turn.is_some() {
-                    ctx.local.as_ref().context("Missing local launch")?.confirm(&ctx.st.store)?;
+                    ctx.owner.confirm(&ctx.st.store)?;
                 }
             }
             let events = codex::parse_appserver(&v);
@@ -660,28 +655,35 @@ impl CloudLaunch {
 }
 
 /// Start (or reconnect) a cloud worker. The first message is optional extra context.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, first: Option<String>, confirmed: Option<i64>) -> Result<()> {
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, prepared: &Thread, launch: CloudLaunch, first: Option<String>, confirmed: Option<i64>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let mut thread;
+    let mut thread = prepared.clone();
+    let thread_id = thread.id.clone();
+    let owner;
     {
         let mut w = st.workers.lock().await;
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        thread = st.store.thread(&thread_id)?;
-        if let Some(expected) = super::cloud::launch_generation(&thread, confirmed)? {
-            st.store.reserve_cloud_launch(&thread_id, expected)?;
-            thread.cloud_attempt = expected + 1;
+        let fresh = super::cloud::launch_generation(&thread, confirmed)?;
+        owner = st.store.begin_cloud_launch(&thread, fresh)?;
+        if fresh.is_some() {
+            thread.cloud_attempt += 1;
         }
-        w.insert(thread_id.clone(), tx.clone());
+        w.insert(thread_id.clone(), tx);
     }
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
-        st.workers.lock().await.remove(&thread_id);
-        if let Err(e) = r {
+        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first, owner.clone()).await;
+        let mut workers = st.workers.lock().await;
+        let failure = r.err().and_then(|e| {
             let msg = format!("{e:#}");
-            let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
-            let _ = st.store.set_thread_status(&thread_id, "failed", Some(&msg));
+            let old = st.store.thread(&thread_id).ok()?.status;
+            owner.status(&st.store, "failed", Some(&msg)).ok()?.then_some((old, msg))
+        });
+        let _ = owner.release(&st.store);
+        workers.remove(&thread_id);
+        drop(workers);
+        if let Some((old, msg)) = failure {
             super::status_changed(&st, &thread_id, &old, "failed");
             if let Ok(it) = st.store.add_item(&thread_id, "error", "Council", &msg, None, None, None) {
                 emit_item(&sink, &it);
@@ -692,7 +694,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>, owner: LocalLaunch) -> Result<()> {
     let thread_id = thread.id.clone();
     let mut ctx = Ctx {
         st: st.clone(),
@@ -714,7 +716,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_turn: None,
         queued: first.into_iter().collect(),
         reserve_first: false,
-        local: None,
+        owner,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.path().to_path_buf()),
     };
     // When the live stream ended mid-turn: check back later.
@@ -747,6 +749,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
         let outcome = cloud_turn(&mut ctx, &launch, thread.cloud_attempt, &msg, &mut rx).await;
+        ctx.owner.check(&ctx.st.store)?;
         // No outcome, including busy, stop, or success without thread.started,
         // permits another fresh exec on this reservation.
         if ctx.codex_thread.is_none() {
@@ -859,6 +862,7 @@ async fn report_branch(ctx: &Ctx) {
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, attempt: i64, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.path().to_path_buf(), preamble: None };
+    ctx.owner.check(&ctx.st.store)?;
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
@@ -888,13 +892,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, attempt: i64, msg: &str
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     ctx.raw.push(l.clone());
+                    ctx.owner.check(&ctx.st.store)?;
                     for e in codex::parse_exec_line(&l) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.trim().is_empty() => {
                                 if let Some(existing) = &ctx.codex_thread {
                                     anyhow::ensure!(existing == session_id, "Cloud session changed during reconnect");
                                 } else {
-                                    ctx.st.store.confirm_cloud_session(&ctx.thread_id, attempt, session_id)?;
+                                    ctx.owner.confirm_cloud_session(&ctx.st.store, attempt, session_id)?;
                                     ctx.codex_thread = Some(session_id.clone());
                                     // Refresh the header so follow-ups can resume immediately.
                                     emit(&ctx.sink, &ctx.thread_id, "status", json!({"status": ctx.status}));

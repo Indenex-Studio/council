@@ -7,7 +7,7 @@ This is a checklist for the combined branch. T18 alone uses the following schema
 | 16–17 | Nullable source commit `start_sha` and source branch `start_branch` |
 | 18 | `dispatch_attempted` and cleanup of premature startup timestamps |
 | 19 | `cloud_attempt` and conservative handling of pre-upgrade cloud sends |
-| 20 | Nullable local or device process owner `local_launch` |
+| 20 | Nullable Council-side owner for device setup, local workers and cloud followers `local_launch` |
 
 ## Migration
 

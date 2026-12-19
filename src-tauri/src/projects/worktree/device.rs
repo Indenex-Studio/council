@@ -71,13 +71,13 @@ impl Target {
     fn create_with(&self, store: &Store, thread: &Thread, git: &impl Fn(&[&str]) -> Result<String>) -> Result<()> {
         let path = devices::remote_path(&self.device.name, &self.dir);
         let pin = self.pin.as_deref().context("Cannot create an unpinned device worktree")?;
-        store.plan_device_worktree(&thread.id, &path, &self.branch, &self.base, pin)?;
+        let setup = store.plan_device_worktree(&thread.id, &path, &self.branch, &self.base, pin)?;
         if let Err(e) = self.add(git) {
             let message = format!("Thread {} saved {} at {path}. Creation could not be confirmed. Resume this thread to check the device. {e:#}", thread.number, self.branch);
-            store.set_thread_status(&thread.id, "failed", Some(&message))?;
+            setup.finish_setup(store, Some(&message))?;
             anyhow::bail!("{message}");
         }
-        Ok(())
+        setup.finish_setup(store, None)
     }
 
     fn add(&self, git: &impl Fn(&[&str]) -> Result<String>) -> Result<()> {
@@ -408,6 +408,35 @@ mod tests {
         assert!(target.inspect(&fake, false).is_err());
         assert!(target.retry(&fake).is_err());
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty");
+    }
+
+    #[test]
+    fn delayed_device_failure_cannot_replace_done_or_a_new_owner() {
+        let store = Store::in_memory().unwrap();
+        let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        for done in [false, true] {
+            let t = store.create_thread(&p.id, "Fix", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+            let device = DeviceConfig { name: "fake".into(), ..Default::default() };
+            let target = Target::new(&device, &t, "/fixture".into(), "/fixture/.git".into(),
+                "worker".into(), "main".into(), "a".repeat(40)).unwrap();
+            let result = target.create_with(&store, &t, &|args| {
+                assert!(args.starts_with(&["worktree", "add"]));
+                if done {
+                    store.finish_thread(&t.id)?;
+                } else {
+                    store.mark_threads_interrupted()?;
+                    let winner = store.begin_local_launch(&store.thread(&t.id)?)?;
+                    assert!(winner.status(&store, "working", None)?);
+                }
+                anyhow::bail!("delayed disconnect")
+            });
+            assert!(result.unwrap_err().to_string().contains("no longer current"));
+            let current = store.thread(&t.id).unwrap();
+            assert_eq!(current.status, if done { "done" } else { "working" });
+            assert!(current.error.is_none());
+            assert_eq!(current.start_sha, target.pin);
+            target.verify_saved(&current).unwrap();
+        }
     }
 
     #[test]

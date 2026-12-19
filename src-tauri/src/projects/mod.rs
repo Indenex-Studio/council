@@ -586,7 +586,7 @@ async fn launch_cloud(st: Arc<AppState>, sink: Sink, project: &Project, thread: 
     let brief = cloud::brief(project, thread, &house_rules(&s, thread));
     // A fresh exec with no follow-up still needs one turn for the original task.
     let first = first.or_else(|| thread.session_id.is_none().then(String::new));
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, brief, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, confirmed).await
+    worker::spawn_cloud(st.clone(), sink, thread, worker::CloudLaunch { program, account, cwd, brief, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, confirmed).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -1197,6 +1197,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_done_during_cloud_reconnect_prevents_registration() {
+        let (tmp, st, sink, _, project) = setup(false);
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let t = st.store.create_thread(&project.id, "Task", "original", "codex", &account.id,
+            None, "edit_in_worktree", "user").unwrap();
+        st.store.set_thread_cloud(&t.id, None, "worker", "main", "main", &"a".repeat(40)).unwrap();
+        let owner = st.store.begin_cloud_launch(&st.store.thread(&t.id).unwrap(), Some(0)).unwrap();
+        owner.confirm_cloud_session(&st.store, 1, "existing").unwrap();
+        owner.release(&st.store).unwrap();
+        let prepared = st.store.thread(&t.id).unwrap();
+        assert_eq!(cloud::launch_generation(&prepared, None).unwrap(), None);
+        let launch = worker::CloudLaunch {
+            program: fake("fake_codex_cloud.sh").into(), account,
+            cwd: Arc::new(tempfile::tempdir_in(tmp.path()).unwrap()),
+            brief: "original".into(), env: None, model: None,
+        };
+        mark_done(&st, &sink, &t.id).await.unwrap();
+        assert!(worker::spawn_cloud(st.clone(), sink, &prepared, launch, Some("late".into()), None).await.is_err());
+        assert!(!is_running(&st, &t.id).await);
+        let row = st.store.thread(&t.id).unwrap();
+        assert_eq!(row.status, "done");
+        assert_eq!(row.session_id.as_deref(), Some("existing"));
+    }
+
+    #[tokio::test]
     async fn unconfirmed_cloud_exec_blocks_restart_and_followup_until_explicit_retry() {
         let (t, st, sink, _ev, proj) = setup(false);
         let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
@@ -1209,7 +1234,7 @@ mod tests {
         let launch = worker::CloudLaunch {
             program: fake("fake_codex_cloud.sh").into(), account, cwd: cwd.clone(), brief: brief.clone(), env: None, model: None,
         };
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some(String::new()), None).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), &th, launch.clone(), Some(String::new()), None).await.unwrap();
         wait_status(&st, &th.id, &["failed"]).await;
         assert!(!is_running(&st, &th.id).await);
         let uncertain = st.store.thread(&th.id).unwrap();
@@ -1218,9 +1243,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(cwd.path().join("first-message")).unwrap(), brief);
         assert!(resume(st.clone(), sink.clone(), &th.id, None).await.unwrap_err().to_string().contains("duplicate"));
         assert!(send(st.clone(), sink.clone(), &th.id, "Also test this", "Coordinator").await.is_err());
-        assert!(worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some(String::new()), None).await.is_err());
+        assert!(worker::spawn_cloud(st.clone(), sink.clone(), &th, launch.clone(), Some(String::new()), None).await.is_err());
         assert!(!cwd.path().join("retry-message").exists());
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch, Some(String::new()), Some(1)).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), &uncertain, launch, Some(String::new()), Some(1)).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
         assert_eq!(std::fs::read_to_string(cwd.path().join("retry-message")).unwrap(), brief);
         let started = st.store.thread(&th.id).unwrap();
@@ -1237,6 +1262,7 @@ mod tests {
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main", "main", &"1".repeat(40)).unwrap();
+        let th = st.store.thread(&th.id).unwrap();
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
@@ -1244,7 +1270,7 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "task\n\nFollow-up:\ngo"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into()), None).await.unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), &th, launch.clone(), Some("drop-me: build the thing".into()), None).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
@@ -1346,6 +1372,8 @@ mod tests {
         std::fs::write(root.join("winner/release"), "").unwrap();
         worker::spawn(b.clone(), sink, &recovered, winner, first).await.unwrap();
         wait_status(&b, &t.id, &["waiting_for_you"]).await;
+        let approval = b.store.items(&t.id, None).unwrap().into_iter()
+            .find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).unwrap();
         std::fs::write(root.join("slow/release"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while is_running(&a, &t.id).await {
@@ -1356,10 +1384,14 @@ mod tests {
         assert_eq!(row.session_id.as_deref(), Some("winner"));
         assert_eq!(row.status, "waiting_for_you");
         assert!(row.dispatch_attempted && row.started_at.is_some());
+        // The expired process also ran its exit cleanup after the winner
+        // opened an approval. Only the winner may expire that request.
+        assert_eq!(b.store.item(&approval.id).unwrap().status.as_deref(), Some("open"));
         assert!(!root.join("slow/payloads").exists());
         let payload = std::fs::read_to_string(root.join("winner/payloads")).unwrap();
         assert_eq!(serde_json::from_str::<Vec<String>>(&payload).unwrap(), ["winner", "original"]);
         stop_and_wait(&b, &t.id).await;
+        assert_eq!(b.store.item(&approval.id).unwrap().status.as_deref(), Some("expired"));
     }
 
     #[tokio::test]

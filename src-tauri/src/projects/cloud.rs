@@ -118,6 +118,7 @@ pub const UNCONFIRMED: &str = "The cloud task may already be running. Check Code
 /// reserve the returned generation before starting the process.
 pub fn launch_generation(thread: &Thread, confirmed: Option<i64>) -> Result<Option<i64>> {
     anyhow::ensure!(thread.cloud, "Expected a cloud worker");
+    anyhow::ensure!(thread.status != "done", "This worker is marked done");
     if thread.session_id.is_some() {
         anyhow::ensure!(confirmed.is_none(), "A session is now available. Use Resume.");
         return Ok(None);
@@ -255,25 +256,69 @@ mod tests {
         let t = store.create_thread(&p.id, "Task", "original", "codex", "a", None, "edit_in_worktree", "user").unwrap();
         store.set_thread_cloud(&t.id, None, "worker", "main", "topic", &"a".repeat(40)).unwrap();
         assert_eq!(launch_generation(&store.thread(&t.id).unwrap(), None).unwrap(), Some(0));
-        store.reserve_cloud_launch(&t.id, 0).unwrap();
+        let first = store.begin_cloud_launch(&store.thread(&t.id).unwrap(), Some(0)).unwrap();
         drop(store); // Simulate loss after dispatch but before thread.started.
         let store = Store::open(&path).unwrap();
+        store.mark_threads_interrupted().unwrap();
         let pending = store.thread(&t.id).unwrap();
         assert!(launch_generation(&pending, None).is_err());
         assert!(launch_generation(&pending, Some(0)).is_err());
-        assert!(store.reserve_cloud_launch(&t.id, 0).is_err());
+        assert!(store.begin_cloud_launch(&pending, Some(0)).is_err());
         let seen = launch_generation(&pending, Some(1)).unwrap().unwrap();
-        store.reserve_cloud_launch(&t.id, seen).unwrap();
-        assert!(store.reserve_cloud_launch(&t.id, seen).is_err());
-        assert!(store.confirm_cloud_session(&t.id, 1, "stale").is_err());
-        assert!(store.confirm_cloud_session(&t.id, 2, "").is_err());
-        store.confirm_cloud_session(&t.id, 2, "confirmed").unwrap();
+        let retry = store.begin_cloud_launch(&pending, Some(seen)).unwrap();
+        assert!(store.begin_cloud_launch(&pending, Some(seen)).is_err());
+        assert!(first.confirm_cloud_session(&store, 1, "stale").is_err());
+        assert!(retry.confirm_cloud_session(&store, 2, "").is_err());
+        retry.confirm_cloud_session(&store, 2, "confirmed").unwrap();
         let confirmed = store.thread(&t.id).unwrap();
         assert_eq!(launch_generation(&confirmed, None).unwrap(), None);
         assert!(launch_generation(&confirmed, Some(2)).is_err());
-        assert!(store.reserve_cloud_launch(&t.id, 2).is_err());
+        assert!(store.begin_cloud_launch(&confirmed, Some(2)).is_err());
         assert_eq!(confirmed.start_sha, pending.start_sha);
         assert_eq!(confirmed.start_branch, pending.start_branch);
+    }
+
+    #[test]
+    fn completed_cloud_worker_rejects_stale_resume_status_and_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("race.db");
+        let store = Store::open(&path).unwrap();
+        let peer = Store::open(&path).unwrap();
+        let p = store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        for established in [false, true] {
+            let t = store.create_thread(&p.id, "Task", "original", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+            store.set_thread_cloud(&t.id, None, "worker", "main", "topic", &"b".repeat(40)).unwrap();
+            let initial = store.begin_cloud_launch(&store.thread(&t.id).unwrap(), Some(0)).unwrap();
+            let owner = if established {
+                initial.confirm_cloud_session(&store, 1, "winner").unwrap();
+                initial.release(&store).unwrap();
+                let saved = peer.thread(&t.id).unwrap();
+                let follower = peer.begin_cloud_launch(&saved, None).unwrap();
+                assert!(store.begin_cloud_launch(&saved, None).is_err());
+                assert!(!initial.status(&store, "failed", Some("late")).unwrap());
+                initial.release(&store).unwrap();
+                follower.check(&peer).unwrap();
+                follower
+            } else {
+                initial
+            };
+            assert!(owner.status(&store, "working", None).unwrap());
+            let prepared = store.thread(&t.id).unwrap();
+            peer.finish_thread(&t.id).unwrap();
+            assert!(owner.check(&store).is_err());
+            assert!(owner.confirm_cloud_session(&store, 1, "late").is_err());
+            for status in ["working", "idle", "stopped", "failed"] {
+                assert!(!owner.status(&store, status, Some("late")).unwrap());
+            }
+            let retry = (!established).then_some(1);
+            assert!(store.begin_cloud_launch(&prepared, retry).is_err());
+            let done = store.thread(&t.id).unwrap();
+            assert!(launch_generation(&done, retry).is_err());
+            assert_eq!(done.status, "done");
+            assert_eq!(done.cloud_attempt, 1);
+            assert_eq!(done.session_id.as_deref(), established.then_some("winner"));
+            assert!(done.error.is_none());
+        }
     }
 
     #[tokio::test]
