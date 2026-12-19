@@ -1366,6 +1366,7 @@ mod tests {
             }).await.unwrap();
             assert_eq!(st.store.thread(&th.id).unwrap().status, "waiting_for_you");
             assert_eq!(open_approval(&st, &th.id), card);
+            assert_eq!(st.store.item_by_ref(&th.id, "tool", "c2").unwrap().unwrap().status.as_deref(), Some("running"));
             let notes = coordinator::take_notes(&st, &proj.id);
             assert!(notes.iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
             coordinator::file_request(&st, &sink, &card).await;

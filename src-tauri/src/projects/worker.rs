@@ -115,12 +115,12 @@ impl Drop for Ctx {
 impl Ctx {
     fn expire(&mut self, key: &str) -> Result<()> {
         let Some((rpc, _, file)) = self.approvals.get(key) else { return Ok(()) };
-        let redacted = json!({"tool":"fileChange","fileChange":{"verified":false,"changes":[]}});
-        let it = self.st.store.update_item(key, file.then_some("File request expired"),
-            file.then_some(&redacted), Some("expired"))?;
+        let updated = self.st.store.expire_approval(&self.thread_id, key)?;
         if *file { self.files.resolve(rpc); }
         self.approvals.remove(key);
-        emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        if let Some(it) = updated {
+            emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
+        }
         Ok(())
     }
 
@@ -678,6 +678,10 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
             if let Some(item) = ctx.files.observe(&v) {
                 ctx.expire_file_item(p, item)?;
+            } else if !has_id && matches!(m, "item/started" | "item/completed")
+                && matches!(p["item"]["type"].as_str(), Some("fileChange" | "file_change")) {
+                // An unrelated item with the same ID must not affect the tool row either.
+                return Ok(());
             }
             if has_id && m == "item/fileChange/requestApproval" {
                 if let Some(item) = p["itemId"].as_str() {

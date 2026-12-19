@@ -215,6 +215,13 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
 }
 const ITEM_COLS: &str = "id, thread_id, kind, label, text, data, status, ref, created_at";
 
+// Clear the projection and close its card in one statement, including recovery
+// after a crash where the owning process can't run its drop handler.
+const EXPIRE_APPROVAL: &str = r#"UPDATE thread_items SET status = 'expired',
+    text = CASE WHEN label = 'fileChange' THEN 'File request expired' ELSE text END,
+    data = CASE WHEN label = 'fileChange' THEN '{"tool":"fileChange","fileChange":{"verified":false,"changes":[]}}' ELSE data END
+    WHERE kind = 'approval' AND status = 'open'"#;
+
 pub fn validate_short(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 12 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         bail!("Short code must be 1 to 12 lowercase letters or digits (it goes into branch names)");
@@ -453,6 +460,7 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
+        c.execute(&format!("{EXPIRE_APPROVAL} AND label = 'fileChange'"), [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
@@ -510,8 +518,15 @@ impl Store {
     }
 
     /// Open approvals left over when a process died can't be answered any more.
+    pub(crate) fn expire_approval(&self, thread_id: &str, id: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("{EXPIRE_APPROVAL} AND thread_id = ?1 AND id = ?2 RETURNING {ITEM_COLS}"),
+            params![thread_id, id], item_row,
+        ).optional()?)
+    }
+
     pub fn close_open_approvals(&self, thread_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE thread_items SET status = 'expired' WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open'", params![thread_id])?;
+        self.conn().execute(&format!("{EXPIRE_APPROVAL} AND thread_id = ?1"), params![thread_id])?;
         Ok(())
     }
 }
@@ -707,7 +722,15 @@ mod tests {
         assert_eq!(items[0].status.as_deref(), Some("ok"));
         assert_eq!(items[1].status.as_deref(), Some("expired"));
 
+        let patch = serde_json::json!({"fileChange":{"verified":true,"changes":[{"diff":"private"}]}});
+        let open = s.add_item(&t2.id, "approval", "fileChange", "Review", Some(&patch), Some("open"), None).unwrap();
+        let done = s.add_item(&t2.id, "approval", "fileChange", "Review", Some(&patch), Some("approved"), None).unwrap();
+        assert!(s.expire_approval(&t1.id, &open.id).unwrap().is_none());
         assert_eq!(s.mark_threads_interrupted().unwrap().len(), 2, "working + starting");
+        let recovered = s.item(&open.id).unwrap();
+        assert_eq!(recovered.status.as_deref(), Some("expired"));
+        assert_eq!(recovered.data.unwrap()["fileChange"], serde_json::json!({"verified":false,"changes":[]}));
+        assert_eq!(s.item(&done.id).unwrap(), done);
         assert_eq!(s.threads(Some(&p.id)).unwrap().len(), 2);
         s.delete_thread(&t2.id).unwrap();
         s.delete_project(&p.id).unwrap();

@@ -354,7 +354,11 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
                     match open {
                         // File requests get a dedicated note per card, including concurrent requests.
-                        Some(i) if i.label == "fileChange" => Some("has a file change awaiting a decision.".into()),
+                        Some(i) if i.label == "fileChange" => {
+                            // A second plain-text note would survive withdrawal of the request.
+                            notify_desktop(st, "Worker needs you", &format!("{}: File change", t.title));
+                            None
+                        }
                         Some(i) if delegated => match approval_routine(&i) {
                             Some(cmd) => Some(format!(
                                 "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
@@ -363,7 +367,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                             None => Some(format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text)),
                         },
                         Some(i) => Some(format!("is waiting for the user: {}", i.text)),
-                        None => Some("is waiting for the user".into()),
+                        None => None, // The request closed before the supervisor ran.
                     }
                 }
                 "stopped" if was_running => Some("was stopped.".into()),
