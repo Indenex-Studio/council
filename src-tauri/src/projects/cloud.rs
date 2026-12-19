@@ -43,9 +43,18 @@ pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread)
     };
     if !dir.join(".git").exists() {
         std::fs::create_dir_all(dir.parent().unwrap())?;
-        run(vec!["-c".into(),"credential.helper=".into(),"-c".into(),helper.clone(),
-            "clone".into(),"--quiet".into(),"--depth=1".into(),"--sparse".into(),
-            "--branch".into(),base.into(),"--".into(),url.clone(),dir.to_string_lossy().into_owned()],None).await?;
+        if expected.is_some() {
+            // The launch branch may have been renamed or removed. Bootstrap
+            // without resolving any remote ref, then fetch only the pinned OID.
+            std::fs::create_dir_all(&dir)?;
+            for args in historical_init(&url) {
+                run(args,Some(dir.clone())).await?;
+            }
+        } else {
+            run(vec!["-c".into(),"credential.helper=".into(),"-c".into(),helper.clone(),
+                "clone".into(),"--quiet".into(),"--depth=1".into(),"--sparse".into(),
+                "--branch".into(),base.into(),"--".into(),url.clone(),dir.to_string_lossy().into_owned()],None).await?;
+        }
     }
     review::check_origin(&dir,&url)?;
     if let Some(oid) = expected {
@@ -55,15 +64,25 @@ pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread)
             anyhow::ensure!(review::complete_tree(&dir,&oid)?,
                 "Historical objects unavailable for {oid}. Capture remains protected");
         }
-        if review::revision(&dir)? != oid {
-            run(vec!["-c".into(),"core.hooksPath=/dev/null".into(),"checkout".into(),
-                "--quiet".into(),"-B".into(),base.into(),oid],Some(dir.clone())).await?;
+        if review::revision(&dir).ok().as_deref() != Some(oid.as_str()) {
+            run(historical_checkout(base,&oid),Some(dir.clone())).await?;
+            anyhow::ensure!(review::revision(&dir)? == oid, "Historical checkout changed");
         }
     } else {
         let oid = review::revision(&dir)?;
         review::record_pin(&st.paths.data,thread,repo,&oid,false)?;
     }
     Ok(dir)
+}
+
+fn historical_init(url: &str) -> [Vec<String>;2] {
+    [vec!["init".into(),"--quiet".into(),"--template=".into()],
+     vec!["remote".into(),"add".into(),"origin".into(),url.into()]]
+}
+
+fn historical_checkout(base: &str, oid: &str) -> Vec<String> {
+    vec!["-c".into(),"core.hooksPath=/dev/null".into(),"checkout".into(),
+        "--quiet".into(),"-B".into(),base.into(),oid.into(),"--".into()]
 }
 
 pub(crate) fn historical_fetch(helper: &str, url: &str, oid: &str) -> Vec<String> {
@@ -106,4 +125,48 @@ pub fn check_cloud_ok(project: &Project) -> Result<()> {
         bail!("Cloud workers need the project's GitHub repo (Project → Settings)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::review;
+
+    #[test]
+    fn missing_launcher_recovers_pinned_commit_after_branch_rename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let remote = root.path().join("source");
+        let local = root.path().join("restored");
+        std::fs::create_dir(&remote)?;
+        std::fs::create_dir(&local)?;
+        let git = |dir: &std::path::Path, args: &[String]| -> Result<()> {
+            let out = std::process::Command::new("git").current_dir(dir)
+                .env_clear().env("PATH",std::env::var_os("PATH").unwrap())
+                .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_ALLOW_PROTOCOL","file")
+                .args(["-c","core.hooksPath=/dev/null","-c","user.name=Indenex",
+                    "-c","user.email=15364122+Indenex@users.noreply.github.com"])
+                .args(args).output()?;
+            anyhow::ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        git(&remote,&["init".into(),"-b".into(),"original".into()])?;
+        std::fs::write(remote.join("base"),b"historical")?;
+        git(&remote,&["add".into(),"base".into()])?;
+        git(&remote,&["commit".into(),"-qm".into(),"pinned".into()])?;
+        let pin = review::revision(&remote)?;
+        git(&remote,&["branch".into(),"-m".into(),"renamed".into()])?;
+        std::fs::write(remote.join("base"),b"later")?;
+        git(&remote,&["commit".into(),"-qam".into(),"advanced".into()])?;
+        assert_ne!(review::revision(&remote)?,pin);
+        let url = format!("file://{}",remote.display());
+        for args in historical_init(&url) { git(&local,&args)?; }
+        review::check_origin(&local,&url)?;
+        assert!(!review::complete_tree(&local,&pin)?);
+        git(&local,&historical_fetch("credential.helper=",&url,&pin))?;
+        assert!(review::complete_tree(&local,&pin)?);
+        git(&local,&historical_checkout("original",&pin))?;
+        assert_eq!(review::revision(&local)?,pin);
+        assert_eq!(std::fs::read(local.join("base"))?,b"historical");
+        Ok(())
+    }
 }
