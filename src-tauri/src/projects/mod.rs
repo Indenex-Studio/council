@@ -1313,6 +1313,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_insert_failure_declines_once_and_retires_evidence() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        st.store.conn().execute_batch(
+            "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON thread_items
+             WHEN NEW.kind='approval' BEGIN SELECT RAISE(ABORT, 'private-insert-error'); END;"
+        ).unwrap();
+        let mut launch = new(&proj, &st, BackendKind::Codex, "Storage failure");
+        launch.task = "file-approval-fixture abort-insert".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        for marker in ["Insert refusal received", "Replay sent"] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == marker) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(st.store.thread(&th.id).unwrap().status, "working");
+            if marker == "Insert refusal received" {
+                // A replay would now be able to create a card.
+                st.store.conn().execute_batch("DROP TRIGGER fail_insert;").unwrap();
+            }
+            command(&st, &th.id, Cmd::Send("Continue".into())).await.unwrap();
+        }
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop_and_wait(&st, &th.id).await;
+        let items = st.store.items(&th.id, None).unwrap();
+        assert!(!items.iter().any(|i| i.kind == "approval"));
+        let errors: Vec<_> = items.iter().filter(|i| i.kind == "error").collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].text.contains("could not save the approval card"));
+        let emitted = json!(*events.lock().unwrap()).to_string();
+        assert!(emitted.contains(&errors[0].text) && !emitted.contains("waiting_for_you"));
+        let notes = coordinator::take_notes(&st, &proj.id).join("\n");
+        for output in [persisted_events(&st, &th.id), json!(items).to_string(), emitted, notes] {
+            for secret in ["private-insert-error", "Expected contents", "docs/test.md"] {
+                assert!(!output.contains(secret));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_server_resolutions_are_terminal_only_for_one_connection() {
         let (_dir, st, sink, events, proj) = setup(true);
         let mut launch = new(&proj, &st, BackendKind::Codex, "RPC replay");

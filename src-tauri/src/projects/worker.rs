@@ -255,7 +255,7 @@ impl Ctx {
         }
     }
 
-    fn apply(&mut self, e: BackendEvent) {
+    fn apply(&mut self, e: BackendEvent) -> Result<()> {
         // A matching turn completion must retire the cards before publishing idle.
         if self.kind == BackendKind::Codex && matches!(&e, BackendEvent::TurnDone { .. }) {
             self.retire_turn();
@@ -282,7 +282,7 @@ impl Ctx {
             }
             BackendEvent::ToolCall { id, kind, title, input } => {
                 if matches!(kind, crate::backends::ToolKind::Todo) {
-                    return; // shown as the progress checklist instead
+                    return Ok(()); // shown as the progress checklist instead
                 }
                 self.activity(&title);
                 let k = serde_json::to_value(&kind).unwrap_or(Value::Null);
@@ -349,6 +349,12 @@ impl Ctx {
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
                     }
+                } else {
+                    // The evidence was claimed before storage. Retire it before
+                    // attempting any further I/O, even if the refusal fails.
+                    if file { self.files.resolve(&req_id); }
+                    if self.kind == BackendKind::Codex { self.terminal_rpcs.insert(req_id); }
+                    bail!("Council could not save the approval request. No permission was granted.");
                 }
             }
             BackendEvent::Denied { tool, input } => {
@@ -396,6 +402,7 @@ impl Ctx {
             }
             BackendEvent::UserEcho { .. } => {}
         }
+        Ok(())
     }
 }
 
@@ -495,7 +502,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                         match account.kind {
                             BackendKind::Claude => {
                                 ctx.raw.push(l.clone());
-                                for e in claude::parse_line(&l) { ctx.apply(e); }
+                                for e in claude::parse_line(&l) { ctx.apply(e)?; }
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
@@ -795,7 +802,21 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             for e in events {
                 // Codex's own thread/started duplicates what we learned from the response.
                 if !matches!(e, BackendEvent::Started { .. }) {
-                    ctx.apply(e);
+                    let approval = matches!(&e, BackendEvent::ApprovalNeeded { .. });
+                    if let Err(err) = ctx.apply(e) {
+                        if !approval { return Err(err); }
+                        let refusal = match m {
+                            "item/fileChange/requestApproval" => codex::approval_result(false),
+                            "item/permissions/requestApproval" => json!({"permissions": {}, "scope": "turn"}),
+                            _ => codex::approval_decision(p, false, false),
+                        };
+                        write_line(stdin, &codex::rpc_result(&v["id"], refusal)).await?;
+                        let message = "Council declined the request because it could not save the approval card.";
+                        if ctx.add("error", "Council", message, None, None, None).is_none() {
+                            return Err(err);
+                        }
+                        ctx.activity(message);
+                    }
                 }
             }
         }
@@ -1128,7 +1149,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             _ if diagnostic => continue,
                             _ => {}
                         }
-                        ctx.apply(e);
+                        ctx.apply(e)?;
                     }
                 }
                 _ => break,

@@ -123,6 +123,16 @@ while True:
                 time.sleep(8)  # keep stdout open until Council observes EPIPE
                 sys.exit(1)
             send(request)
+            if "abort-insert" in text:
+                response = read()
+                assert response["id"] == request["id"] and response["result"] == {"decision": "decline"}
+                note("item/completed", {"item": {"type": "agentMessage", "id": "ack", "text": "Insert refusal received"}})
+                assert read().get("method") == "turn/steer"
+                send(request)
+                note("item/completed", {"item": {"type": "agentMessage", "id": "replay", "text": "Replay sent"}})
+                assert read().get("method") == "turn/steer"
+                note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+                continue
             if "out-of-order" in text:
                 assert read().get("method") == "turn/steer"
                 note("turn/completed", {"threadId": TID, "turn": {"id": "completed-first", "status": "completed", "items": []}})
