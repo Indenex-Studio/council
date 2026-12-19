@@ -111,7 +111,15 @@ pub(super) fn seal_id(launch: &str, ticket: &str, base: &str, head: &str, patch:
 }
 
 pub(crate) fn launcher(data: &Path, project: &str, author: &str) -> std::path::PathBuf {
-    data.join("projects").join(project).join("cloud-launchers").join(author)
+    data.join("projects").join(project).join("cloud-launchers-v2").join(author)
+}
+
+pub(crate) fn launcher_key(data: &Path, project: &str, author: &str) -> Result<String> {
+    let db = private::open(data)?;
+    db.execute("INSERT OR IGNORE INTO launcher_keys VALUES(?,?,?)",
+        params![project,author,uuid::Uuid::new_v4().to_string()])?;
+    Ok(db.query_row("SELECT nonce FROM launcher_keys WHERE project=? AND author=?",
+        params![project,author],|r|r.get(0))?)
 }
 
 pub(crate) fn check_origin(dir: &Path, url: &str) -> Result<()> {

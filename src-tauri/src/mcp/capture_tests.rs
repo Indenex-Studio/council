@@ -52,7 +52,7 @@ fn historical_blobless_tree_requires_exact_source() -> Result<()> {
 fn launcher_with_unrelated_objects_cannot_complete_a_bundle() -> Result<()> {
     use std::process::Stdio;
     let host = tempfile::tempdir()?;
-    let repo = host.path().join("projects/p/cloud-launchers/w");
+    let repo = review::launcher(host.path(),"p","w");
     std::fs::create_dir_all(&repo)?;
     git(&repo,&["init","-q","-b","main"]);
     std::fs::write(repo.join("base"),b"prerequisite")?;

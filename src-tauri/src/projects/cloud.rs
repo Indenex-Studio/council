@@ -11,7 +11,46 @@
 use super::{Project, Thread};
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path,PathBuf};
+
+// A crash can leave a staging directory, never a partially initialized
+// launcher at the final path. Ignore abandoned stages and unknown old layouts.
+fn stage(dest: &Path, key: &str) -> Result<Option<tempfile::TempDir>> {
+    let parent = dest.parent().context("Missing launcher parent")?;
+    std::fs::create_dir_all(parent)?;
+    anyhow::ensure!(parent.symlink_metadata()?.is_dir(),"Unsafe launcher parent");
+    match dest.symlink_metadata() {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound =>
+            Ok(Some(tempfile::Builder::new().prefix(".building-").tempdir_in(parent)?)),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            let git = dest.join(".git");
+            let marker = git.join("council-owner");
+            anyhow::ensure!(meta.is_dir() && git.symlink_metadata()?.is_dir()
+                && marker.symlink_metadata()?.is_file() && marker.metadata()?.len()==key.len() as u64
+                && std::fs::read(&marker)? == key.as_bytes(),"Unrecognized launcher directory");
+            Ok(None)
+        }
+    }
+}
+
+fn install(tmp: tempfile::TempDir, dest: &Path, key: &str) -> Result<()> {
+    use std::{ffi::CString,io::Write,os::unix::ffi::OsStrExt};
+    let git = tmp.path().join(".git");
+    anyhow::ensure!(git.symlink_metadata()?.is_dir(),"Invalid launcher");
+    let mut marker = std::fs::File::create_new(git.join("council-owner"))?;
+    marker.write_all(key.as_bytes())?;
+    marker.sync_all()?;
+    let from = CString::new(tmp.path().as_os_str().as_bytes())?;
+    let to = CString::new(dest.as_os_str().as_bytes())?;
+    // Never replace even an empty directory created during preparation.
+    if unsafe { libc::renameat2(libc::AT_FDCWD,from.as_ptr(),libc::AT_FDCWD,to.as_ptr(),libc::RENAME_NOREPLACE) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let _ = tmp.keep();
+    std::fs::File::open(dest.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
 
 fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
@@ -28,7 +67,10 @@ pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread)
     crate::github::check_repo(repo)?;
     let base = thread.base.as_deref().context("Missing cloud launch branch")?;
     let expected = review::expected(&st.paths.data,thread,repo)?;
-    let dir = review::launcher(&st.paths.data,&project.id,&thread.id);
+    let dest = review::launcher(&st.paths.data,&project.id,&thread.id);
+    let key = review::launcher_key(&st.paths.data,&project.id,&thread.id)?;
+    let tmp = stage(&dest,&key)?;
+    let dir = tmp.as_ref().map(|t|t.path().to_owned()).unwrap_or_else(||dest.clone());
     let url = format!("https://github.com/{repo}.git");
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
@@ -41,12 +83,10 @@ pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread)
         }
         Ok(())
     };
-    if !dir.join(".git").exists() {
-        std::fs::create_dir_all(dir.parent().unwrap())?;
+    if tmp.is_some() {
         if expected.is_some() {
             // The launch branch may have been renamed or removed. Bootstrap
             // without resolving any remote ref, then fetch only the pinned OID.
-            std::fs::create_dir_all(&dir)?;
             for args in historical_init(&url) {
                 run(args,Some(dir.clone())).await?;
             }
@@ -57,22 +97,24 @@ pub async fn prepare_launcher(st: &AppState, project: &Project, thread: &Thread)
         }
     }
     review::check_origin(&dir,&url)?;
-    if let Some(oid) = expected {
+    if let Some(oid) = expected.as_deref() {
         if !review::complete_tree(&dir,&oid)? {
-            run(historical_fetch(&helper,&url,&oid),Some(dir.clone())).await
-                .with_context(||format!("Cannot retrieve original base {oid} from {repo}. Capture protected. Restore the exact commit and tree in {} before Retry",dir.display()))?;
+            run(historical_fetch(&helper,&url,oid),Some(dir.clone())).await
+                .with_context(||format!("Cannot retrieve original base {oid} from {repo}. Capture protected. Restore the exact commit at the source before retrying."))?;
             anyhow::ensure!(review::complete_tree(&dir,&oid)?,
                 "Historical objects unavailable for {oid}. Capture remains protected");
         }
-        if review::revision(&dir).ok().as_deref() != Some(oid.as_str()) {
-            run(historical_checkout(base,&oid),Some(dir.clone())).await?;
+        if review::revision(&dir).ok().as_deref() != Some(oid) {
+            run(historical_checkout(base,oid),Some(dir.clone())).await?;
             anyhow::ensure!(review::revision(&dir)? == oid, "Historical checkout changed");
         }
-    } else {
-        let oid = review::revision(&dir)?;
+    }
+    let oid = review::revision(&dir)?;
+    if let Some(tmp) = tmp { install(tmp,&dest,&key)?; }
+    if expected.is_none() {
         review::record_pin(&st.paths.data,thread,repo,&oid,false)?;
     }
-    Ok(dir)
+    Ok(dest)
 }
 
 fn historical_init(url: &str) -> [Vec<String>;2] {
@@ -130,6 +172,27 @@ pub fn check_cloud_ok(project: &Project) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_init_never_adopts_unknown_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("launcher");
+        let lost = stage(&dest,"key")?.unwrap();
+        std::fs::create_dir(lost.path().join(".git"))?; // no origin yet
+        let retry = stage(&dest,"key")?.unwrap();
+        assert_ne!(lost.path(),retry.path());
+        std::fs::create_dir(retry.path().join(".git"))?;
+        install(retry,&dest,"key")?;
+        assert!(stage(&dest,"key")?.is_none());
+        assert!(stage(&dest,"another").is_err());
+        let unknown = root.path().join("unknown");
+        std::fs::create_dir(&unknown)?;
+        assert!(install(lost,&unknown,"key").is_err());
+        std::fs::create_dir(unknown.join(".git"))?;
+        assert!(stage(&unknown,"key").is_err());
+        assert!(!unknown.join(".git/council-owner").exists());
+        Ok(())
+    }
     use crate::mcp::review;
 
     #[test]
