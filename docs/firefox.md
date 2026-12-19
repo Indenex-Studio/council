@@ -23,13 +23,21 @@ and working directory through Council Node. No discovery cache or direct
 credential-file access is used. Only server names and enabled flags are
 parsed from the MCP list.
 
-Council checks the effective list again with the disable flags applied. Before
+Council runs both list commands again with the worker's disable flags applied.
+The feature names must match across both passes. Every feature Council disabled
+must explicitly report false. Missing, ambiguous or ignored results block launch.
+This verifies CLI-reported settings at startup. Before
 sending queued work, it asks the new or resumed app-server thread for
 `mcpServerStatus/list`. The reply must fit one page (limit 100), contain only
 expected servers, and include Council when its helper is configured. This is
 a startup check, not continuous monitoring. Older CLI versions, unsupported
 names, failed discovery, incomplete replies and refused overrides can block
 launch. Council never removes a rejected disable flag to retry.
+
+Stop and Interrupt during session verification discard queued prompts and
+stop the unverified process. Once verified, Council checks commands before
+each queued prompt. Interrupt clears pending prompts while leaving the
+verified session available.
 
 ## Worker interface
 
@@ -99,10 +107,21 @@ Additional T74 cases exercise Codex isolation without live accounts or devices.
   `verified_session_accepts_known_servers_and_rejects_disabled_or_reserved`
   check the actual thread's inventory and prevent work on a failed check.
 
+T52 review regressions also run with the T74 filter.
+
+- `unreadable_or_unknown_security_labels_cannot_establish_identity` checks
+  repeated read failures and empty or unknown labels.
+- `effective_feature_disables_require_explicit_false` checks ignored flags,
+  verification errors, missing or duplicate rows, added features and bad values.
+- Stop and Interrupt each run during a withheld inventory response and again
+  at the dispatch boundary. The fixture drains stdin to EOF and records zero
+  `turn/start` and `turn/steer` requests in all four cases.
+
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
 checks the handle before and after each RPC. If the address space disappears
 on exit or exec, the old handle stops yielding data. A missing or unreadable
 handle blocks the request. Council never reopens it to renew a grant. This
 requires a trusted, standalone Linux bridge with its own address space and
-readable procfs. No stack address or address randomization is involved.
+readable procfs, including a nonempty security label in `attr/current` on
+every check. No stack address or address randomization is involved.
