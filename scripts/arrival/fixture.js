@@ -57,7 +57,7 @@ window.measureArrival = async scenario => {
   const anchor = [...scroll.querySelectorAll("[data-item]")].find(el => rect(el).top >= rect(scroll).top);
   const anchorY = rect(anchor).top;
   const baseline = geometry();
-  const metrics = { composerPx: 0, anchorPx: 0, growthPx: 0, handoffPx: 0 };
+  const metrics = { composerPx: 0, anchorPx: 0, growthPx: 0, textPx: 0, boxPx: 0 };
   let start;
   let text = "";
   function sample() {
@@ -72,7 +72,8 @@ window.measureArrival = async scenario => {
     const range = document.createRange();
     range.selectNodeContents(replies[0].querySelector("p"));
     const { x, y } = range.getClientRects()[0];
-    return [x, y];
+    const box = rect(replies[0].closest(".assistant"));
+    return { line: [x, y], box: [box.x, box.y, box.width] };
   }
   const chunks = scenario === "short" ? 1 : 32;
   for (let i = 0; i < chunks; i++) {
@@ -81,12 +82,12 @@ window.measureArrival = async scenario => {
     emit({ kind: "delta", text: chunk });
     await tick();
     await frame();
-    const point = sample();
+    const point = sample().line;
     if (!reading && i === 23) start = point;
     if (start) metrics.growthPx = Math.max(metrics.growthPx, drift(start, point));
   }
   const live = sample();
-  if (!reading && (live[1] < rect(scroll).top - 1 || live[1] >= rect(scroll).bottom)) throw Error("Reply start outside viewport");
+  if (!reading && (live.line[1] < rect(scroll).top - 1 || live.line[1] >= rect(scroll).bottom)) throw Error("Reply start outside viewport");
   const item = { id: "final", thread_id: "T", kind: "assistant", text, created_at: 40 };
   items.push(item);
   thread.status = "idle";
@@ -96,7 +97,9 @@ window.measureArrival = async scenario => {
   const until = performance.now() + 450;
   do {
     await frame();
-    metrics.handoffPx = Math.max(metrics.handoffPx, drift(live, sample()));
+    const final = sample();
+    metrics.textPx = Math.max(metrics.textPx, drift(live.line, final.line));
+    metrics.boxPx = Math.max(metrics.boxPx, drift(live.box, final.box));
   } while (performance.now() < until);
   if (find(".live") || !find('[data-item="final"] .md').textContent.includes(chunks === 1 ? "First line" : "Paragraph 31")) {
     throw Error("Final reply incomplete");

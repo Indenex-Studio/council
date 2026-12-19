@@ -35,6 +35,8 @@ def run(origin):
                     page.locator("main .composer textarea").fill("Unsent draft")
                     metrics = page.evaluate("scenario => window.measureArrival(scenario)", scenario)
                     print(view, scenario, metrics, flush=True)
+                    if errors:
+                        print(view, scenario, errors, flush=True)
                     if errors or any(value > 1 for value in metrics.values()):
                         failures.append((view, scenario, errors or metrics))
                 except Exception as error:
