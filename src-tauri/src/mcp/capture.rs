@@ -126,6 +126,21 @@ fn prepare_work(data: &Path, project: &str, thread: &str, first: bool,
         owner:Owner::Worker,project_id:project.into(),thread_id:thread.into() } })
 }
 
+/// Completed legacy sessions have no work turn to dispatch. Allocate only a
+/// capture ticket, never an unsent request or a terminal task outcome.
+pub(crate) fn completed_ticket(data: &Path,t: &crate::store::Thread) -> Result<Capture> {
+    ensure!(t.cloud && t.kind=="worker" && t.status=="done" && t.session_id.is_some(),
+        "Expected a completed cloud session");
+    let ticket = uuid::Uuid::new_v4().simple().to_string();
+    private::open(data)?.execute("INSERT INTO captures(project,author,ticket)
+        SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM captures WHERE project=?1 AND author=?2)",
+        params![t.project_id,t.id,ticket])?;
+    let c = pending(data,&t.project_id,&t.id)?.context("Capture already resolved")?;
+    ensure!(c.prepared()?.is_none(),"Cannot resume unsent work through capture recovery");
+    c.check_budget(&private::open(data)?)?;
+    Ok(c)
+}
+
 #[cfg(test)]
 pub(crate) fn fixture_db(data: &Path) -> Result<Connection> { private::open(data) }
 

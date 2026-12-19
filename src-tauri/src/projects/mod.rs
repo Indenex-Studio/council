@@ -593,17 +593,36 @@ tokio::task_local! {
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
+    anyhow::ensure!(thread.status!="done","Use Resume capture for a completed cloud worker");
     cloud_delivery::finish_creation(st.as_ref(),thread)?;
     crate::mcp::capture::dispatchable(&st.paths.data,thread)?;
-    #[cfg(test)]
-    if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
-        return worker::spawn_cloud(st,sink,thread.id.clone(),launch.context("fixture launcher unavailable")?,first).await;
-    }
     let launch = cloud_launch(&st,thread).await?;
     worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await
 }
 
+pub(crate) async fn resume_completed_capture(st: Arc<AppState>,id: &str) -> Result<()> {
+    use crate::mcp::{capture,review};
+    let t = st.store.thread(id)?;
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+    anyhow::ensure!(t.status=="done" && t.cloud && t.kind=="worker" && t.session_id.as_deref().is_some_and(review::valid_session),
+        "Recovery requires a completed cloud worker with its original session");
+    review::check_target(&st,&t,&repo)?;
+    let ticket = {
+        let workers = st.workers.lock().await;
+        anyhow::ensure!(!workers.contains_key(id),"Capture already running");
+        capture::recovery_started(&st.paths.data,&t.project_id,id)?;
+        capture::completed_ticket(&st.paths.data,&t)?
+    };
+    let launch = cloud_launch(&st,&t).await?;
+    review::check_target(&st,&t,&repo)?;
+    worker::spawn_capture(st, t, launch, ticket).await
+}
+
 async fn cloud_launch(st: &AppState,thread: &Thread) -> Result<worker::CloudLaunch> {
+    #[cfg(test)]
+    if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
+        return launch.context("fixture launcher unavailable");
+    }
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -872,6 +891,7 @@ async fn resume_inner(st: Arc<AppState>, sink: Sink, thread_id: &str, message: O
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
     if thread.cloud {
+        anyhow::ensure!(thread.status!="done","Use Resume capture for a completed cloud worker");
         crate::mcp::capture::recovery_started(&st.paths.data,&thread.project_id,thread_id)?;
         cloud_delivery::reconcile(&st,&sink,thread_id)?;
         crate::mcp::capture::dispatchable(&st.paths.data,&thread)?;
@@ -1274,7 +1294,9 @@ mod tests {
         assert!(proposal.abandon("   ").is_err());
         // A missing fixture account stops Resume before CLI discovery. Even
         // this short attempt invalidates a dialog with unchanged session ID.
+        st.store.set_thread_status(&t.id,"stopped",None)?;
         assert!(resume(st.clone(),sink.clone(),&t.id,None).await.is_err());
+        st.store.set_thread_status(&t.id,"done",None)?;
         assert!(!is_running(&st,&t.id).await);
         assert!(proposal.abandon("Expired").is_err());
         let proposal = capture::owner_recovery(&st.paths.data,&t)?;
@@ -1288,6 +1310,40 @@ mod tests {
         remove_thread(&st,&t.id,false,false).await?;
         delete_project(&st,&project.id).await?;
         assert!(capture::abandoned(&st.paths.data,&project.id,&t.id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_completed_recovery_only_captures_the_pinned_session() -> Result<()> {
+        use crate::mcp::{capture,review};
+        let (root,st,sink,_,p) = setup(false);
+        st.store.conn().execute("UPDATE projects SET github_repo='example/fixture' WHERE id=?",[&p.id])?;
+        let account = st.store.accounts()?.into_iter().find(|a|a.kind==BackendKind::Codex).unwrap();
+        let t = st.store.create_thread(&p.id,"Legacy","Original task","codex",&account.id,None,"edit_in_worktree","user")?;
+        st.store.set_thread_cloud(&t.id,None,"work","main")?;
+        st.store.set_thread_status(&t.id,"done",None)?;
+        st.store.set_thread_session(&t.id,Some("cloud-thread-1"))?;
+        let t = st.store.thread(&t.id)?;
+        cloud_delivery::enqueue(&st,&sink,&t.id,"Owner","must remain queued",false)?;
+        let id = cloud_delivery::next(&st.store,&t.id)?.unwrap().id;
+        assert!(resume(st.clone(),sink,&t.id,None).await.is_err());
+        assert!(OFFLINE_LAUNCH.scope(None,resume_completed_capture(st.clone(),&t.id)).await.is_err());
+        assert!(capture::pending(&st.paths.data,&p.id,&t.id)?.is_none());
+        review::record_pin(&st.paths.data,&t,"example/fixture",&"a".repeat(40),true)?;
+        let launch = worker::CloudLaunch { program:fake("fake_codex_cloud.sh").into(),account,
+            cwd:root.path().into(),env:None,model:None };
+        OFFLINE_LAUNCH.scope(Some(launch),resume_completed_capture(st.clone(),&t.id)).await?;
+        for _ in 0..200 {
+            if !is_running(&st,&t.id).await { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!is_running(&st,&t.id).await);
+        assert_eq!(st.store.thread(&t.id)?.status,"done");
+        assert_eq!(cloud_delivery::next(&st.store,&t.id)?.unwrap().id,id);
+        assert!(capture::can_close(&st.paths.data,&p.id,&t.id,true)?);
+        assert!(!capture::successful(&st.paths.data,&p.id,&t.id)?);
+        assert!(OFFLINE_LAUNCH.scope(None,resume_completed_capture(st.clone(),&t.id)).await.is_err());
+        assert!(!crate::remote::REMOTE_COMMANDS.contains(&"resume_cloud_capture"));
         Ok(())
     }
 

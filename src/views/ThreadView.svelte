@@ -198,6 +198,12 @@
           <button onclick={() => projects.run(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if !v.running && t.status !== "done"}
           <button class="primary" onclick={() => projects.run(() => api.threadResume(id, null))}>Resume</button>
+        {:else if t.cloud && t.status === "done" && t.session_id && !isRemote}
+          {#if v.running}
+            <button onclick={() => projects.run(() => api.threadStop(id))}>Stop capture</button>
+          {:else}
+            <button class="primary" title="Request only the private snapshot from the original session. Leave queued work untouched." onclick={() => projects.run(() => api.resumeCloudCapture(id))}>Resume capture</button>
+          {/if}
         {/if}
         {#if t.cloud && !v.running && !isRemote}
           {#if t.session_id}

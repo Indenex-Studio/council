@@ -308,6 +308,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
       case "recover_cloud_session":
       case "recover_cloud_base":
+      case "resume_cloud_capture":
       case "abandon_cloud_capture": case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);

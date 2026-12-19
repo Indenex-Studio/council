@@ -625,6 +625,7 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
             bail!("This worker is already running");
         }
         let t = st.store.thread(&thread_id)?;
+        anyhow::ensure!(t.status!="done","Completed cloud worker cannot dispatch work");
         capture::recovery_started(&st.paths.data,&t.project_id,&thread_id)?;
         w.insert(thread_id.clone(), tx.clone());
     }
@@ -646,12 +647,48 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
-    let thread = st.store.thread(&thread_id)?;
-    let mut ctx = Ctx {
-        st: st.clone(),
-        sink: sink.clone(),
-        thread_id: thread_id.clone(),
+/// A single capture-only turn. This path never enters the normal dispatch
+/// loop, drains the FIFO, reports a branch or rewrites the task outcome.
+pub(super) async fn spawn_capture(st: Arc<AppState>, t: Thread, launch: CloudLaunch, ticket: capture::Capture) -> Result<()> {
+    let (tx,mut rx) = mpsc::unbounded_channel();
+    let sink = st.sink();
+    let request = format!("Council capture recovery. Only send the existing workspace snapshot. Do not modify the checkout, commit, push or redo any task.\n{}",
+        ticket.prompt(t.base.as_deref().context("Missing cloud base")?)?);
+    {
+        let mut workers = st.workers.lock().await;
+        let live = st.store.thread(&t.id)?;
+        anyhow::ensure!(!workers.contains_key(&t.id) && live.status=="done" && live.cloud
+            && live.project_id==t.project_id && live.session_id==t.session_id && live.session_id.is_some()
+            && live.branch==t.branch && live.base==t.base && live.account_id==t.account_id
+            && capture::pending(&st.paths.data,&t.project_id,&t.id)?.is_some_and(|c|c.ticket()==ticket.ticket()),
+            "Recovery changed before launch");
+        capture::recovery_started(&st.paths.data,&t.project_id,&t.id)?;
+        workers.insert(t.id.clone(),tx);
+    }
+    super::note(&st,&sink,&t.id,"Resuming private capture only. Queued messages will stay queued.");
+    emit(&sink,&t.id,"status",json!({"status":"done"}));
+    tokio::spawn(async move {
+        let mut ctx = cloud_context(st.clone(),sink.clone(),&t,&launch,None);
+        let mut delivery = None;
+        let result = cloud_turn(&mut ctx,&launch,&request,&mut rx,&ticket,None,&mut delivery).await;
+        ctx.flush_raw();
+        st.workers.lock().await.remove(&t.id);
+        if !matches!(ticket.acknowledged(),Ok(true)) {
+            let reason = match result {
+                Err(e) => e.to_string(),
+                Ok(CloudTurn::Failed(m)) => m,
+                _ => "No verified receipt. Use Resume capture to retry.".to_owned(),
+            };
+            super::note(&st,&sink,&t.id,&format!("Capture remains pending. {reason}"));
+        }
+        emit(&sink,&t.id,"status",json!({"status":"done"}));
+    });
+    Ok(())
+}
+
+fn cloud_context(st: Arc<AppState>, sink: Sink, thread: &Thread, launch: &CloudLaunch, first: Option<String>) -> Ctx {
+    Ctx {
+        st, sink, thread_id:thread.id.clone(),
         kind: BackendKind::Codex,
         account_id: launch.account.id.clone(),
         label: launch.account.name.clone(),
@@ -668,7 +705,12 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         codex_turn: None,
         queued: first.into_iter().collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
-    };
+    }
+}
+
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+    let thread = st.store.thread(&thread_id)?;
+    let mut ctx = cloud_context(st.clone(),sink.clone(),&thread,&launch,first);
     anyhow::ensure!(thread.cloud && thread.kind == "worker", "invalid cloud source");
     cloud_delivery::reconcile(&st,&sink,&thread_id)?;
     capture::dispatchable(&st.paths.data,&thread)?;
@@ -992,7 +1034,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             }
                             _ => {}
                         }
-                        if !matches!(e, BackendEvent::TurnDone { .. }) {
+                        if ctx.status!="done" && !matches!(e, BackendEvent::TurnDone { .. }) {
                             ctx.apply(e);
                         }
                     }

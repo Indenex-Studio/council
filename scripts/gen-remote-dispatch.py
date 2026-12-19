@@ -17,7 +17,7 @@ DESKTOP_ONLY = {
     "open_github", "update_install", "update_check", "visual_upload",
     "remote_status", "remote_set", "remote_pair", "remote_revoke",
     # Only the desktop owner can attest a launch, restore a session or abandon a capture.
-    "recover_cloud_session", "recover_cloud_base", "abandon_cloud_capture",
+    "recover_cloud_session", "recover_cloud_base", "abandon_cloud_capture", "resume_cloud_capture",
     "backup_configure", "backup_create_repo", "backup_restore", "repo_clone", "voice_download", "voice_transcribe", "sync_resolve", "devices_set", "device_check", "device_clone", "runners_rule", "runners_patterns",
 }
 

@@ -59,6 +59,10 @@ Pending capture blocks coordinator Stop, Mark Done, thread removal and project d
 
 ### Task results and queued messages
 
+Cloud creation and project removal share a lock. The worker and a one-use unsent request are committed together. If saving the private ticket fails, Resume retries that transfer using the same timeline ID and target. A crash between database commits can reuse only the matching unsent ticket. Existing workers never receive this creation record during migration.
+
+For a completed legacy cloud worker with an original session, use **Recover launch base…** if the trusted pin is missing. Then choose **Resume capture** in the main desktop window. It requests one snapshot from the pinned session, keeps the worker completed and leaves queued work untouched. Retry if the workspace still exists and the capture remains incomplete. This action cannot turn an unknown task outcome into success.
+
 Before CLI discovery or launcher preparation, Council stores the original brief, timeline ID, repository and branches with the first ticket. If preparation fails, the same thread shows **Failed** and can be resumed immediately. Resume uses the saved request ahead of later messages. A new target cannot inherit it. Only this initial ticket with an unsent request may precede the first trusted launcher pin.
 
 Only creation can authorize a new cloud brief. A sessionless legacy thread without a ticket cannot establish delivery. Ordinary Resume never reconstructs its task. Inspect the original workspace before deciding whether to create a separate worker. Council retries a busy rejection only for the complete standalone provider diagnostic with exit code 1 and empty stdout. Mixed busy and disconnect diagnostics leave delivery uncertain.

@@ -613,7 +613,8 @@ pub async fn recover_cloud_base(st: State<'_, Shared>, window: tauri::WebviewWin
     }
     review::record_pin(&st.paths.data,&current,&repo,&oid,true).map_err(err)?;
     drop(workers);
-    projects::note(&st,&st.sink(),&id,&format!("Desktop owner confirmed original launch base {oid} for {repo}. Resume to retry capture."));
+    let action = if current.status=="done" { "Resume capture" } else { "Resume" };
+    projects::note(&st,&st.sink(),&id,&format!("Desktop owner confirmed original launch base {oid} for {repo}. Select {action} to retry capture."));
     Ok(())
 }
 
@@ -650,6 +651,12 @@ pub async fn abandon_cloud_capture(st: State<'_, Shared>, window: tauri::Webview
     drop(workers);
     projects::note(&st,&st.sink(),&id,&format!("Desktop owner abandoned capture {}. Discarded {discarded} incomplete files. Reason: {}",capture.ticket(),reason.trim()));
     Ok(())
+}
+
+#[tauri::command]
+pub async fn resume_cloud_capture(st: State<'_, Shared>, window: tauri::WebviewWindow, id: String) -> R<()> {
+    if window.label()!="main" { return Err("Use the main desktop window for capture recovery".into()); }
+    projects::resume_completed_capture(st.inner().clone(),&id).await.map_err(err)
 }
 
 #[tauri::command]
