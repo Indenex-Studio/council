@@ -676,7 +676,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
         let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
         st.store.set_thread_pr(thread_id, &url)?;
         note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-        emit(sink, thread_id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id}));
+        emit(sink, thread_id, "pr", json!({"url": url}));
         return Ok(url);
     }
     let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
@@ -692,7 +692,7 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
     st.store.set_thread_pr(thread_id, &url)?;
     note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-    emit(sink, thread_id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id}));
+    emit(sink, thread_id, "pr", json!({"url": url}));
     Ok(url)
 }
 
@@ -1042,12 +1042,13 @@ pub struct ThreadView {
     pub delivery: Option<git::Delivery>,
 }
 
-pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ThreadView> {
+pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, known: Option<&str>, message_id: Option<&str>) -> Result<ThreadView> {
     let thread = st.store.thread(thread_id)?;
     // A positive limit requests the fast timeline. Zero asks for Git metadata only.
     let revision = serde_json::to_string(&(thread_id, &thread.session_id, limit, st.store.thread_revision(thread_id)?))?;
-    let unchanged = known == Some(revision.as_str());
+    let unchanged = message_id.is_none() && known == Some(revision.as_str());
     let (items, has_older) = match limit {
+        _ if message_id.is_some() => (st.store.assistant_item(thread_id, message_id.unwrap())?.into_iter().collect(), false),
         _ if unchanged => (Vec::new(), false),
         Some(0) => (Vec::new(), false),
         Some(n) => st.store.timeline(thread_id, n, false, None)?,
@@ -1155,7 +1156,7 @@ mod tests {
         std::fs::create_dir(root.join("files")).unwrap();
         st.store.set_thread_worktree(&t.id, &wt.to_string_lossy(), Some("fixture/nested"), Some("main")).unwrap();
         // An ordinary directory with no Git metadata must never look clean.
-        let meta = thread_view(&st, &t.id, Some(0), None).await.unwrap();
+        let meta = thread_view(&st, &t.id, Some(0), None, None).await.unwrap();
         assert!(meta.git_error.is_some());
         assert!(meta.dirty.is_none() && meta.delivery.is_none());
         assert!(remove_thread(&st, &t.id, true, true).await.is_err());
@@ -1280,12 +1281,18 @@ mod tests {
         let path = project.repo_path.as_deref().unwrap();
         st.store.set_thread_worktree(&thread.id, path, Some("main"), Some("main")).unwrap();
         st.store.add_item(&thread.id, "assistant", "Worker", "finished", None, None, None).unwrap();
-        let initial = thread_view(&st, &thread.id, None, None).await.unwrap();
+        let initial = thread_view(&st, &thread.id, None, None, None).await.unwrap();
         assert_eq!(initial.items.len(), 1);
         assert_eq!(initial.dirty, Some(false));
+        let answer = &initial.items[0].id;
+        st.store.add_item(&thread.id, "assistant", "Worker", "later", None, None, None).unwrap();
+        let targeted = thread_view(&st, &thread.id, Some(0), None, Some(answer)).await.unwrap();
+        assert_eq!(targeted.items.len(), 1);
+        assert_eq!(&targeted.items[0].id, answer);
+        assert!(thread_view(&st, &thread.id, None, None, Some("missing")).await.unwrap().items.is_empty());
 
         std::fs::write(Path::new(path).join("a.txt"), "changed").unwrap();
-        let refreshed = thread_view(&st, &thread.id, Some(0), None).await.unwrap();
+        let refreshed = thread_view(&st, &thread.id, Some(0), None, None).await.unwrap();
         assert!(refreshed.items.is_empty());
         assert_eq!(refreshed.dirty, Some(true));
         assert!(refreshed.delivery.unwrap().uncommitted);

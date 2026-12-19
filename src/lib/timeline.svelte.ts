@@ -54,7 +54,7 @@ export function anchor(s?: HTMLElement) {
 // into a view once its snapshot establishes which seats belong to it.
 type Stream = {
   generation?: number; account_id?: string | null; project_id?: string;
-  text: string; turn: symbol; phase?: { start: number; paused: boolean };
+  text: string; turn: symbol; turnId?: string; messageId?: string; phase?: { paused: boolean };
 };
 const streams = new Map<string, Stream>();
 export const streamVersion = (id: string) => streams.get(id);
@@ -62,12 +62,7 @@ export const streamVersion = (id: string) => streams.get(id);
 export function pauseStream(id: string) {
   const current = streams.get(id);
   if (!current || current.phase?.paused) return;
-  const start = current.phase?.start ?? 0;
-  const phase = { start: 0, paused: true };
-  if (start && start === current.text.length) streams.delete(id);
-  else if (start)
-    streams.set(id, { ...current, text: current.text.slice(start), turn: Symbol(), phase });
-  else streams.set(id, { ...current, phase });
+  streams.set(id, { ...current, phase: { paused: true } });
 }
 // An idle read can retire only the prefix it started with. A pause or
 // restart protects the whole reply, even when the text is identical.
@@ -77,10 +72,13 @@ export function idleSnapshot() {
     const prior = before.get(id);
     const current = streams.get(id);
     if (!prior || current?.turn !== prior.turn) return;
-    const start = current.phase?.start ?? 0;
-    if (current.phase !== prior.phase && start === (prior.phase?.start ?? 0)) return;
-    const text = current.text.slice(Math.max(prior.text.length, start));
-    if (text) streams.set(id, { ...current, text, turn: Symbol(), phase: { start: 0, paused: current.phase?.paused ?? false } });
+    if (prior.messageId && current.messageId === prior.messageId) {
+      streams.delete(id);
+      return;
+    }
+    if (current.phase !== prior.phase) return;
+    const text = current.text.slice(prior.text.length);
+    if (text) streams.set(id, { ...current, text, turn: Symbol() });
     else streams.delete(id);
   };
 }
@@ -123,7 +121,8 @@ onForget(removal => {
     }
   } else drafts.delete((kind === "thread" ? "ThreadView:" : "ProjectChat:") + id);
 });
-const observers = new Set<(e: ThreadEvent) => void>();
+type Observer = (e: ThreadEvent, prior?: Stream) => void;
+const observers = new Set<Observer>();
 let listening = false;
 export function streamText(id: string) {
   return streams.get(id)?.text;
@@ -133,7 +132,7 @@ export function clearStream(id: string) {
   streams.delete(id);
 }
 
-export function observeThreads(cb: (e: ThreadEvent) => void) {
+export function observeThreads(cb: Observer) {
   observers.add(cb);
   if (!listening) {
     listening = true;
@@ -148,19 +147,26 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
       const prior = streams.get(e.thread_id);
       if (prior && (e.generation ?? -1) < (prior.generation ?? -1) && e.generation !== undefined) return;
       if (e.kind === "delta") {
-        const prefix = prior && prior.generation === e.generation ? prior.text : "";
-        const turn = prior && prior.generation === e.generation ? prior.turn : Symbol();
-        streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id, text: prefix + e.text, turn,
-          phase: prior?.turn === turn ? prior.phase : undefined });
-      } else if (endsReply(e) || (prior && (e.generation ?? -1) > (prior.generation ?? -1))) streams.delete(e.thread_id);
-      else if (prior && e.kind === "status" && e.status === "waiting_for_you") pauseStream(e.thread_id);
-      else if (prior && e.kind === "status") {
-        const start = prior.phase?.paused ? 0 : prior.text.length;
-        streams.set(e.thread_id, { ...prior, phase: { start, paused: false } });
+        const same = prior && prior.generation === e.generation && (!e.turn_id || prior.turnId === e.turn_id) &&
+          (!e.message_id || !prior.messageId || prior.messageId === e.message_id) ? prior : undefined;
+        streams.set(e.thread_id, { generation: e.generation, account_id: e.account_id, project_id: e.project_id,
+          text: (same?.text ?? "") + e.text, turn: same?.turn ?? Symbol(), phase: same?.phase,
+          turnId: e.turn_id ?? same?.turnId, messageId: e.message_id ?? same?.messageId });
+      } else if (endsReply(e)) {
+        if (e.kind === "status" && prior?.turnId && e.turn_id && prior.turnId !== e.turn_id) return;
+        if (e.kind !== "item" || !prior?.messageId || e.item.id === prior.messageId) streams.delete(e.thread_id);
+      } else if (prior && e.kind === "status") {
+        const paused = e.status === "waiting_for_you";
+        const changed = e.turn_id ? prior.turnId !== e.turn_id : !paused && !prior.turnId && !prior.phase;
+        if (changed || prior.generation !== e.generation) streams.set(e.thread_id, {
+          generation: e.generation, account_id: e.account_id, project_id: e.project_id,
+          turn: Symbol(), turnId: e.turn_id, text: "", phase: { paused },
+        });
+        else if (prior.phase?.paused !== paused) streams.set(e.thread_id, { ...prior, phase: { paused } });
       }
       if (e.kind === "activity" || e.kind === "plan" || e.kind === "status") historyCache.progress(e);
       else historyCache.item(e);
-      for (const notify of observers) notify(e);
+      for (const notify of observers) notify(e, prior);
     }).catch(() => { listening = false; });
   }
   return () => observers.delete(cb);
@@ -232,12 +238,19 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const seats = "thread" in v ? [v.thread] : [v.coordinator, v.reviewer];
     this.live = Object.fromEntries(seats.flatMap(t => {
       const s = t && streams.get(t.id);
-      return t && s && s.generation === t.generation && (s.account_id === undefined || s.account_id === t.account_id) && (!s.project_id || s.project_id === t.project_id) ? [[t.id, s.text]] : [];
+      return t && s?.text && s.generation === t.generation && (s.account_id === undefined || s.account_id === t.account_id) && (!s.project_id || s.project_id === t.project_id) ? [[t.id, s.text]] : [];
     }));
   }
 
   start() {
-    const stop = observeThreads(e => this.event(e));
+    const stop = observeThreads((e, prior) => this.event(e, prior));
+    const reconnect = onEvent("remote-reconnected", () => {
+      if (!this.active || !this.view) return;
+      for (const id of Object.keys(this.live)) {
+        const message = streams.get(id)?.messageId;
+        if (message) void this.recover(id, message);
+      }
+    });
     const forget = onForget(removal => {
       if (removal && !(removal.kind === this.kind && removal.id === this.id) &&
           !(removal.kind === "project" && (removal.id === this.projectId || (this.worker && removal.threads?.includes(this.id))))) return;
@@ -262,6 +275,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       clearTimeout(this.timer);
       stop();
       forget();
+      void reconnect?.then(unsubscribe => unsubscribe());
       void decisions?.then(unsubscribe => unsubscribe());
     };
   }
@@ -278,7 +292,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     }, 100);
   }
 
-  event(e: ThreadEvent) {
+  event(e: ThreadEvent, prior?: Stream) {
     if (!this.active) return;
     const v = this.view;
     const id = e.thread_id;
@@ -288,6 +302,11 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (project && e.project_id && e.project_id !== project) return;
     if (!this.worker && e.thread_kind === "worker") return;
     const seat = v && seatFor(v, id);
+    if (e.kind === "pr") {
+      if (v && "thread" in v) this.view = { ...v, thread: { ...v.thread, pr_url: e.url } };
+      this.opening?.record(e);
+      return;
+    }
     const patch = progressPatch(e);
     const newer = seat && (e.generation ?? -1) > (seat.generation ?? -1);
     if (seat && !newer && !matchesRun(seat, e)) return;
@@ -341,10 +360,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.view = withProgress(v, id, restart ? { ...restart, ...patch } : patch);
       if (e.kind === "status") {
         if (endsReply(e)) delete this.live[id];
-        else if (e.status === "waiting_for_you" && this.live[id]) this.live[id] = streamText(id) ?? "";
+        else if (this.live[id] && !streamText(id)) delete this.live[id];
+        if (endsReply(e) && prior?.messageId) {
+          void this.recover(id, prior.messageId);
+          return;
+        }
         if (this.opening) return;
         if (this.worker) void this.metadata();
-        if (!this.loading) this.schedule();
+        if (!this.loading && !(e.turn_id && e.status === "idle")) this.schedule();
       }
       return;
     }
@@ -353,7 +376,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.live[id] = stream && stream.generation === e.generation ? stream.text : (this.live[id] ?? "") + e.text;
       return;
     }
-    if (endsReply(e)) delete this.live[id];
+    if (endsReply(e) && !streams.has(id)) delete this.live[id];
     if ((e.kind === "item" || e.kind === "item_updated") && ["approval", "denied"].includes(e.item.kind)) {
       this.verified = false;
       this.cached = undefined;
@@ -376,8 +399,41 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.view = { ...v, items };
       return;
     }
-    if (this.opening) return;
+    if (this.opening || (e.kind === "item" && e.item.kind === "assistant" && this.verified &&
+        this.view?.items.some(i => i.id === e.item.id))) return;
     this.schedule();
+  }
+
+  // A terminal event or brief disconnect can overtake the persisted item.
+  // Recover just that row, even if a later reply is already streaming.
+  private async recover(id: string, message: string) {
+    const owner = this.view && seatFor(this.view, id);
+    if (!owner) return;
+    try {
+      const fresh = await api.threadGet(id, 0, message);
+      const v = this.view;
+      const seat = v && seatFor(v, id);
+      if (!this.active || !v || !seat || fresh.thread.id !== id ||
+          [seat, fresh.thread].some(t => t.generation !== owner.generation ||
+            t.account_id !== owner.account_id || t.project_id !== owner.project_id)) return;
+      const answer = fresh.items.find(i => i.id === message && i.thread_id === id && i.kind === "assistant");
+      const current = streams.get(id);
+      if (current?.messageId === message && (answer || !fresh.running || ["failed", "idle", "usage_limit"].includes(fresh.thread.status))) {
+        clearStream(id);
+        delete this.live[id];
+      }
+      if (!answer || v.items.some(i => i.id === message)) return;
+      const event = { kind: "item", thread_id: id, generation: seat.generation, item: answer } as const;
+      historyCache.item(event);
+      this.cached = undefined;
+      const items = v.items.slice();
+      const index = items.findIndex(i => i.created_at > answer.created_at);
+      items.splice(index < 0 ? items.length : index, 0, answer);
+      this.view = { ...v, items, revision: "" };
+      if (this.loading) this.schedule();
+    } catch (error) {
+      if (this.active) this.error = String(error);
+    }
   }
 
   private async checkRunning(request: number, statusRequest: number) {

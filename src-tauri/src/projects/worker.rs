@@ -35,6 +35,11 @@ pub struct Registration {
 }
 
 impl Registration {
+    #[cfg(test)]
+    pub(crate) fn fixture(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        Self { generation, tx }
+    }
+
     pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
         if self.generation != generation {
             bail!("The running seat changed. Refresh before trying again.");

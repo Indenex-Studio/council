@@ -7,14 +7,17 @@ import { projects } from "./projects.svelte";
 import { api, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
 import { PAGE } from "./historyCache";
 
+let reconnect: () => void;
 let emit: (e: ThreadEvent) => void;
 
 vi.mock("./api.svelte", () => ({
-  isRemote: false, remoteState: {}, onEvent: async (name: string, cb: typeof emit) => {
+  isRemote: false, remoteState: {}, onEvent: async (name: string, cb: typeof emit & typeof reconnect) => {
     if (name === "thread-event") emit = cb;
+    if (name === "remote-reconnected") reconnect = cb;
     return () => {};
   },
   api: {
+    projectsList: async () => [], workersList: async () => [], decisionsOpen: async () => [],
     settingsGet: vi.fn(), settingsSet: vi.fn(), threadGet: vi.fn(), threadAnswer: vi.fn(), threadAllowSite: vi.fn(),
     threadSend: vi.fn(), threadInstructions: vi.fn(),
     selftestMode: async () => null, backupStatus: async () => null,
@@ -197,7 +200,7 @@ it("isolates worker drafts, delayed sends and instructions across direct A → B
   vi.spyOn(app, "load").mockResolvedValue();
   vi.mocked(api.threadGet).mockImplementation(async id => ({
     thread: { id, title: id, project_id: "project", status: "working" } as Thread,
-    items: [], decisions: [], revision: "", has_older: false, unchanged: false, running: true, dirty: null, delivery: null,
+    items: [], decisions: [], revision: "", has_older: false, unchanged: false, running: true, dirty: null, git_error: null, delivery: null,
   }));
   const sends: (() => void)[] = [];
   const send = vi.mocked(api.threadSend).mockReset().mockImplementation(() =>
@@ -252,7 +255,7 @@ it("isolates worker drafts, delayed sends and instructions across direct A → B
     await tick();
     expect(field().value).toBe("new draft");
     await visit("draft-B");
-    expect(field().value).toBe("");
+    await vi.waitFor(() => expect(field().value).toBe(""));
     expect(instructions.mock.calls).toEqual([["draft-A"], ["draft-B"], ["draft-A"]]);
   } finally {
     await unmount(shell);
@@ -261,6 +264,69 @@ it("isolates worker drafts, delayed sends and instructions across direct A → B
     vi.unstubAllGlobals();
   }
 });
+
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["normal", "lost item", "late item", "short reconnect", "new message"].map(order => ({ role, order }))))(
+  "repairs mounted $role replies once without navigation or history reads ($order)", async ({ role, order }) => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+    vi.spyOn(app, "load").mockResolvedValue();
+    await projects.init();
+    vi.useFakeTimers();
+    const worker = role === "worker";
+    const id = role + order;
+    const projectId = "reconnect-" + id;
+    projects.list = [{ id: projectId, name: "Test", coordinator_account_id: "coordinator", reviewer_account_id: "reviewer" } as Project];
+    const thread = { id, project_id: projectId, account_id: role, kind: role, backend: "claude", title: id, status: "working" } as Thread;
+    const answer = { id: "saved", thread_id: id, kind: "assistant", text: "persisted reply", label: "Test" } as Item;
+    const initial = { thread, decisions: [], has_older: false, revision: "", unchanged: false, items: [], running: true, dirty: null, git_error: null, delivery: null };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const get = vi.mocked(api.threadGet).mockReset().mockImplementation(async (_, limit, message) => {
+      if (limit !== 0) return initial;
+      await pending;
+      return { ...initial, thread: { ...thread, status: "idle" }, items: message === answer.id ? [answer] : [] };
+    });
+    const chat = vi.mocked(api.projectChat).mockReset().mockResolvedValue({
+      coordinator: role === "coordinator" ? thread : null, reviewer: role === "reviewer" ? thread : null,
+      coordinator_running: true, reviewer_running: true, items: [], decisions: [], has_older: false, revision: "", unchanged: false,
+    });
+    app.view = worker ? { kind: "thread", id, projectId } : { kind: "project", section: "chat", id: projectId };
+    const shell = mount(App, { target: document.body });
+    try {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(0);
+      emit({ kind: "delta", thread_id: id, turn_id: "turn", message_id: answer.id, text: "partial" });
+      if (worker) emit({ kind: "pr", thread_id: id, url: "https://example.invalid/pull/1" });
+      await tick();
+      expect(document.querySelector(".assistant.live")?.textContent).toContain("partial");
+      const complete = () => emit({ kind: "item", thread_id: id, item: answer });
+      if (order === "normal") complete();
+      if (order === "short reconnect" || order === "new message") reconnect();
+      else emit({ kind: "status", thread_id: id, turn_id: "turn", status: "idle" });
+      if (order === "late item") complete();
+      if (order === "new message")
+        emit({ kind: "delta", thread_id: id, turn_id: "turn", message_id: "next", text: "newer" });
+      release();
+      await vi.advanceTimersByTimeAsync(750);
+      expect(document.querySelectorAll('[data-item="saved"]')).toHaveLength(1);
+      expect(document.querySelector('[data-item="saved"]')?.textContent).toContain("persisted reply");
+      expect(document.querySelector(".assistant.live")?.textContent?.trim() ?? "").toBe(order === "new message" ? "newer" : "");
+      const reads: unknown[][] = worker ? [[id, PAGE], [id, 0]] : [];
+      if (order !== "normal") reads.push([id, 0, "saved"]);
+      else if (worker) reads.push([id, 0]);
+      expect(get.mock.calls).toEqual(reads);
+      expect(chat.mock.calls).toEqual(worker ? [] : [[projectId, PAGE]]);
+    } finally {
+      release();
+      await unmount(shell);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("keeps a pending WebFetch approval on its original request and generation after navigation", async () => {
   HTMLElement.prototype.scrollTo = vi.fn();
@@ -274,7 +340,7 @@ it("keeps a pending WebFetch approval on its original request and generation aft
     decisions: [], has_older: false, revision: "", unchanged: false,
     items: [{ id: "request-" + id, thread_id: id, kind: "approval", status: "open", label: "WebFetch",
       text: "example", data: { input: { url: "https://example.invalid/" } } } as Item],
-    running: true, dirty: null, delivery: null,
+    running: true, dirty: null, git_error: null, delivery: null,
   }));
   const answer = vi.mocked(api.threadAnswer).mockReset().mockResolvedValue(undefined);
   app.view = { kind: "thread", id: "A", projectId: "project" };

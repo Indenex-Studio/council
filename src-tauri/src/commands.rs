@@ -559,8 +559,8 @@ pub fn threads_list(st: State<'_, Shared>, project_id: String) -> R<Vec<Thread>>
 }
 
 #[tauri::command]
-pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>) -> R<projects::ThreadView> {
-    projects::thread_view(&st, &id, limit, known.as_deref()).await.map_err(err)
+pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, known: Option<String>, message_id: Option<String>) -> R<projects::ThreadView> {
+    projects::thread_view(&st, &id, limit, known.as_deref(), message_id.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -585,10 +585,11 @@ pub async fn thread_allow_site(st: State<'_, Shared>, id: String, item_id: Strin
 // through control_seat with the displayed account and generation.
 async fn control_worker(st: &AppState, id: &str, cmd: projects::worker::Cmd) -> R<()> {
     let workers = st.workers.lock().await;
-    if st.store.thread(id).map_err(err)?.kind != "worker" {
+    let thread = st.store.thread(id).map_err(err)?;
+    if thread.kind != "worker" {
         return Err("Use the project seat controls for this thread".into());
     }
-    workers.get(id).ok_or("This worker isn't running")?.send(cmd).map_err(err)
+    workers.get(id).ok_or("This worker isn't running")?.send_for_generation(thread.generation, cmd).map_err(err)
 }
 
 #[tauri::command]
@@ -736,7 +737,7 @@ mod tests {
         for (kind, account) in [("worker", "w"), ("coordinator", "c"), ("reviewer", "r")] {
             let t = st.store.create_thread_kind(&project.id, kind, "test", "claude", account, None, "read_only", "user", kind).unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            st.workers.lock().await.insert(t.id.clone(), tx);
+            st.workers.lock().await.insert(t.id.clone(), crate::projects::worker::Registration::fixture(t.generation, tx));
             if kind == "worker" {
                 super::control_worker(&st, &t.id, Cmd::Stop).await.unwrap();
                 super::control_worker(&st, &t.id, Cmd::Interrupt).await.unwrap();

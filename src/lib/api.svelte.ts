@@ -45,9 +45,9 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let source: EventSource | null = null;
+let lostAt = 0;
 function ensureSource() {
   if (source) return;
-  let lostAt = 0;
   source = new EventSource("/api/events");
   source.onmessage = (e) => {
     try {
@@ -61,6 +61,7 @@ function ensureSource() {
     remoteState.offline = false;
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
+    else if (lostAt) listeners.get("remote-reconnected")?.forEach(cb => cb(null));
     lostAt = 0;
   };
   source.addEventListener("resync", () => location.reload());
@@ -561,6 +562,7 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
+  | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null; turn_id?: string }
@@ -797,7 +799,9 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string, limit?: number, known?: string) => invoke<ThreadView>("thread_get", { id, limit, known }),
+  // Header reads may target a reserved assistant ID. Page reads validate a revision.
+  threadGet: (id: string, limit?: number, key?: string) => invoke<ThreadView>("thread_get",
+    limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
     invoke<void>("thread_allow_site", { id, itemId, generation, site }),

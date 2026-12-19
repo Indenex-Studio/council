@@ -119,8 +119,8 @@
     const revision = draft.revision;
     draft.posting = true;
     try {
-      const ok = await timeline.mutate(() => api.threadSend(id, m));
-      if (ok !== undefined && draft.revision === revision) draft.text = "";
+      const sent = await timeline.mutate(async () => { await api.threadSend(id, m); return true; });
+      if (sent && draft.revision === revision) draft.text = "";
     } finally {
       draft.posting = false;
     }
