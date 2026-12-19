@@ -344,7 +344,8 @@ it.each(["opening", "probe", "header"])("registry exit wins over a stale %s repl
     const probe = deferred<boolean>();
     vi.mocked(api.threadGet).mockResolvedValueOnce(workerSnapshot(id, true));
     if (phase === "header") vi.mocked(api.threadGet).mockReturnValueOnce(header.promise);
-    const check = vi.mocked(api.threadRunning).mockReset().mockReturnValueOnce(probe.promise);
+    const check = vi.mocked(api.threadRunning).mockReset();
+    if (phase === "probe") check.mockReturnValueOnce(probe.promise);
     const opening = projects.openThread(id);
     if (phase === "header") await opening;
     emit({ kind: "status", thread_id: id, status: "usage_limit" });
@@ -387,6 +388,134 @@ it("applies seat exits during and after a chat read without another history requ
     expect(get).toHaveBeenCalledTimes(1);
   } finally {
     await projects.openChat(null);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["exit first", "header first"])("keeps Git metadata and newer thread events (%s)", async order => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "metadata-" + order;
+    const header = deferred<ThreadView>();
+    const initial = { ...workerSnapshot(id, true), dirty: false };
+    vi.mocked(api.threadGet).mockResolvedValueOnce(initial).mockReturnValueOnce(header.promise);
+    await projects.openThread(id);
+    emit({ kind: "process", thread_id: id, generation: 1, running: true });
+    emit({ kind: "status", thread_id: id, status: "failed", error: "exit" });
+    const plan = [{ text: "latest", status: "done" }];
+    emit({ kind: "activity", thread_id: id, text: "finished" });
+    emit({ kind: "plan", thread_id: id, plan });
+    const exit = () => emit({ kind: "process", thread_id: id, generation: 1, running: false });
+    if (order === "exit first") exit();
+    const delivery = { uncommitted: true, unpushed: 1, pushed: false, commits: 1 };
+    header.resolve({ ...workerSnapshot(id, true), dirty: true, delivery });
+    await vi.advanceTimersByTimeAsync(0);
+    if (order === "header first") exit();
+    expect(projects.view?.dirty).toBe(true);
+    expect(projects.view?.delivery).toEqual(delivery);
+    expect(projects.view?.running).toBe(false);
+    expect(projects.view?.thread).toMatchObject({ status: "failed", error: "exit", last_activity: "finished", plan });
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["opening", "header", "probe"])("evicts a missed completion from the stream cache on a stopped %s", async source => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "reconnect-" + source;
+    const get = vi.mocked(api.threadGet).mockResolvedValueOnce(workerSnapshot(id, true));
+    await projects.openThread(id);
+    emit({ kind: "delta", thread_id: id, text: "before disconnect" });
+    if (source === "header") {
+      get.mockResolvedValueOnce(workerSnapshot(id, false));
+      emit({ kind: "status", thread_id: id, status: "working" });
+    } else {
+      await projects.openThread(null);
+      get.mockResolvedValueOnce(workerSnapshot(id, source === "probe"));
+      const opening = projects.openThread(id);
+      if (source === "probe") {
+        vi.mocked(api.threadRunning).mockResolvedValueOnce(false);
+        emit({ kind: "status", thread_id: id, status: "usage_limit" });
+        emit({ kind: "delta", thread_id: id, text: "late fragment" });
+      }
+      await opening;
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.running).toBe(false);
+    expect(projects.live).toBe("");
+    get.mockResolvedValueOnce(workerSnapshot(id, true));
+    await projects.openThread(id);
+    expect(projects.live).toBe("");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it.each(["opening", "header", "probe"])("a stale stopped %s cannot erase a restarted worker's stream", async phase => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "restart-" + phase;
+    const pending = deferred<ThreadView>();
+    const probe = deferred<boolean>();
+    const get = vi.mocked(api.threadGet);
+    if (phase !== "opening") get.mockResolvedValueOnce(workerSnapshot(id, true));
+    if (phase !== "probe") get.mockReturnValueOnce(pending.promise);
+    else vi.mocked(api.threadRunning).mockReturnValueOnce(probe.promise);
+    const opening = projects.openThread(id);
+    if (phase === "header") await opening;
+    if (phase !== "opening") emit({ kind: "status", thread_id: id, status: "failed" });
+    if (phase === "probe") await opening;
+    emit({ kind: "delta", thread_id: id, text: "old" });
+    emit({ kind: "process", thread_id: id, generation: 2, running: true });
+    emit({ kind: "delta", thread_id: id, text: "new" });
+    pending.resolve({ ...workerSnapshot(id, false), dirty: true });
+    probe.resolve(false);
+    await opening;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(projects.view?.running).toBe(true);
+    expect(projects.live).toBe("new");
+    if (phase === "header") expect(projects.view?.dirty).toBeNull();
+    get.mockResolvedValueOnce(workerSnapshot(id, true));
+    await projects.openThread(id);
+    expect(projects.live).toBe("new");
+  } finally {
+    await projects.openThread(null);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.useRealTimers();
+  }
+});
+
+it("drops a disconnected seat's stale text but keeps a newer registration during a chat read", async () => {
+  await projects.init();
+  vi.useFakeTimers();
+  try {
+    const id = "seat-reconnect";
+    app.view = { kind: "project", section: "chat", id };
+    const snapshot = (running: boolean): ProjectChat => ({
+      coordinator: { id: "missed" } as Thread, reviewer: { id: "restarted" } as Thread,
+      coordinator_running: running, reviewer_running: running, items: [], decisions: [],
+      has_older: false, revision: "", unchanged: false,
+    });
+    vi.mocked(api.projectChat).mockResolvedValueOnce(snapshot(false)).mockResolvedValueOnce(snapshot(true));
+    emit({ kind: "delta", thread_id: "missed", text: "stale" });
+    const opening = projects.openChat(id);
+    emit({ kind: "process", thread_id: "restarted", generation: 3, running: true });
+    emit({ kind: "delta", thread_id: "restarted", text: "new" });
+    await opening;
+    expect(projects.chatLive).toEqual({ restarted: "new" });
+    await projects.openChat(id);
+    expect(projects.chatLive).toEqual({ restarted: "new" });
+  } finally {
+    await projects.openChat(null);
+    await vi.advanceTimersByTimeAsync(300);
     vi.useRealTimers();
   }
 });
