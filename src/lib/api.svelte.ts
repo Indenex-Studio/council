@@ -658,6 +658,7 @@ export interface ComputerRunners { device: string; label: string; runners: Runne
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  coordinatorGrantScope: (projectId: string) => invoke<PermissionGrant["scope"]>("coordinator_grant_scope", { projectId }),
   grantsGet: () => invoke<PermissionGrant[]>("grants_get"),
   grantsSet: (before: PermissionGrant[], next: PermissionGrant[]) => invoke<void>("grants_set", { before, next }),
   settingsGet: () => invoke<Settings>("settings_get"),

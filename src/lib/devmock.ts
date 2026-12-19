@@ -163,6 +163,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
+      case "coordinator_grant_scope": {
+        const project = mockProjects.find(p => p.id === args.projectId);
+        if (!project) throw Error("Project not found");
+        return { project: project.id, role: "coordinator", device: "this", workspace: project.repo_path ?? `/home/user/.local/share/council/projects/${project.id}/files` };
+      }
       case "grants_get": return structuredClone(grants);
       case "grants_set": grants = structuredClone(args.next as typeof grants); return;
       case "threads_list": return mockThreads.filter((t) => t.project_id === args.projectId);

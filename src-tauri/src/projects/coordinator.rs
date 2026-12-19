@@ -133,6 +133,12 @@ pub fn notify_desktop(st: &AppState, title: &str, body: &str) {
         .spawn();
 }
 
+/// Resolve the seat directory without creating a thread, touching disk or starting a session.
+pub(super) fn workspace(st: &AppState, project: &Project) -> std::path::PathBuf {
+    project.repo_path.as_ref().map(std::path::PathBuf::from)
+        .unwrap_or_else(|| super::files::dir(&st.paths.data, &project.id))
+}
+
 /// The coordinator or reviewer thread for a project, created on first use.
 pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     if let Some(t) = st.store.seat_thread(&project.id, kind)? {
@@ -153,10 +159,7 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     let title = if kind == "reviewer" { "Reviewer" } else { "Coordinator" };
     let t = st.store.create_thread_kind(&project.id, title, "Project chat", a.kind.as_str(), &a.id, None, "read_only", "user", kind)?;
     // Read-only, in the repo (or the files folder when there is no repo).
-    let dir = match &project.repo_path {
-        Some(r) => std::path::PathBuf::from(r),
-        None => super::files::dir(&st.paths.data, &project.id),
-    };
+    let dir = workspace(st, project);
     crate::paths::private_dir(&super::files::dir(&st.paths.data, &project.id))?;
     st.store.set_thread_worktree(&t.id, &dir.to_string_lossy(), None, None)?;
     st.store.set_thread_status(&t.id, "stopped", None)?;

@@ -939,7 +939,8 @@ mod github_tool_tests {
         let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
         let mut g = Grant { policy: String::new(), session: "fixture".into(), owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
 
-        st.store.set_thread_worktree(&c.id, t.path().to_str().unwrap(), None, None).unwrap();
+        let workspace = routine::coordinator_scope(&st, &p).unwrap().workspace;
+        st.store.set_thread_worktree(&c.id, &workspace, None, None).unwrap();
         assert!(call(&st, &g, "github_issue_list", &json!({})).await.is_err());
         let scope = routine::scope(&st.store.thread(&c.id).unwrap()).unwrap();
         let grants = ["github_issue_list", "board_list"].into_iter().map(|tool| routine::Grant {

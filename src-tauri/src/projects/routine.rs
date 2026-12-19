@@ -155,6 +155,23 @@ fn load(st: &AppState) -> Result<Vec<Grant>> {
     }
 }
 
+pub(crate) fn coordinator_scope(st: &AppState, project: &crate::store::Project) -> Result<Scope> {
+    let dir = super::coordinator::workspace(st, project);
+    ensure!(dir.is_absolute(), "Coordinator workspace must be local");
+    Ok(Scope {
+        project: project.id.clone(),
+        role: "coordinator".into(),
+        device: "this".into(),
+        workspace: dir.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Invalid coordinator workspace"))?,
+    })
+}
+
+/// Settings can bind a coordinator grant before the seat has been started.
+#[tauri::command]
+pub fn coordinator_grant_scope(st: tauri::State<'_, Shared>, project_id: String) -> Result<Scope, String> {
+    st.store.project(&project_id).and_then(|project| coordinator_scope(&st, &project)).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn grants_get(st: tauri::State<'_, Shared>) -> Result<Vec<Grant>, String> {
     load(&st).map_err(|e| e.to_string())
@@ -175,7 +192,12 @@ pub(crate) fn save(st: &AppState, before: Vec<Grant>, next: Vec<Grant>) -> Resul
             g.valid() && !g.revoked && g.expires_ms.map_or(true, |end| end > now_ms()),
             "Invalid scope, tool, target or expiration"
         );
-        st.store.project(&g.scope.project)?;
+        let project = st.store.project(&g.scope.project)?;
+        if g.scope.role == "coordinator" {
+            ensure!(g.scope == coordinator_scope(st, &project)?, "Coordinator workspace changed. Reopen Settings.");
+            let target = if g.tool == "board_list" { project.board } else { project.github_repo };
+            ensure!(target.as_deref() == Some(g.target.as_str()), "Coordinator target changed. Reopen Settings.");
+        }
         for t in st.store.threads(Some(&g.scope.project))? {
             if t.cloud
                 || t.worktree_path
@@ -250,6 +272,10 @@ pub fn permits(st: &AppState, t: &Thread, request: Request<'_>) -> bool {
     let (Some(scope), Ok(grants)) = (scope(t), load(st)) else {
         return false;
     };
+    if t.kind == "coordinator" && !st.store.project(&t.project_id)
+        .and_then(|p| coordinator_scope(st, &p)).is_ok_and(|expected| expected == scope) {
+        return false;
+    }
     if t.visual && !matches!(request, Request::Github { .. }) {
         return false;
     }

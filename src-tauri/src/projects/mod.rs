@@ -1236,6 +1236,42 @@ mod tests {
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
     }
 
+    #[test]
+    fn github_only_coordinator_uses_exact_seat_directory_before_first_launch() {
+        let (_dir, st, _, _, project) = setup(false);
+        let mut input = project_input(&project);
+        input.github_repo = Some("X/H".into());
+        input.coordinator_account_id = Some(st.store.accounts().unwrap()[0].id.clone());
+        let p = update_project(&st, &project.id, input.clone()).unwrap();
+        let scope = routine::coordinator_scope(&st, &p).unwrap();
+        let files = files::dir(&st.paths.data, &p.id);
+        assert_eq!(Path::new(&scope.workspace), files);
+        assert!(st.store.seat_thread(&p.id, "coordinator").unwrap().is_none());
+        let row = routine::Grant {
+            scope: scope.clone(), tool: "github_issue_list".into(), operation: council_permissions::Operation::Github,
+            target: "X/H".into(), argv: vec![], persistent: true, expires_ms: None, revoked: false,
+        };
+        let mut broad = row.clone();
+        broad.scope.workspace = files.parent().unwrap().display().to_string();
+        assert!(routine::save(&st, vec![], vec![broad]).is_err());
+        let mut other = row.clone();
+        other.target = "X/Other".into();
+        assert!(routine::save(&st, vec![], vec![other]).is_err());
+        routine::save(&st, vec![], vec![row]).unwrap();
+        let t = coordinator::seat(&st, &p, "coordinator").unwrap();
+        assert_eq!(routine::scope(&t), Some(scope));
+        let request = || routine::Request::Github { tool: "github_issue_list", repo: "X/H" };
+        assert!(routine::permits(&st, &t, request()));
+        assert!(!routine::permits(&st, &t, routine::Request::ReviewedPublish { repo: "X/H" }));
+        let mut other = t.clone();
+        other.kind = "worker".into();
+        assert!(!routine::permits(&st, &other, request()));
+        input.repo_path = Some("/fixture/repo".into());
+        let changed = st.store.update_project(&p.id, &input).unwrap();
+        assert_eq!(routine::coordinator_scope(&st, &changed).unwrap().workspace, "/fixture/repo");
+        assert!(!routine::permits(&st, &t, request()));
+    }
+
     #[tokio::test]
     async fn tighter_policy_stops_a_live_fake_worker_and_keeps_work() {
         let (_dir, st, sink, _, project) = setup(false);

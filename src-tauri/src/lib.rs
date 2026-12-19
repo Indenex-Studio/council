@@ -116,6 +116,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            projects::routine::coordinator_grant_scope,
             projects::routine::grants_get,
             projects::routine::grants_set,
             commands::settings_get,

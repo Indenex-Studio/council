@@ -4,6 +4,8 @@
 
 Desktop Settings → Workers → Scoped permissions saves immediately, independently of the other settings. Select the project, local worker worktree or coordinator folder, operations and duration. **Grant now** adds rows, **Revoke** withdraws an individual row. Persistent rows have no expiry. Check for overlapping rows when revoking access.
 
+Settings gets the coordinator workspace from the desktop command `coordinator_grant_scope(project_id)`, which uses the same directory as seat creation. For projects without a local repository this is the project's own `projects/<id>/files` directory under Council data. No seat has to be running. Council checks the exact workspace and repository or board when saving a coordinator grant. Workers cannot inherit it.
+
 Desktop-only describes the owner configuration interface. The Tauri commands `grants_get` and `grants_set(before, next)` are absent from Remote and MCP. The local policy file is `permissions.json` under Council’s config directory. It is excluded from settings sync. Writes compare the previous list and atomically replace the file. Older rows without policy bindings appear revoked. No grants ship enabled.
 
 ## Enforcement
@@ -30,11 +32,13 @@ Council withdraws MCP access, closes the test server, requests interruption and 
 
 ## GitHub and launch checks
 
-Reviewers resolve the full branch SHA before inspecting files and call `record_review` with `id`, `expected_sha`, `passed` and `summary`. A moved branch invalidates the verdict. Older reviews without a reviewer-supplied SHA need a fresh review before publication.
+Reviewers resolve the full branch SHA before inspecting files and call `record_review` with `id`, `expected_sha`, `passed` and `summary`. A moved branch invalidates the verdict. Older reviews without a reviewer-supplied SHA need a fresh review before publication. Each attempt also pins the review and required visual decision IDs. Council rechecks the latest decisions and commit before pushing, creating a missing label or opening the PR. A replacement decision on the same commit requires a new publication attempt. A push already sent cannot be withdrawn.
 
 Local publication requires one effective fetch URL and one effective push URL for the configured GitHub repository. Council verifies the checked-out branch, its tip and the review and visual approval records. It pushes only the approved SHA through isolated Git configuration over HTTPS using gh authentication. SSH worktrees cannot publish. For cloud branches already on GitHub, Council checks the remote SHA. A coordinator spawning a worker with an issue needs a separate owner decision to claim it, even when routine GitHub confirmations are off.
 
-Board reads use the same project, board and project revision from authorization through cache insertion. Changing project settings invalidates outstanding reads. The coordinator can move only a unique issue in the configured repository. Council verifies its board and card IDs again after confirmation. Codex probes the selected account and workspace on every launch. Chat seats probe features and workers also probe MCP servers. Discovery results are never shared across accounts. A failed or unrecognized inventory stops launch. Scoped Codex sessions set web search to disabled at launch, thread start and resume. Council requires the local app server to confirm the setting before opening a thread. Unsupported or unverified responses stop startup. Council never removes a rejected restriction to retry startup. Check the selected account’s tools and restart the thread after resolving the error.
+Board reads use the same project, board and project revision from authorization through cache insertion. Changing project settings invalidates outstanding reads. The coordinator can move only a unique issue in the configured repository. Council verifies its board and card IDs again after confirmation. Issue creation captures the repository and optional board together. Changing project settings while creation is pending stops subsequent board writes, even after switching back. If the issue already exists, the error includes its URL.
+
+Codex probes the selected account and workspace on every launch. Chat seats probe features and workers also probe MCP servers. Discovery results are never shared across accounts. A failed or unrecognized inventory stops launch. Scoped Codex sessions set web search to disabled at launch, thread start and resume. Council requires the local app server to confirm the setting before opening a thread. Unsupported or unverified responses stop startup. Council never removes a rejected restriction to retry startup. Check the selected account’s tools and restart the thread after resolving the error.
 
 ## Loopback test server
 

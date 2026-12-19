@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { grantScope } from "./grantScope";
   import { api, type PermissionGrant as Grant, type Project, type Thread } from "./api.svelte";
 
   type Op = Grant["operation"];
@@ -18,9 +19,8 @@
   let busy = $state(true);
   let error = $state("");
   let message = $state("");
-  let path = $derived(thread?.worktree_path ?? project?.repo_path ?? "");
-  let remote = $derived(/^@([^:]+):(.*)$/.exec(path));
-  let scope = $derived<Grant["scope"]>({ project: projectId, device: remote?.[1] ?? "this", workspace: remote?.[2] ?? path, role: thread?.kind ?? "coordinator" });
+  let coordinator = $state<Grant["scope"] | null>(null);
+  let scope = $derived(grantScope(projectId, threadId, thread, coordinator));
   let worker = $derived(scope.role === "worker" && thread?.profile !== "read_only" && !thread?.visual);
   let options = $derived<Op[]>(worker ? thread?.backend === "codex" ? ["read", "build", "test", "stage", "commit", "branch", "server", "github"] : ["read", "edit", "server", "github", "browse", "download"] : scope.role === "coordinator" ? ["github", "publish"] : ["github"]);
   const commands = "commandExecution";
@@ -43,10 +43,13 @@
   $effect(() => {
     const id = projectId;
     let active = true;
-    threads = []; threadId = ""; op = "github";
+    threads = []; threadId = ""; op = "github"; coordinator = null;
+    if (id) void api.coordinatorGrantScope(id).then(scope => {
+      if (active) coordinator = scope;
+    }).catch(e => { if (active) error = String(e); });
     if (id) void api.threadsList(id).then(rows => {
       if (active) threads = rows.filter(t => !t.cloud && t.worktree_path?.startsWith("/") && t.kind !== "coordinator");
-    }).catch(e => error = String(e));
+    }).catch(e => { if (active) error = String(e); });
     return () => { active = false };
   });
 
@@ -57,6 +60,7 @@
       const next = structuredClone(before);
       if (index !== undefined) next[index].revoked = true;
       else {
+        if (!scope.workspace) throw Error("Select a local workspace.");
         if (!persistent && !(hours > 0 && Number.isFinite(hours))) throw Error("Enter a positive duration.");
         const expires_ms = persistent ? null : Date.now() + Math.round(hours * 3600000);
         const argv = canSpecify && exact.trim() ? JSON.parse(exact) : [];
@@ -91,7 +95,7 @@
     </select>
     {#if project}
       <select aria-label="Role and workspace" bind:value={threadId} onchange={() => {op = "github"; exact = target = ""}}>
-        <option value="">Coordinator · project folder</option>
+        <option value="">Coordinator · {project.repo_path ? "project folder" : "project files"}</option>
         {#each threads as t}<option value={t.id}>{t.kind} #{t.number} · {t.title}</option>{/each}
       </select>
     {/if}
