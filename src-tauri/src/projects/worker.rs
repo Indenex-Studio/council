@@ -64,6 +64,15 @@ pub fn emit_item(sink: &Sink, item: &Item) {
     emit(sink, &item.thread_id, "item", json!({"item": item}));
 }
 
+// The supervisor owns the child across every early return from the event
+// loop. Keep the registration as a removal interlock if reaping fails.
+async fn confirm_exit(child: &mut Option<tokio::process::Child>) -> bool {
+    let Some(child) = child.as_mut() else { return true };
+    if matches!(child.try_wait(), Ok(Some(_))) { return true; }
+    let _ = child.start_kill();
+    child.wait().await.is_ok()
+}
+
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
     spawn_command(st, sink, thread_id, spec, first.map(Cmd::Send)).await
@@ -77,6 +86,7 @@ pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: Stri
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        st.store.thread(&thread_id)?; // a racing removal may have deleted it
         w.insert(thread_id.clone(), tx.clone());
     }
     if let Some(m) = first {
@@ -87,8 +97,9 @@ pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: Stri
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
     super::status_changed(&st, &thread_id, &old, "starting");
     tokio::spawn(async move {
-        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first).await;
-        st.workers.lock().await.remove(&thread_id);
+        let mut child = None;
+        let r = run(st.clone(), sink.clone(), thread_id.clone(), spec, rx, has_first, &mut child).await;
+        let confirmed = confirm_exit(&mut child).await;
         st.grants.revoke_thread(&thread_id);
         if let Err(e) = r {
             let msg = format!("{e:#}");
@@ -100,6 +111,7 @@ pub(super) async fn spawn_command(st: Arc<AppState>, sink: Sink, thread_id: Stri
             }
             emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
         }
+        if confirmed { st.workers.lock().await.remove(&thread_id); }
     });
     Ok(())
 }
@@ -538,7 +550,7 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool, slot: &mut Option<tokio::process::Child>) -> Result<()> {
     let thread: Thread = st.store.thread(&thread_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
@@ -576,10 +588,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
             queued: vec![],
             spec: spec.clone(),
         };
-        let plan = crate::backends::plan(&spec);
-        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        let mut plan = crate::backends::plan(&spec);
+        // Register the child before the fallible SSH preamble write.
+        let preamble = plan.preamble.take();
+        let child = slot.insert(plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?);
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
+        if let Some(p) = preamble { stdin.write_all(p.as_bytes()).await?; }
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
         let err_buf = Arc::new(StdMutex::new(String::new()));
@@ -668,8 +683,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
         }
         ctx.expire_all();
         drop(stdin);
-        if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
-            let _ = child.kill().await;
+        match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+            Ok(result) => { result?; }
+            Err(_) => child.kill().await?,
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1148,11 +1164,13 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
+        st.store.thread(&thread_id)?; // a racing removal may have deleted it
         w.insert(thread_id.clone(), tx.clone());
     }
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;
-        st.workers.lock().await.remove(&thread_id);
+        let mut child = None;
+        let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first, &mut child).await;
+        let confirmed = confirm_exit(&mut child).await;
         if r.is_err() {
             let msg = "Council could not start or follow the cloud task.";
             let old = st.store.thread(&thread_id).map(|t| t.status).unwrap_or_default();
@@ -1163,11 +1181,12 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
             }
             emit(&sink, &thread_id, "status", json!({"status": "failed", "error": msg}));
         }
+        if confirmed { st.workers.lock().await.remove(&thread_id); }
     });
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>, slot: &mut Option<tokio::process::Child>) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
     let mut ctx = Ctx {
         file_session: Session::Blocked,
@@ -1226,7 +1245,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg, &mut rx).await? {
+        match cloud_turn(&mut ctx, &launch, &msg, &mut rx, slot).await? {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
@@ -1332,10 +1351,10 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, slot: &mut Option<tokio::process::Child>) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    let child = slot.insert(plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?);
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -1401,7 +1420,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Send(m)) => ctx.queued.push(m),
                 Some(Cmd::Stop) | None => {
                     terminate(pid);
-                    let _ = child.wait().await;
+                    child.wait().await?;
                     ctx.flush_raw();
                     return Ok(CloudTurn::Stopped);
                 }
@@ -1412,7 +1431,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
+    child.wait().await?;
     // All of stderr, not just what arrived before the exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
     ctx.flush_raw();

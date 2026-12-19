@@ -797,15 +797,22 @@ pub async fn stop(st: &AppState, thread_id: &str) -> Result<()> {
     command(st, thread_id, Cmd::Stop).await
 }
 
-async fn stop_and_wait(st: &AppState, thread_id: &str) {
-    if command(st, thread_id, Cmd::Stop).await.is_ok() {
-        for _ in 0..100 {
-            if !is_running(st, thread_id).await {
-                break;
+async fn stop_and_wait(st: &AppState, thread_id: &str) -> Result<()> {
+    wait_for_shutdown(st, thread_id, std::time::Duration::from_secs(5)).await
+}
+
+// A closed receiver or an elapsed timeout is not a join. Registration is
+// retained until the process has been reaped and synchronous writes returned.
+async fn wait_for_shutdown(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
+    tokio::time::timeout(limit, async {
+        let sender = st.workers.lock().await.get(thread_id).cloned();
+        if let Some(tx) = sender {
+            let _ = tx.send(Cmd::Stop);
+            while is_running(st, thread_id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    }
+    }).await.context("Worker shutdown is unconfirmed. The worktree was kept. Try again after the worker exits.")
 }
 
 /// Start the session again (after Stop, a failure, or an app restart).
@@ -856,7 +863,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     if st.store.thread(thread_id)?.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }
-    stop_and_wait(&st, thread_id).await;
+    stop_and_wait(&st, thread_id).await?;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     let handoff = handoff_summary(&st, &thread, &old)?;
@@ -901,7 +908,7 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 }
 
 pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    stop_and_wait(st, thread_id).await?;
     let old = st.store.thread(thread_id)?.status;
     st.store.set_thread_status(thread_id, "done", None)?;
     emit(sink, thread_id, "status", json!({"status": "done"}));
@@ -933,7 +940,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
         st.store.set_thread_extra_allow(thread_id, &thread.extra_allow)?;
     }
     st.store.update_item(item_id, None, None, Some("approved"))?;
-    stop_and_wait(&st, thread_id).await;
+    stop_and_wait(&st, thread_id).await?;
     let what = cmd.unwrap_or(tool);
     resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
 }
@@ -941,7 +948,15 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    remove_after_shutdown(st, thread_id, delete_worktree, force, std::time::Duration::from_secs(5)).await
+}
+
+async fn remove_after_shutdown(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool, limit: std::time::Duration) -> Result<()> {
+    wait_for_shutdown(st, thread_id, limit).await?;
+    // Serialize the final check and removal with both local and cloud
+    // registration. A concurrently restarted worker must keep its worktree.
+    let workers = st.workers.lock().await;
+    if workers.contains_key(thread_id) { bail!("Worker restarted. The worktree was kept."); }
     let thread = st.store.thread(thread_id)?;
     let project = st.store.project(&thread.project_id)?;
     // A worker on another computer: remove its worktree there.
@@ -1295,7 +1310,7 @@ mod tests {
         assert_eq!(card.data.unwrap()["input"]["command"], "private-denial-marker");
         answer(&st, &th.id, &card.id, false, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
         let items = st.store.items(&th.id, None).unwrap();
         let denied: Vec<_> = items.iter().filter(|i| i.kind == "denied").collect();
         assert_eq!(denied.len(), 1);
@@ -1397,7 +1412,7 @@ mod tests {
             assert!(!json!(rows).to_string().contains("private-permission"));
             assert!(!persisted_events(&st, &th.id).contains("private-permission"));
             assert!(!json!(*events.lock().unwrap()).to_string().contains("private-permission"));
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
         }
     }
 
@@ -1418,7 +1433,7 @@ mod tests {
         // Neither the stale summary nor a cached copy of the full evidence suffices.
         assert!(!probe_approval(&st, &th.id, &row, false));
         assert!(!probe_approval(&st, &th.id, &card, true));
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1438,7 +1453,7 @@ mod tests {
             answer(&st, &th.id, &row.id, false, false).await.unwrap();
             wait_status(&st, &th.id, &["idle"]).await;
             assert!(!probe_approval(&st, &th.id, &row, true));
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
         }
     }
 
@@ -1467,7 +1482,7 @@ mod tests {
             command(&st, &th.id, Cmd::Send("Continue".into())).await.unwrap();
         }
         wait_status(&st, &th.id, &["idle"]).await;
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
         let items = st.store.items(&th.id, None).unwrap();
         assert!(!items.iter().any(|i| i.kind == "approval"));
         let errors: Vec<_> = items.iter().filter(|i| i.kind == "error").collect();
@@ -1493,7 +1508,7 @@ mod tests {
             if round == 1 {
                 command(&st, &th.id, Cmd::Send("terminal-rpc-fixture".into())).await.unwrap();
             } else if round == 2 {
-                stop_and_wait(&st, &th.id).await;
+                stop_and_wait(&st, &th.id).await.unwrap();
                 resume(st.clone(), sink.clone(), &th.id, Some("terminal-rpc-fixture".into())).await.unwrap();
             }
             let cards = tokio::time::timeout(Duration::from_secs(4), async {
@@ -1510,7 +1525,7 @@ mod tests {
             answer(&st, &th.id, &cards.last().unwrap().id, false, false).await.unwrap();
             wait_status(&st, &th.id, &["idle"]).await;
         }
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
         let emitted = events.lock().unwrap();
         assert_eq!(emitted.iter().filter(|(_, e)| e["kind"] == "item" && e["item"]["kind"] == "approval").count(), 5);
         assert!(!json!(*emitted).to_string().contains("private-replay-path"));
@@ -1722,7 +1737,7 @@ mod tests {
         let reopened = thread_view(&st, &th.id).await.unwrap();
         assert!(reopened.items.iter().any(|i| i.id == card.id && i.status.as_deref() == Some("expired") && i.data.is_none()));
         assert!(coordinator::take_notes(&st, &proj.id).is_empty());
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1769,7 +1784,7 @@ mod tests {
         }
         command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
         let items = st.store.items(&th.id, None).unwrap();
         assert_eq!(items.iter().filter(|i| i.kind == "approval").count(), 1);
         assert!(!items.iter().any(|i| i.kind == "error"));
@@ -1801,7 +1816,7 @@ mod tests {
         assert_eq!(Cmd::Notes(pending).dispatch_text(&st, &c.id).as_deref(), Some("Keep this message"));
         answer(&st, &th.id, &card.id, false, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1844,7 +1859,7 @@ mod tests {
                 assert!(row.data.is_none() && row.status.as_deref() == Some("expired"));
                 assert!(answer_request(state, &th.id, &card.id, true, false, true).await.is_err());
             }
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
             let chat = coordinator::chat_view(&st, &proj.id).await.unwrap();
             for output in [json!(chat), json!(st.store.items(&th.id, None).unwrap()), json!(*events.lock().unwrap()), json!(persisted_events(&st, &th.id))] {
                 for secret in ["test.md", "Expected contents", "expiry-secret"] {
@@ -1907,7 +1922,7 @@ mod tests {
                 command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
             }
             wait_status(&st, &th.id, &["idle"]).await;
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
             let history = st.store.items(&th.id, None).unwrap();
             assert_eq!(history.iter().filter(|i| i.kind == "approval").count(), 1);
             assert!(history.iter().any(|i| i.kind == "tool" && i.status.as_deref() == Some("error")));
@@ -1987,6 +2002,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_removal_requires_quiescence_even_when_worker_channel_closes() {
+        let (_dir, st, sink, _, proj) = setup(true);
+        let th = start_thread(st.clone(), sink, new(&proj, &st, BackendKind::Codex, "Removal")).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
+        let root = PathBuf::from(th.worktree_path.unwrap());
+        // Simulate a publisher still inside the synchronous guard and a
+        // process whose command loop ended before reaping was confirmed.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(th.id.clone(), tx);
+        for closed in [false, true] {
+            if closed { rx.close(); }
+            let err = remove_after_shutdown(&st, &th.id, true, false, Duration::from_millis(40)).await.unwrap_err();
+            assert!(err.to_string().contains("shutdown is unconfirmed"));
+            if !closed { assert!(matches!(rx.try_recv(), Ok(Cmd::Stop))); }
+            assert!(root.join("a.txt").is_file());
+            assert!(st.store.thread(&th.id).is_ok());
+        }
+        st.workers.lock().await.remove(&th.id);
+        wait_for_shutdown(&st, &th.id, Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn managed_approval_cannot_publish_on_withdrawal_or_replacement_during_blocked_decline() {
         for scenario in ["inflight-withdraw", "inflight-replace"] {
             let (_dir, st, sink, events, proj) = setup(true);
@@ -2006,7 +2044,7 @@ mod tests {
             wait_status(&st, &th.id, &["idle"]).await;
             assert!(!target.exists());
             assert_eq!(st.store.items(&th.id, None).unwrap().iter().filter(|i| i.kind == "approval").count(), 1);
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
             for output in [persisted_events(&st, &th.id), json!(*events.lock().unwrap()).to_string()] {
                 assert!(!output.contains("replacement-private") && !output.contains("Expected contents"));
             }
@@ -2024,7 +2062,7 @@ mod tests {
             wait_status(&st, &th.id, &["idle"]).await;
             assert_expired(&st, &events, &th, &card);
             assert!(!PathBuf::from(th.worktree_path.as_ref().unwrap()).join("test.md").exists());
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
         }
     }
 
@@ -2122,7 +2160,7 @@ mod tests {
                 }
                 assert!(!file.exists());
             }
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
         }
     }
 
@@ -2156,7 +2194,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "Expected contents\n");
             assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some(if i == 0 { "approved" } else { "denied" }));
         }
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
         let history = st.store.items(&th.id, None).unwrap();
         assert_eq!(history.iter().filter(|i| i.kind == "approval").count(), 2);
         assert_eq!(history.iter().filter(|i| i.kind == "assistant" && i.text.contains("approval decline")).count(), 2);
@@ -2214,7 +2252,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "intact");
             assert!(!file.exists() || file.is_symlink());
             assert!(!file.parent().unwrap().parent().unwrap().join("outside.md").exists());
-            stop_and_wait(&st, &th.id).await;
+            stop_and_wait(&st, &th.id).await.unwrap();
         }
     }
 
@@ -2235,7 +2273,7 @@ mod tests {
         wait_status(&st, &th.id, &["idle"]).await;
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("approval decline")));
         assert!(!outside.join("test.md").exists());
-        stop_and_wait(&st, &th.id).await;
+        stop_and_wait(&st, &th.id).await.unwrap();
     }
 
     #[tokio::test]
