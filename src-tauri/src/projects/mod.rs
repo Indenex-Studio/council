@@ -568,7 +568,6 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
     st.store.thread(&thread.id)
 }
 
-/// A new cloud worker: name its branch, claim its issue, and start the Codex cloud task with its brief.
 /// Both local and cloud launches pass through this single write gate. The
 /// coordinator cannot manufacture owner authority through its tool arguments.
 fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, approval: Option<council_permissions::Claim>) {

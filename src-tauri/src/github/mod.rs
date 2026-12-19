@@ -275,12 +275,15 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
+/// Create a PR only for the reviewed commit already on GitHub. Never merges.
 pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, approved: &str, check: impl Fn() -> Result<()>) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
+    if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
+        bail!("Remote branch changed before label setup");
+    }
+    check()?;
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
         bail!("The remote branch no longer matches the approved commit");
@@ -574,7 +577,8 @@ pub(crate) mod fake_gh_tests {
         let (st, log) = state_with_fake_gh(t.path());
         claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip").await.unwrap();
         release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip").await.unwrap();
-        let b = board::fetch(&st, "p1", "X/1").await.unwrap();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "Fixture".into(), short: "fx".into(), board: Some("X/1".into()), ..Default::default() }).unwrap();
+        let b = board::fetch(&st, &board::key(&st, &p.id).unwrap()).await.unwrap();
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();
         assert!(board::set_status(&st, &b, "PVTI_a", "Nope").await.is_err());
         let l = std::fs::read_to_string(&log).unwrap();

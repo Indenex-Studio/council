@@ -285,7 +285,7 @@ impl Store {
     pub fn update_project(&self, id: &str, p: &ProjectInput) -> Result<Project> {
         validate_project(p)?;
         let n = self.conn().execute(
-            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=?10, worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15, board=?16, coordinator_rules=?17 WHERE id=?11",
+            "UPDATE projects SET name=?1, short=?2, instructions=?3, repo_path=?4, base_branch=?5, github_repo=?6, coordinator_backend=?7, coordinator_account_id=?8, default_worker_accounts=?9, updated_at=MAX(updated_at+1,?10), worker_tools=?12, coordinator_prompt=?13, reviewer_account_id=?14, both_reply=?15, board=?16, coordinator_rules=?17 WHERE id=?11",
             params![
                 p.name.trim(),
                 p.short,
@@ -533,18 +533,6 @@ pub struct Decision {
 }
 
 impl Store {
-    pub fn board_cache(&self, project_id: &str) -> Result<Option<(String, i64)>> {
-        Ok(self.conn().query_row("SELECT data, fetched_at FROM board_cache WHERE project_id = ?1", params![project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
-    }
-
-    pub fn set_board_cache(&self, project_id: &str, data: &str) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO board_cache(project_id, data, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
-            params![project_id, data, now_ms()],
-        )?;
-        Ok(())
-    }
-
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
     pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
         self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;

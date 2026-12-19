@@ -264,9 +264,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     if caller.project_id != g.project_id || caller.kind != role {
         bail!("This session does not match the project and role");
     }
-    if council_permissions::github_read(name) {
+    let board_key = if matches!(name, "board_list" | "board_set_status") {
+        Some(crate::github::board::key(st, &g.project_id)?)
+    } else { None };
+    let read_target = if council_permissions::github_read(name) {
         let repo = if name == "board_list" {
-            st.store.project(&g.project_id)?.board.context("No project board")?
+            board_key.as_ref().context("No board")?.board.clone()
         } else { repo_of(st, g)? };
         if !st.settings().github_enabled ||
             !routine::permits(st, &caller, routine::Request::Github { tool: name, repo: &repo }) {
@@ -280,7 +283,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 bail!("Use a PR number or URL in the project's repository");
             }
         }
-    }
+        Some(repo)
+    } else { None };
+    let read_repo = || read_target.as_deref().context("Missing GitHub read authorization");
     let sink = st.sink();
     match name {
         "sandbox_server" => {
@@ -639,20 +644,20 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));
             Ok(format!("{} thread {}'s request.", if allow { "Allowed" } else { "Denied" }, t.number))
         }
-        "github_pr_view" => crate::github::pr_view(st, &repo_of(st, g)?, &args["pr"]).await,
-        "github_pr_checks" => crate::github::pr_checks(st, &repo_of(st, g)?, &args["pr"]).await,
-        "github_actions_runs" => crate::github::actions_runs(st, &repo_of(st, g)?, args).await,
-        "github_actions_logs" => crate::github::actions_logs(st, &repo_of(st, g)?, args).await,
-        "github_releases_list" => crate::github::releases(st, &repo_of(st, g)?, args["limit"].as_i64().unwrap_or(20)).await,
+        "github_pr_view" => crate::github::pr_view(st, read_repo()?, &args["pr"]).await,
+        "github_pr_checks" => crate::github::pr_checks(st, read_repo()?, &args["pr"]).await,
+        "github_actions_runs" => crate::github::actions_runs(st, read_repo()?, args).await,
+        "github_actions_logs" => crate::github::actions_logs(st, read_repo()?, args).await,
+        "github_releases_list" => crate::github::releases(st, read_repo()?, args["limit"].as_i64().unwrap_or(20)).await,
         "github_issue_list" => {
-            let repo = repo_of(st, g)?;
-            let l = crate::github::issues(st, &repo, args["search"].as_str()).await?;
+            let repo = read_repo()?;
+            let l = crate::github::issues(st, repo, args["search"].as_str()).await?;
             let rows: Vec<Value> = l.iter().map(|i| json!({"number": i.number, "title": i.title, "labels": i.labels, "assignees": i.assignees})).collect();
             Ok(serde_json::to_string_pretty(&rows)?)
         }
         "github_issue_view" => {
-            let repo = repo_of(st, g)?;
-            let i = crate::github::issue(st, &repo, args["number"].as_i64().context("`number` is required")?).await?;
+            let repo = read_repo()?;
+            let i = crate::github::issue(st, repo, args["number"].as_i64().context("`number` is required")?).await?;
             Ok(serde_json::to_string_pretty(&i)?)
         }
         "github_issue_update" => {
@@ -672,17 +677,23 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let repo = repo_of(st, g)?;
             let title = s(args, "title")?;
             let status = args["status"].as_str().filter(|x| !x.is_empty());
-            let what = format!("Create issue “{title}” in {repo}{}", status.map(|s| format!(" (board: {s})")).unwrap_or_default());
+            let project = st.store.project(&g.project_id)?;
+            let board = project.board.map(|board| crate::store::BoardKey { project: project.id, board, revision: project.updated_at });
+            let destination = board.as_ref().map(|k| format!(" and add to board {} ({})", k.board, status.unwrap_or("default status"))).unwrap_or_default();
+            let what = format!("Create issue “{title}” in {repo}{destination}");
             if !confirm(st, g, &what).await? {
                 return Ok("The user declined; no issue was created.".into());
             }
+            if let Some(key) = &board { key.current(&st.store.conn())?; }
+            if repo_of(st, g)? != repo { bail!("Project repository changed"); }
             let url = crate::github::create_issue(st, &repo, title, args["body"].as_str().unwrap_or("")).await?;
             let mut on_board = String::new();
-            if st.store.project(&g.project_id)?.board.is_some() {
-                let b = board_of(st, g, false).await?;
+            if let Some(key) = board {
+                let b = board_of(st, &key, false).await?;
                 let item = crate::github::board::add(st, &b, &url).await?;
                 on_board = " and added it to the board".into();
                 if let Some(sname) = status {
+                    key.current(&st.store.conn())?;
                     crate::github::board::set_status(st, &b, &item, sname).await?;
                     on_board = format!(" and put it in {sname} on the board");
                 }
@@ -690,7 +701,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Created {url}{on_board}"))
         }
         "board_list" => {
-            let b = board_of(st, g, false).await?;
+            let key = board_key.context("No board")?;
+            let b = board_of(st, &key, false).await?;
+            if !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy)
+                || !st.settings().github_enabled || !routine::permits(st, &st.store.thread(&g.thread_id)?,
+                    routine::Request::Github { tool: name, repo: &key.board }) {
+                bail!("Board authorization expired during read");
+            }
+            key.current(&st.store.conn())?;
             let only = args["status"].as_str();
             let cards: Vec<Value> = b.cards.iter().filter(|c| only.is_none_or(|o| c.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(o)))).map(|c| json!({"number": c.number, "title": c.title, "status": c.status, "assignees": c.assignees, "labels": c.labels, "repo": c.repo})).collect();
             Ok(serde_json::to_string_pretty(&json!({"board": b.title, "columns": b.columns.iter().map(|c| &c.name).collect::<Vec<_>>(), "cards": cards}))?)
@@ -698,13 +716,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "board_set_status" => {
             let n = args["number"].as_i64().context("`number` is required")?;
             let status = s(args, "status")?;
-            let b = board_of(st, g, false).await?;
+            let key = board_key.context("No board")?;
+            let b = board_of(st, &key, false).await?;
             let card = b.cards.iter().find(|c| c.number == Some(n)).with_context(|| format!("Issue #{n} isn't on the board"))?;
             if !confirm(st, g, &format!("Move #{n} “{}” to {status} on the board", card.title)).await? {
                 return Ok("The user declined; the card wasn't moved.".into());
             }
+            key.current(&st.store.conn())?;
             crate::github::board::set_status(st, &b, &card.id, status).await?;
-            let _ = board_of(st, g, true).await;
+            let _ = board_of(st, &key, true).await;
             Ok(format!("Moved #{n} to {status}."))
         }
         "create_artifact" => {
@@ -773,17 +793,15 @@ fn repo_of(st: &AppState, g: &Grant) -> Result<String> {
     st.store.project(&g.project_id)?.github_repo.context("This project has no GitHub repo set (Project → Settings)")
 }
 
-async fn board_of(st: &AppState, g: &Grant, refresh: bool) -> Result<crate::github::board::Board> {
-    let p = st.store.project(&g.project_id)?;
-    let bref = p.board.context("This project has no GitHub board set (Project → Settings)")?;
+async fn board_of(st: &AppState, key: &crate::store::BoardKey, refresh: bool) -> Result<crate::github::board::Board> {
     if !refresh {
-        if let Some(b) = crate::github::board::cached(st, &g.project_id)? {
+        if let Some(b) = crate::github::board::cached(st, key)? {
             if crate::store::now_ms() - b.fetched_at < 120_000 {
                 return Ok(b);
             }
         }
     }
-    crate::github::board::fetch(st, &g.project_id, &bref).await
+    crate::github::board::fetch(st, key).await
 }
 
 /// Ask the user to allow a GitHub change the coordinator wants to make.
@@ -923,6 +941,8 @@ mod github_tool_tests {
         let grants: Vec<routine::Grant> = grants;
         routine::save(&st, vec![], grants.clone()).unwrap();
         assert!(routine::save(&st, vec![], vec![]).is_err(), "reject stale tabs");
+        g.policy = routine::stamp(&st, &st.store.thread(&c.id).unwrap()).unwrap();
+        st.grants.issue(g.clone());
         let out = call(&st, &g, "github_issue_list", &json!({})).await.unwrap();
         assert!(out.contains("Weapon grip"));
         let out = call(&st, &g, "board_list", &json!({"status": "Todo"})).await.unwrap();

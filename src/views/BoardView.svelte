@@ -25,24 +25,35 @@
     if (open) app.rightOpen = false;
   });
 
+  let generation = 0;
   async function load(refresh: boolean) {
+    const current = generation;
     loading = true;
     err = null;
     try {
-      board = await api.boardGet(project.id, refresh);
+      const result = await api.boardGet(project.id, refresh);
+      if (generation !== current) return;
+      board = result;
       if (open) open = board.cards.find((c) => c.id === open!.id) ?? null;
     } catch (e) {
+      if (generation !== current) return;
       err = String(e);
     } finally {
-      loading = false;
+      if (generation === current) loading = false;
     }
   }
   // Instant from the cache, then fresh from GitHub; refresh every 2 minutes while open.
   $effect(() => {
     void project.id;
-    void load(false).then(() => load(true));
+    void project.board;
+    const current = ++generation;
+    board = open = null;
+    dragging = over = null;
+    void load(false).then(() => {
+      if (generation === current) void load(true);
+    });
     const h = setInterval(() => load(true), 120_000);
-    return () => clearInterval(h);
+    return () => { generation++; clearInterval(h); };
   });
 
   const threadsByIssue = $derived(new Map((projects.threads[project.id] ?? []).filter((t) => t.issue).map((t) => [t.issue!, t])));
@@ -62,6 +73,7 @@
   );
 
   async function drop(col: string) {
+    const current = generation;
     const id = dragging;
     dragging = over = null;
     if (!id || !board || col === "No status") return;
@@ -69,20 +81,25 @@
     if (!card || card.status === col) return;
     card.status = col; // optimistic
     try {
-      board = await api.boardSetStatus(project.id, id, col);
+      const result = await api.boardSetStatus(project.id, id, col);
+      if (generation === current) board = result;
     } catch (e) {
+      if (generation !== current) return;
       err = String(e);
       await load(true);
     }
   }
   async function create() {
+    const current = generation;
     err = null;
     try {
       await api.githubIssueCreate(project.id, newTitle, newBody, newStatus || null);
+      if (generation !== current) return;
       creating = false;
       newTitle = newBody = newStatus = "";
       await load(true);
     } catch (e) {
+      if (generation !== current) return;
       err = String(e);
     }
   }

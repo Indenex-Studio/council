@@ -28,6 +28,12 @@ Council withdraws MCP access, closes the test server, requests interruption and 
 * Browser delegation requires a configured, enabled Claude MCP server named `browser`, project coordinator approvals, a matching grant and an exact host entry in Allowed websites. Wildcards and subdomain inheritance do not apply. Navigation accepts only `mcp__browser__navigate` with one HTTPS URL. Downloads accept only `mcp__browser__download` with the exact granted HTTPS file URL and no extra parameters. Credentials, ports, encoded paths, queries, fragments and traversal are excluded for downloads. The trusted browser server must prevent redirects outside the approved source and confine output. Council validates the initial request and cannot inspect the external server’s transfer. Never put secrets in a grant.
 * Only a coordinator with an explicit repository grant can publish through `open_pr`. Council checks the worker branch, current review, clean state and required owner visual sign-off again after confirmation. Browser clicks, purchase or account actions, production, destructive commands, visual sign-off and arbitrary shell execution have no grantable operation.
 
+## GitHub and launch checks
+
+Local publication requires one effective fetch URL and one effective push URL for the configured GitHub repository. Council verifies the checked-out branch, its tip and the review and visual approval records. It pushes only the approved SHA through isolated Git configuration over HTTPS using gh authentication. SSH worktrees cannot publish. For cloud branches already on GitHub, Council checks the remote SHA. A coordinator spawning a worker with an issue needs a separate owner decision to claim it, even when routine GitHub confirmations are off.
+
+Board reads use the same project, board and project revision from authorization through cache insertion. Changing project settings invalidates outstanding reads. Scoped Codex launches probe the selected account and workspace each time. A failed or unrecognized feature or MCP inventory stops launch.
+
 ## Loopback test server
 
 A writable local worker with a server grant calls `sandbox_server` with exactly `html` and `seconds`. It receives a random URL on an OS-assigned port on `127.0.0.1`. Only GET and HEAD for that path and exact Host are accepted. One fixture per worker, at most 256 KiB and 1–300 seconds. The adapter serves a fixed in-memory response with browser sandbox and restrictive content security headers. It never launches a shell, runs a development server, opens files or makes outbound requests.

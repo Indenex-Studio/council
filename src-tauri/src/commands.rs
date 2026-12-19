@@ -857,10 +857,11 @@ pub async fn github_issue_update(st: State<'_, Shared>, project_id: String, numb
 pub async fn github_issue_create(st: State<'_, Shared>, project_id: String, title: String, body: String, status: Option<String>) -> R<String> {
     let repo = project_repo(&st, &project_id)?;
     let url = github::create_issue(&st, &repo, &title, &body).await.map_err(err)?;
-    if let Some(bref) = st.store.project(&project_id).map_err(err)?.board {
-        let b = match github::board::cached(&st, &project_id).map_err(err)? {
+    if st.store.project(&project_id).map_err(err)?.board.is_some() {
+        let key = github::board::key(&st, &project_id).map_err(err)?;
+        let b = match github::board::cached(&st, &key).map_err(err)? {
             Some(b) => b,
-            None => github::board::fetch(&st, &project_id, &bref).await.map_err(err)?,
+            None => github::board::fetch(&st, &key).await.map_err(err)?,
         };
         let item = github::board::add(&st, &b, &url).await.map_err(err)?;
         if let Some(s) = status.filter(|s| !s.is_empty()) {
@@ -873,21 +874,21 @@ pub async fn github_issue_create(st: State<'_, Shared>, project_id: String, titl
 /// The board: from the cache unless `refresh` (or there is none yet).
 #[tauri::command]
 pub async fn board_get(st: State<'_, Shared>, project_id: String, refresh: bool) -> R<github::board::Board> {
-    let bref = st.store.project(&project_id).map_err(err)?.board.ok_or("Set the project's GitHub board first (Project → Settings)")?;
+    let key = github::board::key(&st, &project_id).map_err(err)?;
     if !refresh {
-        if let Some(b) = github::board::cached(&st, &project_id).map_err(err)? {
+        if let Some(b) = github::board::cached(&st, &key).map_err(err)? {
             return Ok(b);
         }
     }
-    github::board::fetch(&st, &project_id, &bref).await.map_err(err)
+    github::board::fetch(&st, &key).await.map_err(err)
 }
 
 #[tauri::command]
 pub async fn board_set_status(st: State<'_, Shared>, project_id: String, item_id: String, column: String) -> R<github::board::Board> {
-    let bref = st.store.project(&project_id).map_err(err)?.board.ok_or("No board")?;
-    let b = github::board::cached(&st, &project_id).map_err(err)?.ok_or("Load the board first")?;
+    let key = github::board::key(&st, &project_id).map_err(err)?;
+    let b = github::board::cached(&st, &key).map_err(err)?.ok_or("Load the board first")?;
     github::board::set_status(&st, &b, &item_id, &column).await.map_err(err)?;
-    github::board::fetch(&st, &project_id, &bref).await.map_err(err)
+    github::board::fetch(&st, &key).await.map_err(err)
 }
 
 /// Boards an owner has, for the project settings picker.

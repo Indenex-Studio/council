@@ -3,6 +3,7 @@
 
 use super::{enabled, gh};
 use crate::state::AppState;
+use crate::store::BoardKey;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,13 +129,19 @@ pub fn parse_page(owner: &str, number: u32, v: &Value) -> Result<(Board, Option<
     ))
 }
 
+pub fn key(st: &AppState, project: &str) -> Result<BoardKey> {
+    let p = st.store.project(project)?;
+    Ok(BoardKey { project: p.id, board: p.board.context("No project board")?, revision: p.updated_at })
+}
+
 /// Fetch the whole board (all pages, up to 2,000 items) and cache it.
-pub async fn fetch(st: &AppState, project_id: &str, board_ref: &str) -> Result<Board> {
+pub async fn fetch(st: &AppState, key: &BoardKey) -> Result<Board> {
     enabled(st)?;
-    let (owner, number) = parse_ref(board_ref)?;
+    let (owner, number) = parse_ref(&key.board)?;
     let mut cursor: Option<String> = None;
     let mut board: Option<Board> = None;
     for _ in 0..20 {
+        key.current(&st.store.conn())?;
         let mut args: Vec<String> = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={QUERY}"), "-f".into(), format!("owner={owner}"), "-F".into(), format!("number={number}")];
         if let Some(c) = &cursor {
             args.extend(["-f".into(), format!("cursor={c}")]);
@@ -143,7 +150,8 @@ pub async fn fetch(st: &AppState, project_id: &str, board_ref: &str) -> Result<B
         let (page, next) = parse_page(&owner, number, &v)?;
         match &mut board {
             None => board = Some(page),
-            Some(b) => b.cards.extend(page.cards),
+            Some(b) if b.project_id == page.project_id => b.cards.extend(page.cards),
+            Some(_) => bail!("Board identity changed during pagination"),
         }
         cursor = next;
         if cursor.is_none() {
@@ -152,15 +160,16 @@ pub async fn fetch(st: &AppState, project_id: &str, board_ref: &str) -> Result<B
     }
     let mut b = board.context("empty board")?;
     b.fetched_at = crate::store::now_ms();
-    st.store.set_board_cache(project_id, &serde_json::to_string(&b)?)?;
+    let data = serde_json::to_string(&b)?;
+    key.finish(&st.store.conn(), &data, b.fetched_at)?;
     Ok(b)
 }
 
-pub fn cached(st: &AppState, project_id: &str) -> Result<Option<Board>> {
-    Ok(st.store.board_cache(project_id)?.and_then(|(d, at)| serde_json::from_str::<Board>(&d).ok().map(|mut b| {
-        b.fetched_at = at;
-        b
-    })))
+pub fn cached(st: &AppState, key: &BoardKey) -> Result<Option<Board>> {
+    let (owner, number) = parse_ref(&key.board)?;
+    let data = key.read(&st.store.conn())?;
+    Ok(data.and_then(|d| serde_json::from_str::<Board>(&d).ok())
+        .filter(|b| b.owner == owner && b.number == number))
 }
 
 /// Move a card to a Status column.
@@ -232,13 +241,14 @@ mod real {
         s.github_enabled = true;
         let st = crate::state::AppState::new(p, crate::store::Store::in_memory().unwrap(), s);
         let started = std::time::Instant::now();
-        let b = super::fetch(&st, "none", "Indenex-Studio/1").await.unwrap();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "Fixture".into(), short: "fx".into(), board: Some("Indenex-Studio/1".into()), ..Default::default() }).unwrap();
+        let b = super::fetch(&st, &super::key(&st, &p.id).unwrap()).await.unwrap();
         println!("BOARD {:?} {} cards in {:?}", b.title, b.cards.len(), started.elapsed());
         for c in &b.columns {
             println!("  {}: {}", c.name, b.cards.iter().filter(|x| x.status.as_deref() == Some(&c.name)).count());
         }
         println!("  no status: {}", b.cards.iter().filter(|x| x.status.is_none()).count());
         println!("  kinds: {:?}", b.cards.iter().fold(std::collections::BTreeMap::new(), |mut m, c| { *m.entry(c.kind.clone()).or_insert(0) += 1; m }));
-        assert!(super::cached(&st, "none").unwrap().is_some());
+        assert!(super::cached(&st, &super::key(&st, &p.id).unwrap()).unwrap().is_some());
     }
 }
