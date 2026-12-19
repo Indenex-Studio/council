@@ -9,7 +9,7 @@ case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 case "$msg" in
   busy-once*) if [ ! -f accepted ]; then touch accepted; echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;
-  always-busy*) echo "Error: remote thread already has an active turn" >&2; exit 1;;
+  always-busy*) if [ ! -f ready ]; then echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;
   mismatch*) id="wrong-task";;
   transport*) echo "secret-detail: no active turn" >&2; exit 1;;
 esac

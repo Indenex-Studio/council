@@ -157,6 +157,71 @@ pub struct Item {
     pub created_at: i64,
 }
 
+// The timeline row is also the durable outbox entry. Never reconstruct the
+// queue from user text, timestamps, or messages from before this feature.
+const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+
+impl Store {
+    pub(crate) fn cloud_head(&self, thread: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1"),
+            [thread], item_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn queue_cloud(&self, t: &Thread, label: &str, text: &str) -> Result<Item> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let c = self.conn();
+        let data = serde_json::json!({"session": t.session_id, "account": t.account_id, "env": t.cloud_env});
+        if c.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at)
+             SELECT ?1,id,'user',?2,?3,?4,CASE WHEN EXISTS (
+                 SELECT 1 FROM thread_items WHERE thread_id=?5 AND kind='user'
+                 AND status IN ('cloud_pending','cloud_rejected','cloud_uncertain'))
+                 THEN 'cloud_pending' ELSE 'cloud_queued' END,?6
+             FROM threads WHERE id=?5 AND generation=?7 AND cloud=1 AND backend='codex'
+               AND session_id=?8 AND account_id=?9 AND cloud_env IS ?10 AND status!='done'",
+            params![id, label, text, data.to_string(), t.id, now_ms(), t.generation, t.session_id, t.account_id, t.cloud_env],
+        )? != 1 {
+            bail!("The cloud worker changed. Refresh before sending.");
+        }
+        Ok(c.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+    }
+
+    // Compare and swap the oldest unresolved item only. Bind recovery to
+    // the original remote task even when the local generation has changed.
+    pub(crate) fn cloud_transition(&self, thread: &str, generation: i64, id: &str, from: &str, to: &str) -> Result<Item> {
+        let c = self.conn();
+        if c.execute(&format!(
+            "UPDATE thread_items SET status=?1 WHERE id=?2 AND thread_id=?3 AND status=?4
+             AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
+             AND EXISTS (SELECT 1 FROM threads WHERE id=?3 AND generation=?5 AND cloud=1 AND backend='codex'
+                AND session_id=json_extract(thread_items.data,'$.session')
+                AND account_id=json_extract(thread_items.data,'$.account')
+                AND cloud_env IS json_extract(thread_items.data,'$.env'))"),
+            params![to, id, thread, from, generation],
+        )? != 1 {
+            bail!("Cloud queue or task changed. Check the oldest pending message.");
+        }
+        Ok(c.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+    }
+
+    // A crash between spawn and receipt cannot be distinguished from an
+    // accepted message. A retry timer, in contrast, follows a known rejection.
+    pub(crate) fn pause_cloud(&self, run: Option<(&str, i64)>) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut stmt = c.prepare(&format!(
+            "UPDATE thread_items SET status=CASE status
+               WHEN 'cloud_sending' THEN 'cloud_uncertain'
+               WHEN 'cloud_retry' THEN 'cloud_rejected' ELSE 'cloud_pending' END
+             WHERE kind='user' AND status IN ('cloud_sending','cloud_retry','cloud_queued')
+             AND (?1 IS NULL OR (thread_id=?1 AND EXISTS (SELECT 1 FROM threads WHERE id=?1 AND generation=?2)))
+             RETURNING {ITEM_COLS}"))?;
+        let rows = stmt.query_map(params![run.map(|r| r.0), run.map(|r| r.1)], item_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
 fn project_row(r: &Row) -> rusqlite::Result<Project> {
     let dwa: String = r.get(9)?;
     Ok(Project {
@@ -559,6 +624,7 @@ impl Store {
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
+        self.pause_cloud(None)?;
         let c = self.conn();
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
@@ -649,7 +715,7 @@ impl Store {
         items.reverse();
         if more {
             let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
-                WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open' ORDER BY rowid"))?;
+                WHERE thread_id = ?1 AND ((kind = 'approval' AND status = 'open') OR ({CLOUD_OPEN})) ORDER BY rowid"))?;
             let mut earlier = Vec::new();
             for row in pending.query_map(params![id], item_row)? {
                 let approval = row?;

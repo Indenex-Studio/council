@@ -820,6 +820,44 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
     entry.tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
+/// Queue before waking the worker. Holding the registry across the insert
+/// prevents a replacement run from receiving a stale sender's wakeup.
+async fn queue_codex(st: Arc<AppState>, sink: Sink, mut thread: Thread, text: &str, label: &str) -> Result<()> {
+    if !is_running(&st, &thread.id).await {
+        start_cloud(st.clone(), sink.clone(), &thread, None).await?;
+        thread = st.store.thread(&thread.id)?;
+    }
+    let workers = st.workers.lock().await;
+    let entry = workers.get(&thread.id).context("Restore the cloud monitor before sending")?;
+    let item = st.store.queue_cloud(&thread, label, text)?;
+    emit_item(&sink, &item);
+    if entry.send_for_generation(thread.generation, Cmd::CloudWake).is_err() {
+        worker::pause_cloud(&st, &sink, &thread.id, thread.generation)?;
+    }
+    Ok(())
+}
+
+/// Resolving uncertain delivery never dispatches anything. Each held row
+/// needs its own explicit action against the currently displayed generation.
+pub async fn recover_cloud(st: &AppState, sink: &Sink, id: &str, generation: i64, item_id: &str, expected: &str) -> Result<()> {
+    let workers = st.workers.lock().await;
+    let entry = workers.get(id).context("Restore the cloud monitor first")?;
+    let next = match expected {
+        "cloud_uncertain" => "cloud_acknowledged",
+        "cloud_pending" | "cloud_rejected" => "cloud_queued",
+        _ => bail!("This message cannot be recovered"),
+    };
+    let item = st.store.cloud_transition(id, generation, item_id, expected, next)?;
+    emit(sink, id, "item_updated", serde_json::json!({"item": item}));
+    if next == "cloud_queued" {
+        if let Err(err) = entry.send_for_generation(generation, Cmd::CloudWake) {
+            worker::pause_cloud(st, sink, id, generation)?;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
     crate::chats::validate_prompt(text)?;
@@ -830,13 +868,19 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     if thread.cloud && thread.session_id.as_deref().unwrap_or("").is_empty() {
         bail!("No cloud task ID recorded. Check Codex before creating another worker.");
     }
-    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
-    emit_item(&sink, &it);
+    let codex_cloud = thread.cloud && thread.backend == "codex";
+    if codex_cloud {
+        queue_codex(st.clone(), sink.clone(), thread.clone(), text, from).await?;
+    } else {
+        let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
+        emit_item(&sink, &it);
+    }
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
+    if codex_cloud { return Ok(()); }
     if is_running(&st, thread_id).await {
         command(&st, thread_id, Cmd::Send(labelled)).await
     } else if thread.cloud {
@@ -900,13 +944,18 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         bail!("No cloud task ID recorded. Check Codex before creating another worker.");
     }
     let msg = message.filter(|m| !m.trim().is_empty());
+    if thread.cloud && thread.backend == "codex" {
+        if let Some(m) = msg {
+            crate::chats::validate_prompt(&m)?;
+            let label = st.settings().user_name;
+            return queue_codex(st, sink, thread, &m, &label).await;
+        }
+        return start_cloud(st, sink, &thread, None).await;
+    }
     if let Some(m) = &msg {
         let label = st.settings().user_name;
         let it = st.store.add_item(thread_id, "user", &label, m, None, None, None)?;
         emit_item(&sink, &it);
-    }
-    if thread.cloud {
-        return start_cloud(st.clone(), sink, &thread, msg).await;
     }
     note(&st, &sink, thread_id, "Resumed.");
     let spec = worker_spec(&st, &thread).await?;
@@ -1432,15 +1481,23 @@ mod tests {
         assert_eq!(texts().iter().filter(|x| x.contains("No new cloud progress")).count(), 1);
         assert_eq!(snapshot().cloud_monitor.unwrap().last_event, monitor.last_event);
 
-        command(&st, &th.id, Cmd::Send("transport".into())).await.unwrap();
+        send(st.clone(), sink.clone(), &th.id, "transport", "Council").await.unwrap();
         until(|| snapshot().cloud_monitor.unwrap().transport_error != monitor.transport_error).await;
         assert_eq!(snapshot().cloud_monitor.unwrap().last_event, monitor.last_event);
         assert!(snapshot().cloud_monitor.unwrap().last_busy.is_none());
         assert!(!texts().join(" ").contains("secret-detail"));
 
+        let head = || st.store.cloud_head(&th.id).unwrap().unwrap();
+        let uncertain = head();
+        assert_eq!(uncertain.status.as_deref(), Some("cloud_uncertain"));
+        let gen = snapshot().generation;
+        assert!(recover_cloud(&st, &sink, &th.id, gen, &uncertain.id, "cloud_rejected").await.is_err());
+        recover_cloud(&st, &sink, &th.id, gen, &uncertain.id, "cloud_uncertain").await.unwrap();
+        assert_eq!(calls().matches("transport").count(), 1);
+
         // Only retry an explicitly rejected prompt, in FIFO order.
         for msg in ["busy-once summary", "Please add tests"] {
-            command(&st, &th.id, Cmd::Send(msg.into())).await.unwrap();
+            send(st.clone(), sink.clone(), &th.id, msg, "Council").await.unwrap();
         }
         until(|| snapshot().status == "idle" && texts().iter().any(|s| s == "Cloud says: Please add tests")).await;
         let recovered = snapshot().cloud_monitor.unwrap();
@@ -1449,9 +1506,47 @@ mod tests {
         let log = calls();
         let resumed = log.lines().skip(1).map(|l| l.strip_prefix("exec resume --cloud --json --env env_1 cloud-thread-1 ").unwrap()).collect::<Vec<_>>();
         assert_eq!(resumed, ["transport", "busy-once summary", "busy-once summary", "Please add tests"]);
-        command(&st, &th.id, Cmd::Send("always-busy".into())).await.unwrap();
+        for msg in ["always-busy", "second", "third"] {
+            send(st.clone(), sink.clone(), &th.id, msg, "Council").await.unwrap();
+        }
         until(|| texts().iter().any(|s| s.contains("three retries"))).await;
         assert_eq!(calls().matches("always-busy").count(), 4);
+        let open = || st.store.timeline(&th.id, 1, false, None).unwrap().0.into_iter()
+            .filter(|i| i.kind == "user").map(|i| (i.text, i.status.unwrap())).collect::<Vec<_>>();
+        let pending = vec![("always-busy".into(), "cloud_rejected".into()), ("second".into(), "cloud_pending".into()), ("third".into(), "cloud_pending".into())];
+        assert_eq!(open(), pending);
+        let previous = snapshot().generation;
+        let before = calls();
+        stop_and_wait(&st, &th.id).await;
+        st.store.mark_threads_interrupted().unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), previous, launch.clone(), None).await.unwrap();
+        until(|| snapshot().status == "working").await;
+        assert_eq!(open(), pending);
+        assert_eq!(calls(), before);
+        let gen = snapshot().generation;
+        let second = st.store.items(&th.id, None).unwrap().into_iter().find(|i| i.text == "second").unwrap();
+        assert!(recover_cloud(&st, &sink, &th.id, gen, &second.id, "cloud_pending").await.is_err());
+        assert!(recover_cloud(&st, &sink, &th.id, previous, &head().id, "cloud_rejected").await.is_err());
+        std::fs::write(t.path().join("ready"), "").unwrap();
+        for (msg, status) in pending {
+            let it = head();
+            assert_eq!(it.text, msg);
+            recover_cloud(&st, &sink, &th.id, gen, &it.id, &status).await.unwrap();
+            assert!(recover_cloud(&st, &sink, &th.id, gen, &it.id, &status).await.is_err());
+            until(|| st.store.item(&it.id).unwrap().status.as_deref() == Some("cloud_sent")).await;
+        }
+        assert!(st.store.cloud_head(&th.id).unwrap().is_none());
+        let log = calls();
+        assert_eq!(log[before.len()..].lines().map(|s| s.split_whitespace().last().unwrap()).collect::<Vec<_>>(), ["always-busy", "second", "third"]);
+
+        // Simulate process death after claim, before observing delivery.
+        stop_and_wait(&st, &th.id).await;
+        let interrupted = st.store.queue_cloud(&snapshot(), "Council", "in-flight").unwrap();
+        st.store.cloud_transition(&th.id, gen, &interrupted.id, "cloud_queued", "cloud_sending").unwrap();
+        st.store.queue_cloud(&snapshot(), "Council", "unsent").unwrap();
+        st.store.mark_threads_interrupted().unwrap();
+        assert_eq!(open(), [("in-flight".into(), "cloud_uncertain".into()), ("unsent".into(), "cloud_pending".into())]);
+        assert_eq!(calls(), log);
         // Cloud workers don't count toward the local limit; Stop detaches.
         assert_eq!(coordinator::running_workers(&st, None), 0);
         stop_and_wait(&st, &th.id).await;

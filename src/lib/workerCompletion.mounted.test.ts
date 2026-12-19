@@ -64,6 +64,27 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it("offers recovery only for the oldest unsent cloud item and never retries uncertainty", async () => {
+  const item: Item = { id: "old", thread_id: identity.thread_id, kind: "user", text: "first",
+    created_at: 1, label: "User", data: null, status: "cloud_rejected", ref: null };
+  const { snapshot, deliver } = open(true, [item, { ...item, id: "later", text: "second", status: "cloud_pending" }]);
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  const recover = vi.spyOn(api, "threadCloudRecover").mockResolvedValue(undefined);
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Pending · not sent");
+  expect(target.textContent).toContain("Retry rejected message");
+  expect(target.textContent).not.toContain("Send pending message");
+  emit({ ...identity, kind: "item_updated", item: { ...item, status: "cloud_uncertain" } });
+  await settle();
+  expect(target.textContent).not.toContain("Retry rejected message");
+  expect(recover).not.toHaveBeenCalled();
+  [...target.querySelectorAll("button")].find(b => b.textContent.includes("Acknowledge without resending"))!.click();
+  await settle();
+  expect(recover).toHaveBeenCalledExactlyOnceWith("worker", 7, "old", "cloud_uncertain");
+});
+
 it("shows lost Codex progress on open and only drafts a recovery prompt", async () => {
   const { snapshot, deliver } = open(true);
   snapshot.thread.cloud = true;

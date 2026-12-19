@@ -46,6 +46,24 @@
   let switchTo = $state("");
   let switchModel = $state("");
   const items = $derived(timeline.view?.items ?? []);
+  const deliveryLabels: Record<string, string> = {
+    cloud_pending: "Pending · not sent",
+    cloud_queued: "Queued",
+    cloud_sending: "Sending · delivery unconfirmed",
+    cloud_retry: "Busy · rejected, retry scheduled",
+    cloud_rejected: "Rejected as busy · not sent",
+    cloud_uncertain: "Delivery uncertain · check the Codex task before continuing",
+    cloud_acknowledged: "Delivery uncertainty acknowledged · no resend",
+    cloud_sent: "Delivered",
+    cloud_failed: "Turn failed",
+  };
+  const outbox = $derived(items.filter(i => i.kind === "user" &&
+    ["cloud_pending", "cloud_queued", "cloud_sending", "cloud_retry", "cloud_rejected", "cloud_uncertain"].includes(i.status ?? "")));
+  const recovery: Record<string, string> = {
+    cloud_uncertain: "Acknowledge without resending",
+    cloud_rejected: "Retry rejected message",
+    cloud_pending: "Send pending message",
+  };
   const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
   let prOpen = $state(false);
@@ -199,6 +217,13 @@
       {#if cloud}
         <div class="small muted">
           {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
+          {#if outbox.length}
+            <div class="warn-text">{outbox.length} unresolved {outbox.length === 1 ? "message" : "messages"} · {deliveryLabels[outbox[0].status!]}
+              {#if recovery[outbox[0].status!]}
+                {v.running ? "Resolve the oldest message below first." : "Restore the monitor to resolve the queue."}
+              {/if}
+            </div>
+          {/if}
           Last Codex event {observed(cloud.last_event)} · Last progress {observed(cloud.last_activity)}
           {#if cloud.activity} ({cloud.activity}){/if}
           {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
@@ -284,7 +309,17 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}>
+              <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
+              <Markdown text={i.text} />
+              {#if t.cloud && i.status && deliveryLabels[i.status]}
+                <div class="small muted">{deliveryLabels[i.status]}
+                  {#if outbox[0]?.id === i.id && recovery[i.status] && v.running && t.generation !== undefined}
+                    <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadCloudRecover(id, t.generation!, i.id, i.status!))}>{recovery[i.status]}</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}

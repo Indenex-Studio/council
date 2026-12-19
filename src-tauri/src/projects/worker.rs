@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    CloudWake,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     AllowSite { item_id: String, generation: i64, site: String, result: tokio::sync::oneshot::Sender<Result<()>> },
@@ -495,6 +496,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
                         terminate(pid);
                         break;
                     }
+                    Some(Cmd::CloudWake) => {}
                     Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
                     Some(Cmd::Answer { item_id, allow, remember }) => {
                         if ctx.approvals.contains_key(&item_id) {
@@ -806,8 +808,22 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expec
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
-        finish(&st, &sink, &thread_id, generation, r, false).await;
+        let paused = pause_cloud(&st, &sink, &thread_id, generation);
+        finish(&st, &sink, &thread_id, generation, r.and(paused), false).await;
     });
+    Ok(())
+}
+
+pub(super) fn pause_cloud(st: &AppState, sink: &Sink, id: &str, generation: i64) -> Result<()> {
+    for item in st.store.pause_cloud(Some((id, generation)))? {
+        emit(sink, id, "item_updated", json!({"item": item}));
+    }
+    Ok(())
+}
+
+fn delivery(ctx: &Ctx, item: &Item, from: &str, to: &str) -> Result<()> {
+    let updated = ctx.st.store.cloud_transition(&ctx.thread_id, ctx.generation, &item.id, from, to)?;
+    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": updated}));
     Ok(())
 }
 
@@ -834,12 +850,14 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
-        queued: first.into_iter().collect(),
+        queued: vec![],
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut monitor = thread.cloud_monitor.unwrap_or_default();
     let mut retries = 0;
-    if ctx.queued.is_empty() {
+    let mut initial = first;
+    let mut drain = false;
+    if initial.is_none() {
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
         if monitor.state == "completed" {
             publish(&ctx, &monitor)?;
@@ -850,13 +868,21 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         }
     }
     loop {
-        if ctx.queued.is_empty() {
+        // A fresh monitor never drains persisted rows. Only an explicit
+        // send/recovery wakes it. The database, not wake order, defines FIFO.
+        let item = if drain {
+            st.store.cloud_head(&thread_id)?.filter(|it| matches!(it.status.as_deref(), Some("cloud_queued" | "cloud_retry")))
+        } else {
+            None
+        };
+        if initial.is_none() && item.is_none() {
+            drain = false;
             tokio::select! {
                 _ = quiet_timer(&monitor), if ctx.status == "working" && !monitor.warned => {
                     warn_quiet(&ctx, &mut monitor).await?;
                 }
                 c = rx.recv() => match c {
-                    Some(Cmd::Send(m)) => ctx.queued.push(m),
+                    Some(Cmd::CloudWake) => drain = true,
                     Some(Cmd::Stop) | None => break,
                     Some(Cmd::Interrupt) => {
                         ctx.add("system", "Council", "Open the task in Codex to interrupt it.", None, None, None);
@@ -866,7 +892,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             }
             continue;
         }
-        let msg = ctx.queued.remove(0);
+        let msg = match &item {
+            Some(it) if it.label == "Coordinator" => format!("[Coordinator]: {}", it.text),
+            Some(it) => it.text.clone(),
+            None => initial.take().expect("initial cloud prompt"),
+        };
         ctx.set_status("working", None);
         if retries == 0 && !monitor.disconnected {
             monitor.since = now_ms();
@@ -874,11 +904,22 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         }
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
-        let result = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor).await?;
+        let result = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await?;
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
             detached(&ctx, &mut monitor, true)?;
             bail!("No cloud task ID received. Verify the task in Codex before creating another worker.");
         }
+        if let Some(it) = &item {
+            let next = match &result {
+                CloudTurn::Done => "cloud_sent",
+                CloudTurn::Failed(_) => "cloud_failed",
+                CloudTurn::Busy if retries < 3 => "cloud_retry",
+                CloudTurn::Busy => "cloud_rejected",
+                CloudTurn::Dropped | CloudTurn::Stopped => "cloud_uncertain",
+            };
+            delivery(&ctx, it, "cloud_sending", next)?;
+        }
+        drain = matches!(result, CloudTurn::Done | CloudTurn::Busy);
         match result {
             CloudTurn::Done => {
                 report_branch(&ctx).await;
@@ -888,21 +929,25 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 monitor.last_busy = Some(now_ms());
                 monitor.state = "busy".into();
                 publish(&ctx, &monitor)?;
-                if retries < 3 {
+                if item.is_some() && retries < 3 {
                     retries += 1;
-                    ctx.queued.insert(0, msg);
-                    if !wait_or_cmd(&mut ctx, &mut rx).await {
+                    if !wait_or_cmd(&mut rx).await {
                         break;
                     }
                     continue;
                 }
-                ctx.add("system", "Council", "Codex rejected the message as busy after three retries. This message and any later queued messages were not sent. Check Codex before sending again.", None, None, None);
-                ctx.queued.clear();
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                drain = false;
+                ctx.add("system", "Council", "Codex rejected the message as busy after three retries. The queue is paused. Retry the oldest message when ready.", None, None, None);
                 detached(&ctx, &mut monitor, false)?;
             }
-            CloudTurn::Dropped => detached(&ctx, &mut monitor, true)?,
+            CloudTurn::Dropped => {
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                detached(&ctx, &mut monitor, true)?;
+            }
             CloudTurn::Stopped => break,
             CloudTurn::Failed(m) => {
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 ctx.add("error", &ctx.label.clone(), &m, None, None, None);
                 ctx.set_status("failed", Some(&m));
             }
@@ -963,14 +1008,14 @@ async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
 }
 
 /// Wait before checking back, still taking commands. false = stop.
-async fn wait_or_cmd(ctx: &mut Ctx, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
+async fn wait_or_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
     let sleep = tokio::time::sleep(cloud_retry());
     tokio::pin!(sleep);
     loop {
         tokio::select! {
             _ = &mut sleep => return true,
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
+                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
                 Some(Cmd::Stop) | None => return false,
                 _ => {}
             }
@@ -1019,7 +1064,7 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
     out.status.success() && ["--cloud", "--json"].iter().all(|flag| help.split_whitespace().any(|word| word == *flag))
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<CloudTurn> {
     let resume = ctx.codex_thread.is_some();
     let supported = supports_cloud(launch, resume).await;
     monitor.last_check = Some(now_ms());
@@ -1031,9 +1076,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     publish(ctx, monitor)?;
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    if let Some(it) = item {
+        delivery(ctx, it, it.status.as_deref().unwrap_or_default(), "cloud_sending")?;
+    }
     let mut child = match plan.spawn_piped().await {
         Ok(child) => child,
         Err(_) => {
+            if let Some(it) = item {
+                delivery(ctx, it, "cloud_sending", "cloud_pending")?;
+            }
             monitor.state = "unavailable".into();
             publish(ctx, monitor)?;
             bail!("Could not launch Codex in the cloud launcher folder. No message sent.");
@@ -1142,7 +1193,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 _ => break,
             },
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
+                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
                 Some(Cmd::Stop) | None => {
                     terminate(pid);
                     let _ = child.wait().await;

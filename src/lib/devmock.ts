@@ -386,7 +386,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_stop": case "thread_interrupt":
         if (!mockThreads.some(t => t.id === args.id && t.kind === "worker")) throw new Error("Use the project seat controls for this thread");
         return null;
-      case "thread_send": case "thread_resume": case "thread_mark_done": return null;
+      case "thread_cloud_recover": case "thread_send": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
