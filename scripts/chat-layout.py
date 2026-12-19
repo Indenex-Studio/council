@@ -4,7 +4,7 @@ import asyncio
 from playwright.async_api import async_playwright
 
 
-async def measure(browser, width):
+async def setup(browser, width):
     page = await browser.new_page(viewport={"width": width, "height": 900})
 
     async def type_draft(text, caret):
@@ -37,13 +37,91 @@ async def measure(browser, width):
         const worker = await api.threadGet("t1");
         worker.items = snapshot.items.slice(0,20).map(i => ({...i, thread_id:"t1"}));
         api.threadGet = async () => structuredClone(worker);
-        window.fixture = {projects, emit, api, snapshot, app, chat, typed:0};
+        window.fixture = {projects, emit, api, snapshot, app, chat, worker, typed:0};
         document.addEventListener("input", e => {
             if (e.isTrusted && e.bubbles && e.target instanceof HTMLTextAreaElement) fixture.typed++;
         });
         app.view = {kind: "project", id: "p1", section: "chat"};
     }""")
     await page.wait_for_selector('[data-item="row23"]')
+    return page
+
+
+async def first_lines(browser, width):
+    page = await setup(browser, width)
+    lines = await page.evaluate(r"""async () => {
+        const {app, snapshot, worker, emit} = fixture;
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settle = async () => { await new Promise(resolve => setTimeout(resolve, 300)); await frame(); };
+        await document.fonts.ready;
+        const result = {};
+        for (const kind of ["project","worker"]) {
+            const project = kind === "project";
+            const view = project ? snapshot : worker;
+            const seat = project ? snapshot.coordinator : worker.thread;
+            seat.status = "working";
+            if (!project) app.view = {kind:"thread", id:"t1"};
+            await settle();
+            const s = document.querySelector(project ? ".chat .scroll" : ".thread .scroll");
+            const composer = s.parentElement.querySelector("textarea");
+            composer.focus();
+            s.dispatchEvent(new Event("latest"));
+            await frame();
+            const thread_id = seat.id;
+            const text = "First line" + (project ? "\n\nBody paragraph".repeat(60) : "");
+            emit({kind:"delta", thread_id, text:"First line"});
+            await frame();
+            if (project) {
+                for (let i=0; i<60; i+=3) {
+                    emit({kind:"delta", thread_id, text:"\n\nBody paragraph".repeat(3)});
+                    await frame();
+                }
+            }
+            await frame();
+            const sample = () => {
+                const rows = [...s.querySelectorAll(".assistant .md")].filter(el => el.textContent.startsWith("First line"));
+                if (rows.length !== 1) throw Error(kind+" copies "+rows.length);
+                const node = document.createTreeWalker(rows[0], NodeFilter.SHOW_TEXT).nextNode();
+                const range = document.createRange();
+                range.setStart(node,0);
+                range.setEnd(node,1);
+                const y = range.getBoundingClientRect().top;
+                const bounds = s.getBoundingClientRect();
+                if (y < bounds.top || y >= bounds.bottom) throw Error("First line offscreen");
+                return {y, composer:composer.getBoundingClientRect().top, working:!!s.querySelector(".working"),
+                    live:!!rows[0].closest(".live"), focus:document.activeElement===composer};
+            };
+            const live = sample();
+            const item = {kind:"assistant", thread_id, id:kind+"-final", text, created_at:100, data:null};
+            view.items.push(item);
+            emit({kind:"item", thread_id, item});
+            await frame();
+            const final = sample();
+            await settle();
+            const saved = sample();
+            seat.status = "idle";
+            emit({kind:"status", thread_id, status:"idle"});
+            await frame();
+            // Standalone project status can wait for the scheduled snapshot.
+            for (let i=0; s.querySelector(".working") && i<90; i++) await frame();
+            const idle = sample();
+            await settle();
+            const settled = sample();
+            result[kind] = [live,final,saved,idle,settled];
+        }
+        return result;
+    }""")
+    await page.close()
+    print(width, lines, flush=True)
+    for samples in lines.values():
+        assert [s["live"] for s in samples] == [True,False,False,False,False]
+        assert [s["working"] for s in samples] == [False,True,True,False,False]
+        assert all(s["focus"] and s["composer"] == samples[0]["composer"] for s in samples)
+        assert max(s["y"] for s in samples) - min(s["y"] for s in samples) <= 1
+
+
+async def measure(browser, width):
+    page = await setup(browser, width)
     result = await page.evaluate(r"""async () => {
         const {emit, api, snapshot, app} = fixture;
         const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -344,6 +422,7 @@ async def measure(browser, width):
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=which("chromium"))
+        await asyncio.gather(*(first_lines(browser, width) for width in (1440, 720)))
         results = await asyncio.gather(*(measure(browser, width) for width in (1440, 720)))
         await browser.close()
     for r in results:
