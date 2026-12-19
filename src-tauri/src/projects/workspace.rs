@@ -174,15 +174,37 @@ fn device_repo(repo: &Path) -> Result<(File, PathBuf)> {
     Ok((dir, path))
 }
 
+/// Check a literal short branch name. --branch alone expands @{-1} and
+/// accepts +name, which has a different meaning in a fetch refspec.
+pub(crate) fn check_branch(name: &str) -> Result<()> {
+    ensure!(!name.starts_with(['-', '+']) && !name.starts_with("refs/") && !matches!(name, "HEAD" | "@"),
+        "expected a literal branch name");
+    let result = std::process::Command::new("git")
+        .args(["check-ref-format", &format!("refs/heads/{name}")])
+        .stdin(std::process::Stdio::null()).output()?;
+    ensure!(result.status.success(), "invalid branch name");
+    Ok(())
+}
+
+/// Restrict even a valid name to the matching branch and remote-tracking ref.
+/// Ignore configured refspecs and automatic tag following for this fetch.
+pub(crate) fn fetch_branch(repo: &Path, base: &str) -> Result<String> {
+    check_branch(base)?;
+    let remote = format!("refs/remotes/origin/{base}");
+    let refspec = format!("refs/heads/{base}:{remote}");
+    // Keep the offline fallback to a previously fetched remote-tracking branch.
+    let _ = git(repo, &["fetch", "-q", "--no-tags", "--refmap=", "origin", &refspec]);
+    Ok(remote)
+}
+
 pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     let dest = dir.to_str().context("invalid device worktree path")?;
     ensure!(dir.is_absolute(), "device worktree must be absolute");
     let (_guard, root) = device_repo(repo)?;
-    git(&root, &["check-ref-format", "--branch", branch])?;
-    // Preserve the offline fallback to an existing local base.
-    let _ = git(&root, &["fetch", "-q", "origin", base]);
-    let remote = format!("origin/{base}");
-    let start = if git(&root, &["rev-parse", "-q", "--verify", &remote]).is_ok() { remote.as_str() } else { base };
+    check_branch(branch)?;
+    let remote = fetch_branch(&root, base)?;
+    let local = format!("refs/heads/{base}");
+    let start = if git(&root, &["rev-parse", "-q", "--verify", &remote]).is_ok() { &remote } else { &local };
     metadata_at(&root, &repo.canonicalize()?)?;
     git(&root, &["worktree", "add", "-q", "-b", branch, dest, start])?;
     Ok(())
@@ -270,6 +292,24 @@ pub(super) mod tests {
         assert!(!home.path().join("new").exists());
         assert_eq!(git(&repo, &["show-ref"])?, before);
         assert_eq!(git(&repo, &["worktree", "list", "--porcelain"])?, worktrees);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bases_never_fetch_or_create_worktrees() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        git(&repo, &["remote", "add", "origin", repo.to_str().unwrap()])?;
+        let before = git(&repo, &["show-ref"])?;
+        let dest = home.path().join("new/worker");
+        for base in ["main:refs/heads/unrelated", "+main", "^main", "--all", "@{-1}", "@", "HEAD", "refs/tags/v1", "bad..name", ""] {
+            assert!(add_worktree(&repo, &dest, "new", base).is_err(), "{base}");
+            assert_eq!(git(&repo, &["show-ref"])?, before);
+            assert!(!repo.join(".git/FETCH_HEAD").exists());
+            assert!(!home.path().join("new").exists());
+        }
+        git(&repo, &["branch", "feature/valid"])?;
+        add_worktree(&repo, &dest, "new", "feature/valid")?;
+        assert_eq!(git(&dest, &["rev-parse", "HEAD"])?, git(&repo, &["rev-parse", "refs/remotes/origin/feature/valid"])?);
         Ok(())
     }
 

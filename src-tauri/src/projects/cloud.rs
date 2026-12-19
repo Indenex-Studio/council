@@ -27,6 +27,7 @@ fn gh_helper(st: &AppState) -> Result<String> {
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
+    super::workspace::check_branch(&base)?;
     let dir = launcher_dir(st, &project.id);
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {

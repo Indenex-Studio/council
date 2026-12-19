@@ -75,6 +75,7 @@ pub fn valid_branch(repo: &Path, name: &str) -> Result<()> {
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     valid_branch(repo, branch)?;
+    super::workspace::check_branch(base.strip_prefix("refs/remotes/origin/").unwrap_or(base))?;
     if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
         bail!("Branch {branch} already exists; pick another title or remove the old branch yourself");
     }

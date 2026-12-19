@@ -219,6 +219,8 @@ pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str
     let repo = repo_on(d, project_id)?;
     let dir = format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"));
     check_path(&dir)?;
+    crate::projects::workspace::check_branch(branch)?;
+    crate::projects::workspace::check_branch(base)?;
     // Keep the root check and every mutation in one request on the same device.
     let request = json!({"op":"add_worktree", "repo":repo, "dir":dir, "branch":branch, "base":base});
     run_blocking(d, &request, Duration::from_secs(240)).with_context(|| format!("making the worktree on {}", d.name))?;

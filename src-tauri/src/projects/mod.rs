@@ -95,6 +95,7 @@ fn normalize(st: &AppState, mut p: ProjectInput) -> Result<ProjectInput> {
             p.base_branch = Some(git::current_branch(&root)?);
         }
         let base = p.base_branch.clone().unwrap_or_default();
+        workspace::check_branch(&base)?;
         git::git(&root, &["rev-parse", "--verify", &format!("{base}^{{commit}}")]).with_context(|| format!("Base branch {base:?} doesn't exist in that repository"))?;
         p.repo_path = Some(root.to_string_lossy().into_owned());
     } else {
@@ -397,6 +398,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             bail!("Model name {m:?} has unexpected characters");
         }
     }
+    for base in project.base_branch.iter().chain(n.start_from.iter()) {
+        workspace::check_branch(base)?;
+    }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
     if let Some(i) = n.issue {
         if i <= 0 {
@@ -440,11 +444,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 };
                 let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
+                workspace::check_branch(&branch)?;
                 let start = match &n.start_from {
-                    Some(b) => {
-                        let _ = git::git(Path::new(repo), &["fetch", "-q", "origin", b]);
-                        format!("origin/{b}")
-                    }
+                    Some(b) => workspace::fetch_branch(Path::new(repo), b)?,
                     None => base.clone(),
                 };
                 git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
@@ -1124,6 +1126,20 @@ mod tests {
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+    }
+
+    #[tokio::test]
+    async fn local_continuation_refuses_refspec_before_fetch() {
+        let (_home, st, sink, project_events, project) = setup(true);
+        let repo = Path::new(project.repo_path.as_deref().unwrap());
+        git::git(repo, &["remote", "add", "origin", repo.to_str().unwrap()]).unwrap();
+        let before = git::git(repo, &["show-ref"]).unwrap();
+        let mut request = new(&project, &st, BackendKind::Claude, "Continue");
+        request.start_from = Some("main:refs/heads/unrelated".into());
+        assert!(start_thread(st, sink, request).await.is_err());
+        assert_eq!(git::git(repo, &["show-ref"]).unwrap(), before);
+        assert!(!repo.join(".git/FETCH_HEAD").exists());
+        assert!(project_events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
