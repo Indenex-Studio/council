@@ -17,14 +17,11 @@ impl VerifiedOperation {
         let [c] = self.changes.as_slice() else {
             return None;
         };
-        if !self.supported() {
+        if c.action != Action::Create || !self.supported() {
             return None;
         }
         Some(FileRequest {
-            tool: match c.action {
-                Action::Create => "Write",
-                Action::Edit => "Edit",
-            },
+            tool: "Write",
             path: c.path.strip_prefix(&self.root).ok()?.to_str()?.into(),
             workspace: self.root.to_str()?.into(),
         })

@@ -2080,6 +2080,19 @@ mod tests {
             let notes = coordinator::take_notes(&st, &proj.id);
             let disclosed = notes.iter().any(|n| n.contains("Expected contents"));
             assert_eq!(disclosed, matches!(mode, "grant" | "revoke-at-publication"));
+            if mode == "grant" {
+                // A policy adapter can replace the callback error with its
+                // own denial. Keep the safe recovery diagnostic for the user.
+                let session = super::file_approval::policy::Session::launch(&st, &th);
+                let intent = FileRequest {
+                    tool: "Write", path: "test.md".into(),
+                    workspace: th.worktree_path.clone().unwrap(),
+                };
+                let error = session.guard(&st, &th.id, Some(&intent), ||
+                    Err(super::file_approval::StagingFailure.into())).unwrap_err();
+                assert!(error.is::<super::file_approval::StagingFailure>());
+                assert!(error.to_string().contains("Automatic cleanup was unsafe"));
+            }
             if mode == "revoke-at-publication" {
                 // Permit the answer preflight but refuse the guard after the
                 // duplicate provider write has been declined.
