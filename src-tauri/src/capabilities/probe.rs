@@ -282,46 +282,104 @@ pub(super) fn unavailable(v: &Value) -> bool {
         )
 }
 
-fn successful(reply: &Value) -> bool {
-    if reply["isError"] == true || unavailable(reply) || unavailable(&reply["structuredContent"]) {
+// Unknown responses fail closed. Both representations, when supplied, must
+// independently establish success for the particular operation we called.
+fn consistent(v: &Value) -> bool {
+    let positive_status = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "ok" | "ready"
+                | "success"
+                | "connected"
+                | "available"
+                | "running"
+                | "online"
+                | "healthy"
+        )
+    };
+    match v {
+        Value::Object(map) => map.iter().all(|(k, x)| match k.as_str() {
+            "status" | "state" => x.as_str().is_some_and(positive_status),
+            "enabled" | "connected" | "available" | "paired" | "success" | "ok" | "running" => {
+                x == true
+            }
+            "isError" | "failed" | "timedOut" | "timed_out" | "timeout" => x == false,
+            "error" | "failure" | "errors" => {
+                x.is_null() || x.as_array().is_some_and(Vec::is_empty)
+            }
+            "message" | "reason" | "detail" | "details" => {
+                x.is_null() || x.as_str().is_some_and(positive_status)
+            }
+            _ => consistent(x),
+        }),
+        Value::Array(items) => items.iter().all(consistent),
+        _ => true,
+    }
+}
+
+fn evidence(tool: &str, v: &Value) -> bool {
+    let named = |key: &str| v[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    match tool {
+        "tabs_context_mcp" | "list_tabs" | "browser_tabs_list" => v
+            .as_array()
+            .or_else(|| v["tabs"].as_array())
+            .is_some_and(|tabs| {
+                tabs.iter().all(|tab| {
+                    tab.is_object()
+                        && ["id", "tabId", "url"].iter().any(|key| {
+                            tab[*key].is_u64()
+                                || tab[*key].as_str().is_some_and(|s| !s.trim().is_empty())
+                        })
+                })
+            }),
+        "get_scene_info" => {
+            (named("name") || named("scene_name"))
+                && (v["objects"].is_array() || v["object_count"].is_u64())
+        }
+        "get_project_info" => named("project_name") || (named("name") && named("path")),
+        "get_status" => {
+            v["connected"] == true
+                || v["available"] == true
+                || v["status"].as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "ready" | "connected" | "running" | "online" | "healthy" | "available"
+                    )
+                })
+        }
+        "ping" => v == "pong" || v["pong"] == true,
+        _ => false,
+    }
+}
+
+fn successful(tool: &str, reply: &Value) -> bool {
+    if !consistent(reply) {
         return false;
     }
-    let Some(items) = reply["content"].as_array() else {
-        return false;
-    };
-    !items.is_empty()
-        && items.iter().all(|item| {
+    let mut proved = false;
+    if let Some(data) = reply.get("structuredContent") {
+        if !evidence(tool, data) {
+            return false;
+        }
+        proved = true;
+    }
+    if let Some(content) = reply.get("content") {
+        let Some(items) = content.as_array() else {
+            return false;
+        };
+        for item in items {
             let Some(text) = item["text"].as_str() else {
                 return false;
             };
-            let lower = text.trim().to_lowercase();
-            !lower.is_empty()
-                && ![
-                    "error:",
-                    "not available",
-                    "unavailable",
-                    "not reachable",
-                    "not responding",
-                    "not open",
-                    "no browser",
-                    "no firefox",
-                    "no active connection",
-                    "not installed",
-                    "unable to connect",
-                    "failed to",
-                    "not connected",
-                    "no connection",
-                    "disconnected",
-                    "not paired",
-                    "not running",
-                    "connection refused",
-                    "could not connect",
-                ]
-                .iter()
-                .any(|s| lower.contains(s))
-                && serde_json::from_str::<Value>(text)
-                    .map_or(true, |v| !unavailable(&v) && !v.is_null() && v != false)
-        })
+            let data = serde_json::from_str::<Value>(text)
+                .unwrap_or_else(|_| Value::String(text.trim().to_owned()));
+            if !consistent(&data) || !evidence(tool, &data) {
+                return false;
+            }
+            proved = true;
+        }
+    }
+    proved
 }
 
 /// Only expose the real tools/list response if a call on this very connection
@@ -342,7 +400,7 @@ async fn checked_list(
     let result = io
         .rpc(id + 1, "tools/call", json!({"name":tool,"arguments":{}}))
         .await?;
-    if !successful(&result) {
+    if !successful(tool, &result) {
         bail!("required probe failed");
     }
     Ok(list)
@@ -437,7 +495,7 @@ async fn check(io: &mut impl Rpc, status: &mut Status) -> Result<()> {
     let result = io
         .rpc(3, "tools/call", json!({"name":name,"arguments":{}}))
         .await?;
-    if successful(&result) {
+    if successful(name, &result) {
         status.error = None;
     }
     Ok(())
@@ -505,7 +563,7 @@ mod tests {
                     (3, "tools/call") => {
                         self.calls += 1;
                         assert_eq!(params, json!({"name":"tabs_context_mcp","arguments":{}}));
-                        json!({"content":[{"text":"private tab title"}],"isError":self.fail})
+                        json!({"structuredContent":{"tabs":[{"id":1,"title":"private tab title"}]},"isError":self.fail})
                     }
                     _ => panic!("unexpected probe"),
                 })
@@ -556,6 +614,11 @@ mod tests {
         }
         for reply in [
             Value::Null,
+            json!({"content":[{"text":"Connection timed out"}]}),
+            json!({"content":[{"text":"unknown response"}]}),
+            json!({"structuredContent":{"status":"stalled","tabs":[]}}),
+            json!({"structuredContent":{"tabs":[]},"content":[{"text":"Connection timed out"}]}),
+            json!({"structuredContent":{"tabs":[],"connected":true,"success":false}}),
             json!({"isError":true,"content":[{"text":"paired"}]}),
             json!({"content":[{"text":"Firefox is paired but unavailable"}]}),
             json!({"content":[{"text":"{\"paired\":true,\"available\":false}"}]}),
@@ -574,7 +637,7 @@ mod tests {
             assert_eq!(firefox.calls, 1);
         }
         let mut firefox = Firefox {
-            reply: json!({"content":[{"text":"private tabs"}]}),
+            reply: json!({"structuredContent":{"tabs":[{"id":2,"title":"private tabs"}]}}),
             calls: 0,
         };
         assert!(
@@ -650,7 +713,7 @@ mod tests {
                 ),
                 (
                     "tools/call",
-                    json!({"result":{"content":[{"text":"private probe"}]}}),
+                    json!({"result":{"structuredContent":{"name":"private probe","objects":[]}}}),
                 ),
                 ("tools/call", json!({"jsonrpc":"2.0","error":error})),
                 (
@@ -725,11 +788,58 @@ mod tests {
             "Error: Blender",
             r#"{"connected":false}"#,
         ] {
-            assert!(!successful(&json!({"content":[{"text":text}]})));
+            assert!(!successful(
+                "list_tabs",
+                &json!({"content":[{"text":text}]})
+            ));
         }
         assert!(!successful(
+            "list_tabs",
             &json!({"isError":true,"content":[{"text":"ok"}]})
         ));
-        assert!(successful(&json!({"content":[{"text":"scene loaded"}]})));
+        assert!(!successful(
+            "get_scene_info",
+            &json!({"content":[{"text":"scene loaded"}]})
+        ));
+    }
+
+    #[test]
+    fn require_positive_evidence_for_the_actual_tool() {
+        for (name, data) in [
+            ("get_status", json!({"status":"ready"})),
+            ("ping", json!("pong")),
+            ("get_project_info", json!({"project_name":"demo"})),
+            ("get_scene_info", json!({"name":"Scene","object_count":0})),
+            ("list_tabs", json!({"tabs":[{"tabId":5}]})),
+        ] {
+            let reply = json!({"content":[{"text":data.to_string()}]});
+            assert!(successful(name, &reply));
+            for bad in [
+                json!({"status":"expired"}),
+                json!({"error":"timeout"}),
+                json!({"ok":false}),
+                json!({"message":"Connection timed out"}),
+                json!({"details":{"success":false}}),
+            ] {
+                let mut mixed = reply.clone();
+                mixed
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(bad.as_object().unwrap().clone());
+                assert!(!successful(name, &mixed));
+            }
+            assert!(!successful(
+                name,
+                &json!({"structuredContent":{"success":true}})
+            ));
+        }
+        assert!(!successful(
+            "get_scene_info",
+            &json!({"structuredContent":{"tabs":[]}})
+        ));
+        assert!(!successful(
+            "list_tabs",
+            &json!({"structuredContent":{"tabs":[{}]}})
+        ));
     }
 }
