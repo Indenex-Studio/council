@@ -1,0 +1,219 @@
+//! Project review reads. Only the three fixed routes below reach gh.
+use super::{a, check_repo, enabled, gh_command, AppState};
+use anyhow::{bail, ensure, Context, Result};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{process::Stdio, time::Duration};
+use tokio::io::AsyncReadExt;
+
+const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+const PAGE_SIZE: usize = 5;
+const FILE_CHUNK: usize = 12_000;
+
+async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    ensure!(
+        repo.len() <= 140 && !repo.split('/').any(|s| matches!(s, "." | "..")),
+        "Invalid project repository"
+    );
+    let endpoint = format!("repos/{repo}/{route}");
+    let mut cmd = gh_command(
+        st,
+        &a(&[
+            "api",
+            &endpoint,
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+        ]),
+    )?;
+    // Don't expose CLI diagnostics or buffer an unlimited diff. kill_on_drop also covers timeout.
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_remove("GH_DEBUG");
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let mut child = cmd.spawn()?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(MAX_RESPONSE + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() <= MAX_RESPONSE as usize,
+            "GitHub response exceeds 8 MiB; review incomplete"
+        );
+        if !child.wait().await?.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if v["status"] == "404" || v["message"] == "Branch not found" {
+                    return Ok(None);
+                }
+            }
+            bail!("GitHub read failed; check repository access and rate limits");
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    })
+    .await
+    .context("GitHub read timed out")?
+}
+
+fn sha(s: &str) -> Result<&str> {
+    ensure!(
+        s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a full commit SHA"
+    );
+    Ok(s)
+}
+
+pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
+    ensure!(
+        branch.len() <= 255
+            && !branch.starts_with('-')
+            && !branch.contains("..")
+            && branch.split('/').all(|s| !s.is_empty()
+                && !s.starts_with('.')
+                && !s.ends_with('.')
+                && !s.ends_with(".lock")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
+        "Invalid branch name"
+    );
+    let Some(v) = get(st, repo, &format!("branches/{branch}")).await? else {
+        return Ok(None);
+    };
+    ensure!(
+        v["name"] == branch,
+        "Branch was renamed; check the current name"
+    );
+    Ok(Some(
+        sha(v["commit"]["sha"].as_str().context("Missing branch SHA")?)?.into(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    branch: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Compare {
+    base: String,
+    head: String,
+    #[serde(default = "first_page")]
+    page: usize,
+}
+
+fn first_page() -> usize {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    commit: String,
+    path: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result<String> {
+    ensure!(args.is_object(), "Expected an object");
+    let result = match name {
+        "github_branch_head" => {
+            let Branch { branch } = serde_json::from_value(args.clone())?;
+            let head = branch_head(st, repo, &branch)
+                .await?
+                .context("Branch not found")?;
+            json!({"branch": branch, "sha": head})
+        }
+        "github_compare" => {
+            let Compare { base, head, page } = serde_json::from_value(args.clone())?;
+            ensure!((1..=60).contains(&page), "Expected page 1–60");
+            // GitHub only sends files on commit page one, up to 300. Page those files locally.
+            let route = format!(
+                "compare/{}...{}?per_page=1&page=1",
+                sha(&base)?,
+                sha(&head)?
+            );
+            let v = get(st, repo, &route)
+                .await?
+                .context("Comparison not found")?;
+            let files = v["files"].as_array().context("Missing comparison files")?;
+            let start = (page - 1) * PAGE_SIZE;
+            ensure!(start == 0 || start < files.len(), "No such file page");
+            let mut changes = vec![];
+            for f in files.iter().skip(start).take(PAGE_SIZE) {
+                let patch = f["patch"].as_str();
+                let shown = patch.filter(|p| p.len() <= 3000);
+                changes.push(json!({
+                    "filename": f["filename"].as_str().context("Missing filename")?,
+                    "previous_filename": f["previous_filename"], "status": f["status"],
+                    "additions": f["additions"], "deletions": f["deletions"],
+                    "patch": shown, "patch_omitted": shown.is_none()
+                }));
+            }
+            let next = (start + PAGE_SIZE < files.len()).then_some(page + 1);
+            json!({"base":base, "head":head, "merge_base":v["merge_base_commit"]["sha"],
+                "total_commits":v["total_commits"], "files":changes, "page":page, "next_page":next,
+                "possibly_truncated_at_github_limit":files.len() >= 300})
+        }
+        "github_file_at_commit" => {
+            let File {
+                commit,
+                path,
+                offset,
+            } = serde_json::from_value(args.clone())?;
+            ensure!(
+                offset <= 1_048_576
+                    && path.len() <= 1024
+                    && !path.starts_with('-')
+                    && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/-_. ".contains(&b)),
+                "Invalid file path or offset"
+            );
+            let route = format!(
+                "contents/{}?ref={}",
+                path.replace(' ', "%20"),
+                sha(&commit)?
+            );
+            let v = get(st, repo, &route).await?.context("File not found")?;
+            ensure!(
+                v["type"] == "file" && v["encoding"] == "base64",
+                "Expected a text file up to 1 MiB"
+            );
+            let raw = v["content"]
+                .as_str()
+                .context("Missing file content")?
+                .replace(['\r', '\n'], "");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(raw)?;
+            ensure!(
+                bytes.len() <= 1_048_576 && v["size"] == bytes.len() && !bytes.contains(&0),
+                "Binary, oversized or incomplete file"
+            );
+            let text = std::str::from_utf8(&bytes).context("Expected UTF-8 text")?;
+            ensure!(text.is_char_boundary(offset), "Invalid UTF-8 byte offset");
+            let mut end = (offset + FILE_CHUNK).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            json!({"path":path, "commit":commit, "content":&text[offset..end], "offset":offset,
+                "truncated":end < text.len(), "next_offset":(end < text.len()).then_some(end)})
+        }
+        _ => bail!("Unknown review read"),
+    };
+    let out = result.to_string();
+    ensure!(
+        out.len() <= 32_768,
+        "Encoded page exceeds 32 KiB; review incomplete"
+    );
+    Ok(out)
+}

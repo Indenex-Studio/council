@@ -3,6 +3,8 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+pub mod review;
+pub use review::branch_head;
 
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
@@ -46,7 +48,7 @@ fn check_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+fn gh_command(st: &AppState, args: &[String]) -> Result<tokio::process::Command> {
     check_args(args)?;
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
@@ -56,6 +58,11 @@ pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    Ok(c)
+}
+
+pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+    let mut c = gh_command(st, args)?;
     let out = tokio::time::timeout(Duration::from_secs(90), c.output()).await.context("gh took too long")??;
     if !out.status.success() {
         bail!("gh {}: {}", args.iter().take(3).cloned().collect::<Vec<_>>().join(" "), String::from_utf8_lossy(&out.stderr).trim());
@@ -283,20 +290,6 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
     let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// The latest commit of a branch on GitHub, if it exists.
-pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
-    enabled(st)?;
-    check_repo(repo)?;
-    if branch.contains("..") || branch.starts_with('-') || branch.contains(char::is_whitespace) {
-        bail!("bad branch name");
-    }
-    match gh(st, &a(&["api", &format!("repos/{repo}/branches/{branch}"), "-q", ".commit.sha"])).await {
-        Ok(s) => Ok(Some(s.trim().to_string()).filter(|s| s.len() >= 7)),
-        Err(e) if e.to_string().contains("Branch not found") || e.to_string().contains("404") => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
