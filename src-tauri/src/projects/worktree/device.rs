@@ -194,11 +194,20 @@ pub(super) fn reconcile(thread: &Thread, name: &str, dir: &str) -> Result<()> {
     target.retry(&|args| target.git(args))
 }
 
+// A version 18 database may already have lost the startup timestamp.
+// Legacy device workers predate launch pins and had established sessions.
+pub(super) fn established(thread: &Thread) -> bool {
+    thread.status != "queued" && (thread.started_at.is_some()
+        || (thread.start_sha.is_none()
+            && thread.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && thread.worktree_path.as_deref().and_then(devices::split).is_some()))
+}
+
 /// Background inspection must never run status in an unfinished checkout.
 /// Unlike a user retry, reading a thread must not create a missing worktree.
 pub(crate) fn check_pending(thread: &Thread) -> Result<()> {
     let remote = thread.worktree_path.as_deref().and_then(devices::split).is_some();
-    ensure!(!remote || (thread.started_at.is_some() && thread.status != "queued"), "Device checkout awaits launch verification");
+    ensure!(!remote || established(thread), "Device checkout awaits launch verification");
     Ok(())
 }
 
@@ -215,7 +224,7 @@ pub(crate) fn validate_queued(thread: &Thread) -> Result<()> {
 
 pub(crate) fn verify_removal(thread: &Thread, name: &str, dir: &str) -> Result<DeviceConfig> {
     let target = saved(thread, name, dir)?;
-    ensure!(target.inspect(&|args| target.git(args), thread.started_at.is_none())?, "Device worktree is missing");
+    ensure!(target.inspect(&|args| target.git(args), !established(thread))?, "Device worktree is missing");
     Ok(target.device)
 }
 
@@ -225,6 +234,41 @@ mod tests {
     use crate::projects::git::{git, head_sha, tests::temp_repo};
     use crate::store::ProjectInput;
     use std::cell::Cell;
+
+    #[test]
+    fn failed_legacy_session_preserves_staged_deletions_across_both_upgrade_paths() {
+        let store = crate::store::legacy_queue();
+        let mut worker = store.thread("old").unwrap();
+        assert_eq!(worker.started_at, Some(456));
+        assert!(worker.start_sha.is_none());
+        let fixture = temp_repo();
+        let repo = fixture.path().canonicalize().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let device = DeviceConfig { name: "fake".into(), ..Default::default() };
+        let target = Target::from_saved(&device, &worker, repo.to_string_lossy().into_owned(),
+            repo.join(".git").to_string_lossy().into_owned()).unwrap();
+        let wt = home.path().canonicalize().unwrap().join(target.dir.strip_prefix("~/").unwrap());
+        git(&repo, &["worktree", "add", "-qb", "old/worker", wt.to_str().unwrap(), "HEAD"]).unwrap();
+        std::fs::remove_file(wt.join("a.txt")).unwrap();
+        git(&wt, &["add", "-u"]).unwrap();
+        let staged = || git(&wt, &["diff", "--cached", "--name-status"]).unwrap();
+        let before = staged();
+        assert!(before.contains("D\ta.txt"));
+        let fake = |args: &[&str]| {
+            assert!(!args.contains(&"fsck"));
+            let args: Vec<_> = args.iter().map(|a| if *a == target.dir.as_str() { wt.to_str().unwrap() } else { *a }).collect();
+            git(&repo, &args)
+        };
+        for timestamp in [Some(456), None] {
+            worker.started_at = timestamp;
+            check_pending(&worker).unwrap();
+            let first = super::super::first_message_with(&store, &worker, Some("continue".into()),
+                |_, _, _| panic!("must not repeat setup")).unwrap();
+            assert_eq!(first.as_deref(), Some("continue"));
+            assert!(target.inspect(&fake, !established(&worker)).unwrap());
+            assert_eq!(staged(), before);
+        }
+    }
 
     #[test]
     fn migrated_queue_uses_the_existing_legacy_checkout_without_inventing_a_pin() {

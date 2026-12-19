@@ -46,7 +46,7 @@ fn first_message_with(
     store: &Store, thread: &Thread, message: Option<String>,
     reconcile: impl FnOnce(&Thread, &str, &str) -> Result<()>,
 ) -> Result<Option<String>> {
-    if thread.cloud || thread.kind != "worker" || thread.started_at.is_some() {
+    if thread.cloud || thread.kind != "worker" || device::established(thread) {
         return Ok(message);
     }
     let path = thread.worktree_path.as_deref().ok_or_else(|| anyhow::anyhow!("Missing worker folder"))?;

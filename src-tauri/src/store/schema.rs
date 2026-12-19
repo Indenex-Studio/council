@@ -262,7 +262,7 @@ const MIGRATIONS: &[&str] = &[
         AND ((status != 'queued' AND started_at IS NOT NULL) OR session_id IS NOT NULL);
     UPDATE threads SET started_at = NULL
       WHERE kind = 'worker' AND cloud = 0 AND (status = 'queued'
-        OR status IN ('starting', 'failed') OR (status = 'stopped' AND session_id IS NULL));
+        OR (status IN ('starting', 'failed', 'stopped') AND NULLIF(trim(session_id), '') IS NULL));
     "#,
 ];
 
@@ -289,6 +289,9 @@ pub(crate) fn legacy_queue() -> super::Store {
         INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,started_at,worktree_path,branch,base)
         VALUES ('w','p','Fix','original task','codex','edit_in_worktree','queued','user',123,
           '@fake:~/.local/share/council/device-worktrees/p/topic-worker','topic/worker','main');
+        INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,started_at,session_id,worktree_path,branch,base)
+        VALUES ('old','p','Fix','prior task','codex','edit_in_worktree','failed','user',456,'established',
+          '@fake:~/.local/share/council/device-worktrees/p/old-worker','old/worker','main');
     ").unwrap();
     super::Store::init(c).unwrap()
 }

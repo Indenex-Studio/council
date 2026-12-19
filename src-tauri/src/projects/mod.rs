@@ -848,7 +848,7 @@ async fn restart_worker(st: Arc<AppState>, sink: Sink, thread: &Thread, message:
     // Validate a pending worktree before worker_spec prepares launch permissions.
     let first = worktree::first_message(&st.store, thread, message)?;
     let spec = worker_spec(&st, thread).await?;
-    if thread.started_at.is_none() && thread.dispatch_attempted && thread.kind == "worker" {
+    if !worktree::device::established(thread) && thread.dispatch_attempted && thread.kind == "worker" {
         note(&st, &sink, &thread.id, "Council could not confirm delivery of the first message. The original task remains in the timeline and will not be resent automatically.");
     }
     worker::spawn(st, sink, thread.id.clone(), spec, first).await
