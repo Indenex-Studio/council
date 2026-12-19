@@ -613,6 +613,11 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
         }
         (Some(m), _) => {
+            // Ignore stale completions before parsing TurnDone, which would
+            // otherwise reset the active turn, status and interruption flag.
+            if !super::dispatch::active_completion(ctx.codex_turn.as_deref(), &v) {
+                return Ok(());
+            }
             if m == "turn/started" {
                 ctx.codex_turn = v["params"]["turn"]["id"].as_str().map(String::from);
             }

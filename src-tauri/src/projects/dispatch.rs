@@ -1,6 +1,12 @@
 //! Per-process receipts. The outbox stays pending until the exact turn succeeds.
 use serde_json::Value;
 
+/// Only the active turn may drive status transitions or clear interrupt state.
+pub(super) fn active_completion(active: Option<&str>, event: &Value) -> bool {
+    event["method"] != "turn/completed" ||
+        active.is_some_and(|id| !id.is_empty() && event["params"]["turn"]["id"].as_str() == Some(id))
+}
+
 #[derive(Default)]
 pub(super) enum Dispatch {
     #[default]
@@ -68,6 +74,20 @@ mod tests {
     fn done(id: &str, status: &str) -> Value {
         json!({"method":"turn/completed","params":{"turn":{"id":id,"status":status}}})
     }
+    #[test]
+    fn unrelated_completion_preserves_turn_and_interrupt() {
+        let active = Some("active");
+        let mut d = Dispatch::Running("active".into(), vec!["note".into()]);
+        for event in [done("other","completed"),done("other","failed"),json!({"method":"turn/completed"})] {
+            assert!(!active_completion(active, &event));
+        }
+        let event = done("active","completed");
+        assert!(active_completion(active, &event));
+        assert!(d.codex_done(&event,true).is_none());
+        assert!(d.idle());
+        assert!(!active_completion(None,&event));
+    }
+
     #[test]
     fn rejected_dispatch_then_unrelated_success_keeps_note_for_retry() {
         let notes = vec!["note".to_string()];
