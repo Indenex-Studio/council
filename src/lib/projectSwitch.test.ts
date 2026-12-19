@@ -23,9 +23,9 @@ vi.mock("./api.svelte", () => ({
 
 function history(id: string, label = id): ProjectChat {
   const items = Array.from({ length: 1000 }, (_, i) =>
-    ({ id: String(i), thread_id: id, kind: "note", text: label + i } as Item));
+    ({ id: String(i), thread_id: "seat-" + id, kind: "note", text: label + i } as Item));
   return {
-    coordinator: { id, project_id: id } as Thread, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
+    coordinator: { id: "seat-" + id, project_id: id } as Thread, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
     has_older: true, revision: label, unchanged: false, items: items.slice(-PAGE),
   };
 }
@@ -68,19 +68,28 @@ it("switches the shell before history arrives and ignores superseded responses",
   await tick();
   expect(document.querySelectorAll("main .note")).toHaveLength(PAGE);
   expect(api.projectChat).toHaveBeenCalledWith("199", PAGE);
+  click(b);
+  expect(document.querySelector("main .note")).toBeNull();
+  requests[3](history("198"));
+  await tick();
+  await tick();
+  click(a);
+  const warmStart = times.length;
   for (let i = 0; i < 10; i++) {
+    emit({ kind: "delta", thread_id: "799", text: "working " });
     click(b);
-    emit({ kind: "delta", thread_id: "worker", text: "progress" });
-    expect(document.querySelector("main .note")).toBeNull();
+    expect(document.querySelector("main .note")?.textContent).toBe("198960");
+    emit({ kind: "delta", thread_id: "799", text: "progress " });
     click(a);
     expect(document.querySelector("main .note")?.textContent).toBe("199960");
   }
   // DOM flush proxy only. Deliberately avoid wall-time assertions on shared CI.
-  const warm = times.slice(3).sort((x, y) => x - y);
+  const warm = times.slice(warmStart).sort((x, y) => x - y);
+  expect(api.projectChat).toHaveBeenLastCalledWith("199", PAGE, "199");
   console.info("click to shell ms, cold ABA", times.slice(0, 3), "warm upper median", warm[10], "group calls", groups);
   requests.at(-1)!(history("199", "latest"));
   await tick();
-  requests[1](history("198"));
+  requests[1](history("198", "late"));
   requests[0](history("199", "old"));
   await tick();
   expect(document.querySelector("main .note")?.textContent).toBe("latest960");
@@ -104,6 +113,8 @@ it("switches the shell before history arrives and ignores superseded responses",
   click(a);
   expect(composer().value).toBe("");
   await unmount(shell);
+  projects.workers = [];
+  projects.list = [];
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 }, 30000);
