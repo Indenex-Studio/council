@@ -95,6 +95,24 @@ impl Store {
         pending_owner(&self.conn(), thread)
     }
 
+    pub fn project_held(&self, project: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE project_id=?1 AND answer IS NULL)
+             OR EXISTS(SELECT 1 FROM threads t WHERE t.project_id=?1 AND
+                (t.status='waiting_for_you' OR EXISTS(SELECT 1 FROM thread_items i
+                 WHERE i.thread_id=t.id AND i.kind='approval' AND i.status='open')))",
+            [project],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn require_spawn_clear(&self, project: &str, creator: &str) -> Result<()> {
+        if creator == "coordinator" && self.project_held(project)? {
+            bail!("This project is waiting for an owner decision");
+        }
+        Ok(())
+    }
+
     pub fn require_owner_clear(&self, thread: &str) -> Result<()> {
         if self.pending_owner(thread)? {
             bail!("This thread is waiting for owner review or a decision");

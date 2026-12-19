@@ -77,9 +77,13 @@ pub fn next(store: &Store) -> anyhow::Result<Option<Thread>> {
     let decisions = store.open_decisions()?;
     // An interrupted approval holds its whole project even after expiry, and
     // even if the original thread was removed. Keep other projects eligible.
-    let mut candidates = queue
-        .into_iter()
-        .filter(|t| !decisions.iter().any(|d| d.project_id == t.project_id));
+    let mut cleared = Vec::new();
+    for t in queue {
+        if !store.project_held(&t.project_id)? {
+            cleared.push(t);
+        }
+    }
+    let mut candidates = cleared.into_iter();
     if !active {
         return Ok(candidates.next());
     }
@@ -261,6 +265,40 @@ mod tests {
         read.status = Some("open".into());
         read.thread_id = "another".into();
         assert!(delegated_command(&s, &t, &read).is_none());
+    }
+
+    #[test]
+    fn direct_and_queued_starts_share_project_hold() {
+        let s = Store::in_memory().unwrap();
+        let p = s
+            .create_project(&crate::store::ProjectInput {
+                name: "Held".into(),
+                short: "held".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t = s
+            .create_thread(
+                &p.id,
+                "Task",
+                "Task",
+                "codex",
+                "a",
+                None,
+                "read_only",
+                "coordinator",
+            )
+            .unwrap();
+        s.set_thread_kind_status_queued(&t.id).unwrap();
+        let d = s
+            .add_decision(&p.id, &t.id, "Worker", "Proceed?", &[], None)
+            .unwrap();
+        assert!(s.require_spawn_clear(&p.id, "coordinator").is_err());
+        assert!(s.require_spawn_clear(&p.id, "user").is_ok());
+        assert!(next(&s).unwrap().is_none());
+        s.answer_decision(&d.id, "Proceed").unwrap();
+        s.require_spawn_clear(&p.id, "coordinator").unwrap();
+        assert_eq!(next(&s).unwrap().unwrap().id, t.id);
     }
 
     #[test]

@@ -417,6 +417,7 @@ pub struct NewThread {
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
+    st.store.require_spawn_clear(&n.project_id, &n.created_by)?;
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.trim().is_empty());
@@ -747,6 +748,9 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
     let thread = st.store.thread(thread_id)?;
     if from == "Coordinator" || from == "Council" {
         st.store.require_owner_clear(thread_id)?;
+        if thread.status == "queued" {
+            bail!("This worker must start through the queue");
+        }
     }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
