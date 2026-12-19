@@ -658,6 +658,11 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
         bail!("The exact command is unavailable");
     }
     if delegated {
+        // The app-server accepts only a decision. It does not take our pinned
+        // descriptors or enforce the inspected identities when opening paths.
+        if *file && allow {
+            bail!("Only the owner can approve a file write. Codex does not guarantee write-time containment.");
+        }
         if super::coordinator::approval_routine(&review).is_none() {
             bail!("This request requires owner review");
         }

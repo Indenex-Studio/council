@@ -1503,7 +1503,7 @@ mod tests {
         assert_eq!(st.store.thread(&th.id).unwrap().status, "waiting_for_you");
         assert_eq!(open_approval(&st, &th.id), card);
         assert!(coordinator::take_notes(&st, &proj.id).iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
-        answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+        answer(&st, &th.id, &card.id, true, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
         command(&st, &th.id, Cmd::Send("file-approval-fixture".into())).await.unwrap();
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
@@ -1534,7 +1534,7 @@ mod tests {
                  WHEN OLD.kind='approval' AND NEW.status='approved'
                  BEGIN SELECT RAISE(ABORT, 'private-database-error'); END;"
             }).unwrap();
-            let err = answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap_err();
+            let err = answer(&st, &th.id, &card.id, true, false).await.unwrap_err();
             assert!(err.to_string().contains("decision was sent"));
             assert!(!err.to_string().contains("private-database-error"));
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1741,7 +1741,7 @@ mod tests {
         let notes = coordinator::take_notes(&st, &proj.id).join("\n");
         assert!(notes.contains("docs/test.md") && notes.contains("Expected contents"));
         assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
-        answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+        answer(&st, &th.id, &card.id, true, false).await.unwrap();
         wait_status(&st, &th.id, &["idle"]).await;
         stop(&st, &th.id).await.unwrap();
         wait_status(&st, &th.id, &["stopped"]).await;
@@ -1783,6 +1783,26 @@ mod tests {
             let raw = persisted_events(&st, &th.id);
             assert!(raw.contains("turn/started") && !raw.contains("Expected contents") && !raw.contains("docs/test.md"));
         }
+    }
+
+    #[tokio::test]
+    async fn codex_file_approval_no_delegated_write_even_before_late_symlink_swap() {
+        let (dir, st, sink, _, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "late-swap").await;
+        let root = PathBuf::from(st.store.thread(&th.id).unwrap().worktree_path.unwrap());
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        // A coordinator decision made before substitution must never release a write.
+        let err = answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap_err();
+        assert!(err.to_string().contains("write-time containment"));
+        std::os::unix::fs::symlink(&outside, root.join("docs")).unwrap();
+        assert!(answer(&st, &th.id, &card.id, true, false).await.is_err());
+        answer_request(&st, &th.id, &card.id, false, false, true).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("approval decline")));
+        assert!(!outside.join("test.md").exists());
+        stop_and_wait(&st, &th.id).await;
     }
 
     #[tokio::test]
@@ -1829,7 +1849,8 @@ mod tests {
                 assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
                 project.worker_tools.coordinator_approves = true;
                 st.store.update_project(&proj.id, &project).unwrap();
-                answer_request(&st, &th.id, &a.id, true, false, true).await.unwrap();
+                assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.unwrap_err().to_string().contains("owner"));
+                answer(&st, &th.id, &a.id, true, false).await.unwrap();
             }
             wait_status(&st, &th.id, &["idle"]).await;
             let expected = if profile == "read_only" { "approval decline" } else { "approval accept" };
