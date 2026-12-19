@@ -745,6 +745,47 @@ mod tests {
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
 
+    #[tokio::test]
+    async fn cached_group_revalidates_after_relink_and_out_of_window_retry() {
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = AppState::new(Paths::under(root), Store::in_memory().unwrap(), Settings::default());
+        let store = &st.store;
+        store.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'First', 1), ('B', 'Second', 1)", []).unwrap();
+        let id = store.create_chat("group", "Synthetic").unwrap().id;
+        store.set_chat_project(&id, "A").unwrap();
+        let rows: Vec<_> = (0..41).map(|exchange| store.add_message(NewMessage {
+            chat_id: &id, seat_id: None, speaker: "seat", label: "Test", text: "original", status: "done", exchange,
+        }).unwrap().id).collect();
+        let cold = chat_view(&st, &id, Some(40), None, None, &[], None).await.unwrap();
+        assert!(cold.has_older && !cold.unchanged);
+        assert_eq!(cold.messages.len(), 40);
+        let warm = chat_view(&st, &id, Some(40), Some(&cold.revision), None, &[], None).await.unwrap();
+        assert!(warm.unchanged && warm.messages.is_empty());
+
+        // Even identical history and project ID must not validate a previous association.
+        let generation = cold.chat.association_generation;
+        store.set_chat_project_opt(&id, Some("B"), Some("A"), generation).unwrap();
+        store.set_chat_project_opt(&id, Some("A"), Some("B"), generation + 1).unwrap();
+        let back = chat_view(&st, &id, Some(40), Some(&cold.revision), None, &[], None).await.unwrap();
+        assert!(!back.unchanged);
+        assert_eq!(back.chat.association_generation, generation + 2);
+        assert_eq!(back.messages.len(), 40);
+
+        store.restart_message(&rows[0]).unwrap();
+        let retry = chat_view(&st, &id, Some(40), Some(&back.revision), None, &[], None).await.unwrap();
+        assert_eq!(retry.messages.len(), 41);
+        assert_eq!(retry.messages[0].id, rows[0]);
+        assert_eq!(retry.messages[0].status, "running");
+        store.finish_message(&rows[0], "finished", "done", None, None).unwrap();
+        let tail = chat_view(&st, &id, Some(40), Some(&retry.revision), None, &[], None).await.unwrap();
+        assert_eq!(tail.messages.len(), 40);
+        assert!(tail.messages.iter().all(|m| m.id != rows[0]));
+        let patch = chat_view(&st, &id, Some(40), None, Some(&rows[40]), &rows[..1], None).await.unwrap();
+        assert_eq!(patch.messages.len(), 1);
+        assert_eq!(patch.messages[0].id, rows[0]);
+        assert_eq!(patch.messages[0].text, "finished");
+    }
+
     #[test]
     fn relink_between_metadata_and_messages_rejects_mixed_snapshot() {
         let store = Store::in_memory().unwrap();
