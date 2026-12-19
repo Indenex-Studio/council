@@ -51,6 +51,7 @@ pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
     c.args(args)
+        .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -276,11 +277,15 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 
 /// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
 /// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, approved: &str, check: impl Fn() -> Result<()>) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
+        bail!("The remote branch no longer matches the approved commit");
+    }
+    check()?;
     let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     Ok(url.lines().last().unwrap_or("").trim().to_string())
 }
@@ -299,32 +304,44 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
     }
 }
 
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// Push only the checked commit. Use a private bare repository with the worker's
+/// objects, so later changes to its remotes, URL rewriting, hooks or push defaults
+/// cannot change the destination or add refs. Authentication stays with gh.
+pub async fn push_branch(st: &AppState, repo: &str, worktree: &Path, branch: &str, approved: &str, check: impl Fn() -> Result<()>) -> Result<()> {
     enabled(st)?;
     check_repo(repo)?;
-    push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
-pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
-    enabled(st)?;
+    if !worktree.is_absolute() { bail!("Publishing requires a local worktree") }
+    let git = |args: &[&str]| crate::projects::git::git(worktree, args);
+    let objects = git(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
+    let objects = Path::new(objects.trim_end());
+    if !objects.is_absolute() || !objects.is_dir() { bail!("Invalid Git object directory") }
     let gh_path = gh_program(st)?;
-    let helper = format!("!{} auth git-credential", gh_path.display());
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let gh = gh_path.to_str().context("Invalid gh path")?;
+    if !gh_path.is_absolute() || !gh.bytes().all(|c| c.is_ascii_alphanumeric() || b"/-._+".contains(&c)) {
+        bail!("Choose a simple absolute gh executable path before publishing");
     }
+    let dir = tempfile::Builder::new().prefix("publish-").tempdir_in(&st.paths.runtime)?;
+    let isolated = || {
+        let mut c = tokio::process::Command::new("git");
+        for key in std::env::vars_os().map(|(k, _)| k).filter(|k| k.as_encoded_bytes().starts_with(b"GIT_")) {
+            c.env_remove(key);
+        }
+        c.current_dir(dir.path()).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", "https").env("GH_HOST", "github.com")
+            .stdin(std::process::Stdio::null()).kill_on_drop(true);
+        c
+    };
+    if !isolated().args(["init", "--quiet", "--bare", "--template="]).output().await?.status.success() {
+        bail!("Could not isolate Git publication");
+    }
+    let plan = council_permissions::publication::prepare(repo, branch, approved, git)?;
+    check()?;
+    let out = isolated().env("GIT_OBJECT_DIRECTORY", objects)
+        .args(["-c", "http.followRedirects=false", "-c", "credential.helper=", "-c",
+            &format!("credential.helper={gh} auth git-credential"), "push", "--no-follow-tags",
+            "--recurse-submodules=no", "--", &plan.url, &plan.refspec])
+        .output().await?;
+    if !out.status.success() { bail!("Git refused to push the approved commit") }
     Ok(())
 }
 

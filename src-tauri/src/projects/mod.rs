@@ -614,8 +614,13 @@ pub async fn current_head(st: &AppState, t: &Thread) -> Result<String> {
         let project = st.store.project(&t.project_id)?;
         return cloud::remote_head(st, &project, t).await?.context("The worker's branch isn't on GitHub yet");
     }
-    let wt = PathBuf::from(t.worktree_path.clone().context("This worker has no branch")?);
-    Ok(git::git(&wt, &["rev-parse", "HEAD"])?.trim().to_string())
+    local_head(t)
+}
+
+fn local_head(t: &Thread) -> Result<String> {
+    let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
+    let branch = t.branch.as_deref().context("No worker branch")?;
+    council_permissions::publication::branch_head(branch, |args| git::git(wt, args))
 }
 
 pub(crate) fn note(st: &AppState, sink: &Sink, thread_id: &str, text: &str) {
@@ -628,57 +633,57 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
     st.workers.lock().await.contains_key(thread_id)
 }
 
-/// Push the worker's branch and open its PR with Council's body and lane label.
+/// Explicit desktop publication also uses the reviewed commit and destination checks.
 pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, closes: bool) -> Result<String> {
     let t = st.store.thread(thread_id)?;
-    let project = st.store.project(&t.project_id)?;
-    let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
-    if t.cloud {
-        let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
-        cloud::remote_head(st, &project, &t).await?.context("The worker's branch isn't on GitHub yet")?;
-        let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
-        let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
-        let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
-        st.store.set_thread_pr(thread_id, &url)?;
-        note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-        emit(sink, thread_id, "status", json!({"status": t.status}));
-        return Ok(url);
-    }
-    let (wt, branch, base) = match (&t.worktree_path, &t.branch, &t.base) {
-        (Some(w), Some(b), Some(base)) => (PathBuf::from(w), b.clone(), base.clone()),
-        _ => bail!("This worker has no branch"),
-    };
-    if git::is_dirty(&wt)? {
-        bail!("The worktree has uncommitted changes. Ask the worker to commit first.");
-    }
-    let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
-    let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
-    let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-    let url = crate::github::open_pr(st, &repo, &wt, &branch, &base, &title, &body, &t.backend).await?;
-    st.store.set_thread_pr(thread_id, &url)?;
-    note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
-    emit(sink, thread_id, "status", json!({"status": t.status}));
-    Ok(url)
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Set the project's GitHub repo first")?;
+    let approved = review_gate(st, &t).await?;
+    publish_reviewed(st, sink, &t, &repo, &approved, title, closes, None, || Ok(())).await
 }
 
-/// Push a worker's newly reviewed commits to its open pull request (the caller checked the review gate).
-pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
-    let t = st.store.thread(thread_id)?;
-    if t.cloud {
-        // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
-        note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
-        return Ok(());
+/// Revalidate the exact snapshot that was shown before waiting for confirmation.
+/// Never resolve a replacement worker branch or repository after the owner answers.
+pub(crate) async fn publish_reviewed(
+    st: &AppState, sink: &Sink, t: &Thread, repo: &str, approved: &str,
+    title: &str, closes: bool, existing: Option<&str>, authorize: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let branch = t.branch.as_deref().context("No worker branch")?;
+    let base = t.base.as_deref().unwrap_or("main");
+    if branch == base || matches!(branch, "main" | "master" | "prod" | "production") {
+        bail!("Only worker branches may be published");
     }
-    let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
-    if crate::devices::split(wt).is_some() {
-        git::git(Path::new(wt), &["push", "origin", branch])?;
-    } else {
-        crate::github::push_branch(st, Path::new(wt), branch).await?;
+    let check = || -> Result<()> {
+        let now = st.store.thread(&t.id)?;
+        if now.branch != t.branch || now.base != t.base || now.worktree_path != t.worktree_path ||
+            now.visual != t.visual || now.profile != t.profile || now.cloud != t.cloud || now.pr_url != t.pr_url ||
+            now.project_id != t.project_id || st.store.project(&t.project_id)?.github_repo.as_deref() != Some(repo) {
+            bail!("The publication target changed. Review again.");
+        }
+        authorize()
+    };
+    check()?;
+    if review_gate(st, t).await? != approved { bail!("The reviewed commit changed during confirmation"); }
+    check()?;
+    if !t.cloud {
+        let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
+        crate::github::push_branch(st, repo, wt, branch, approved, &check).await?;
     }
-    let head = current_head(st, &t).await.unwrap_or_default();
-    note(st, sink, thread_id, &format!("Pushed reviewed commits (now at {}) to {url}", &head[..head.len().min(8)]));
-    Ok(())
+    check()?;
+    if let Some(url) = existing {
+        if crate::github::branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
+            bail!("Remote branch changed after review");
+        }
+        note(st, sink, &t.id, &format!("Verified reviewed commit {approved} on {url}"));
+        return Ok(url.into());
+    }
+    let summary = st.store.items(&t.id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
+    let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
+    let title = if title.trim().is_empty() { &t.title } else { title.trim() };
+    let url = crate::github::open_pr_for_pushed(st, repo, branch, base, title, &body, &t.backend, approved, &check).await?;
+    st.store.set_thread_pr(&t.id, &url)?;
+    note(st, sink, &t.id, &format!("Opened a pull request: {url}"));
+    emit(sink, &t.id, "status", json!({"status": t.status}));
+    Ok(url)
 }
 
 pub const WORKER_TMP: &str = ".council-tmp";
@@ -723,9 +728,9 @@ fn empty_dir(d: &Path) {
     let _ = std::fs::create_dir_all(d);
 }
 
-/// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
+/// Return the exact commit eligible for publication only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
-pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
+pub async fn review_gate(st: &AppState, t: &Thread) -> Result<String> {
     let head = current_head(st, t).await?;
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
@@ -733,7 +738,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     if d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }
-    if d["commit"].as_str() != Some(head.as_str()) {
+    if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
@@ -748,11 +753,11 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
         if d["approved"] != true {
             bail!("The user asked for changes to the visuals: {}", s.text);
         }
-        if d["commit"].as_str() != Some(head.as_str()) {
+        if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
             bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
         }
     }
-    Ok(())
+    Ok(head)
 }
 
 /// Release a claimed issue: remove the labels and comment where the work stands.

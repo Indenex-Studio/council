@@ -1,4 +1,5 @@
 //! Council's local delegation boundary. Callers supply trusted context, never tool-supplied scope.
+pub mod publication;
 pub mod server;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};

@@ -568,9 +568,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 || matches!(branch, "main" | "master" | "production" | "prod") {
                 bail!("Only worker branches can be published");
             }
+            let repo = repo_of(st, g)?;
             let authorize = || -> Result<()> {
                 let caller = st.store.thread(&g.thread_id)?;
-                let repo = repo_of(st, g)?;
+                if repo_of(st, g)? != repo || !st.grants.active(g) || !routine::current(st, &g.thread_id, &g.policy) {
+                    bail!("The publication grant or target changed");
+                }
                 if g.owner != Owner::Coordinator || caller.kind != "coordinator" || caller.project_id != g.project_id ||
                     !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") || !st.settings().github_enabled ||
                     !routine::permits(st, &caller, routine::Request::ReviewedPublish { repo: &repo }) {
@@ -582,30 +585,26 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
             // merged or closed one gets a new PR.
             if let Some(url) = t.pr_url.clone() {
-                let prefix = format!("https://github.com/{}/pull/", repo_of(st, g)?);
+                let prefix = format!("https://github.com/{repo}/pull/");
                 if !url.strip_prefix(&prefix).is_some_and(|n| n.parse::<u64>().is_ok()) {
                     bail!("The PR is outside the granted repository");
                 }
                 let state = crate::github::pr_state(st, &url).await?.state;
                 if state == "OPEN" {
-                    projects::review_gate(st, &t).await?;
-                    if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
+                    let approved = projects::review_gate(st, &t).await?;
+                    if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push reviewed commit {approved} to {repo} on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
                         bail!("The user declined");
                     }
-                    projects::review_gate(st, &t).await?;
-                    authorize()?;
-                    projects::update_pr(st, &sink, &t.id, &url).await?;
+                    projects::publish_reviewed(st, &sink, &t, &repo, &approved, "", false, Some(&url), authorize).await?;
                     return Ok(format!("Pushed the reviewed commits to {url}"));
                 }
             }
-            projects::review_gate(st, &t).await?;
+            let approved = projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
-            if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+            if st.settings().github_confirm_writes && !confirm(st, g, &format!("Push reviewed commit {approved} to {repo} branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
                 bail!("The user declined");
             }
-            projects::review_gate(st, &t).await?;
-            authorize()?;
-            let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
+            let url = projects::publish_reviewed(st, &sink, &t, &repo, &approved, title, args["closes"].as_bool().unwrap_or(false), None, authorize).await?;
             Ok(format!("Opened {url}"))
         }
         "approve_worker_request" => {

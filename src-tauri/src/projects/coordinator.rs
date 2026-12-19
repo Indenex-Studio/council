@@ -440,9 +440,9 @@ pub fn apply_signoff(st: &AppState, sink: &Sink, d: &crate::store::Decision, ans
         }
     }
     let t = st.store.thread(worker_id)?;
-    let commit = t.worktree_path.as_deref().and_then(|w| super::git::git(Path::new(w), &["rev-parse", "HEAD"]).ok()).map(|c| c.trim().to_string());
+    let commit = super::local_head(&t).ok();
     let text = if approved { "You approved the visuals.".to_string() } else { format!("You asked for changes{}", feedback.map(|f| format!(": {f}")).unwrap_or_default()) };
-    let it = st.store.add_item(worker_id, "signoff", "You", &text, Some(&json!({"approved": approved, "commit": commit, "images": d.images})), Some(if approved { "approved" } else { "changes" }), None)?;
+    let it = st.store.add_item(worker_id, "signoff", "You", &text, Some(&json!({"approved": approved, "commit": commit, "branch": t.branch, "images": d.images})), Some(if approved { "approved" } else { "changes" }), None)?;
     crate::projects::worker::emit(sink, worker_id, "item", json!({"item": it}));
     Ok(())
 }
