@@ -508,7 +508,7 @@ export interface ThreadView {
   running: boolean;
   dirty: boolean | null;
   /** Where a local worker's commits stand. */
-  delivery: { uncommitted: boolean; unpushed: number | null; pushed: boolean; commits: number | null } | null;
+  delivery: { uncommitted: boolean; unpushed: number | null; pushed: boolean | null; commits: number | null } | null;
 }
 
 export interface FileChange {

@@ -198,7 +198,7 @@ pub(crate) mod tests {
         add_worktree(repo, &wt, "claude/hw-t1-w", "main").unwrap();
         let start = head_sha(&wt).unwrap();
         let check = || delivery(&wt, "claude/hw-t1-w", "main", Some(&start)).unwrap();
-        assert_eq!(check(), Delivery { uncommitted: false, commits: Some(0), unpushed: Some(0), pushed: false });
+        assert_eq!(check(), Delivery { uncommitted: false, commits: Some(0), unpushed: Some(0), pushed: Some(false) });
         assert_eq!(check().summary(), None);
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         let d = check();
@@ -206,11 +206,11 @@ pub(crate) mod tests {
         git(&wt, &["add", "."]).unwrap();
         git(&wt, &["commit", "-qm", "b"]).unwrap();
         let d = check();
-        assert_eq!((d.uncommitted, d.unpushed, d.pushed, d.commits), (false, Some(1), false, Some(1)));
+        assert_eq!((d.uncommitted, d.unpushed, d.pushed, d.commits), (false, Some(1), Some(false), Some(1)));
         assert_eq!(d.summary().unwrap(), "1 commit, no tracked remote branch");
         git(&wt, &["push", "-q", "origin", "claude/hw-t1-w"]).unwrap();
         let d = check();
-        assert_eq!((d.unpushed, d.pushed), (Some(0), true));
+        assert_eq!((d.unpushed, d.pushed), (Some(0), Some(true)));
         assert_eq!(d.summary(), None);
         std::fs::write(wt.join("c.txt"), "c\n").unwrap();
         git(&wt, &["add", "."]).unwrap();

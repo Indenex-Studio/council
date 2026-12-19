@@ -13,6 +13,15 @@ describe("worker delivery status", () => {
     }
   });
 
+  it("distinguishes a failed lookup from an absent remote branch", () => {
+    const unknown = { commits: null, unpushed: null, pushed: null, uncommitted: true };
+    expect(deliveryStatus(unknown)).toEqual({
+      text: "uncommitted changes, remote branch status unknown", warning: true,
+    });
+    expect(deliveryStatus({ ...published, pushed: null })?.text).toBe("remote branch status unknown");
+    expect(deliveryStatus({ ...published, pushed: false, unpushed: 1 })?.text).toBe("1 commit not on GitHub yet");
+  });
+
   it("keeps dirty warnings separate from unknown publication", () => {
     expect(deliveryStatus({ ...published, uncommitted: true, unpushed: null })).toEqual({
       text: "uncommitted changes, publication status unknown", warning: true,

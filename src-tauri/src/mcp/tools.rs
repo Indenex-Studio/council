@@ -17,6 +17,12 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
     json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
 }
 
+fn worker_delivery(d: &projects::git::Delivery) -> Value {
+    let mut value = json!(d);
+    value["summary"] = json!(d.summary());
+    value
+}
+
 pub fn list(owner: Owner) -> Vec<Value> {
     let id = json!({"type": "string", "description": "Worker thread id, or its number (e.g. \"3\")"});
     let mut t = vec![];
@@ -50,7 +56,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
-        t.push(tool("list_workers", "List this project's workers: id, number, title, status, last activity, branch, issue.", json!({}), &[]));
+        t.push(tool("list_workers", "List this project's workers: id, number, title, status, last activity, branch, issue and delivery. delivery.pushed indicates a local remote-tracking ref (true present, false absent, null unknown).", json!({}), &[]));
         t.push(tool(
             "read_worker",
             "Read a worker's recent messages, a short summary of its tool calls, and the files it changed.",
@@ -282,7 +288,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .map(|t| {
                     let d = projects::delivery_of(&t);
                     json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "start_sha": t.start_sha, "issue": t.issue, "pr_url": t.pr_url,
-                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
+                        "delivery": d.as_ref().map(worker_delivery)})
                 })
                 .collect();
             Ok(serde_json::to_string_pretty(&rows)?)
@@ -746,6 +752,17 @@ async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_delivery_preserves_unknown_tracking_status() {
+        for pushed in [None, Some(false), Some(true)] {
+            let value = worker_delivery(&projects::git::Delivery {
+                pushed, uncommitted: true, commits: None, unpushed: None,
+            });
+            assert_eq!(value.get("pushed"), Some(&json!(pushed)));
+            assert_eq!(value["summary"], "uncommitted changes");
+        }
+    }
 
     #[test]
     fn tool_sets_per_owner() {

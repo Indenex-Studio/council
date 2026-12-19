@@ -11,28 +11,38 @@ pub struct Delivery {
     /// Unknown for legacy workers or incomplete ancestry. Never infer zero from a Git error.
     pub commits: Option<i64>,
     pub unpushed: Option<i64>,
-    /// A tracking ref exists for the worker branch in this checkout.
-    pub pushed: bool,
+    /// Whether this checkout tracks the remote worker branch. None if lookup failed.
+    pub pushed: Option<bool>,
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Result<Delivery> {
+    delivery_with_refs(wt, branch, base, start, |args| git(wt, args))
+}
+
+fn delivery_with_refs(
+    wt: &Path, branch: &str, base: &str, start: Option<&str>,
+    read_refs: impl FnOnce(&[&str]) -> Result<String>,
+) -> Result<Delivery> {
     let status = git(wt, &["status", "--porcelain=v2", "--untracked-files=normal", "--branch", "--no-ahead-behind"])?;
     let field = |prefix: &str| status.lines().find_map(|s| s.strip_prefix(prefix));
     // A switched, detached or unborn HEAD still has observable worktree state.
     // Only failure of status itself should prevent a dirty-worktree warning.
     let uncommitted = status.lines().any(|s| !s.starts_with("# "));
-    let mut result = Delivery { uncommitted, commits: None, unpushed: None, pushed: false };
+    let mut result = Delivery { uncommitted, commits: None, unpushed: None, pushed: None };
 
     // One successful enumeration distinguishes absent refs from an unreachable device.
     let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
     let published = format!("refs/remotes/origin/{branch}");
-    let Ok(refs) = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published]) else {
+    let Ok(refs) = read_refs(&["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published]) else {
         return Ok(result);
     };
+    if refs.lines().any(|line| !matches!(line.split_once(' '), Some((name, sha)) if name.starts_with("refs/") && valid_sha(sha))) {
+        return Ok(result);
+    }
     let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
     let pushed = lookup(&published);
-    result.pushed = pushed.is_some();
+    result.pushed = Some(pushed.is_some());
     if base.is_empty() || field("# branch.head ") != Some(branch) {
         return Ok(result);
     }
@@ -187,7 +197,7 @@ impl Delivery {
         }
         if let Some(n) = self.unpushed.filter(|&n| n > 0) {
             let s = if n == 1 { "" } else { "s" };
-            parts.push(if self.pushed { format!("{n} commit{s} not pushed") } else { format!("{n} commit{s}, no tracked remote branch") });
+            parts.push(if self.pushed == Some(false) { format!("{n} commit{s}, no tracked remote branch") } else { format!("{n} commit{s} not pushed") });
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
@@ -200,6 +210,23 @@ mod tests {
 
     fn commit(dir: &Path) {
         git(dir, &["commit", "--allow-empty", "-qm", &super::super::current_branch(dir).unwrap()]).unwrap();
+    }
+
+    #[test]
+    fn failed_ref_lookup_is_not_confirmed_absence() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let start = head_sha(r).unwrap();
+        std::fs::write(r.join("dirty"), "work").unwrap();
+        let check = |refs: Result<String>| delivery_with_refs(r, "main", "main", Some(&start), |_| refs).unwrap();
+        for failed in [Err(anyhow::anyhow!("device offline")), Ok("refs/remotes/origin/main truncated".into())] {
+            let d = check(failed);
+            assert_eq!((d.pushed, d.commits, d.unpushed), (None, None, None));
+            assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+            assert_eq!(serde_json::to_value(&d).unwrap().get("pushed"), Some(&serde_json::Value::Null));
+        }
+        assert_eq!(check(Ok(String::new())).pushed, Some(false));
+        assert_eq!(check(Ok(format!("refs/remotes/origin/main {start}\n"))).pushed, Some(true));
     }
 
     #[test]
