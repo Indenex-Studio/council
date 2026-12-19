@@ -222,6 +222,10 @@ pub fn repo_on(d: &DeviceConfig, project_id: &str) -> Result<String> {
 /// Make the worker's worktree on the device: fetch the base branch and branch off what's on GitHub
 /// (the device's checkout may be behind). Returns the folder there.
 pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str) -> Result<String> {
+    add_from_source(d, project_id, branch, base, base)
+}
+
+pub(crate) fn add_from_source(d: &DeviceConfig, project_id: &str, branch: &str, base: &str, source: &str) -> Result<String> {
     // Stored settings may predate path validation. Check both paths before even fetching.
     validate(d)?;
     let repo = repo_on(d, project_id)?;
@@ -229,8 +233,9 @@ pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str
     check_path(&dir)?;
     crate::projects::workspace::check_branch(branch)?;
     crate::projects::workspace::check_branch(base)?;
-    // Older helpers must fail before they can fetch an ambiguous ref.
-    let request = json!({"op":"add_verified_worktree", "repo":repo, "dir":dir, "branch":branch, "base":base});
+    crate::projects::workspace::check_branch(source)?;
+    // An older helper could silently ignore a second branch field. Require the new operation.
+    let request = json!({"op":"add_pinned_worktree", "source":source, "repo":repo, "dir":dir, "branch":branch, "base":base});
     run_blocking(d, &request, Duration::from_secs(240)).with_context(|| format!("making the worktree on {}", d.name))?;
     Ok(dir)
 }

@@ -121,38 +121,46 @@ pub struct Delivery {
 /// Resolve exact branch names to object IDs before passing them to revision
 /// commands. Even a fully spelled revision can match a tag in another namespace.
 /// Use the device-aware Git transport for both delivery and Changes.
-fn comparison_bases(wt: &Path, base: &str) -> Result<Vec<String>> {
+fn comparison_base(wt: &Path, base: &str) -> Result<String> {
     let local = format!("refs/heads/{base}");
     let remote = format!("refs/remotes/origin/{base}");
-    let pin = super::workspace::start_ref(base);
-    let refs = git(wt, &["for-each-ref", "--format=%(refname)%09%(objectname)", "--", &local, &remote, &pin])?;
-    // for-each-ref also lists descendants of a prefix. Accept only exact names.
+    let project = super::workspace::project_ref(base);
+    let starts = "refs/worktree/council/start";
+    let refs = git(wt, &["for-each-ref", "--format=%(refname)%09%(objectname)", "--", &local, &remote, &project, starts])?;
     let oid = |name: &str| refs.lines().filter_map(|line| line.split_once('\t'))
         .find(|(r, _)| *r == name).map(|(_, id)| id.to_owned());
-    let origin = oid(&remote);
-    let device = wt.to_str().and_then(crate::devices::split).is_some();
-    // Origin starts compare against both the pinned commit and upstream ancestry.
-    // Older device worktrees lack the pin. Their local branch can be stale.
-    let start = oid(&pin).or_else(|| if device && origin.is_some() { None } else { oid(&local) });
-    let mut bases: Vec<_> = start.into_iter().chain(origin).collect();
-    bases.dedup();
-    if bases.is_empty() {
-        bail!("No local or origin branch for base {base:?}");
+    // The verified project snapshot is independent of a continuation's source.
+    // Older ordinary origin starts pinned just the source under the base name.
+    if let Some(pin) = oid(&project).or_else(|| oid(&super::workspace::start_ref(base))) {
+        return Ok(pin);
     }
-    Ok(bases)
+    if wt.to_str().and_then(crate::devices::split).is_some()
+        || refs.lines().any(|line| line.starts_with("refs/worktree/council/start/")) {
+        bail!("No verified project base for this older worker. Check its branch against {base} manually.");
+    }
+    // A remote-tracking ref can still contain the worker after an upstream
+    // rewrite. Never subtract it in addition to the authoritative local branch.
+    if let Some(id) = oid(&local) {
+        return Ok(id);
+    }
+    if let Some(id) = oid(&remote) {
+        // Legacy tracking-only comparisons must not report a clean worker on
+        // the strength of an unverified cache containing HEAD.
+        if git(wt, &["merge-base", "HEAD", &id])?.trim() != git(wt, &["rev-parse", "HEAD"])?.trim() {
+            return Ok(id);
+        }
+    }
+    bail!("No unambiguous project base for {base:?}")
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
-    let count = |bases: &[String]| -> Result<i64> {
-        let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
-        args.extend(bases.iter().map(String::as_str));
-        args.push("--");
-        git(wt, &args)?.trim().parse().context("Invalid commit count")
+    let count = |oid: &str| -> Result<i64> {
+        git(wt, &["rev-list", "--count", &format!("{oid}..HEAD"), "--"])?.trim().parse().context("Invalid commit count")
     };
-    let commits = count(&comparison_bases(wt, base)?)?;
+    let commits = count(&comparison_base(wt, base)?)?;
     let remote = format!("refs/remotes/origin/{branch}");
     let (pushed, unpushed) = match git(wt, &["show-ref", "--verify", "--hash", &remote]) {
-        Ok(oid) => (true, count(&[oid.trim().to_owned()])?),
+        Ok(oid) => (true, count(oid.trim())?),
         Err(_) => (false, commits),
     };
     Ok(Delivery { uncommitted: is_dirty(wt)?, unpushed, pushed, commits })
@@ -196,11 +204,8 @@ const MAX_PATCH: usize = 200_000;
 /// Everything this worker changed since it branched off `base`: commits plus uncommitted and untracked
 /// files, by file.
 pub fn changes(wt: &Path, base: &str) -> Result<Vec<FileChange>> {
-    // Git compares HEAD to the hypothetical merge of the remaining commits.
-    let bases = comparison_bases(wt, base)?;
-    let mut args = vec!["merge-base", "HEAD"];
-    args.extend(bases.iter().map(String::as_str));
-    let mb = git(wt, &args)?.trim().to_string();
+    let base_oid = comparison_base(wt, base)?;
+    let mb = git(wt, &["merge-base", &base_oid, "HEAD"])?.trim().to_string();
     let mut out = vec![];
     let numstat = git(wt, &["diff", "--numstat", "-M", &mb])?;
     let names = git(wt, &["diff", "--name-status", "-M", &mb])?;
@@ -295,6 +300,28 @@ pub(crate) mod tests {
         let files = changes(repo, "topic").unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "worker.txt");
+    }
+
+    #[test]
+    fn stale_tracking_after_rewrite_cannot_hide_local_work() -> Result<()> {
+        let t = temp_repo();
+        let repo = t.path();
+        let wt = repo.join("wts/worker");
+        add_worktree(repo, &wt, "worker", "main")?;
+        std::fs::write(wt.join("worker.txt"), "worker")?;
+        git(&wt, &["add", "worker.txt"])?;
+        git(&wt, &["commit", "-qm", "worker"])?;
+        git(&wt, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        // Main now diverges from the old upstream history retained in the cache.
+        git(repo, &["commit", "--allow-empty", "-qm", "rewritten main"])?;
+        assert_eq!(delivery(&wt, "worker", "main")?.commits, 1);
+        let files = changes(&wt, "main")?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "worker.txt");
+        git(repo, &["branch", "-m", "main", "renamed"])?;
+        assert!(delivery(&wt, "worker", "main").is_err());
+        assert!(changes(&wt, "main").is_err());
+        Ok(())
     }
 
     #[test]

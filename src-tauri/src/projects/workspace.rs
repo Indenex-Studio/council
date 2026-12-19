@@ -262,16 +262,48 @@ pub(super) fn start_ref(base: &str) -> String {
     format!("refs/worktree/council/start/{base}")
 }
 
-pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    let start = add_from_origin(repo, dir, branch, |root| OriginBranch::lookup(root, base))?;
-    // Retain the exact fetched commit across restarts and tracking-ref changes.
-    // This ref lives in the linked worktree's metadata and disappears with it.
-    // Key by source branch so a continuation never replaces the project's base.
+pub(super) fn project_ref(base: &str) -> String {
+    format!("refs/worktree/council/base/{base}")
+}
+
+#[cfg(test)]
+fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
+    add_from_source(repo, dir, branch, base, base)
+}
+
+/// Branch from the requested source, but attribute changes relative to the project.
+/// Both observations must come from the same origin before the worktree is created.
+pub(crate) fn add_from_source(repo: &Path, dir: &Path, branch: &str, base: &str, source: &str) -> Result<()> {
+    check_branch(base)?;
+    check_branch(source)?;
+    let mut project = None;
+    let start = if source == base {
+        add_from_origin(repo, dir, branch, |root| OriginBranch::lookup(root, source))?
+    } else {
+        add_from_commit(repo, dir, branch, |root| {
+            let requested = OriginBranch::lookup(root, source)?;
+            let upstream = OriginBranch::lookup(root, base)?;
+            ensure!(requested.origin == upstream.origin, "Origin changed between branch lookups");
+            let origin = upstream.origin.clone();
+            let name = upstream.source.clone();
+            let pinned = upstream.fetch(root)?;
+            let start = requested.fetch(root)?;
+            ensure!(origin_url(root)? == origin && advertised_commit(root, &name)? == pinned,
+                "Project base changed during continuation fetch");
+            git(root, &["merge-base", &pinned, &start]).context("Source and project base have no common history")?;
+            project = Some(pinned);
+            Ok(start)
+        })?
+    };
+    // Both refs live in private worktree metadata. No mutable tracking ref is
+    // authoritative after creation. Record the comparison base before the source.
     let checkout = inspect(dir, repo, branch)?;
     let (guard, metadata) = pinned(&checkout.own)?;
     let m = guard.metadata()?;
     ensure!((m.dev(), m.ino()) == checkout.directories[2], "worker metadata was replaced");
-    git(&metadata, &["--git-dir=.", "update-ref", "--no-deref", &start_ref(base), &start, ""])?;
+    let base_oid = project.as_deref().unwrap_or(&start);
+    git(&metadata, &["--git-dir=.", "update-ref", "--no-deref", &project_ref(base), base_oid, ""])?;
+    git(&metadata, &["--git-dir=.", "update-ref", "--no-deref", &start_ref(source), &start, ""])?;
     Ok(())
 }
 
@@ -503,11 +535,40 @@ pub(super) mod tests {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path, "worker.txt");
         }
-        // Once upstream incorporates the worker commit it is no longer outstanding.
+        // A cached tracking ref containing HEAD is not proof of a merge.
         let head = git(&wt, &["rev-parse", "HEAD"])?;
         git(&repo, &["update-ref", "refs/remotes/origin/main", &head])?;
-        assert_eq!(delivery(&wt, "worker", "main")?.commits, 0);
-        assert!(changes(&wt, "main")?.is_empty());
+        assert_eq!(delivery(&wt, "worker", "main")?.commits, 1);
+        assert_eq!(changes(&wt, "main")?[0].path, "worker.txt");
+
+        // Publish a continuation source above fresh main to the fixture origin.
+        git(&wt, &["push", "-q", "origin", "HEAD:refs/heads/topic"])?;
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &stale])?;
+        for name in ["stale", "missing"] {
+            if name == "missing" {
+                git(&repo, &["branch", "-m", "main", "other"])?;
+                git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"])?;
+            }
+            let continued = home.path().join(name);
+            add_from_source(&repo, &continued, name, "main", "topic")?;
+            assert_eq!(git(&continued, &["rev-parse", "HEAD"])?, head);
+            assert_eq!(git(&continued, &["show-ref", "--verify", "--hash", &start_ref("topic")])?, head);
+            assert_eq!(git(&continued, &["show-ref", "--verify", "--hash", &project_ref("main")])?, fresh);
+            git(&repo, &["update-ref", "refs/remotes/origin/main", &head])?;
+            let d = delivery(&continued, name, "main")?;
+            assert_eq!((d.commits, d.unpushed), (1, 1));
+            let files = changes(&continued, "main")?;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "worker.txt");
+            // Older continuations have only the source pin. Never invent a base.
+            git(&continued, &["update-ref", "-d", &project_ref("main")])?;
+            assert!(delivery(&continued, name, "main").is_err());
+            assert!(changes(&continued, "main").is_err());
+        }
+        let rejected = home.path().join("rejected");
+        assert!(add_from_source(&repo, &rejected, "rejected", "absent", "topic").is_err());
+        assert!(!rejected.exists());
+        assert!(git(&repo, &["show-ref", "--verify", "refs/heads/rejected"]).is_err());
         Ok(())
     }
 

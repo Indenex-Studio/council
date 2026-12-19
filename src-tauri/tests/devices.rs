@@ -127,11 +127,18 @@ async fn worker_runs_on_another_computer() {
     git(&seed, &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "advance main"]);
     git(&seed, &["push", "-q", "origin", "main"]);
 
+    // Route a continuation through the node protocol with a stale local main.
+    git(&seed, &["switch", "-qc", "topic"]);
+    std::fs::write(seed.join("topic.txt"), "topic").unwrap();
+    git(&seed, &["add", "topic.txt"]);
+    git(&seed, &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "topic"]);
+    git(&seed, &["push", "-q", "origin", "topic"]);
+
     // A worker there: its worktree is in the laptop's home, and it runs like a local worker.
     let th = projects::start_thread(
         st.clone(),
         sink.clone(),
-        projects::NewThread { project_id: project.id.clone(), title: "Build on the laptop".into(), task: "Do the thing".into(), account_id: claude.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: Some("laptop".into()), start_from: None },
+        projects::NewThread { project_id: project.id.clone(), title: "Build on the laptop".into(), task: "Do the thing".into(), account_id: claude.id.clone(), profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: Some("laptop".into()), start_from: Some("topic".into()) },
     )
     .await
     .unwrap();
@@ -141,8 +148,10 @@ async fn worker_runs_on_another_computer() {
     assert!(on_disk.join("a.txt").exists(), "the worktree is on the laptop: {}", on_disk.display());
     assert!(!lap_home.join("Hearthwood/upstream.txt").exists());
     assert!(on_disk.join("upstream.txt").exists());
-    assert_eq!(projects::delivery_of(&th).unwrap().commits, 0);
-    assert!(projects::changes(&st, &th.id).unwrap().is_empty());
+    assert_eq!(projects::delivery_of(&th).unwrap().commits, 1);
+    let files = projects::changes(&st, &th.id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "topic.txt");
     assert!(!desk_repo.join(".git/worktrees").exists(), "nothing on the desktop");
 
     // The fake CLI asks to run a command; approving it finishes the turn.
@@ -226,10 +235,11 @@ async fn worker_runs_on_another_computer() {
     git(&on_disk, &["add", "b.txt"]);
     git(&on_disk, &["commit", "-qm", "worker change"]);
     let delivery = projects::delivery_of(&th).unwrap();
-    assert_eq!((delivery.commits, delivery.unpushed), (1, 1));
+    assert_eq!((delivery.commits, delivery.unpushed), (2, 2));
     let files = projects::changes(&st, &th.id).unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "b.txt");
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|f| f.path == "b.txt"));
+    assert!(files.iter().any(|f| f.path == "topic.txt"));
 
     // A file from there (share_media), and only from under its home.
     assert_eq!(devices::read_file("laptop", "~/Hearthwood/a.txt").unwrap(), b"a\n");

@@ -3,7 +3,7 @@
 //! The SSH command is always the fixed `council node`; the request comes as one JSON line on stdin,
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
-//! * `add_verified_worktree` and `remove_worktree` → verify the exact checkout root before modifying it;
+//! * `add_pinned_worktree` and `remove_worktree` → verify the exact checkout root before modifying it;
 //! * `prepare_isolated_worker` → verify a linked worktree and return absolute paths for the CLI and sandbox;
 //! * `{"op": "run_worker", "program": "claude", "args": [...], "cwd": "/…", "workspace": {...}, "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
@@ -26,8 +26,7 @@ const MAX_READ: u64 = 500 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Hello,
-    #[serde(alias = "add_verified_worktree")]
-    AddWorktree { repo: String, dir: String, branch: String, base: String },
+    AddPinnedWorktree { repo: String, dir: String, branch: String, base: String, source: String },
     RemoveWorktree { repo: String, dir: String, force: bool },
     PrepareIsolatedWorker { cwd: String, repo: String, branch: String },
     #[serde(alias = "run_worker")]
@@ -101,9 +100,9 @@ fn serve() -> Result<()> {
     let req: Request = serde_json::from_slice(&raw).context("not a request")?;
     use crate::projects::workspace::{self, target_path};
     match req {
-        Request::AddWorktree { repo, dir, branch, base } => {
+        Request::AddPinnedWorktree { repo, dir, branch, base, source } => {
             let home = dirs::home_dir().context("device home unavailable")?;
-            workspace::add_worktree(&target_path(&repo, &home)?, &target_path(&dir, &home)?, &branch, &base)
+            workspace::add_from_source(&target_path(&repo, &home)?, &target_path(&dir, &home)?, &branch, &base, &source)
         }
         Request::RemoveWorktree { repo, dir, force } => {
             let home = dirs::home_dir().context("device home unavailable")?;

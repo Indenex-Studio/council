@@ -441,7 +441,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 BackendKind::Codex => &s.codex_branch_pattern,
             };
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
-            let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
+            let dir = crate::devices::add_from_source(&d, &project.id, &branch, &base, n.start_from.as_deref().unwrap_or(&base))?;
             st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
             return Ok(());
         }
@@ -457,7 +457,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 workspace::check_branch(&branch)?;
                 let repo = Path::new(repo);
                 if let Some(b) = &n.start_from {
-                    workspace::add_worktree(repo, &dir, &branch, b)?;
+                    workspace::add_from_source(repo, &dir, &branch, base, b)?;
                 } else {
                     git::add_worktree(repo, &dir, &branch, base)?;
                 }
