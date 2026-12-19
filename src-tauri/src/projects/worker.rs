@@ -488,7 +488,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                             }
                             BackendKind::Codex => {
                                 let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
+                                // A streaming command's exit status isn't known yet.
+                                let partial = v["method"] == "item/commandExecution/outputDelta"
+                                    || (v["method"] == "item/started" && matches!(v["params"]["item"]["type"].as_str(), Some("commandExecution" | "command_execution")));
+                                if !partial && !super::file_approval::contains_patch(&v) && !contains_diagnostic(&v) { ctx.raw.push(l); }
                                 if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
                                     initialized = true;
                                 }
@@ -817,7 +820,7 @@ fn contains_diagnostic(v: &Value) -> bool {
         Value::Array(items) => items.iter().any(contains_diagnostic),
         Value::Object(fields) => !v["error"].is_null() || v["method"] == "error"
             || matches!(v["type"].as_str(), Some("error" | "turn.failed"))
-            || v["status"] == "failed" || fields.values().any(contains_diagnostic),
+            || v["status"] == "failed" || codex::command_failed(v) || fields.values().any(contains_diagnostic),
         _ => false,
     }
 }
@@ -1090,10 +1093,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Ok(Some(l)) => {
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
                     // Never archive a raw diagnostic, even transient errors followed by a retry.
-                    let diagnostic = contains_diagnostic(&v)
-                        || v["item"]["exit_code"].as_i64().is_some_and(|n| n != 0)
-                        || v["item"]["exitCode"].as_i64().is_some_and(|n| n != 0);
-                    if !diagnostic && !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
+                    let diagnostic = contains_diagnostic(&v);
+                    let partial = v["type"] == "item.started" && matches!(v["item"]["type"].as_str(), Some("commandExecution" | "command_execution"));
+                    if !partial && !diagnostic && !super::file_approval::contains_patch(&v) { ctx.raw.push(l); }
                     for mut e in codex::parse_exec_event(&v) {
                         match &e {
                             BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {

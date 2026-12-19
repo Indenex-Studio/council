@@ -46,6 +46,18 @@ while True:
         note("item/agentMessage/delta", {"delta": "Working on it. "})
         note("item/started", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi"}})
         note("item/completed", {"item": {"type": "commandExecution", "id": "c1", "command": "echo hi", "status": "completed", "aggregatedOutput": "hi\n", "exitCode": 0}})
+        if "sensitive-local" in text:
+            secret = "private-local-marker /outside/private"
+            for key, status, code in [("bad-status", "failed", 0), ("bad-exit", "completed", 2), ("snake", "completed", 1)]:
+                scope = {"threadId": TID, "turnId": tid}
+                item = {"id": key, "type": "commandExecution", "command": "check", "aggregatedOutput": secret}
+                note("item/started", {**scope, "item": item})
+                note("item/commandExecution/outputDelta", {**scope, "itemId": key, "delta": secret})
+                if key == "snake":
+                    item = {"id": key, "type": "command_execution", "aggregated_output": secret, "exit_code": code}
+                else:
+                    item["exitCode"] = code
+                note("item/completed", {**scope, "item": {**item, "status": status}})
         if "steer-me" in text:
             while True:
                 s = read()

@@ -1488,6 +1488,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_keeps_review_evidence_but_redacts_local_failures() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        enable_test_coordinator(&st, &proj);
+        let (th, card) = queued_file_request(&st, &sink, &proj, "sensitive-local").await;
+        let notes = coordinator::take_notes(&st, &proj.id).join("\n");
+        assert!(notes.contains("docs/test.md") && notes.contains("Expected contents"));
+        assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
+        answer_request(&st, &th.id, &card.id, true, false, true).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        stop(&st, &th.id).await.unwrap();
+        wait_status(&st, &th.id, &["stopped"]).await;
+        for key in ["bad-status", "bad-exit", "snake"] {
+            let row = st.store.item_by_ref(&th.id, "tool", key).unwrap().unwrap();
+            assert_eq!(row.status.as_deref(), Some("error"));
+            assert_eq!(row.data.unwrap()["output"], "Command failed.");
+        }
+        let timeline = json!(st.store.items(&th.id, None).unwrap()).to_string();
+        let emitted = json!(*events.lock().unwrap()).to_string();
+        assert!(timeline.contains("Expected contents") && emitted.contains("Expected contents"));
+        assert!(timeline.contains("approval accept") && emitted.contains("Command failed."));
+        for output in [persisted_events(&st, &th.id), timeline, emitted, notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
+            assert!(!output.contains("private-local-marker") && !output.contains("/outside/private"));
+        }
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_cleanup_on_worker_errors() {
         let (_dir, st, sink, events, proj) = setup(true);
         enable_test_coordinator(&st, &proj);

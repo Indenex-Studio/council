@@ -312,6 +312,13 @@ fn codex_error(info: &Value, message: &str) -> BackendError {
     }
 }
 
+/// Both exec and app-server can report a nonzero exit with a completed status.
+pub(crate) fn command_failed(item: &Value) -> bool {
+    matches!(item["status"].as_str(), Some("failed" | "declined" | "interrupted" | "cancelled" | "canceled"))
+        || !item["error"].is_null()
+        || ["exitCode", "exit_code"].iter().any(|&key| !item[key].is_null() && item[key].as_i64() != Some(0))
+}
+
 fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
     let id = item["id"].as_str().unwrap_or("").to_string();
     match item["type"].as_str().unwrap_or("") {
@@ -322,13 +329,18 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
         }],
         "commandExecution" | "command_execution" => {
             if completed {
-                let status = item["status"].as_str().unwrap_or("");
-                let output = item["aggregatedOutput"].as_str().or(item["aggregated_output"].as_str()).unwrap_or("").to_string();
-                let is_error = status == "declined" || status == "failed" || item["exitCode"].as_i64().or(item["exit_code"].as_i64()).is_some_and(|c| c != 0);
-                vec![BackendEvent::ToolResult { id, output: if output.is_empty() { status.to_string() } else { output }, is_error }]
+                let is_error = command_failed(item);
+                let output = if is_error {
+                    "Command failed.".into()
+                } else {
+                    item["aggregatedOutput"].as_str().or(item["aggregated_output"].as_str())
+                        .filter(|s| !s.is_empty()).unwrap_or("Completed").to_owned()
+                };
+                vec![BackendEvent::ToolResult { id, output, is_error }]
             } else {
-                let cmd = item["command"].as_str().unwrap_or("").to_string();
-                vec![BackendEvent::ToolCall { id, kind: ToolKind::Command, title: cmd, input: item.clone() }]
+                // A start can already include partial output. Keep command metadata only.
+                let cmd = if command_failed(item) { "Command failed" } else { item["command"].as_str().unwrap_or("") };
+                vec![BackendEvent::ToolCall { id, kind: ToolKind::Command, title: cmd.into(), input: json!({"command":cmd}) }]
             }
         }
         "fileChange" | "file_change" => {
