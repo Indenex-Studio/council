@@ -646,7 +646,18 @@ export interface DeviceHello { ok: boolean; version: string; host: string; home:
 export interface RunnerUnit { unit: string; state: string; user: boolean }
 export interface ComputerRunners { device: string; label: string; runners: RunnerUnit[]; error: string | null }
 
+export interface UnattendedWindow {
+  id: string;
+  starts: number;
+  ends: number;
+  cancelled: number | null;
+  report: string | null;
+}
+
 export const api = {
+  unattendedGet: () => invoke<UnattendedWindow | null>("unattended_get"),
+  unattendedSchedule: (starts: number | null, ends: number) => invoke<void>("unattended_schedule", { starts, ends }),
+  unattendedCancel: (id: string) => invoke<void>("unattended_cancel", { id }),
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
   settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),

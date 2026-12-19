@@ -8,6 +8,7 @@
   import RemoteSettings from "../lib/RemoteSettings.svelte";
   import BackupSettings from "../lib/BackupSettings.svelte";
   import DeviceSettings from "../lib/DeviceSettings.svelte";
+  import Unattended from "../lib/Unattended.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
   import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
@@ -360,6 +361,7 @@
     </div>
 
         {:else if tab === "workers"}
+    {#if !isRemote}<Unattended />{/if}
     <div class="grid">
       <label for="mw">Workers at once</label>
       <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />

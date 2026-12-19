@@ -1,7 +1,8 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { UnattendedWindow, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
+let unattended: UnattendedWindow | null = null;
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 const baseThread = { kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
@@ -158,7 +159,22 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
   const r = ((): unknown => {
+    if (unattended && unattended.cancelled === null && !unattended.report && unattended.ends <= Date.now()) {
+      unattended.report = [...mockThreads.map(t => t.title + " — " + t.status), ...mockDecisions.filter(d => !d.answer).map(d => d.question)].join("\n");
+    }
     switch (cmd) {
+      case "unattended_get": return unattended && { ...unattended };
+      case "unattended_schedule": {
+        const now = Date.now(), starts = Number(args.starts ?? now), ends = Number(args.ends);
+        if (unattended && unattended.cancelled === null && !unattended.report) throw "A window is already scheduled";
+        if (starts < now || !(ends > starts)) throw "Choose a future end after the start";
+        unattended = { id: crypto.randomUUID(), starts, ends, cancelled: null, report: null };
+        return null;
+      }
+      case "unattended_cancel":
+        if (!unattended || unattended.id !== args.id || unattended.report || unattended.cancelled !== null) throw "This window has already ended";
+        unattended.cancelled = Date.now();
+        return null;
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
