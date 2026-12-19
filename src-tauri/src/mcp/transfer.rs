@@ -129,6 +129,35 @@ mod tests {
     use super::*;
     use crate::mcp::Owner;
 
+    #[tokio::test]
+    async fn frame_authentication_and_session_expiry() -> Result<()> {
+        use crate::{mcp::handle_line, paths::Paths, state::AppState, store::Store};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::under(dir.path());
+        paths.ensure()?;
+        let st = std::sync::Arc::new(AppState::new(paths, Store::in_memory()?, Default::default()));
+        let writer = Grant { owner: Owner::Worker, project_id: "p".into(), thread_id: "writer".into() };
+        let token = st.grants.issue(writer.clone());
+        let frame = |key: &str, params: Value| {
+            json!({"token":key,"msg":{"id":1,"method":"council/artifact","params":params}}).to_string()
+        };
+        let put = json!({"op":"put","offset":0,"data":"YWJj","file":{
+            "name":"notes.txt","size":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))
+        }});
+        assert_eq!(handle_line(&st,&frame("invalid",put.clone())).await["error"]["code"],-32001);
+        let mut forged = put.clone();
+        forged["project_id"] = json!("other");
+        assert_eq!(handle_line(&st,&frame(&token,forged)).await["error"]["code"],-32002);
+        let saved = handle_line(&st,&frame(&token,put)).await;
+        assert_eq!(saved["result"]["complete"],true);
+        let get = json!({"op":"get","offset":0,"id":saved["result"]["id"]});
+        st.grants.revoke_thread("writer");
+        assert_eq!(handle_line(&st,&frame(&token,get.clone())).await["error"]["code"],-32001);
+        let reader = st.grants.issue(Grant { owner:Owner::Coordinator, thread_id:"c".into(), ..writer });
+        assert_eq!(handle_line(&st,&frame(&reader,get)).await["result"]["data"],"YWJj");
+        Ok(())
+    }
+
     #[test]
     fn remote_roundtrip_after_worker_is_gone() -> Result<()> {
         let server = tempfile::tempdir()?;
