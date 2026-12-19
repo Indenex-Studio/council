@@ -781,6 +781,7 @@ mod tests {
             assert_eq!(s.threads(Some(&p.id)).unwrap().iter().filter(|t| t.kind == kind).count(), 1);
             let run = s.begin_run(seat, account).unwrap();
             assert!(s.set_run_session(&run.id, run.generation, account, "keep").unwrap());
+            assert!(s.create_thread_kind(&p.id, "Duplicate", "-", "claude", account, None, "read_only", "user", kind).is_err());
             let again = s.acquire_seat(&p.id, kind, account, "/other").unwrap();
             assert_eq!(again, s.thread(&run.id).unwrap());
             assert_eq!(again.session_id.as_deref(), Some("keep"));

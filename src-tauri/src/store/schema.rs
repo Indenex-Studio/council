@@ -305,6 +305,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         route TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS delivery_ref ON thread_items(ref) WHERE kind='user' AND ref IS NOT NULL;")?;
+    // A unique index would fail upgrades on databases with old duplicate
+    // seats. Protect future inserts without deleting sessions or history.
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS prevent_duplicate_project_seat
+    BEFORE INSERT ON threads WHEN NEW.kind IN ('coordinator','reviewer')
+    AND EXISTS (SELECT 1 FROM threads WHERE project_id=NEW.project_id AND kind=NEW.kind)
+    BEGIN
+        SELECT RAISE(ABORT, 'Project seat already exists');
+    END;")?;
     // Invalidate the old launch in the settings transaction itself, even
     // if the user switches back before the seat is next opened.
     conn.execute_batch("CREATE TRIGGER IF NOT EXISTS project_runner_changed
