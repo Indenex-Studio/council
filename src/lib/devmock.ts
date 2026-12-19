@@ -292,19 +292,28 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
-      case "project_chat": return {
-        coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
-        reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
-        coordinator_running: true, reviewer_running: false,
-        items: [
-          { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
-          { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
-          { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
-          { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
-          { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-        ],
-        decisions: mockDecisions,
-      };
+      case "threads_list": return mockThreads.filter((thread) => thread.project_id === args.projectId);
+      case "project_chat": {
+        if (!mockProjects.some((p) => p.id === args.projectId)) throw new Error("Project not found");
+        const decisions = mockDecisions.filter((d) => d.project_id === args.projectId);
+        // Only Hearthwood has a seeded conversation.
+        if (args.projectId !== "p1") {
+          return { coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, items: [], decisions };
+        }
+        return {
+          coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
+          reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
+          coordinator_running: true, reviewer_running: false,
+          items: [
+            { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
+            { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
+            { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
+            { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+            { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
+          ],
+          decisions,
+        };
+      }
       case "chat_image_add": return crypto.randomUUID();
       case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
       case "board_get": case "board_set_status": {
