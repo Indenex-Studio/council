@@ -700,7 +700,7 @@ pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Optio
     } else {
         (st.store.messages(id)?, false, false)
     };
-    Ok(ChatView {
+    checked_snapshot(&st.store, ChatView {
         chat,
         seats,
         revision,
@@ -713,6 +713,14 @@ pub async fn chat_view(st: &AppState, id: &str, limit: Option<u32>, known: Optio
         has_answer: st.store.has_answer(id)?,
         running_group: st.engines.lock().await.contains_key(id),
     })
+}
+
+// Both desktop and Remote assemble the view across several reads. Check
+// after the last one, including the engine await, to catch A -> B -> A.
+fn checked_snapshot(store: &crate::store::Store, view: ChatView) -> Result<ChatView> {
+    let chat = &view.chat;
+    store.check_chat_project(&chat.id, chat.project_id.as_deref(), chat.association_generation)?;
+    Ok(view)
 }
 
 pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
@@ -736,6 +744,27 @@ mod tests {
     use crate::settings::Settings;
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn relink_between_metadata_and_messages_rejects_mixed_snapshot() {
+        let store = Store::in_memory().unwrap();
+        store.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'First', 1), ('B', 'Second', 1)", []).unwrap();
+        let id = store.create_chat("group", "Synthetic").unwrap().id;
+        store.set_chat_project(&id, "A").unwrap();
+        let metadata = store.chat(&id).unwrap();
+        let generation = metadata.association_generation;
+        let finish_read = |chat| checked_snapshot(&store, ChatView {
+            chat, seats: vec![], messages: store.messages(&id).unwrap(),
+            running_group: false, has_older: false, has_newer: false, running_after: None,
+            revision: String::new(), unchanged: false, latest_summary: None, has_answer: false,
+        });
+        store.set_chat_project_opt(&id, Some("B"), Some("A"), generation).unwrap();
+        store.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "user", label: "", text: "B only", status: "done", exchange: 0 }).unwrap();
+        assert!(finish_read(metadata.clone()).is_err());
+        assert_eq!(finish_read(store.chat(&id).unwrap()).unwrap().messages.len(), 1);
+        store.set_chat_project_opt(&id, Some("A"), Some("B"), generation + 1).unwrap();
+        assert!(finish_read(metadata).is_err());
+    }
 
     type Events = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
 

@@ -341,7 +341,7 @@ class ChatStore {
         this.expansion = undefined;
         if (expanded) expanded.runningAfter = undefined;
         this.error = String(e);
-        if (/no chat with id|mismatched chat|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
+        if (/no chat with id|mismatched chat|chat changed projects|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
           this.followup = false;
           this.expanded = undefined;
           historyCache.drop("chat", id);

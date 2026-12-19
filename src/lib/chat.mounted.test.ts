@@ -691,12 +691,13 @@ it.each([[0, 75, 2], [10, 75, 6], [50, 75, 26], [10, 250, 5]])("publishes sideba
   }
 });
 
-it.each(["missing", "mismatch", "offline"])("offers explicit recovery for a %s Ask open without rerouting drafts", async failure => {
+it.each(["missing", "mismatch", "relinked", "offline"])("offers explicit recovery for a %s Ask open without rerouting drafts", async failure => {
   const view = { chat: { id: "original", kind: "ask", project_id: null }, seats: [], messages: [] } as unknown as ChatView;
   const retry = deferred<ChatView>();
   const get = vi.spyOn(api, "chatGet");
   const fail = () => {
     if (failure === "mismatch") get.mockResolvedValueOnce({ ...view, chat: { ...view.chat, project_id: "other" } });
+    else if (failure === "relinked") get.mockRejectedValueOnce(Error("The chat changed projects. Reopen it before continuing."));
     else get.mockRejectedValueOnce(Error(failure === "missing" ? "no chat with id original" : "offline"));
   };
   const send = vi.spyOn(api, "askSend").mockRejectedValue(Error("unexpected send"));
