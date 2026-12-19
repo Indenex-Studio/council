@@ -107,6 +107,10 @@ it("switches the shell before history arrives and ignores superseded responses",
   type("draft B");
   click(a);
   expect(composer().value).toBe("draft A");
+  expect(document.querySelector<HTMLButtonElement>(".composer button.primary")?.disabled).toBe(true);
+  requests.at(-1)!(history("199"));
+  await tick();
+  await tick();
   expect(document.querySelector<HTMLButtonElement>(".composer button.primary")?.disabled).toBe(false);
   type("");
   click(b);
@@ -125,10 +129,12 @@ it("clears only the submitted draft across remounts, even when a new edit has id
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
   vi.spyOn(app, "load").mockResolvedValue();
   projects.list = ["A", "B"].map(id => ({ id, name: id, coordinator_account_id: "mock" })) as Project[];
-  vi.mocked(api.projectChat).mockImplementation(() => new Promise(() => {}));
-  function visit(id: string) {
+  vi.mocked(api.projectChat).mockImplementation(async id => ({ ...history(id), items: [], has_older: false }));
+  async function visit(id: string) {
     app.view = { kind: "project", section: "chat", id };
     flushSync();
+    await tick();
+    await tick();
   }
   const shell = mount(App, { target: document.body });
   const field = () => document.querySelector<HTMLTextAreaElement>('main textarea[aria-label="Message"]')!;
@@ -148,34 +154,34 @@ it("clears only the submitted draft across remounts, even when a new edit has id
     };
   }
   try {
-    visit("A");
+    await visit("A");
     edit("send once");
     const sent = submit();
-    visit("B");
+    await visit("B");
     edit("keep B");
     await sent();
     expect(field().value).toBe("keep B");
-    visit("A");
+    await visit("A");
     expect(field().value).toBe("");
     edit("same");
     const old = submit();
-    visit("B");
-    visit("A");
+    await visit("B");
+    await visit("A");
     edit("changed");
     edit("same");
     await old();
     expect(field().value).toBe("same");
     const current = submit();
-    visit("B");
-    visit("A");
+    await visit("B");
+    await visit("A");
     await current();
     expect(field().value).toBe("");
     vi.mocked(api.projectChatSend).mockRejectedValueOnce(new Error("offline"));
     edit("retry");
     document.querySelector<HTMLButtonElement>(".composer button.primary")!.click();
-    visit("B");
+    await visit("B");
     await tick();
-    visit("A");
+    await visit("A");
     expect(field().value).toBe("retry");
   } finally {
     await unmount(shell);
@@ -209,7 +215,7 @@ it.each(["read", "write"])("keeps a WebFetch approval on its original request du
   app.view = { kind: "thread", id: "A", projectId: "project" };
   const shell = mount(App, { target: document.body });
   try {
-    await vi.waitFor(() => expect(document.querySelector(".approval.open")).toBeTruthy());
+    await vi.waitFor(() => expect(document.querySelector(".approval.open button")).toBeTruthy());
     const original = (await vi.mocked(api.threadGet).mock.results[0].value).items[0];
     const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".approval button"))
       .find(b => b.textContent.includes("Always allow"))!;
