@@ -28,6 +28,8 @@ export default defineConfig({
     name: "studio-t22-fixture",
     enforce: "pre",
     resolveId(id) {
+      // Vitest may re-resolve a cached root-relative module URL on later runs.
+      if (id.startsWith("/src/") && sources.has(resolve("." + id))) return resolve("." + id);
       if (id === "t22-project") return resolve("src/views/ProjectTimeline.svelte");
       if (id.endsWith("/timeline.svelte")) return resolve("src/lib/timeline.svelte.ts");
       if (id.endsWith("/historyCache")) return resolve("src/lib/historyCache.ts");
@@ -35,5 +37,5 @@ export default defineConfig({
     load(id) { return sources.get(id); },
   }, svelte()],
   resolve: { conditions: ["browser"] },
-  test: { include: ["scripts/t22-replies.integration.mjs"], environment: "jsdom" },
+  test: { cache: false, include: ["scripts/t22-replies.integration.mjs"], environment: "jsdom" },
 });
