@@ -576,7 +576,13 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     }
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     cloud_delivery::enqueue(&st,&sink,&thread.id,&label,&thread.task,true)?;
-    start_cloud(st.clone(), sink, &thread, None).await?;
+    // Only creation may authorize the original brief. Pin the launcher first.
+    let launch = cloud_launch(&st,&thread).await?;
+    let item = cloud_delivery::next(&st.store,&thread.id)?.context("Missing original cloud brief")?;
+    anyhow::ensure!(item.data.as_ref().is_some_and(|d|d["cloud_brief"]==true),"Cloud queue changed before launch");
+    let message = cloud_delivery::message(&st,&thread,&item)?;
+    crate::mcp::capture::prepare(&st.paths.data,&thread.project_id,&thread.id,true,Some(&item.id),&message)?;
+    worker::spawn_cloud(st.clone(),sink,thread.id.clone(),launch,None).await?;
     st.store.thread(&thread.id)
 }
 
@@ -592,13 +598,18 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     if let Ok(launch) = OFFLINE_LAUNCH.try_with(Clone::clone) {
         return worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await;
     }
+    let launch = cloud_launch(&st,thread).await?;
+    worker::spawn_cloud(st,sink,thread.id.clone(),launch,first).await
+}
+
+async fn cloud_launch(st: &AppState,thread: &Thread) -> Result<worker::CloudLaunch> {
     let project = st.store.project(&thread.project_id)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let cwd = cloud::prepare_launcher(&st, &project,thread).await?;
+    let cwd = cloud::prepare_launcher(st, &project,thread).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
+    Ok(worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model })
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's
@@ -881,7 +892,7 @@ async fn resume_inner(st: Arc<AppState>, sink: Sink, thread_id: &str, message: O
             _ if startup => None,
             (Some(_), _) => None,
             (None, Some(_)) => Some(worker::CLOUD_CHECK_IN.to_string()),
-            (None, None) => Some(cloud::brief(&st.store.project(&thread.project_id)?, &thread, &house_rules(&st.settings(), &thread))),
+            (None, None) => None, // Only a persisted prepared ticket can supply the original request.
         };
         let started = start_cloud(st.clone(),sink.clone(),&thread,first).await;
         if msg.is_some() {
@@ -1327,6 +1338,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_sessionless_resume_never_reconstructs_the_brief() -> Result<()> {
+        let (_root,st,sink,_,p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Legacy","Already submitted","codex","a",None,"edit_in_worktree","user")?;
+        st.store.set_thread_cloud(&t.id,None,"work","main")?;
+        st.store.set_thread_status(&t.id,"stopped",None)?;
+        for queued in [false,true] {
+            if queued { cloud_delivery::enqueue(&st,&sink,&t.id,"Owner",&t.task,true)?; }
+            for message in [None,Some("follow-up".to_owned())] {
+                let err = resume(st.clone(),sink.clone(),&t.id,message).await.unwrap_err();
+                assert!(err.to_string().contains("dispatch history missing"));
+                assert!(crate::mcp::capture::pending(&st.paths.data,&p.id,&t.id)?.is_none());
+                assert!(!is_running(&st,&t.id).await);
+            }
+        }
+        assert_eq!(cloud_delivery::next(&st.store,&t.id)?.unwrap().text,t.task);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn disconnect_before_session_never_redispatches_the_brief() -> Result<()> {
         use crate::mcp::{capture,review};
         let (root,st,sink,_events,p) = setup(false);
@@ -1338,7 +1368,8 @@ mod tests {
         review::record_pin(&st.paths.data,&t,"example/fixture",&"a".repeat(40),false)?;
         let launch = worker::CloudLaunch { program:"/bin/false".into(),account,
             cwd:root.path().into(),env:None,model:None };
-        worker::spawn_cloud(st.clone(),sink.clone(),t.id.clone(),launch,Some(t.task.clone())).await?;
+        capture::prepare(&st.paths.data,&p.id,&t.id,true,None,&t.task)?;
+        worker::spawn_cloud(st.clone(),sink.clone(),t.id.clone(),launch,None).await?;
         wait_status(&st,&t.id,&["failed"]).await;
         let lost = capture::pending(&st.paths.data,&p.id,&t.id)?.unwrap();
         assert!(st.store.thread(&t.id)?.session_id.is_none());
@@ -1379,7 +1410,8 @@ mod tests {
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
         assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
         // 1. The stream drops while the task is starting: Council keeps the task and checks back.
-        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), Some("drop-me: build the thing".into())).await.unwrap();
+        crate::mcp::capture::prepare(&st.paths.data,&proj.id,&th.id,true,None,"drop-me: build the thing").unwrap();
+        worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), launch.clone(), None).await.unwrap();
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();

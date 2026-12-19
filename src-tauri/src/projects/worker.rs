@@ -696,6 +696,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         } else if active.is_some() && ctx.codex_thread.is_some() {
             (format!("Council check-in: {}",capture::RETRY),false,None)
         } else if let Some(item) = cloud_delivery::next(&st.store,&thread_id)? {
+            if item.data.as_ref().is_some_and(|d|d["cloud_brief"]==true) {
+                bail!("Missing dispatch evidence for the original cloud brief. Delivery is unknown.");
+            }
             ctx.queued.retain(|s|s != CLOUD_CHECK_IN);
             (cloud_delivery::message(&st,&thread,&item)?,true,Some(item.id))
         } else if !ctx.queued.is_empty() {
@@ -717,8 +720,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         };
         ctx.set_status("working", None);
         if active.is_none() {
+            if ctx.codex_thread.is_none() { bail!("Missing prepared first dispatch"); }
             active = Some(capture::prepare(&st.paths.data,&thread.project_id,&thread_id,
-                ctx.codex_thread.is_none(),delivery.as_deref(),&msg)?);
+                false,delivery.as_deref(),&msg)?);
         } else if !work && ctx.codex_thread.is_none() {
             bail!("A pending capture cannot be dispatched as a new cloud task");
         }

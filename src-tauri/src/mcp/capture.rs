@@ -70,6 +70,9 @@ pub(crate) fn dispatchable(data: &Path, t: &crate::store::Thread) -> Result<()> 
                 WHERE c.project=? AND c.author=? AND (c.acknowledged<>0 OR d.unsent IS NULL))",
             params![t.project_id,t.id],|r|r.get(0))?;
         ensure!(!prior, "Cloud dispatch already attempted without a session ID. Recover the original session on the desktop or start a separate worker after resolving the capture.");
+        let pending = pending(data,&t.project_id,&t.id)?
+            .context("Cloud dispatch history missing. Delivery is unknown. Check the original cloud workspace before starting a separate worker.")?;
+        ensure!(pending.prepared()?.is_some(),"No proof that the original cloud brief is unsent");
     } else if let Some(c) = pending(data,&t.project_id,&t.id)? {
         c.check_budget(&private::open(data)?)?;
     }
