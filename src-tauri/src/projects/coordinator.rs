@@ -457,8 +457,12 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     let request = st.store.decision(id)?;
     let d = if let Some(worker) = &request.signoff_for {
-        let t = st.store.thread(worker)?;
-        let head = super::current_head(&st, &t).await.ok();
+        // A deleted target has no verifiable HEAD. Resolve the card as
+        // expired so the requester can proceed without any visual grant.
+        let head = match st.store.thread(worker) {
+            Ok(t) => super::current_head(&st, &t).await.ok(),
+            Err(_) => None,
+        };
         let (resolved, item) = st.store.resolve_signoff(id, answer, head.as_deref())?;
         if let Some(it) = item {
             for image in &resolved.images {

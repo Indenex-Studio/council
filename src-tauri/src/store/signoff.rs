@@ -228,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn deleted_target_expires_without_approval_or_project_hold() {
+        let s = Store::in_memory().unwrap();
+        let (worker, requester) = fixture(&s);
+        let d = ask(&s,&worker,&requester,A,&["first"]).unwrap();
+        assert!(s.pending_owner(&requester.id).unwrap());
+        s.delete_thread(&worker.id).unwrap();
+        let (resolved,item) = s.resolve_signoff(&d.id,"Approve",None).unwrap();
+        assert_eq!(resolved.answer.as_deref(),Some(EXPIRED));
+        assert!(item.is_none());
+        assert!(s.require_visual_approval(&worker,A).is_err());
+        assert!(!s.pending_owner(&requester.id).unwrap());
+        assert!(s.open_decisions().unwrap().is_empty());
+    }
+
+    #[test]
     fn deferred_signoff_rejects_moved_head_then_accepts_fresh_request_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("signoff.db");
