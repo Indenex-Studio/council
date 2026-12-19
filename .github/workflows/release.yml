@@ -22,11 +22,29 @@ jobs:
       - name: System libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+          sudo apt-get install -y libcap2 libselinux1 build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
             libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev \
             libssl-dev libxdo-dev file \
             cmake clang libclang-dev libvulkan-dev glslc \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio gstreamer1.0-pipewire
+
+      # Pin the Debian trixie amd64 executable, independent of Ubuntu's bwrap
+      # revision. Extract only that file as the runner user. No package scripts run.
+      - name: Provision verified Bubblewrap 0.12.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = amd64
+          package='bubblewrap_0.12.0-1~deb13u1_amd64.deb'
+          digest='573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f'
+          cd "$(mktemp -d "$RUNNER_TEMP/bwrap.XXXXXXXX")"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 \
+            "https://snapshot.debian.org/archive/debian/20261120T000000Z/pool/main/b/bubblewrap/$package" -o "$package"
+          dpkg-deb --fsys-tarfile "$package" | tar -xOf - ./usr/bin/bwrap > bwrap
+          printf '%s  bwrap\n' "$digest" | sha256sum --strict --check -
+          sudo install -o root -g root -m 0755 bwrap /usr/bin/bwrap
+          printf '%s  /usr/bin/bwrap\n' "$digest" | sha256sum --strict --check -
+          test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.12.0'
 
       # Test as the runner user, with the same executable and mount options as
       # PinnedWorker. Never skip worker tests or relax the runner's namespace policy.
