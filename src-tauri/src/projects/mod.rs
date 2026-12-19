@@ -443,7 +443,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     start_with_claim(st, sink, n, None).await
 }
 
-pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, claim: Option<council_permissions::Claim>) -> Result<Thread> {
+pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread, claim: Option<ClaimApproval>) -> Result<Thread> {
     if n.cloud { cloud::check_profile(&n.profile)?; }
     let project = st.store.project(&n.project_id)?;
     if routine::scoped(&st, &project.id) {
@@ -558,16 +558,24 @@ pub(crate) async fn start_with_claim(st: Arc<AppState>, sink: Sink, n: NewThread
     st.store.thread(&thread.id)
 }
 
+pub(crate) struct ClaimApproval {
+    pub target: council_permissions::Claim,
+    pub session: crate::mcp::Grant,
+    pub revision: i64,
+}
+
 /// Both local and cloud launches pass through this single write gate. The
 /// coordinator cannot manufacture owner authority through its tool arguments.
-fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, approval: Option<council_permissions::Claim>) {
+fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, approval: Option<ClaimApproval>) {
     let (Some(issue), Some(repo), Some(branch)) = (t.issue, project.github_repo.clone(), t.branch.clone()) else {return};
     let target = council_permissions::Claim::new(&project.id, &repo, issue, &t.backend, t.cloud, &t.title);
-    if !st.settings().github_enabled || !target.authorized(&t.created_by, approval.as_ref()) {return}
+    if !st.settings().github_enabled || !target.authorized(&t.created_by, approval.as_ref().map(|a| &a.target)) {return}
+    if approval.as_ref().is_some_and(|a| a.revision != project.updated_at) { return; }
+    let project = project.clone();
     let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
     tokio::spawn(async move {
-        if !st.settings().github_enabled || !st.store.project(&t.project_id).is_ok_and(|p|p.github_repo.as_ref()==Some(&repo)) {return}
-        let msg = match crate::github::claim(&st, &repo, issue, &t.backend, &branch, &t.title).await {
+        let check = || crate::github::check_issue_target(&st, &project, approval.as_ref().map(|a| &a.session));
+        let msg = match crate::github::claim(&st, &repo, issue, &t.backend, &branch, &t.title, check).await {
             Ok(()) => format!("Claimed issue #{issue} on GitHub."),
             Err(e) => format!("Couldn't claim issue #{issue} on GitHub: {e:#}"),
         };
@@ -575,7 +583,7 @@ fn claim_issue(st: &Arc<AppState>, sink: &Sink, project: &Project, t: &Thread, a
     });
 }
 
-async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, claim: Option<council_permissions::Claim>) -> Result<Thread> {
+async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str, claim: Option<ClaimApproval>) -> Result<Thread> {
     cloud::check_profile(&thread.profile)?;
     let fail = |e: anyhow::Error| -> Result<Thread> {
         let _ = st.store.delete_thread(&thread.id);
@@ -769,9 +777,9 @@ fn latest_approval(st: &AppState, t: &Thread, head: &str) -> Result<Approval> {
 pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
     let project = st.store.project(&t.project_id)?;
-    let (Some(issue), Some(repo)) = (t.issue, project.github_repo) else { bail!("This worker isn't working on a GitHub issue") };
+    let (Some(issue), Some(repo)) = (t.issue, project.github_repo.as_deref()) else { bail!("This worker isn't working on a GitHub issue") };
     let where_ = if where_.trim().is_empty() { format!("Work so far is on branch {}.", t.branch.clone().unwrap_or_default()) } else { where_.to_string() };
-    crate::github::release(st, &repo, issue, &t.backend, &where_).await?;
+    crate::github::release(st, repo, issue, &t.backend, &where_, || crate::github::check_issue_target(st, &project, None)).await?;
     note(st, sink, thread_id, &format!("Released issue #{issue} on GitHub."));
     Ok(())
 }

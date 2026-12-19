@@ -849,8 +849,9 @@ pub async fn github_issue(st: State<'_, Shared>, project_id: String, number: i64
 /// A change the user made in Council's issue view (they see it before pressing the button).
 #[tauri::command]
 pub async fn github_issue_update(st: State<'_, Shared>, project_id: String, number: i64, change: github::IssueChange) -> R<()> {
-    let repo = project_repo(&st, &project_id)?;
-    github::update_issue(&st, &repo, number, &change).await.map_err(err)
+    let project = st.store.project(&project_id).map_err(err)?;
+    let repo = project.github_repo.as_deref().ok_or("Set the project's GitHub repo first")?;
+    github::update_issue(&st, repo, number, &change, || github::check_issue_target(&st, &project, None)).await.map_err(err)
 }
 
 #[tauri::command]

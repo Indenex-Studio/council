@@ -149,17 +149,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str, &(dyn Fn() -> Result<()> + Sync))>) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
-            if let Some((branch, commit, check)) = publication {
+            if let Some((branch, commit)) = publication {
                 if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
                     bail!("Remote branch changed during label lookup");
                 }
-                check()?;
             }
+            check()?;
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -207,13 +207,33 @@ impl IssueChange {
     }
 }
 
+/// Bind each write to the project seen at confirmation, including changes
+/// away from the repository and back while an earlier gh call was pending.
+pub(crate) fn check_issue_target(st: &AppState, project: &crate::store::Project, session: Option<&crate::mcp::Grant>) -> Result<()> {
+    enabled(st)?;
+    let current = st.store.project(&project.id)?;
+    if current.updated_at != project.updated_at || current.github_repo != project.github_repo || current.github_repo.is_none() {
+        bail!("Project changed during issue update");
+    }
+    if let Some(g) = session {
+        let caller = st.store.thread(&g.thread_id)?;
+        if g.project_id != project.id || g.owner != crate::mcp::Owner::Coordinator
+            || caller.project_id != project.id || caller.kind != "coordinator"
+            || !crate::projects::routine::current(st, &g.thread_id, &g.policy) || !st.grants.active(g) {
+            bail!("Session expired during issue update");
+        }
+    }
+    Ok(())
+}
+
 /// Labels, assignees, a comment, closing. All through `gh issue edit/comment/close`.
-pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange) -> Result<()> {
+pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     enabled(st)?;
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels, None).await?;
+        check()?;
+        ensure_labels(st, repo, &ch.add_labels, None, &check).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -230,12 +250,15 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
         args.extend(["--remove-assignee".into(), u.clone()]);
     }
     if args.len() > before {
+        check()?;
         gh(st, &args).await?;
     }
     if let Some(c) = ch.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        check()?;
         gh(st, &a(&["issue", "comment", &n, "--repo", repo, "--body", c])).await?;
     }
     if ch.close {
+        check()?;
         gh(st, &a(&["issue", "close", &n, "--repo", repo])).await?;
     }
     Ok(())
@@ -251,19 +274,19 @@ pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) ->
 }
 
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
-pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str) -> Result<()> {
+pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {
         add_labels: vec!["claimed".into(), lane_label(backend)],
         add_assignees: vec!["@me".into()],
         comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
         ..Default::default()
     };
-    update_issue(st, repo, number, &ch).await
+    update_issue(st, repo, number, &ch, check).await
 }
 
-pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str) -> Result<()> {
+pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange { remove_labels: vec!["claimed".into(), lane_label(backend)], comment: Some(format!("RELEASE {}", one_line(where_))), ..Default::default() };
-    update_issue(st, repo, number, &ch).await
+    update_issue(st, repo, number, &ch, check).await
 }
 
 fn one_line(s: &str) -> String {
@@ -290,7 +313,7 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
         bail!("Remote branch changed before label setup");
     }
     check()?;
-    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, approved, &check))).await?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, approved)), &check).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
         bail!("The remote branch no longer matches the approved commit");
     }
@@ -662,12 +685,55 @@ pub(crate) mod fake_gh_tests {
     }
 
     #[tokio::test]
+    async fn issue_revocation_stops_every_remaining_mutation() {
+        use crate::{mcp::{Grant, Owner}, projects::routine, store::ProjectInput};
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(dir.path());
+        let p = st.store.create_project(&ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default()
+        }).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let ch = IssueChange {
+            add_labels: vec!["one".into(), "two".into()], add_assignees: vec!["@me".into()],
+            comment: Some("Update".into()), close: true, ..Default::default()
+        };
+        let expected = ["label|list", "label|create|one", "label|create|two", "issue|edit", "issue|comment", "issue|close"];
+        for stop in 0..=expected.len() {
+            std::fs::write(&log, "").unwrap();
+            let g = Grant { owner: Owner::Coordinator, thread_id: c.id.clone(), project_id: p.id.clone(),
+                session: format!("session-{stop}"), policy: routine::stamp(&st, &c).unwrap() };
+            st.grants.issue(g.clone());
+            // Revoke once exactly this many fake gh calls have completed.
+            let check = || {
+                if std::fs::read_to_string(&log)?.lines().count() == stop {
+                    st.grants.revoke_thread(&c.id);
+                    st.grants.issue(Grant { session: "replacement".into(), ..g.clone() });
+                }
+                check_issue_target(&st, &p, Some(&g))
+            };
+            let result = update_issue(&st, "X/H", 5671, &ch, check).await;
+            if stop == expected.len() { result.unwrap(); }
+            else { assert!(result.unwrap_err().to_string().contains("expired")); }
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.lines().count(), stop, "{calls}");
+            for (line, action) in calls.lines().zip(expected) { assert!(line.contains(action), "{line}"); }
+        }
+        let mut input = crate::projects::project_input(&p);
+        input.github_repo = Some("X/Other".into());
+        st.store.update_project(&p.id, &input).unwrap();
+        input.github_repo = p.github_repo.clone();
+        st.store.update_project(&p.id, &input).unwrap();
+        assert!(check_issue_target(&st, &p, None).is_err());
+    }
+
+    #[tokio::test]
     async fn claim_release_board() {
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (st, log) = state_with_fake_gh(t.path());
-        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip").await.unwrap();
-        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip").await.unwrap();
+        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip", || Ok(())).await.unwrap();
+        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip", || Ok(())).await.unwrap();
         let p = st.store.create_project(&crate::store::ProjectInput { name: "Fixture".into(), short: "fx".into(), board: Some("X/1".into()), ..Default::default() }).unwrap();
         let b = board::fetch(&st, &board::key(&st, &p.id).unwrap()).await.unwrap();
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();

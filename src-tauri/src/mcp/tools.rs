@@ -338,7 +338,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     if question.chars().count() > 2000 || !ask_allow(st, g, &question).await? {
                         bail!("The owner did not approve this issue claim");
                     }
-                    Some(council_permissions::Claim::new(&project.id, repo, number, backend, cloud, title))
+                    Some(projects::ClaimApproval {
+                        target: council_permissions::Claim::new(&project.id, repo, number, backend, cloud, title),
+                        session: g.clone(), revision: project.updated_at,
+                    })
                 }
                 _ => None,
             };
@@ -664,7 +667,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(serde_json::to_string_pretty(&i)?)
         }
         "github_issue_update" => {
-            let repo = repo_of(st, g)?;
+            let project = st.store.project(&g.project_id)?;
+            let repo = project.github_repo.as_deref().context("No project repository")?;
             let n = args["number"].as_i64().context("`number` is required")?;
             let ch: crate::github::IssueChange = serde_json::from_value(args.clone())?;
             if ch.add_labels.iter().any(|l| l.eq_ignore_ascii_case("cleared")) {
@@ -673,7 +677,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !confirm(st, g, &ch.describe(n)).await? {
                 return Ok("The user declined this change; nothing was changed on GitHub.".into());
             }
-            crate::github::update_issue(st, &repo, n, &ch).await?;
+            crate::github::update_issue(st, repo, n, &ch, || {
+                crate::github::check_issue_target(st, &project, Some(g))
+            }).await?;
             Ok(format!("Done: {}", ch.describe(n)))
         }
         "github_issue_create" => {
