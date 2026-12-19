@@ -57,9 +57,10 @@ pub fn parse_list(out: &str, user: bool) -> Vec<Runner> {
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let unit = f.next()?.trim_start_matches('●').to_string();
-            let _load = f.next()?;
+            let load = f.next()?;
             let active = f.next()?.to_string();
-            valid_unit(&unit).then_some(Runner { unit, state: active, user })
+            // Masked services are switched off on purpose (e.g. the other computer's runner names): not runners here.
+            (valid_unit(&unit) && load != "masked").then_some(Runner { unit, state: active, user })
         })
         .collect()
 }
@@ -201,7 +202,7 @@ mod tests {
 
     #[test]
     fn parses_units_and_validates() {
-        let out = "actions.runner.Indenex-Studio.gpu-2.service loaded active running GitHub Actions Runner (Indenex-Studio.gpu-2)\nhearthwood-d1.service loaded inactive dead Hearthwood CI runner 1\n● bad;name.service loaded failed failed x\n";
+        let out = "actions.runner.Indenex-Studio.gpu-2.service loaded active running GitHub Actions Runner (Indenex-Studio.gpu-2)\nhearthwood-d1.service loaded inactive dead Hearthwood CI runner 1\nhearthwood-d2.service masked inactive dead hearthwood-d2.service\n● bad;name.service loaded failed failed x\n";
         let r = parse_list(out, false);
         assert_eq!(r, vec![Runner { unit: "actions.runner.Indenex-Studio.gpu-2.service".into(), state: "active".into(), user: false }, Runner { unit: "hearthwood-d1.service".into(), state: "inactive".into(), user: false }]);
         assert!(!valid_unit("x.service; rm -rf"));
