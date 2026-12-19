@@ -933,9 +933,12 @@ it("coalesces offscreen bursts, suppresses stale sidebar rows and discards late 
     const emit = listeners.get("chat-event")!;
     for (let i = 0; i < 100; i++) emit({ kind: "changed", chat_id: "away" + i });
     expect(recent).toHaveBeenCalledTimes(1);
-    first.resolve(rows("stale"));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(chat.recent).toEqual([]);
+    forgetHistory({ kind: "chat", id: "stale" });
+    first.resolve([...rows("stale"), ...rows("safe")]);
+    await vi.advanceTimersByTimeAsync(199);
+    expect(chat.recent.map(c => c.id)).toEqual(["safe"]);
+    expect(recent).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(recent).toHaveBeenCalledTimes(2);
     next.resolve(rows("latest"));
     await vi.advanceTimersByTimeAsync(0);

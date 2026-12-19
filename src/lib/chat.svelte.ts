@@ -27,7 +27,10 @@ class ChatStore {
   /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
   onFinished: ((messageId: string) => void) | null = null;
   private started = false;
-  private sidebar?: { again: boolean; done: Promise<void> };
+  private sidebar?: { again: boolean; done: Promise<void>; relinked: Set<string> };
+  private recentTimer?: ReturnType<typeof setTimeout>;
+  private recentDue = 0;
+  private recentPending = false;
   private target: string | null = null;
   private expectedProject: string | null = null;
   private relinking = new Set<string>();
@@ -64,6 +67,10 @@ class ChatStore {
     onForget(removal => {
       if (!removal) {
         this.sidebar = undefined;
+        clearTimeout(this.recentTimer);
+        this.recentTimer = undefined;
+        this.recentPending = false;
+        this.recentDue = 0;
         this.recent = [];
         this.removedChats.clear();
         this.live = {};
@@ -102,7 +109,9 @@ class ChatStore {
     await onEvent<{ chat_id: string; project_id: string | null; association_generation?: number }>("chat-relinked", e => {
       const generation = e.association_generation;
       this.observeProject(e.chat_id, e.project_id, generation);
-      void this.loadRecent();
+      this.sidebar?.relinked.add(e.chat_id);
+      if (e.project_id) this.recent = this.recent.filter(c => c.id !== e.chat_id);
+      this.queueRecent();
       if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation >= generation) return;
       for (const [id, owner] of this.streamOwners) {
         if (owner.chat !== e.chat_id) continue;
@@ -130,6 +139,23 @@ class ChatStore {
     await this.loadRecent();
   }
 
+  // A notification requests a fresh snapshot without cancelling publication
+  // of the one in flight. Keep a single trailing read and never slide its deadline.
+  private queueRecent() {
+    this.recentPending = true;
+    if (this.sidebar || this.recentTimer !== undefined) return;
+    const wait = this.recentDue - Date.now();
+    if (wait > 0) {
+      this.recentTimer = setTimeout(() => {
+        this.recentTimer = undefined;
+        if (this.recentPending) this.queueRecent();
+      }, wait);
+      return;
+    }
+    this.recentDue = Date.now() + 200;
+    void this.loadRecent();
+  }
+
   loadRecent(): Promise<void> {
     // One list read per burst, plus one trailing read if it was superseded.
     // A reset detaches the old owner, including its queued follow-up.
@@ -137,21 +163,27 @@ class ChatStore {
       this.sidebar.again = true;
       return this.sidebar.done;
     }
-    const owner = { again: false, done: Promise.resolve() };
+    const owner = { again: false, done: Promise.resolve(), relinked: new Set<string>() };
     this.sidebar = owner;
     owner.done = (async () => {
       do {
         owner.again = false;
+        owner.relinked.clear();
+        this.recentPending = false;
         try {
           const rows = await api.chatsRecent();
           if (this.sidebar !== owner) return;
-          if (!owner.again) this.recent = rows.filter(c => !this.removedChats.has(c.id));
+          if (!owner.again) this.recent = rows.filter(c =>
+            !c.project_id && !this.removedChats.has(c.id) && !owner.relinked.has(c.id));
         } catch (e) {
           if (this.sidebar !== owner) return;
           if (!owner.again) this.error = String(e);
         }
       } while (owner.again);
-      if (this.sidebar === owner) this.sidebar = undefined;
+      if (this.sidebar === owner) {
+        this.sidebar = undefined;
+        if (this.recentPending) this.queueRecent();
+      }
     })();
     return owner.done;
   }
@@ -339,13 +371,15 @@ class ChatStore {
   private eventReload() {
     if (!this.target || this.relinking.has(this.target)) return;
     if (this.loading) this.followup = true;
-    else void this.reload();
+    else void this.reload(true);
   }
 
-  async reload() {
+  async reload(background = false) {
     const visit = this.visit;
     if (this.target) await this.read(this.target);
-    if (visit === this.visit && !this.loading) await this.loadRecent();
+    if (visit !== this.visit || this.loading) return;
+    if (background) this.queueRecent();
+    else await this.loadRecent();
   }
 
   private clearStream(id: string, retire = false) {
@@ -399,7 +433,7 @@ class ChatStore {
     else if (e.kind === "activity") this.activity[e.message_id] = e.text;
     if (e.kind === "changed" || e.kind === "finished") historyCache.drop("chat", e.chat_id);
     if (this.target !== e.chat_id) {
-      if (e.kind === "changed") void this.loadRecent();
+      if (e.kind === "changed") this.queueRecent();
       return;
     }
     if (e.kind === "finished") {
