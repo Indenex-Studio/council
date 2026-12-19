@@ -637,6 +637,15 @@ async fn cancel_startup(stop: bool, blocked: bool) {
     })
     .await
     .unwrap();
+    assert_eq!(
+        st.store
+            .items(&t.id, None)
+            .unwrap()
+            .iter()
+            .filter(|i| i.text.contains("2 queued messages were not sent"))
+            .count(),
+        1
+    );
     let log = std::fs::read_to_string(requests).unwrap();
     assert!(log.ends_with("drained\n"), "{log}");
     assert_eq!(log.matches("mcpServerStatus/list").count(), 1, "{log}");
@@ -720,6 +729,15 @@ async fn cancel_discovery(stop: bool) {
             assert_eq!(
                 std::fs::read_to_string(&probes).unwrap().lines().count(),
                 phase
+            );
+            assert_eq!(
+                st.store
+                    .items(&t.id, None)
+                    .unwrap()
+                    .iter()
+                    .filter(|i| i.text.contains("2 queued messages were not sent"))
+                    .count(),
+                if resume { 2 } else { 1 }
             );
             assert!(!folder.path().join("unexpected-launch").exists());
         }

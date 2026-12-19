@@ -53,6 +53,12 @@ After exit Council stops the remaining group and allows up to 500 ms to
 drain buffered stdout. The stderr reader has a separate 500 ms teardown
 limit. Late output beyond these limits can be lost.
 
+Council also checks the unreaped launcher directly before dequeuing a Codex
+prompt and on every stdin write attempt, including retries after a full pipe.
+The check and the kernel write are separate operations. A launcher can still
+exit between them. Zero-byte failures count as unsent. A partial write has
+uncertain delivery and is never automatically replayed.
+
 Only one `turn/start` may be outstanding. An Interrupt during that request
 waits for its reply or the session's `turn/started` event. Council sends one
 `turn/interrupt` for that ID and holds new work until completion. A refused
@@ -66,12 +72,16 @@ unknown method or invalid parameters) puts that message first in line for
 a new turn once the previous turn completes. Stop and Interrupt clear pending
 retries. An internal error, conflicting reply or missing confirmation after
 10 seconds produces a delivery warning without replaying the message.
+Council checks the deadline before processing buffered replies too. A late
+rejection cannot put an expired steer back on the queue.
 
 Council delays idle status, scratch cleanup and supervisor completion until
 the queue drains and outstanding turns and steer requests settle. If the
 output stream closes with work pending, the worker fails with a timeline
 warning. It counts unsent messages separately from uncertain deliveries.
-This includes queued prompts during initialization and inventory verification.
+This includes accepted follow-ups during discovery, account validation,
+process spawn, initialization and inventory verification. Cancellation
+also reports the count of discarded prompts.
 Stop cancels a blocked input write and closes the session. Council treats the
 interrupted prompt as uncertain, reports the unsent queue separately and
 never retries a partial frame.
@@ -206,6 +216,19 @@ fixture to cover a descendant retaining stdout after a successful probe.
 - `eof_during_initialization_and_verification_counts_all_unsent` closes the
   stream at each startup stage. Both failures preserve the cause, report
   three unsent messages and dispatch zero prompts.
+
+T121 adds three T74 cases.
+
+- `exited_launcher_blocks_queued_start_and_steer_before_next_poll` waits for
+  the launcher to exit inside a frame callback, with both pipes inherited.
+  The queued prompt stays unsent for both a new turn and a steer.
+- `startup_failures_count_accepted_followups_exactly_once` accepts two
+  follow-ups during discovery. Discovery, account and spawn failures each
+  report all three unsent prompts once. The cancellation tests also check
+  counts during discovery, verification and dispatch.
+- `continuously_ready_stdout_cannot_replay_overdue_steer` advances virtual
+  time while processing a single burst of frames. The late rejection causes
+  no replay and the next prompt starts normally.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and

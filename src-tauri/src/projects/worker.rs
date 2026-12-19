@@ -116,7 +116,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, first: Opti
         let r = match r {
             Err(e) if remaining > 0 => Err(anyhow::anyhow!("{e:#}{}", delivery_warning(remaining, false))),
             Ok(()) if remaining > 0 => {
-                let msg = format!("Startup cancelled.{}", delivery_warning(remaining, false));
+                let msg = format!("Startup cancelled.{}", unsent_count(remaining));
                 if let Ok(it) = st.store.add_item(&thread_id, "system", "Council", &msg, None, None, None) {
                     emit_item(&sink, &it);
                 }
@@ -511,7 +511,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                                 break;
                             }
                             let discarded = !ctx.queued.is_empty();
-                            ctx.queued.clear();
+                            if discarded {
+                                ctx.add("system", "Council", &format!("Interrupted.{}", unsent_count(ctx.queued.len())), None, None, None);
+                                ctx.queued.clear();
+                            }
                             ctx.steer = None;
                             ctx.wait_for_completion = false;
                             if codex_worker && ctx.codex_turn.is_none() && ctx.codex_start.is_none() {
@@ -605,8 +608,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
         if let Err(error) = outcome {
             bail!("{error:#}{warning}");
         }
-        if ctx.stopping && codex_worker && ctx.codex_thread.is_none() && unsent > 0 {
-            ctx.add("system", "Council", &format!("Startup cancelled.{}", delivery_warning(unsent, false)), None, None, None);
+        if ctx.stopping && !ctx.writing_prompt && unsent > 0 {
+            ctx.add("system", "Council", &format!("Stopped.{}", unsent_count(unsent)), None, None, None);
         }
         if ctx.stopping && ctx.writing_prompt {
             ctx.add("error", "Council", &format!("Stopped during a message write.{warning}"), None, None, None);
@@ -651,12 +654,16 @@ async fn seal_queue(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> usize {
     count
 }
 
-fn delivery_warning(unsent: usize, uncertain: bool) -> String {
-    let mut warning = match unsent {
+fn unsent_count(unsent: usize) -> String {
+    match unsent {
         0 => String::new(),
         1 => " One queued message was not sent.".into(),
         n => format!(" {n} queued messages were not sent."),
-    };
+    }
+}
+
+fn delivery_warning(unsent: usize, uncertain: bool) -> String {
+    let mut warning = unsent_count(unsent);
     if uncertain {
         warning.push_str(" One in-flight request may have been delivered. Delivery is uncertain.");
     }
