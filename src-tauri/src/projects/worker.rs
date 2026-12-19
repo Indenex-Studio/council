@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    RetryMessages,
     /// Poll durable coordinator notes from the single consumer when idle.
     Heartbeat,
     PendingAnswers,
@@ -475,6 +476,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
+                    Some(Cmd::RetryMessages) => dispatch_message(&mut ctx, &mut stdin, None).await?,
                     Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
                     Some(Cmd::Answer { item_id, allow, remember, reply }) => {
                         let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember).await;
@@ -543,7 +545,7 @@ async fn send_heartbeat(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite +
     let thread = state.store.thread(&ctx.thread_id)?;
     if state.store.require_dispatch_clear(&thread.id).is_err() { return Ok(()); }
     if !super::coordinator::admit(&state, &thread, super::coordinator::Entry::Direct)? {
-        if answers { deferred.insert(thread.id); }
+        if answers { deferred.answers.insert(thread.id); }
         return Ok(());
     }
     let mut batch = if answers {
@@ -615,10 +617,61 @@ pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &st
 
 async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: Option<String>) -> Result<()> {
     if ctx.interrupting || ctx.st.store.delivery_paused(&ctx.thread_id)? { return Ok(()); }
-    if let Some(text) = text {
+    if let Some(text) = text { ctx.queued.push(text); }
+    if ctx.queued.is_empty() || (ctx.kind == BackendKind::Codex &&
+        (ctx.codex_thread.is_none() || ctx.codex_start.is_some())) {
+        return Ok(());
+    }
+
+    // The preceding turn may have finished since Cmd::Send was admitted.
+    // Reserve the slot under the same lock as cold launches, before writing
+    // to the CLI. A slow pipe must not block other workers or the supervisor.
+    let state = ctx.st.clone();
+    let mut deferred = state.queue_lock.lock().await;
+    let thread = state.store.thread(&ctx.thread_id)?;
+    if state.store.require_dispatch_clear(&thread.id).is_err()
+        || !super::coordinator::admit(&state, &thread, super::coordinator::Entry::Direct)? {
+        deferred.wait_for_slot(&thread.id);
+        if thread.status == "starting" && ctx.status == "idle" {
+            ctx.status = thread.status;
+            ctx.set_status("idle", None);
+        }
+        return Ok(());
+    }
+    if thread.kind == "worker" && !super::status::RUNNING.contains(&thread.status.as_str()) {
+        state.store.set_thread_status(&thread.id, "starting", None)?;
+    }
+    drop(deferred);
+    for text in std::mem::take(&mut ctx.queued) {
         send(ctx, stdin, text).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn delayed_message(st: &Arc<AppState>, sink: &Sink, id: &str, occupied: &str, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    let mut ctx = fixture_context(st, sink, id);
+    ctx.status = "idle".into();
+    let mut wire = Vec::new();
+    for _ in 0..2 {
+        let Ok(Cmd::Send(text)) = rx.try_recv() else { panic!("missing delayed message") };
+        dispatch_message(&mut ctx, &mut wire, Some(text)).await.unwrap();
+    }
+    assert!(wire.is_empty());
+    assert_eq!(ctx.status, "idle");
+    assert_eq!(super::coordinator::running_workers(st, None), 1);
+    st.store.set_thread_status(occupied, "idle", None).unwrap();
+    super::coordinator::start_queued(st, sink).await;
+    assert!(matches!(rx.try_recv(), Ok(Cmd::RetryMessages)));
+    assert!(rx.try_recv().is_err());
+    for _ in 0..2 { dispatch_message(&mut ctx, &mut wire, None).await.unwrap(); }
+    let lines = String::from_utf8(wire).unwrap();
+    let messages: Vec<_> = lines.lines().map(|s| {
+        serde_json::from_str::<Value>(s).unwrap()["message"]["content"].as_str().unwrap().to_owned()
+    }).collect();
+    assert_eq!(messages, ["[Coordinator]: one", "[Coordinator]: two"]);
+    assert_eq!(super::coordinator::running_workers(st, None), 1);
+    assert_eq!(st.store.thread(id).unwrap().status, "working");
 }
 
 #[cfg(test)]
@@ -756,9 +809,7 @@ async fn bind_turn(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpi
         ctx.interrupting = false;
         interrupt(ctx, stdin).await?;
     } else {
-        for text in std::mem::take(&mut ctx.queued) {
-            send(ctx, stdin, text).await?;
-        }
+        dispatch_message(ctx, stdin, None).await?;
     }
     Ok(())
 }
@@ -856,10 +907,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unp
                 if ctx.queued.is_empty() {
                     ctx.set_status("idle", None);
                 }
-                let queued: Vec<String> = ctx.queued.drain(..).collect();
-                for q in queued {
-                    send(ctx, stdin, q).await?;
-                }
+                dispatch_message(ctx, stdin, None).await?;
             } else if ctx.codex_start == Some(id) {
                 if let Some(turn) = v["result"]["turn"]["id"].as_str().filter(|s| !s.trim().is_empty() && v.get("error").is_none()) {
                     return bind_turn(ctx, stdin, turn).await;
@@ -1081,7 +1129,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                     if answers.is_empty() { continue; }
                     super::dispatch::note_text(&answers)
                 }
-                Some(Cmd::Heartbeat | Cmd::Answer { .. }) => continue,
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::Answer { .. }) => continue,
             }
         };
         let is_check_in = msg == CLOUD_CHECK_IN;
@@ -1261,7 +1309,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
                 }
-                Some(Cmd::Heartbeat | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
+                Some(Cmd::Heartbeat | Cmd::RetryMessages | Cmd::PendingAnswers | Cmd::Answer { .. }) => {}
             }
         }
     }

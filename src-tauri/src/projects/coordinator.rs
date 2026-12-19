@@ -408,6 +408,20 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     st.store.threads(None).map_or(usize::MAX, |threads| threads.iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count())
 }
 
+/// Only the owning process holds unsent text. A retry signal cannot
+/// transfer a message to a new session after a stop or interruption.
+#[derive(Default)]
+pub struct Deferred {
+    pub(super) answers: std::collections::BTreeSet<String>,
+    messages: std::collections::BTreeSet<String>,
+}
+
+impl Deferred {
+    pub(super) fn wait_for_slot(&mut self, id: &str) {
+        self.messages.insert(id.into());
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Entry { Queue, Resume, Direct }
 
@@ -469,8 +483,12 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
             emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
         }
     }
-    let retry = std::mem::take(&mut *deferred);
+    let retry = std::mem::take(&mut deferred.answers);
+    let messages = std::mem::take(&mut deferred.messages);
     drop(deferred);
+    for id in messages {
+        let _ = super::command(st, &id, super::worker::Cmd::RetryMessages).await;
+    }
     for id in retry {
         if let Err(e) = wake_answers(st, sink, &id, true).await {
             eprintln!("Council could not retry pending answers: {e:#}");
@@ -580,10 +598,10 @@ pub async fn wake_answers(st: &Arc<AppState>, sink: &Sink, id: &str, allow_start
     let t = st.store.thread(id)?;
     if matches!(t.status.as_str(), "done" | "queued" | "usage_limit") { return Ok(()); }
     if !admit(st, &t, Entry::Direct)? {
-        if allow_start { deferred.insert(id.into()); }
+        if allow_start { deferred.answers.insert(id.into()); }
         return Ok(());
     }
-    deferred.remove(id);
+    deferred.answers.remove(id);
     if !running {
         if t.cloud {
             super::start_cloud(st.clone(), sink.clone(), &t, None).await?;

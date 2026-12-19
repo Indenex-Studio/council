@@ -41,9 +41,9 @@ pub struct AppState {
     pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
-    /// Serializes worker admission and tracks answer recipients waiting for
+    /// Serializes worker admission and tracks message and answer recipients waiting for
     /// a slot. Their messages stay in the durable outbox.
-    pub queue_lock: tokio::sync::Mutex<std::collections::BTreeSet<String>>,
+    pub queue_lock: tokio::sync::Mutex<crate::projects::coordinator::Deferred>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }

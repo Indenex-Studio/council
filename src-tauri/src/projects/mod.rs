@@ -1151,6 +1151,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_messages_wait_for_single_slot_and_dispatch_in_order_once() {
+        let (_dir, st, sink, _, p) = setup(false);
+        st.settings.write().unwrap().max_workers = 1;
+        let make = |name| st.store.create_thread(&p.id,name,name,"claude","a",None,"read_only","user").unwrap();
+        let t = make("Active");
+        let queued = make("Next");
+        st.store.set_thread_kind_status_queued(&queued.id).unwrap();
+        st.store.set_thread_status(&t.id,"working",None).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(),tx);
+        for msg in ["one","two"] {
+            send(st.clone(),sink.clone(),&t.id,msg,"Coordinator").await.unwrap();
+        }
+        st.store.set_thread_status(&t.id,"idle",None).unwrap();
+        let (log, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        coordinator::TEST_LAUNCH.scope(log, async {
+            coordinator::start_queued(&st,&sink).await;
+            let (id, first, _rx) = starts.try_recv().unwrap();
+            assert_eq!(id, queued.id);
+            assert_eq!(first.as_deref(), Some("Next"));
+            worker::delayed_message(&st,&sink,&t.id,&id,rx).await;
+            assert!(starts.try_recv().is_err());
+        }).await;
+    }
+
+    #[tokio::test]
     async fn claude_interrupt_before_first_submission_settles_and_resume_delivers_pending_answer() {
         let (_dir, st, sink, _, p) = setup(false);
         let t = st.store.create_thread(&p.id,"Task","Canceled task","claude","a",None,"read_only","user").unwrap();
