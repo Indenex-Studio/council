@@ -229,10 +229,10 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     Ok(())
 }
 
-// Queue only an ID for a file request. A coordinator may be asleep for hours.
+// Queue only an ID and a revocable handle for a review. A coordinator may be asleep for hours.
 pub enum PendingNote {
     Text(String),
-    FileRequest(String, std::sync::Weak<()>),
+    ApprovalReview(String, std::sync::Weak<()>),
 }
 
 fn drain_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
@@ -242,8 +242,8 @@ fn drain_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
 fn render_notes(st: &AppState, project_id: &str, notes: &[PendingNote]) -> Vec<String> {
     notes.iter().filter_map(|n| match n {
         PendingNote::Text(text) => Some(text.clone()),
-        PendingNote::FileRequest(id, live) => {
-            let text = file_note(st, project_id, id)?;
+        PendingNote::ApprovalReview(id, live) => {
+            let text = review_note(st, project_id, id)?;
             (live.strong_count() > 0).then_some(text)
         }
     }).collect()
@@ -254,7 +254,7 @@ fn render_notes(st: &AppState, project_id: &str, notes: &[PendingNote]) -> Vec<S
 fn public_notes(notes: &[PendingNote]) -> impl Iterator<Item = &str> {
     notes.iter().filter_map(|n| match n {
         PendingNote::Text(text) => Some(text.as_str()),
-        PendingNote::FileRequest(..) => None,
+        PendingNote::ApprovalReview(..) => None,
     })
 }
 
@@ -392,14 +392,14 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
 }
 
 /// Send the exact evidence even when several requests share one waiting status.
-pub(super) async fn file_request(st: &Arc<AppState>, sink: &Sink, i: &Item, live: std::sync::Weak<()>) {
+pub(super) async fn queue_review(st: &Arc<AppState>, sink: &Sink, i: &Item, live: std::sync::Weak<()>) {
     let Ok(t) = st.store.thread(&i.thread_id) else { return };
-    if t.kind == "worker" && file_note(st, &t.project_id, &i.id).is_some() {
-        queue_note(st, sink, &t.project_id, PendingNote::FileRequest(i.id.clone(), live)).await;
+    if t.kind == "worker" && review_note(st, &t.project_id, &i.id).is_some() {
+        queue_note(st, sink, &t.project_id, PendingNote::ApprovalReview(i.id.clone(), live)).await;
     }
 }
 
-fn file_note(st: &AppState, project_id: &str, id: &str) -> Option<String> {
+fn review_note(st: &AppState, project_id: &str, id: &str) -> Option<String> {
     let i = super::worker::inspect(st, st.store.item(id).ok()?);
     let t = st.store.thread(&i.thread_id).ok()?;
     if t.kind != "worker" || t.status != "waiting_for_you" || t.project_id != project_id

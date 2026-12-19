@@ -71,7 +71,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool(
             "approve_worker_request",
             "Answer a worker's request for a routine command or a verified one-time file change (only when the project lets you; Council tells you which requests qualify). Push, delete, network and sudo requests always go to the user.",
-            json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "One short sentence, shown to the user"}}),
+            json!({"id": id, "request": {"type": "string", "description": "The request id from Council's note"}, "allow": {"type": "boolean"}, "reason": {"type": "string", "description": "Optional brief rationale. Omit command arguments, paths and file contents."}}),
             &["id", "request", "allow"],
         ));
     }
@@ -295,7 +295,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .rev()
                 .take(40)
                 .rev()
-                .map(|i| projects::worker::inspect(st, i.clone()))
+                .map(|i| {
+                    // read_worker exposes public history only, even to other project seats.
+                    let mut row = i.clone();
+                    if row.kind == "approval" {
+                        row.status = projects::worker::inspect(st, row.clone()).status;
+                        row.text = "Permission request".into();
+                    }
+                    row
+                })
                 .map(|i| match i.kind.as_str() {
                     "tool" => json!({"kind": "tool", "what": i.text.chars().take(200).collect::<String>(), "status": i.status, "at": i.created_at}),
                     _ => json!({"kind": i.kind, "from": i.label, "text": i.text.chars().take(2000).collect::<String>(), "status": i.status, "at": i.created_at}),

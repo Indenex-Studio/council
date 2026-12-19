@@ -317,6 +317,8 @@ impl Ctx {
                 if matches!(kind, crate::backends::ToolKind::Todo) {
                     return Ok(()); // shown as the progress checklist instead
                 }
+                // The coordinator may quote private review details in its rationale.
+                let input = if title.ends_with("approve_worker_request") { Value::Null } else { input };
                 self.activity(&title);
                 let k = serde_json::to_value(&kind).unwrap_or(Value::Null);
                 self.add("tool", k.as_str().unwrap_or("other"), &title, Some(json!({"input": input})), Some("running"), Some(&id));
@@ -358,7 +360,7 @@ impl Ctx {
                     if super::coordinator::approval_routine(&review).is_some() {
                         let (st, sink) = (self.st.clone(), self.sink.clone());
                         let card = it.clone();
-                        tokio::spawn(async move { super::coordinator::file_request(&st, &sink, &card, live).await; });
+                        tokio::spawn(async move { super::coordinator::queue_review(&st, &sink, &card, live).await; });
                     }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.

@@ -1440,7 +1440,7 @@ mod tests {
         assert_eq!(card.data.as_ref().unwrap()["fileChange"]["verified"], true);
         tokio::time::timeout(Duration::from_secs(2), async {
             while !st.pending_notes.lock().unwrap().get(&proj.id).is_some_and(|notes| {
-                notes.iter().any(|n| matches!(n, coordinator::PendingNote::FileRequest(id, _) if id == &card.id))
+                notes.iter().any(|n| matches!(n, coordinator::PendingNote::ApprovalReview(id, _) if id == &card.id))
             }) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1475,7 +1475,7 @@ mod tests {
             let notes = coordinator::take_notes(&st, &proj.id);
             assert!(notes.iter().any(|n| n.contains(&card.id) && n.contains("Expected contents")));
             let live = Arc::new(());
-            coordinator::file_request(&st, &sink, &card, Arc::downgrade(&live)).await;
+            coordinator::queue_review(&st, &sink, &card, Arc::downgrade(&live)).await;
             command(&st, &th.id, Cmd::Send("Invalidate it".into())).await.unwrap();
             wait_status(&st, &th.id, &[if scenario == "turn-complete" { "idle" } else { "working" }]).await;
             assert_expired(&st, &events, &th, &card);
@@ -1619,6 +1619,52 @@ mod tests {
         let notes = coordinator::take_notes(&st, &proj.id).join("\n");
         for output in [raw, emitted, json!(items).to_string(), notes, json!(st.store.thread(&th.id).unwrap()).to_string()] {
             assert!(!output.contains("private-expiry-diagnostic"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_file_approval_only_sends_live_evidence_to_the_authorized_session() {
+        for mode in ["abort", "ignore"] {
+            let (dir, st, sink, events, proj) = setup(true);
+            enable_test_coordinator(&st, &proj);
+            let (th, card) = queued_file_request(&st, &sink, &proj, "abort-expiry").await;
+            let c = st.store.seat_thread(&proj.id, "coordinator").unwrap().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(c.id.clone(), tx);
+            st.store.set_thread_status(&c.id, "idle", None).unwrap();
+            coordinator::wake(&st, &sink, &c).await;
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("no review") };
+            assert!(prompt.contains(&card.id) && prompt.contains("docs/test.md") && prompt.contains("Expected contents"));
+            let owner = thread_view(&st, &th.id).await.unwrap();
+            assert!(owner.items.contains(&card));
+            assert!(st.store.items(&c.id, None).unwrap().is_empty());
+            st.store.conn().execute_batch(if mode == "abort" {
+                "CREATE TRIGGER blocked BEFORE UPDATE ON thread_items WHEN NEW.status='expired'
+                 BEGIN SELECT RAISE(ABORT, 'expiry-secret'); END;"
+            } else {
+                "CREATE TRIGGER blocked BEFORE UPDATE ON thread_items WHEN NEW.status='expired'
+                 BEGIN SELECT RAISE(IGNORE); END;"
+            }).unwrap();
+            command(&st, &th.id, Cmd::Send("Withdraw".into())).await.unwrap();
+            wait_status(&st, &th.id, &["working"]).await;
+            assert_eq!(st.store.item(&card.id).unwrap().status.as_deref(), Some("open"));
+            let db = dir.path().join("restart.sqlite");
+            st.store.snapshot_to(&db).unwrap();
+            let restart = AppState::new(Paths::under(dir.path()), Store::open(&db).unwrap(), Settings::default());
+            restart.store.mark_threads_interrupted().unwrap();
+            for state in [st.as_ref(), &restart] {
+                let view = thread_view(state, &th.id).await.unwrap();
+                let row = view.items.iter().find(|i| i.id == card.id).unwrap();
+                assert!(row.data.is_none() && row.status.as_deref() == Some("expired"));
+                assert!(answer_request(state, &th.id, &card.id, true, false, true).await.is_err());
+            }
+            stop_and_wait(&st, &th.id).await;
+            let chat = coordinator::chat_view(&st, &proj.id).await.unwrap();
+            for output in [json!(chat), json!(st.store.items(&th.id, None).unwrap()), json!(*events.lock().unwrap()), json!(persisted_events(&st, &th.id))] {
+                for secret in ["docs/test.md", "Expected contents", "expiry-secret"] {
+                    assert!(!output.to_string().contains(secret));
+                }
+            }
         }
     }
 
@@ -1774,11 +1820,11 @@ mod tests {
                 assert!(note.contains(&a.id));
                 assert!(coordinator::approval_routine(&a).unwrap().contains("docs/test.md"));
                 let live = Arc::new(());
-                coordinator::file_request(&st, &sink, &a, Arc::downgrade(&live)).await;
+                coordinator::queue_review(&st, &sink, &a, Arc::downgrade(&live)).await;
                 project.worker_tools.coordinator_approves = false;
                 st.store.update_project(&proj.id, &project).unwrap();
                 assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "revoked before delivery");
-                coordinator::file_request(&st, &sink, &a, Arc::downgrade(&live)).await;
+                coordinator::queue_review(&st, &sink, &a, Arc::downgrade(&live)).await;
                 assert!(coordinator::take_notes(&st, &proj.id).is_empty(), "disabled at enqueue");
                 assert!(answer_request(&st, &th.id, &a.id, true, false, true).await.is_err());
                 project.worker_tools.coordinator_approves = true;
