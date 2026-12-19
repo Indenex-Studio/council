@@ -249,6 +249,8 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // 16: Legacy workers have no trustworthy launch commit.
+    "ALTER TABLE threads ADD COLUMN start_sha TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

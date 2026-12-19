@@ -34,6 +34,18 @@ pub fn repo_root(p: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(top.trim()))
 }
 
+/// Resolve on the target (including @device paths), after checkout and before launch.
+pub fn head_sha(dir: &Path) -> Result<String> {
+    let sha = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let sha = sha.trim();
+    anyhow::ensure!(valid_sha(sha), "Invalid worker HEAD");
+    Ok(sha.to_owned())
+}
+
+fn valid_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn current_branch(repo: &Path) -> Result<String> {
     Ok(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string())
 }

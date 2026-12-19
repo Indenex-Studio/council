@@ -58,13 +58,14 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
 pub fn brief(project: &Project, thread: &Thread, rules: &str) -> String {
     let base = thread.base.clone().unwrap_or_else(|| "main".into());
     let branch = thread.branch.clone().unwrap_or_default();
+    let start = thread.start_sha.as_deref().unwrap_or(&base);
     let mut s = format!("You are a cloud worker for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
     s.push_str(rules);
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
     s.push_str(&format!(
-        "\nHow to work:\n- Start from `{base}`. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
+        "\nHow to work:\n- Start from `{start}` (the selected commit of `{base}`). If unavailable, stop and report it. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));

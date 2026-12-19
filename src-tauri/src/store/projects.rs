@@ -105,6 +105,7 @@ pub struct Thread {
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
+    pub start_sha: Option<String>,
     pub issue: Option<i64>,
     pub pr_url: Option<String>,
     pub started_at: Option<i64>,
@@ -195,9 +196,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         visual: r.get(24)?,
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
+        start_sha: r.get(27)?,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, start_sha";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -413,6 +415,11 @@ impl Store {
     }
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
+    }
+    /// Only called during initial setup. Resuming must never advance the boundary.
+    pub fn record_thread_start(&self, id: &str, sha: &str) -> Result<()> {
+        self.conn().execute("UPDATE threads SET start_sha = ?1 WHERE id = ?2 AND start_sha IS NULL", params![sha, id])?;
+        Ok(())
     }
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         self.set_thread(id, "worktree_path", &path)?;
@@ -652,6 +659,21 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn start_sha_survives_resume_and_repeated_setup() {
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let w = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "edit_in_worktree", "user").unwrap();
+        assert_eq!(w.start_sha, None);
+        let start = "a".repeat(40);
+        s.record_thread_start(&w.id, &start).unwrap();
+        s.set_thread_cloud(&w.id, None, "worker", "main").unwrap();
+        s.set_thread_session(&w.id, Some("resume")).unwrap();
+        s.set_thread_started(&w.id).unwrap();
+        s.record_thread_start(&w.id, &"b".repeat(40)).unwrap();
+        assert_eq!(s.thread(&w.id).unwrap().start_sha, Some(start));
     }
 
     #[test]

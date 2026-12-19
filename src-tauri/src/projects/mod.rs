@@ -453,7 +453,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             };
             let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
-            st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
+            let target = crate::devices::remote_path(dev, &dir);
+            st.store.record_thread_start(&thread.id, &git::head_sha(Path::new(&target))?)?;
+            st.store.set_thread_worktree(&thread.id, &target, Some(&branch), Some(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
@@ -473,6 +475,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                     None => base.clone(),
                 };
                 git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
+                st.store.record_thread_start(&thread.id, &git::head_sha(&dir)?)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
@@ -542,6 +545,15 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let branch = git::branch_name(&st.settings().codex_branch_pattern, &project.short, thread.number, thread.issue, &thread.title);
     let env = Some(project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
+    let cwd = match cloud::prepare_launcher(&st, project).await {
+        Ok(dir) => dir,
+        Err(e) => return fail(e),
+    };
+    let start = match git::head_sha(&cwd) {
+        Ok(sha) => sha,
+        Err(e) => return fail(e),
+    };
+    st.store.record_thread_start(&thread.id, &start)?;
     st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
     let thread = st.store.thread(&thread.id)?;
     st.store.set_thread_started(&thread.id)?;
@@ -563,17 +575,21 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
     let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
-    start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
+    launch_cloud(st.clone(), sink, &thread, Some(brief), cwd).await?;
     st.store.thread(&thread.id)
 }
 
 /// Start (or reconnect) the cloud task for a cloud thread, with an optional message.
 pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
+    let cwd = cloud::prepare_launcher(&st, &project).await?;
+    launch_cloud(st, sink, thread, first, cwd).await
+}
+
+async fn launch_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, cwd: PathBuf) -> Result<()> {
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let cwd = cloud::prepare_launcher(&st, &project).await?;
     let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
@@ -1212,6 +1228,7 @@ mod tests {
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Fix login")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("claude/dm-t1-fix-login"));
         let wt = PathBuf::from(th.worktree_path.clone().unwrap());
+        assert_eq!(th.start_sha, Some(git::head_sha(&wt).unwrap()));
         assert!(wt.join("a.txt").exists(), "a real worktree");
         assert_eq!(git::current_branch(&wt).unwrap(), "claude/dm-t1-fix-login");
 
