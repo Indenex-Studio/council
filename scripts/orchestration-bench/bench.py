@@ -59,7 +59,11 @@ def batch(repeats):
                                     input=str(start).encode(), capture_output=True, check=True, timeout=5)
             cold, warm = json.loads(result.stdout)
             rows.extend([cold, warm])
+    if any(row["status"] != "verified" for row in rows):
+        raise RuntimeError("offline reference failed acceptance")
     rows.extend(run("bug", "warm", 0, fault, 0) for fault in FAULTS[1:])
+    if [row["status"] for row in rows[-3:]] != ["verified", "failed", "abandoned"]:
+        raise RuntimeError("failure injection did not exercise expected gates")
     return rows
 
 
@@ -94,6 +98,8 @@ def import_trace(trace, config, kind, phase):
         raise ValueError("worker count")
     if row["runs"] != 1 or not row["workers"] or trace["permissions"] != PERMISSIONS:
         raise ValueError("invalid scope")
+    if row["usage_pct"] is not None and row["usage_pct"] > 100:
+        raise ValueError("usage_pct")
     for key in ("startup_ms", "coordination_ms", "first_useful_ms"):
         if row[key] is not None and row[key] > row["elapsed_ms"]:
             raise ValueError(key)
@@ -112,6 +118,18 @@ def import_trace(trace, config, kind, phase):
 
 
 def table(rows):
+    for row in rows:
+        if row["config"] not in CONFIGS or row["status"] not in ("verified", "failed", "abandoned"):
+            raise ValueError("unexpected group or status")
+        if row["fixture"] != fixture(row["category"])[1]:
+            raise ValueError("fixture mismatch")
+        if row["status"] == "verified" and (
+            not row["tests"] or row["passed"] != row["tests"] or row["verified_ms"] is None
+            or (row["escapes"] != 0 and not (row["config"] == "baseline" and row["escapes"] is None))
+        ):
+            raise ValueError("invalid verified observation")
+        if row["status"] != "verified" and row["verified_ms"] is not None:
+            raise ValueError("unverified timing")
     fields = ("startup_ms", "coordination_ms", "first_useful_ms", "verified_ms", "elapsed_ms",
               "defects", "escapes", "passed", "tests", "retries", "reviews", "human_actions",
               "context_bytes", *OPTIONAL)
