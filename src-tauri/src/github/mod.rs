@@ -8,7 +8,7 @@ use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Labels and words Council must never apply or run.
@@ -275,14 +275,19 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 }
 
 /// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// Verify the reviewed SHA immediately before creation and check the returned PR.
+pub(crate) async fn open_pr_for_pushed(st: &AppState, target: &crate::projects::publication::Target, title: &str, body: &str, backend: &str) -> Result<String> {
     enabled(st)?;
-    check_repo(repo)?;
+    check_repo(&target.repo)?;
     let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    ensure_labels(st, &target.repo, std::slice::from_ref(&lane)).await?;
+    target.verify_remote(st).await?;
+    let mut args = a(&["pr", "create", "--repo", &target.repo, "--head", &target.branch, "--base", &target.base, "--title", title, "--body", body, "--label", &lane]);
+    if target.worktree.is_none() { args.push("--draft".into()); }
+    let out = gh(st, &args).await?;
+    let url = out.lines().last().unwrap_or("").trim();
+    target.verify_pr(st, url, true).await.context("Could not verify the created PR. Check GitHub before retrying")?;
+    Ok(url.to_string())
 }
 
 /// The latest commit of a branch on GitHub, if it exists.
@@ -297,35 +302,6 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
         Err(e) if e.to_string().contains("Branch not found") || e.to_string().contains("404") => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
-    enabled(st)?;
-    check_repo(repo)?;
-    push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
-pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
-    enabled(st)?;
-    let gh_path = gh_program(st)?;
-    let helper = format!("!{} auth git-credential", gh_path.display());
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 // ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----

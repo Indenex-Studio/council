@@ -33,7 +33,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push allows direct pushes, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
@@ -554,7 +554,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let commit = projects::current_head(st, &t).await?;
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch, "base": t.base, "repo": st.store.project(&t.project_id)?.github_repo})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, &commit);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &commit[..commit.len().min(8)], summary)).await;
@@ -567,27 +567,24 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
+            let reviewed = projects::review_gate(st, &t).await?;
             // Already has a PR: push its newly reviewed commits to it (same review and sign-off rules); a
             // merged or closed one gets a new PR.
             if let Some(url) = t.pr_url.clone() {
                 let state = crate::github::pr_state(st, &url).await?.state;
                 if state == "OPEN" {
-                    projects::review_gate(st, &t).await?;
-                    if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
+                    if !confirm(st, g, &format!("Push reviewed commit {} on `{}` to {url}?", reviewed.sha, reviewed.branch)).await? {
                         bail!("The user declined");
                     }
-                    projects::review_gate(st, &t).await?;
-                    projects::update_pr(st, &sink, &t.id, &url).await?;
+                    projects::update_pr(st, &sink, &t.id, &url, &reviewed).await?;
                     return Ok(format!("Pushed the reviewed commits to {url}"));
                 }
             }
-            projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
-            if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+            if !confirm(st, g, &format!("Publish reviewed commit {} on `{}` to {} and open a pull request \"{}\" against {}? Check any auto-merge rules first.", reviewed.sha, reviewed.branch, reviewed.repo, if title.trim().is_empty() { &t.title } else { title }, reviewed.base)).await? {
                 bail!("The user declined");
             }
-            projects::review_gate(st, &t).await?;
-            let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
+            let url = projects::open_reviewed(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false), &reviewed).await?;
             Ok(format!("Opened {url}"))
         }
         "approve_worker_request" => {
