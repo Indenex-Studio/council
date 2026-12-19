@@ -146,6 +146,26 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("retires only a matching reserved reply when a working seat returns its persisted row", async () => {
+  const read = deferred<ProjectChat>();
+  const result = snapshot("P", "persisted");
+  Object.assign(result.coordinator!, { status: "working", generation: 3 });
+  vi.mocked(api.projectChat).mockReturnValueOnce(read.promise);
+  const timeline = new Timeline<ProjectChat>("P", false, () => undefined);
+  const stop = timeline.start();
+  try {
+    const emit = listeners.get("thread-event")!;
+    const delta = { kind: "delta", thread_id: "P", generation: 3, turn_id: "turn", text: "same" };
+    emit({ ...delta, message_id: "last" });
+    read.resolve(result);
+    await vi.waitFor(() => expect(timeline.verified).toBe(true));
+    expect(timeline.live.P).toBeUndefined();
+    emit({ ...delta, message_id: "next" });
+    emit({ kind: "item", thread_id: "P", generation: 3, item: result.items[0] });
+    expect(timeline.live.P).toBe("same");
+  } finally { stop(); }
+});
+
 it("keeps the newest seat registration and stream across a delayed page and late exit", async () => {
   const read = deferred<ProjectChat>();
   vi.mocked(api.projectChat).mockReturnValueOnce(read.promise);

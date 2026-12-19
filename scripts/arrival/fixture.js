@@ -79,7 +79,7 @@ window.measureArrival = async scenario => {
   for (let i = 0; i < chunks; i++) {
     const chunk = i ? "\n\nParagraph " + i + ". " + "More text for the reader. ".repeat(5) : "First line of the response.";
     text += chunk;
-    emit({ kind: "delta", text: chunk });
+    emit({ kind: "delta", turn_id: "arrival", message_id: "final", text: chunk });
     await tick();
     await frame();
     const point = sample().line;
@@ -92,7 +92,7 @@ window.measureArrival = async scenario => {
   items.push(item);
   thread.status = "idle";
   emit({ kind: "item", item });
-  emit({ kind: "status", status: "idle" });
+  emit({ kind: "status", status: "idle", turn_id: "arrival" });
   // Include the delayed backend refresh and transient frames.
   const until = performance.now() + 450;
   do {

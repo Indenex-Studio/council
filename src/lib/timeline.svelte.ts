@@ -572,16 +572,16 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.expansion = undefined;
       // On reconnect, a missed process exit must not leave ghost replies.
       for (const seat of seats) {
-        if (seat?.status === "idle") reconcile(seat.id);
-        else if (seat?.status === "waiting_for_you" && seatFor(v, seat.id)?.status === "waiting_for_you" &&
-                 streams.get(seat.id)?.generation === seat.generation) pauseStream(seat.id);
-      }
-      // Check the merged snapshot, never the provisional cache preview.
-      if ("thread" in v) {
-        if (v.running === false) clearStream(v.thread.id);
-      } else {
-        if (v.coordinator && v.coordinator_running === false) clearStream(v.coordinator.id);
-        if (v.reviewer && v.reviewer_running === false) clearStream(v.reviewer.id);
+        if (!seat) continue;
+        const stream = streams.get(seat.id);
+        if (!stream || stream.generation !== seat.generation) continue;
+        const running = "thread" in v ? v.running :
+          v.coordinator?.id === seat.id ? v.coordinator_running : v.reviewer_running;
+        const persisted = stream.messageId && v.items.some(i => i.id === stream.messageId && i.thread_id === seat.id);
+        if (running === false || persisted) clearStream(seat.id);
+        else if (["idle", "failed", "usage_limit"].includes(seat.status)) reconcile(seat.id);
+        else if (seat.status === "waiting_for_you" && seatFor(v, seat.id)?.status === "waiting_for_you")
+          pauseStream(seat.id);
       }
       this.syncLive(v);
       this.verified = safe;
