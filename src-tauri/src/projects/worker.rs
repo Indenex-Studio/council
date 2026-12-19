@@ -101,9 +101,9 @@ struct Ctx {
     approvals: HashMap<String, Approval>,
     // Only card IDs, never RPC handles, survive a failed persistence attempt.
     pending_expiry: HashSet<String>,
-    // Replayed server requests may arrive under a new timeline card ID.
-    // JSON-RPC IDs retain their wire type and can be reused in a new turn.
-    answered_rpcs: HashSet<Value>,
+    // RPC IDs belong to this app-server connection, including across turns.
+    // A fresh process gets a new set, even when resuming the same thread.
+    terminal_rpcs: HashSet<Value>,
     files: super::file_approval::Pending,
     /// Codex protocol state
     rpc_next: u64,
@@ -133,7 +133,6 @@ impl Ctx {
         if let Some(turn) = self.codex_turn.take() {
             self.retired_turns.insert(turn);
         }
-        self.answered_rpcs.clear();
         self.expire_all();
     }
 
@@ -145,6 +144,7 @@ impl Ctx {
     fn consume(&mut self, key: &str) {
         if let Some(request) = self.approvals.remove(key) {
             if request.file { self.files.resolve(&request.rpc); }
+            if self.kind == BackendKind::Codex { self.terminal_rpcs.insert(request.rpc); }
         }
     }
 
@@ -215,10 +215,21 @@ impl Ctx {
             return Ok(());
         }
         let Some(req) = params.get("requestId") else { return Ok(()) };
-        let Some(key) = self.approvals.iter().find_map(|(key, Approval { rpc, input, .. })| {
-            let same_scope = ["turnId", "itemId"].iter().all(|&k| params.get(k).is_none() || params[k] == input[k]);
-            (rpc == req && same_scope).then(|| key.clone())
-        }) else { return Ok(()) };
+        if self.terminal_rpcs.contains(req) { return Ok(()); }
+        let Some((key, request)) = self.approvals.iter().find(|(_, a)| &a.rpc == req) else {
+            // A resolution may precede the request. Require a matching session
+            // for this case, since there is no live card to corroborate it.
+            if self.codex_thread.as_deref().is_some_and(|t| params["threadId"] == t)
+                && (params.get("turnId").is_none() || params["turnId"].as_str() == self.codex_turn.as_deref())
+                && (req.is_string() || req.is_i64() || req.is_u64()) {
+                self.terminal_rpcs.insert(req.clone());
+            }
+            return Ok(());
+        };
+        if ["turnId", "itemId"].iter().any(|&k| params.get(k).is_some() && params[k] != request.input[k]) {
+            return Ok(());
+        }
+        let key = key.clone();
 
         self.expire(&key)?;
         self.resume_after_expiry("Codex resolved the request");
@@ -428,7 +439,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     .then_some(spec.cwd.as_path())),
             approvals: HashMap::new(),
             pending_expiry: HashSet::new(),
-            answered_rpcs: HashSet::new(),
+            terminal_rpcs: HashSet::new(),
             rpc_next: 0,
             init_id: 0,
             thread_req_id: 0,
@@ -622,9 +633,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     // Delivery is irreversible. No fallible storage operation may leave
     // a second answer available, including a queued denial.
     ctx.consume(item_id);
-    if ctx.kind == BackendKind::Codex {
-        ctx.answered_rpcs.insert(req);
-    } else if allow && remember {
+    if ctx.kind == BackendKind::Claude && allow && remember {
         // Claude remembers exactly this command for this worker.
         if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
             if let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) {
@@ -733,7 +742,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             }
         }
         (Some(m), _) => {
-            if has_id && m.ends_with("/requestApproval") && (ctx.answered_rpcs.contains(&v["id"])
+            if has_id && m.ends_with("/requestApproval") && (ctx.terminal_rpcs.contains(&v["id"])
                 || v["params"]["turnId"].as_str().is_some_and(|id| ctx.retired_turns.contains(id))) {
                 return Ok(());
             }
@@ -912,7 +921,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         files: Default::default(),
         approvals: HashMap::new(),
         pending_expiry: HashSet::new(),
-        answered_rpcs: HashSet::new(),
+        terminal_rpcs: HashSet::new(),
         rpc_next: 0,
         init_id: 0,
         thread_req_id: 0,

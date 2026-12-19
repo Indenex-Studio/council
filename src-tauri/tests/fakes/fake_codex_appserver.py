@@ -71,6 +71,28 @@ while True:
             else:
                 pass
             if s.get("method") == "turn/interrupt": continue
+        if "terminal-rpc-fixture" in text:
+            scope = {"threadId": TID, "turnId": tid}
+            def request_file(key, rpc):
+                change = {"kind": {"type": "add"}, "path": "private-replay-path" if key == "different-item" else key, "diff": "terminal test"}
+                note("item/started", {**scope, "item": {"type": "fileChange", "id": key, "status": "inProgress", "changes": [change]}})
+                send({"jsonrpc": "2.0", "id": rpc, "method": "item/fileChange/requestApproval",
+                      "params": {**scope, "itemId": key, "startedAtMs": 1770073200123}})
+            if turn == 1:
+                request_file("resolved", 42)
+                note("serverRequest/resolved", {"threadId": TID, "requestId": 42})
+                note("serverRequest/resolved", {"threadId": TID, "requestId": 42})
+                note("serverRequest/resolved", {"threadId": TID, "requestId": 43})
+                request_file("resolved", 42)
+                request_file("never-open", 43)
+            request_file("different-item", 42)
+            note("serverRequest/resolved", {"threadId": "foreign", "requestId": "42"})
+            request_file("legitimate", "42" if turn == 1 else "fresh")
+            response = read()
+            assert response["id"] == ("42" if turn == 1 else "fresh")
+            assert response["result"]["decision"] == "accept"
+            note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
+            continue
         if "resolve-file-fixture" in text:
             scope = {"threadId": TID, "turnId": tid}
             for key, rpc in [("first", 42), ("second", "42")]:

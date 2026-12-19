@@ -1313,6 +1313,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_file_approval_server_resolutions_are_terminal_only_for_one_connection() {
+        let (_dir, st, sink, events, proj) = setup(true);
+        let mut launch = new(&proj, &st, BackendKind::Codex, "RPC replay");
+        launch.task = "terminal-rpc-fixture".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        for (round, count) in [(0, 2), (1, 3), (2, 5)] {
+            if round == 1 {
+                command(&st, &th.id, Cmd::Send("terminal-rpc-fixture".into())).await.unwrap();
+            } else if round == 2 {
+                stop_and_wait(&st, &th.id).await;
+                resume(st.clone(), sink.clone(), &th.id, Some("terminal-rpc-fixture".into())).await.unwrap();
+            }
+            let cards = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let cards: Vec<_> = st.store.items(&th.id, None).unwrap().into_iter().filter(|i| i.kind == "approval").collect();
+                    if cards.last().is_some_and(|c| c.status.as_deref() == Some("open")
+                        && c.data.as_ref().unwrap()["fileChange"]["changes"][0]["path"] == "legitimate") { break cards; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(cards.len(), count);
+            assert_eq!(cards.iter().filter(|i| i.status.as_deref() == Some("open")).count(), 1);
+            if round != 1 { assert_eq!(cards[count - 2].status.as_deref(), Some("expired")); }
+            answer(&st, &th.id, &cards.last().unwrap().id, true, false).await.unwrap();
+            wait_status(&st, &th.id, &["idle"]).await;
+        }
+        stop_and_wait(&st, &th.id).await;
+        let emitted = events.lock().unwrap();
+        assert_eq!(emitted.iter().filter(|(_, e)| e["kind"] == "item" && e["item"]["kind"] == "approval").count(), 5);
+        assert!(!json!(*emitted).to_string().contains("private-replay-path"));
+        let raw = persisted_events(&st, &th.id);
+        assert!(raw.contains("serverRequest/resolved") && !raw.contains("terminal test"));
+    }
+
+    #[tokio::test]
     async fn codex_file_approval_resolution_expires_only_the_matching_card_before_turn_end() {
         let (_dir, st, sink, events, proj) = setup(true);
         let mut launch = new(&proj, &st, BackendKind::Codex, "Resolve file requests");
