@@ -744,9 +744,9 @@ export const api = {
   },
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
-  projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
-  /** Save a pasted image (a data: URL); returns its id for the message. */
+  projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean]) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats }),
   clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
+  /** Save a pasted image (a data URL) and return its ID. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
@@ -794,7 +794,7 @@ export const api = {
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
   threadGet: (id: string, limit?: number, key?: string | string[]) => invoke<ThreadView>("thread_get",
     Array.isArray(key) ? { id, limit, messageIds: key } : limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
-  threadSend: (id: string, text: string, images?: string[]) => invoke<void>("thread_send", { id, text, images }),
+  threadSend: (id: string, text: string, images?: string[], expectedAccount?: string) => invoke<void>("thread_send", { id, text, images, expectedAccount }),
   threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
     invoke<void>("thread_allow_site", { id, itemId, generation, site }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),

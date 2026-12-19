@@ -861,6 +861,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivers_exact_image_bytes_on_ask_retry_and_group_round() {
+        let t = tempfile::tempdir().unwrap();
+        let st = fake_state(t.path(), "claude-chat.jsonl");
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_image_seat.py");
+        {
+            let mut settings = st.settings.write().unwrap();
+            settings.claude_path = fake.into();
+            settings.codex_path = fake.into();
+        }
+        let (sink, _) = collector();
+        let ids: Vec<_> = st.store.accounts().unwrap().into_iter().map(|a| a.id).collect();
+        let (one, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
+        assert!(ask_send_with(st.clone(), sink.clone(), None, "bad".into(), ids.clone(), &["../file".into()]).await.is_err());
+        assert!(st.store.recent_chats(10).unwrap().is_empty());
+        let id = ask_send_with(st.clone(), sink.clone(), None, "".into(), ids, std::slice::from_ref(&one)).await.unwrap().chat_id;
+        settle(&st, &id).await;
+        let messages = st.store.messages(&id).unwrap();
+        assert_eq!(messages[0].images, [one]);
+        assert_eq!(messages[0].text, "");
+        let received = |seat: &str| std::fs::read_to_string(seat_dir(&st, seat).unwrap().join("received.jsonl")).unwrap();
+        for m in &messages[1..] {
+            assert_eq!(m.status, "done", "{m:?}");
+            let seat = m.seat_id.as_deref().unwrap();
+            assert_eq!(received(seat), "[\"47494638396131\"]\n");
+            retry_reply(st.clone(), sink.clone(), m.id.clone()).await.unwrap();
+            settle(&st, &id).await;
+            assert_eq!(received(seat), "[\"47494638396131\"]\n".repeat(2));
+        }
+        group_start(st.clone(), sink.clone(), id.clone()).await.unwrap();
+        group_post_with(st.clone(), sink.clone(), id.clone(), "more".into(), &[two]).await.unwrap();
+        group_run(st.clone(), sink.clone(), id.clone(), 1, None).await.unwrap();
+        settle(&st, &id).await;
+        let seats = st.store.seats(&id).unwrap();
+        assert_eq!(seats.iter().filter(|s| s.role == "group").count(), 2);
+        for seat in seats.iter().filter(|s| s.role == "group") {
+            assert_eq!(received(&seat.id), "[\"47494638396131\", \"47494638396132\"]\n");
+        }
+    }
+
+    #[tokio::test]
     async fn ask_then_group_with_fake_clis() {
         let t = tempfile::tempdir().unwrap();
         let st = fake_state(t.path(), "claude-chat.jsonl");

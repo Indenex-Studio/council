@@ -27,12 +27,12 @@ class ProjectDraft extends ImageDraft {
   async send(submit: (text: string, images: string[]) => Promise<void>) {
     if (this.sending || this.blocked || (!this.text.trim() && !this.pending.length)) return false;
     const revision = this.revision;
-    const images = new Set(this.pending);
+    const images = this.snapshot();
     this.sending = true;
     try {
-      await submit(this.text, [...images].map(image => image.id));
+      await submit(this.text, images.ids);
       if (this.revision === revision) this.text = "";
-      this.pending = this.pending.filter(image => !images.has(image));
+      images.accept();
       return true;
     } finally {
       this.sending = false;
@@ -42,8 +42,13 @@ class ProjectDraft extends ImageDraft {
 
 const drafts = new Map<string, ProjectDraft>();
 onForget(removal => {
-  if (!removal) drafts.clear();
-  else if (removal.kind === "project") drafts.delete(removal.id);
+  if (!removal) {
+    for (const draft of drafts.values()) draft.forgetImages();
+    drafts.clear();
+  } else if (removal.kind === "project") {
+    drafts.get(removal.id)?.forgetImages();
+    drafts.delete(removal.id);
+  }
 });
 export function projectDraft(id: string) {
   let draft = drafts.get(id);

@@ -167,14 +167,15 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 }
 
 /// Put an item on a thread's timeline and send text to its session, starting it if needed.
-pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: crate::backends::Prompt, data: Option<serde_json::Value>) -> Result<()> {
+async fn deliver(st: &Arc<AppState>, sink: &Sink, t: &Thread, item_kind: &str, label: &str, shown: &str, sent: crate::backends::Prompt, data: Option<serde_json::Value>) -> Result<()> {
+    let thread_id = &t.id;
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
     if super::is_running(st, thread_id).await {
-        super::command(st, thread_id, super::worker::Cmd::Send(sent)).await
+        st.workers.lock().await.get(thread_id).context("Seat stopped before delivery")?
+            .send_for_generation(t.generation, super::worker::Cmd::Send(sent))
     } else {
-        let t = st.store.thread(thread_id)?;
-        let spec = super::worker_spec(st, &t).await?;
+        let spec = super::worker_spec(st, t).await?;
         super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), t.generation, spec, Some(sent)).await
     }
 }
@@ -186,13 +187,18 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
 
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    chat_send_with(st, sink, project_id, text, &[]).await
+    chat_send_with(st, sink, project_id, text, &[], None).await
 }
 
 /// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
-pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String]) -> Result<()> {
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String], expected_seats: Option<(String, Option<String>, bool)>) -> Result<()> {
     let prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let project = st.store.project(project_id)?;
+    if let Some((lead, second, both)) = expected_seats {
+        if project.coordinator_account_id.as_ref() != Some(&lead) || project.reviewer_account_id != second || project.both_reply != both {
+            bail!("Project seats changed. Check the recipients before attaching images again.");
+        }
+    }
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
@@ -201,12 +207,12 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
         let notes = take_notes(&st, project_id);
-        let sent = if notes.is_empty() { format!("{text}") } else { format!("{}\n\n{text}", notes.join("\n")) };
+        let sent = if notes.is_empty() { text.to_string() } else { format!("{}\n\n{text}", notes.join("\n")) };
         for n in &notes {
             let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
             emit_item(&sink, &it);
         }
-        deliver(&st, &sink, &c.id, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images.clone() }, Some(chat.clone())).await?;
+        deliver(&st, &sink, &c, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images.clone() }, Some(chat.clone())).await?;
     }
     if to_reviewer {
         let r = seat(&st, &project, "reviewer")?;
@@ -219,7 +225,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             }
         }
         let sent = format!("{context}[{me}]: {text}");
-        deliver(&st, &sink, &r.id, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images }, Some(chat)).await?;
+        deliver(&st, &sink, &r, "user", &me, text, crate::backends::Prompt { text: sent, images: prompt.images }, Some(chat)).await?;
     }
     Ok(())
 }
@@ -505,7 +511,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     }
     // Nobody is waiting any more (timed out or restarted): send it as a message.
     let msg = format!("[Council] The user answered your earlier question \"{}\": {answer}", d.question.chars().take(200).collect::<String>());
-    deliver(&st, &sink, &d.thread_id, "note", "Council", &msg, msg.clone().into(), None).await
+    deliver(&st, &sink, &st.store.thread(&d.thread_id)?, "note", "Council", &msg, msg.clone().into(), None).await
 }
 
 #[cfg(test)]

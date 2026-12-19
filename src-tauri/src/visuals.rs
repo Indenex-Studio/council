@@ -123,6 +123,7 @@ pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> 
     }
     let id = uuid::Uuid::new_v4().to_string();
     let d = chat_dir(&st.paths.data);
+    if d.is_symlink() { bail!("Invalid image storage folder"); }
     std::fs::create_dir_all(&d)?;
     let path = d.join(format!("{id}.{ext}"));
     std::fs::write(&path, bytes)?;
@@ -132,6 +133,7 @@ pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> 
 /// A pasted image's file by id.
 pub fn chat_image(data: &Path, id: &str) -> Option<(PathBuf, String)> {
     uuid::Uuid::parse_str(id).ok()?;
+    if chat_dir(data).is_symlink() { return None; }
     for (ext, mime) in [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")] {
         let p = chat_dir(data).join(format!("{id}.{ext}"));
         if p.is_file() && !p.is_symlink() {

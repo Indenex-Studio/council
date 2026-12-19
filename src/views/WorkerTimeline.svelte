@@ -116,7 +116,13 @@
     const revision = draft.revision;
     draft.posting = true;
     try {
-      const sent = await timeline.mutate(async () => { await api.threadSend(id, m, ...images.args); images.accept(); return true; });
+      const account = t.account_id;
+      const sent = await timeline.mutate(async () => {
+        if (images.ids.length) await api.threadSend(id, m, images.ids, account ?? undefined);
+        else await api.threadSend(id, m);
+        images.accept();
+        return true;
+      });
       if (sent && draft.revision === revision) {
         draft.text = "";
         scroller?.dispatchEvent(new Event("sent"));

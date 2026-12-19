@@ -38,11 +38,15 @@ export class ImageDraft {
   bindImages(scope: string) {
     if (this.scope !== undefined && this.scope !== scope) {
       const hadImages = this.adding || this.pending.length;
-      this.cancelImages();
-      this.pending = [];
+      this.forgetImages();
       if (hadImages) this.imageError = "Recipients changed. Attach your images again.";
     }
     this.scope = scope;
+  }
+
+  forgetImages() {
+    this.cancelImages();
+    this.pending = [];
   }
 
   cancelImages() {
@@ -57,6 +61,7 @@ export class ImageDraft {
     const sent = new Set(this.pending);
     const ids = [...sent].map(p => p.id);
     return {
+      ids,
       args: ids.length ? [ids] as [string[]] : [] as [],
       accept: () => { this.pending = this.pending.filter(p => !sent.has(p)); },
     };
@@ -106,10 +111,16 @@ export function imageInput(node: HTMLElement, options: Options) {
   }
   update(options);
   function paste(e: ClipboardEvent) {
-    if (!(e.target instanceof HTMLTextAreaElement) || e.defaultPrevented || !options.enabled) return;
+    if (!(e.target instanceof HTMLTextAreaElement) || e.defaultPrevented) return;
     const data = e.clipboardData;
     const files = imageFiles(data);
     const text = data?.getData?.("text/plain") ?? "";
+    const advertised = Array.from(data?.items ?? []).some(i => i.type.startsWith("image/")) ||
+      Array.from(data?.types ?? []).some(t => t.startsWith("image/"));
+    if (!options.enabled) {
+      if (files.length || advertised) options.draft.imageError = "Wait for chat verification, then paste the image again.";
+      return;
+    }
     if (files.length) {
       e.preventDefault();
       if (text) {
@@ -117,9 +128,11 @@ export function imageInput(node: HTMLElement, options: Options) {
         e.target.dispatchEvent(new Event("input", { bubbles: true }));
       }
       void options.draft.attach(files);
-    // WebKitGTK 2.52 fires a trusted paste with empty lists for GTK screenshots.
-    } else if (!text && e.isTrusted && api.clipboardImage && document.activeElement === e.target) {
+    } else if ((advertised || !text) && e.isTrusted && api.clipboardImage && document.activeElement === e.target) {
+      // WebKitGTK 2.52 fires a trusted paste with empty lists for GTK screenshots.
       void options.draft.attach("clipboard");
+    } else if (advertised) {
+      options.draft.imageError = "This browser couldn't read the image. Attach the file instead.";
     }
   }
   function drag(e: DragEvent) {

@@ -77,7 +77,7 @@ fn prepare(spec: &LaunchSpec, prompt: &Prompt) -> Result<(CommandPlan, String)> 
             let pos = cmd.args.len() - 1 - usize::from(spec.resume.is_some());
             for path in prompt.images.iter().rev() {
                 std::fs::File::open(path)?;
-                cmd.args.insert(pos, path.into());
+                cmd.args.insert(pos, path.as_os_str().to_owned());
                 cmd.args.insert(pos, "--image".into());
             }
             prompt.body().to_owned()
@@ -93,6 +93,7 @@ pub async fn run_prompt(
     timeout: Duration,
     mut on_event: impl FnMut(&str, &[BackendEvent]),
 ) -> Result<TurnOutcome> {
+    let with_images = !prompt.images.is_empty();
     let (plan, prompt) = prepare(spec, prompt)?;
     let parse = parser(spec.account.kind);
     let started = Instant::now();
@@ -103,9 +104,9 @@ pub async fn run_prompt(
 
     // Write in the background: a long prompt must not block reading stdout.
     let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-        let _ = stdin.shutdown().await;
+        stdin.write_all(prompt.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.shutdown().await
     });
 
     let stdout = child.stdout.take().expect("piped");
@@ -142,9 +143,15 @@ pub async fn run_prompt(
         }
     }
     let _ = child.wait().await;
-    writer.abort();
     let stderr_text = stderr_task.await.unwrap_or_default();
-    Ok(acc.finish(ended_by, &stderr_text, started.elapsed()))
+    let outcome = acc.finish(ended_by, &stderr_text, started.elapsed());
+    if with_images && outcome.status == TurnStatus::Done {
+        // A partial write must never count as a delivered attachment.
+        writer.await??;
+    } else {
+        writer.abort();
+    }
+    Ok(outcome)
 }
 
 #[derive(Default)]

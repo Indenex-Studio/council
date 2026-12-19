@@ -817,12 +817,15 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
-    send_with(st, sink, thread_id, text, from, &[]).await
+    send_with(st, sink, thread_id, text, from, &[], None).await
 }
 
-pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String]) -> Result<()> {
+pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>) -> Result<()> {
     let mut prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let thread = st.store.thread(thread_id)?;
+    if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
+        bail!("Worker account changed. Check the recipient before attaching images again.");
+    }
     if thread.cloud && !images.is_empty() {
         bail!("Cloud workers cannot receive images. Remove the attachments or use a local or device worker.");
     }
@@ -838,7 +841,8 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
     if is_running(&st, thread_id).await {
-        command(&st, thread_id, Cmd::Send(prompt)).await
+        st.workers.lock().await.get(thread_id).context("Worker stopped before delivery")?
+            .send_for_generation(thread.generation, Cmd::Send(prompt))
     } else if thread.cloud {
         start_cloud(st.clone(), sink, &thread, Some(prompt.text)).await
     } else {
@@ -1365,6 +1369,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coordinator_and_reviewer_receive_the_same_picture_only_on_verified_seats() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        let accounts = st.store.accounts().unwrap();
+        input.coordinator_account_id = Some(accounts[0].id.clone());
+        input.reviewer_account_id = Some(accounts[1].id.clone());
+        input.both_reply = true;
+        let project = update_project(&st, &project.id, input).unwrap();
+        let mut queues = Vec::new();
+        for kind in ["coordinator", "reviewer"] {
+            let seat = coordinator::seat(&st, &project, kind).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(seat.id.clone(), worker::Registration::fixture(seat.generation, tx));
+            queues.push((seat, rx));
+        }
+        let (id, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let ids = std::slice::from_ref(&id);
+        let stale = Some(("previous".to_string(), project.reviewer_account_id.clone(), true));
+        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale).await.is_err());
+        let expected = Some((accounts[0].id.clone(), project.reviewer_account_id.clone(), true));
+        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected).await.unwrap();
+        for (seat, mut rx) in queues {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            assert_eq!(prompt.images, std::slice::from_ref(&path));
+            assert!(rx.try_recv().is_err());
+            let items = st.store.items(&seat.id, None).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].data.as_ref().unwrap()["images"][0], id);
+            assert!(items[0].text.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn due_followup_wakes_a_stopped_coordinator() {
         let (_t, st, sink, _ev, proj) = setup(false);
         let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
@@ -1397,6 +1434,10 @@ mod tests {
         let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
         let th = st.store.create_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user").unwrap();
         st.store.set_thread_cloud(&th.id, None, "codex/dm-1-cloud-fix", "main").unwrap();
+        let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let err = send_with(st.clone(), sink.clone(), &th.id, "caption", "User", &[image], None).await.unwrap_err();
+        assert!(err.to_string().contains("cannot receive images"));
+        assert!(st.store.items(&th.id, None).unwrap().is_empty());
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
@@ -1524,7 +1565,11 @@ mod tests {
         send(st.clone(), sink.clone(), &th.id, "steer-me please", "User").await.unwrap();
         wait_status(&st, &th.id, &["working"]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        send(st.clone(), sink.clone(), &th.id, "use tabs", "User").await.unwrap();
+        let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        send_with(st.clone(), sink.clone(), &th.id, "use tabs", "User", std::slice::from_ref(&image), th.account_id.as_deref()).await.unwrap();
+        let items = st.store.items(&th.id, None).unwrap();
+        let saved = items.iter().find(|i| i.text == "use tabs").unwrap();
+        assert_eq!(saved.data.as_ref().unwrap()["images"][0], image);
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Got your steer: use tabs"));
         let a = open_approval(&st, &th.id);

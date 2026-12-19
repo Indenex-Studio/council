@@ -45,6 +45,8 @@ while True:
             while True:
                 s = read()
                 if s.get("method") == "turn/steer":
+                    if s["params"]["input"][0]["text"] == "use tabs":
+                        assert s["params"]["input"][1] == {"type": "image", "url": "data:image/gif;base64,R0lGODlhMQ=="}
                     send({"jsonrpc": "2.0", "id": s["id"], "result": {"turnId": tid}})
                     note("item/completed", {"item": {"type": "agentMessage", "id": "m0", "text": "Got your steer: " + s["params"]["input"][0]["text"], "phase": "commentary"}})
                     break

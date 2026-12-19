@@ -565,9 +565,9 @@ pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, k
 }
 
 #[tauri::command]
-pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>) -> R<()> {
+pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>, expected_account: Option<String>) -> R<()> {
     let me = st.settings().user_name;
-    projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default()).await.map_err(err)
+    projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default(), expected_account.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]
@@ -877,12 +877,11 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default()).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats).await.map_err(err)
 }
 
-/// Save an image pasted or dropped into a chat box (base64); its id goes with the message.
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
 /// doesn't expose a screenshot as a File. GTK negotiates image targets only.
 #[tauri::command]
@@ -899,6 +898,7 @@ pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<
     bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
 }
 
+/// Save an image pasted or dropped into a chat box (base64). Its id goes with the message.
 #[tauri::command]
 pub fn chat_image_add(st: State<'_, Shared>, data: String) -> R<String> {
     use base64::Engine;

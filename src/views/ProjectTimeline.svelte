@@ -134,7 +134,9 @@
   }
   async function send() {
     if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
+    const sent = await timeline.mutate(() => draft.send((text, images) => images.length
+      ? api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply])
+      : api.projectChatSend(timeline.id, text, images)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
@@ -198,7 +200,7 @@
     app.view = { kind: "project", id: project.id, section: "group", chat: id };
   }
   const canAttach = $derived(timeline.canAct && !!project.coordinator_account_id);
-  const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id]));
+  const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id, project.both_reply]));
 </script>
 
 <svelte:window onkeydown={onWinKey} />
