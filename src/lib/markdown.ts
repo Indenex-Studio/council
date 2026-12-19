@@ -11,13 +11,23 @@ const ALLOWED_TAGS = [
   "h1", "h2", "h3", "h4", "h5", "h6", "table", "thead", "tbody", "tr", "th", "td", "a",
 ];
 
-export function renderMarkdown(src: string): string {
+// A small in-memory cache for switching back to recent messages. Only sanitized output
+// is reused. Avoid retaining very large replies or every prefix of a long stream.
+const recent = new Map<string, string>();
+export function renderMarkdown(src: string, cache = true): string {
+  const prior = recent.get(src);
+  if (prior !== undefined) return prior;
   const html = md.render(src);
-  return DOMPurify.sanitize(html, {
+  const safe = DOMPurify.sanitize(html, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: ["href", "title", "class", "align"],
     ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#)/i,
   });
+  if (cache && src.length + safe.length <= 16384) {
+    if (recent.size >= 160) recent.delete(recent.keys().next().value!);
+    recent.set(src, safe);
+  }
+  return safe;
 }
 
 /** Fenced code blocks in a reply, for "Open as artifact" (milestone 4) and copy buttons. */

@@ -108,13 +108,16 @@ pub struct Delivery {
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
-    let count = |range: &str| -> i64 { git(wt, &["rev-list", "--count", range]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) };
+    let uncommitted = is_dirty(wt)?;
+    let count = |range: &str| -> Result<i64> {
+        git(wt, &["rev-list", "--count", range])?.trim().parse().context("Invalid Git commit count")
+    };
     let remote = format!("refs/remotes/origin/{branch}");
     let pushed = git(wt, &["rev-parse", "--verify", "-q", &remote]).is_ok();
     let base_ref = [base.to_string(), format!("origin/{base}")].into_iter().find(|b| git(wt, &["rev-parse", "--verify", "-q", b]).is_ok()).unwrap_or_else(|| base.to_string());
-    let commits = count(&format!("{base_ref}..HEAD"));
-    let unpushed = if pushed { count(&format!("{remote}..HEAD")) } else { commits };
-    Ok(Delivery { uncommitted: is_dirty(wt)?, unpushed, pushed, commits })
+    let commits = count(&format!("{base_ref}..HEAD"))?;
+    let unpushed = if pushed { count(&format!("{remote}..HEAD"))? } else { commits };
+    Ok(Delivery { uncommitted, unpushed, pushed, commits })
 }
 
 impl Delivery {

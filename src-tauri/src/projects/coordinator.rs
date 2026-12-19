@@ -138,10 +138,13 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
     if let Some(t) = st.store.seat_thread(&project.id, kind)? {
         let want = if kind == "reviewer" { project.reviewer_account_id.clone() } else { project.coordinator_account_id.clone() };
         if want.is_some() && t.account_id != want {
-            // The project setting changed: move the seat to the new account (a fresh session).
+            // Never relabel a live process or deliver a new account's prompt to it.
+            let workers = st.workers.try_lock().map_err(|_| anyhow::anyhow!("Seat is changing, retry the message"))?;
+            if workers.contains_key(&t.id) {
+                anyhow::bail!("Stop the previous {kind} session before sending with the new account");
+            }
             let a = st.store.account(want.as_deref().unwrap_or(""))?;
             st.store.set_thread_runner(&t.id, a.kind.as_str(), &a.id, None)?;
-            st.store.set_thread_session(&t.id, None)?;
         }
         return st.store.thread(&t.id);
     }
@@ -172,7 +175,7 @@ pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind
     } else {
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), t.generation, spec, Some(sent.to_string())).await
     }
 }
 
@@ -268,7 +271,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(text.clone())).await
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone())).await
     }
     .await;
     if let Err(e) = started {
@@ -384,13 +387,14 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), spec, Some(t.task.clone())).await
+            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone())).await
         }
         .await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
-            let _ = st.store.set_thread_status(&t.id, "failed", Some(&msg));
-            emit(sink, &t.id, "status", json!({"status": "failed", "error": msg}));
+            if st.store.set_run_status(&t.id, t.generation, "failed", Some(&msg)).unwrap_or(false) {
+                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
+            }
         }
     }
 }
@@ -403,16 +407,42 @@ pub struct ChatView {
     pub reviewer_running: bool,
     /// Both seats' timelines merged in time order; a user message sent to both appears once.
     pub items: Vec<Item>,
+    pub has_older: bool,
+    pub revision: String,
+    pub unchanged: bool,
     pub decisions: Vec<crate::store::Decision>,
 }
 
-pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
-    let coordinator = st.store.seat_thread(project_id, "coordinator")?;
-    let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+pub async fn chat_view(st: &AppState, project_id: &str, limit: Option<u32>, known: Option<&str>) -> Result<ChatView> {
+    // Capture identities and attachment flags together, before reading history.
+    let (coordinator, reviewer, coordinator_running, reviewer_running) = {
+        let workers = st.workers.lock().await;
+        let coordinator = st.store.seat_thread(project_id, "coordinator")?;
+        let reviewer = st.store.seat_thread(project_id, "reviewer")?;
+        let running = |t: &Thread| workers.contains_key(&t.id);
+        let c = coordinator.as_ref().is_some_and(running);
+        let r = reviewer.as_ref().is_some_and(running);
+        (coordinator, reviewer, c, r)
+    };
+    let mut versions = Vec::new();
+    for t in [&coordinator, &reviewer].into_iter().flatten() {
+        versions.push((&t.kind, &t.id, &t.session_id, st.store.thread_revision(&t.id)?));
+    }
+    let revision = serde_json::to_string(&(project_id, versions, limit))?;
+    let unchanged = known == Some(revision.as_str());
     let mut items: Vec<Item> = vec![];
     let mut seen = std::collections::HashSet::new();
-    for t in [&coordinator, &reviewer].into_iter().flatten() {
-        for i in st.store.items(&t.id, None)? {
+    let mut has_older = false;
+    for t in [&coordinator, &reviewer].into_iter().flatten().filter(|_| !unchanged) {
+        let rows = if let Some(n) = limit {
+            let primary = coordinator.as_ref().filter(|c| c.id != t.id).map(|c| c.id.as_str());
+            let (rows, more) = st.store.timeline(&t.id, n, true, primary)?;
+            has_older |= more;
+            rows
+        } else {
+            st.store.items(&t.id, None)?
+        };
+        for i in rows {
             if let Some(cid) = i.data.as_ref().and_then(|d| d["chat"].as_str()) {
                 if !seen.insert(cid.to_string()) {
                     continue;
@@ -422,13 +452,25 @@ pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
         }
     }
     items.sort_by_key(|i| i.created_at);
+    if let Some(n) = limit {
+        let skip = items.len().saturating_sub(n as usize);
+        has_older |= skip > 0;
+        let mut index = 0;
+        items.retain(|i| {
+            index += 1;
+            index > skip || (i.kind == "approval" && i.status.as_deref() == Some("open"))
+        });
+    }
     Ok(ChatView {
-        coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
-        reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
+        revision,
+        unchanged,
+        has_older,
+        coordinator_running,
+        reviewer_running,
         coordinator,
         reviewer,
         items,
-        decisions: st.store.decisions(project_id)?,
+        decisions: st.store.project_decisions(project_id, limit.is_some())?,
     })
 }
 

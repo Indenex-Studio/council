@@ -20,6 +20,7 @@ class Dictation {
   /** What has been heard so far (settled text + the latest live guess). */
   live = $state("");
 
+  #generation = 0;
   #sink: Sink | null = null;
   #stream: MediaStream | null = null;
   #ctx: AudioContext | null = null;
@@ -38,13 +39,23 @@ class Dictation {
 
   async start(owner: string, sink: Sink) {
     if (this.state !== "idle") return;
+    const generation = ++this.#generation;
+    this.#inFlight = false;
     this.error = null;
     this.#sink = sink;
     this.owner = owner;
     try {
       await api.voiceArm();
-      this.#stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (generation !== this.#generation) return;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (generation !== this.#generation) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
+      this.#stream = stream;
     } catch (e) {
+      if (generation !== this.#generation) return;
+      this.#sink = null;
       this.owner = null;
       this.error = /NotAllowed|denied/i.test(String(e)) ? "Microphone access was refused." : `Can't use the microphone: ${e}`;
       return;
@@ -60,6 +71,7 @@ class Dictation {
     this.#offset = 0;
     this.live = "";
     proc.onaudioprocess = (e) => {
+      if (generation !== this.#generation || this.state !== "recording") return;
       const d = e.inputBuffer.getChannelData(0);
       this.#chunks.push(new Float32Array(d));
       let peak = 0;
@@ -73,6 +85,7 @@ class Dictation {
     this.seconds = 0;
     let tick = 0;
     this.#timer = setInterval(() => {
+      if (generation !== this.#generation) return;
       this.seconds = Math.floor((Date.now() - this.#started) / 1000);
       if (this.seconds >= 600) void this.stop();
       if (++tick % 4 === 0) void this.#livePass();
@@ -96,11 +109,14 @@ class Dictation {
     const all = this.#all();
     const part = all.subarray(this.#offset);
     if (part.length < this.#rate * 0.8) return;
+    const generation = this.#generation;
     this.#inFlight = true;
     const end = all.length;
     try {
-      const text = (await api.voiceTranscribe(await to16k([part], this.#rate), this.#hint(), true)).trim();
-      if (this.state !== "recording") return;
+      const pcm = await to16k([part], this.#rate);
+      if (generation !== this.#generation) return;
+      const text = (await api.voiceTranscribe(pcm, this.#hint(), true)).trim();
+      if (generation !== this.#generation) return;
       if (part.length >= this.#rate * WINDOW_S) {
         this.#committed = join(this.#committed, text);
         this.#offset = end;
@@ -111,7 +127,7 @@ class Dictation {
     } catch {
       /* the final pass reports errors */
     } finally {
-      this.#inFlight = false;
+      if (generation === this.#generation) this.#inFlight = false;
     }
   }
 
@@ -126,7 +142,10 @@ class Dictation {
   }
 
   cancel() {
-    if (this.state !== "recording") return;
+    ++this.#generation;
+    this.#sink = null;
+    this.#chunks = [];
+    this.#committed = "";
     void this.#release()?.close();
     this.state = "idle";
     this.owner = null;
@@ -136,21 +155,35 @@ class Dictation {
   async stop() {
     if (this.state !== "recording") return;
     void this.#release()?.close();
+    // Retire any pending live pass before the careful pass takes ownership.
+    const generation = ++this.#generation;
+    const sink = this.#sink;
+    this.#sink = null;
     this.state = "working";
     try {
       // The careful pass over what isn't settled yet; settled text came from earlier windows.
       const rest = this.#all().subarray(this.#offset);
-      const tail = rest.length > this.#rate * 0.25 ? (await api.voiceTranscribe(await to16k([rest], this.#rate), this.#hint())).trim() : "";
+      let tail = "";
+      if (rest.length > this.#rate * 0.25) {
+        const pcm = await to16k([rest], this.#rate);
+        if (generation !== this.#generation) return;
+        tail = (await api.voiceTranscribe(pcm, this.#hint())).trim();
+        if (generation !== this.#generation) return;
+      }
       const text = join(this.#committed, tail).trim();
       this.#chunks = [];
-      if (text) this.#sink?.(text);
+      if (text) sink?.(text);
       else this.error = "Didn't catch anything. Try again a little closer to the mic.";
     } catch (e) {
-      this.error = String(e);
+      if (generation === this.#generation) this.error = String(e);
     } finally {
-      this.state = "idle";
-      this.owner = null;
-      this.live = "";
+      if (generation === this.#generation) {
+        this.state = "idle";
+        this.owner = null;
+        this.live = "";
+        this.#chunks = [];
+        this.#committed = "";
+      }
     }
   }
 
@@ -192,6 +225,18 @@ export function joinText(cur: string, add: string): string {
 
 export const dictation = new Dictation();
 
+// A textarea can stay mounted while its conversation changes. Remember the
+// original draft for a shortcut recording, preserving normal cursor insertion
+// while the same field still owns it.
+const targets = new WeakMap<HTMLElement, Sink>();
+export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
+  targets.set(field, sink);
+  return {
+    update(next: Sink) { targets.set(field, next); },
+    destroy() { targets.delete(field); },
+  };
+}
+
 /** Ctrl+Shift+Space: dictate into the focused text box (press again to stop, Esc to cancel). */
 export function installShortcut() {
   window.addEventListener("keydown", (e) => {
@@ -208,7 +253,12 @@ export function installShortcut() {
       return;
     }
     if (!field) return;
+    const owner = targets.get(field);
     void dictation.start("shortcut", (text) => {
+      if (owner && (!field.isConnected || targets.get(field) !== owner)) {
+        owner(text);
+        return;
+      }
       const start = field.selectionStart ?? field.value.length;
       const before = field.value.slice(0, start);
       const add = (before && !/\s$/.test(before) ? " " : "") + text;

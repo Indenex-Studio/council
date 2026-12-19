@@ -1,0 +1,163 @@
+// @vitest-environment jsdom
+import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import ThreadView from "../views/ThreadView.svelte";
+import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
+import { forgetHistory, PAGE } from "./historyCache";
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
+
+const events = vi.hoisted(() => new Map<string, (event: ThreadEvent) => void>());
+vi.mock("./api.svelte", async original => ({
+  ...await original<typeof import("./api.svelte")>(),
+  onEvent: async (name: string, cb: (event: ThreadEvent) => void) => {
+    events.set(name, cb);
+    return () => events.delete(name);
+  },
+}));
+
+const target = document.createElement("main");
+HTMLElement.prototype.scrollTo = vi.fn();
+const identity = { thread_id: "worker", generation: 7, project_id: "project", account_id: "account" };
+const emit = (event: ThreadEvent) => events.get("thread-event")!(event);
+const settle = () => vi.advanceTimersByTimeAsync(0);
+const resume = () => [...target.querySelectorAll("button")].find(b => b.textContent.trim() === "Resume");
+let component: ReturnType<typeof mount>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function open(running: boolean, items: Item[] = []) {
+  vi.useFakeTimers();
+  const page = deferred<Snapshot>();
+  const registry = deferred<boolean>();
+  const snapshot: Snapshot = {
+    thread: {
+      id: identity.thread_id, project_id: identity.project_id, account_id: identity.account_id,
+      generation: identity.generation, number: 1, kind: "worker", backend: "claude", title: "Worker",
+      status: "working", profile: "read_only", task: "Test", model: null, session_id: null,
+      worktree_path: null, branch: null, base: null, issue: null, pr_url: null, started_at: null,
+      updated_at: null, last_activity: null, created_by: "user", error: null, plan: null,
+      extra_allow: [], visual: false, cloud: false, cloud_env: null,
+    },
+    items, running, dirty: null, delivery: null, git_error: null, decisions: [],
+    revision: "initial", has_older: false, unchanged: false,
+  };
+  const get = vi.spyOn(api, "threadGet").mockReturnValueOnce(page.promise)
+    .mockResolvedValue({ ...snapshot, items: [] });
+  const probe = vi.spyOn(api, "threadRunning").mockReturnValue(registry.promise);
+  component = mount(ThreadView, { target, props: { id: identity.thread_id } });
+  flushSync();
+  expect(get).toHaveBeenCalledExactlyOnceWith(identity.thread_id, PAGE);
+  return { get, probe, registry, snapshot, deliver: () => page.resolve(snapshot) };
+}
+
+afterEach(async () => {
+  await unmount(component);
+  forgetHistory(null);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+it("keeps live worker progress and the draft when a delayed older page commits", async () => {
+  const { get, snapshot, deliver } = open(true);
+  snapshot.has_older = true;
+  deliver();
+  await settle();
+  const older = deferred<Snapshot>();
+  get.mockReturnValueOnce(older.promise);
+  const field = target.querySelector("textarea")!;
+  field.value = "keep typing";
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  [...target.querySelectorAll("button")].find(b => b.textContent === "Load older messages")!.click();
+  expect(get).toHaveBeenLastCalledWith(identity.thread_id, 2 * PAGE);
+  emit({ ...identity, kind: "activity", text: "latest command" });
+  emit({ ...identity, kind: "plan", plan: [{ text: "latest step", status: "in_progress" }] });
+  const check = () => {
+    expect(target.querySelector(".working")?.textContent).toContain("latest command");
+    expect(target.querySelector(".plan")?.textContent).toContain("latest step");
+    expect(target.querySelector("textarea")?.value).toBe("keep typing");
+  };
+  await settle();
+  check();
+  older.resolve({ ...snapshot, has_older: false, thread: { ...snapshot.thread, last_activity: "old command",
+    plan: [{ text: "old step", status: "pending" }] } });
+  await vi.advanceTimersByTimeAsync(350);
+  check();
+  expect(target.textContent).not.toContain("Load older messages");
+  expect(get.mock.calls).toEqual([["worker", PAGE], ["worker", 0], ["worker", PAGE * 2]]);
+});
+
+it.each(["event first", "snapshot first"])("renders one keyed assistant row when the completion races opening (%s)", async order => {
+  const item: Item = { id: "final", thread_id: identity.thread_id, kind: "assistant", text: "persisted answer",
+    created_at: 1, label: "Worker", data: null, status: null, ref: null };
+  const { deliver, get } = open(true, [item]);
+  const complete = () => emit({ ...identity, kind: "item", item: { ...item, text: "older event" } });
+  emit({ ...identity, kind: "delta", text: "partial", message_id: item.id });
+  if (order === "event first") complete();
+  deliver();
+  await settle();
+  const rows = () => target.querySelectorAll('[data-item="final"]');
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain("persisted answer");
+  expect(target.querySelector(".assistant.live")).toBeNull();
+  if (order === "snapshot first") {
+    complete();
+    await settle();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain("persisted answer");
+  }
+  emit({ ...identity, kind: "item_updated", item: { ...item, text: "edited answer" } });
+  complete();
+  await vi.advanceTimersByTimeAsync(350);
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain("edited answer");
+  expect(get.mock.calls).toEqual([["worker", PAGE], ["worker", 0]]);
+});
+
+for (const status of ["failed", "usage_limit"] as const) {
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    `checks Resume against the registry after ${status} (snapshot=%s, registered=%s)`, async (running, registered) => {
+      const { deliver, registry, probe, get } = open(running);
+      emit({ ...identity, kind: "status", status, error: "turn ended" });
+      deliver();
+      await settle();
+      expect(target.textContent).toContain("turn ended");
+      expect(probe).toHaveBeenCalledExactlyOnceWith("worker");
+      expect(resume()).toBeUndefined();
+      registry.resolve(registered);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(!!resume()).toBe(!registered);
+      if (!registered) expect(resume()?.disabled).toBe(false);
+      expect(get.mock.calls).toEqual([["worker", PAGE], ["worker", 0]]);
+    },
+  );
+
+  it(`keeps a process exit authoritative over a delayed ${status} probe`, async () => {
+    const { deliver, registry } = open(true);
+    emit({ ...identity, kind: "status", status });
+    deliver();
+    await settle();
+    emit({ ...identity, kind: "process", running: false });
+    registry.resolve(true);
+    await settle();
+    expect(resume()?.disabled).toBe(false);
+  });
+
+  it(`keeps Resume hidden when a new registration overtakes a ${status} probe`, async () => {
+    const { deliver, registry } = open(false);
+    emit({ ...identity, kind: "status", status });
+    deliver();
+    await settle();
+    emit({ ...identity, kind: "process", generation: 8, running: true });
+    registry.resolve(false);
+    await settle();
+    expect(resume()).toBeUndefined();
+    expect(target.querySelector("textarea")?.placeholder).toBe("Message the worker…");
+  });
+}

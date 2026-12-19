@@ -4,7 +4,7 @@ import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
-const baseThread = { kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
+const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
   { ...baseThread, id: "t2", number: 2, title: "Write save-system docs", task: "Document the save system", backend: "codex", account_id: "a3", profile: "read_only", status: "working", worktree_path: "/w/2", branch: "codex/hw-t2-write-save-system-docs", started_at: Date.now() - 90000, last_activity: "rg -n SaveGame src/", plan: null },
@@ -39,7 +39,7 @@ export function mockListen(name: string, cb: (p: unknown) => void): () => void {
   listeners.get(name)!.add(cb);
   return () => listeners.get(name)?.delete(cb);
 }
-function fire(name: string, payload: unknown) {
+export function fire(name: string, payload: unknown) {
   for (const cb of listeners.get(name) ?? []) cb(payload);
 }
 let chats: Chat[] = [];
@@ -157,7 +157,39 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
+  function timeline(items: Item[]) {
+    const limit = typeof args.limit === "number" ? args.limit : items.length;
+    return {
+      has_older: limit > 0 && items.length > limit,
+      items: limit === 0 ? [] : items.filter((i, k) => k >= items.length - limit || (i.kind === "approval" && i.status === "open")),
+    };
+  }
   const r = ((): unknown => {
+    if (cmd === "chat_delete" || cmd === "reply_stop") {
+      const id = cmd === "chat_delete" ? args.id : messages.find(m => m.id === args.messageId)?.chat_id;
+      const chat = chats.find(c => c.id === id);
+      if (!chat || chat.project_id !== args.expectedProject || args.expectedGeneration !== chat.association_generation) throw new Error("The chat changed projects");
+    }
+    const entry = args.entry as KnowledgeEntry | undefined;
+    const source = cmd === "knowledge_save" ? entry?.source_kind : cmd === "parked_add" ? args.sourceKind : null;
+    if (source === "chat") {
+      const chat = chats.find(c => c.id === (entry?.source_id ?? args.sourceId));
+      if (!chat || chat.kind !== "group" || args.expectedGeneration !== chat.association_generation || chat.project_id !== (entry?.project_id ?? args.projectId)) throw new Error("Group project changed");
+    }
+    if (["group_stop", "group_post", "group_run", "group_summarize", "project_group_to_coordinator", "chat_set_project"].includes(cmd)) {
+      const chat = chats.find(c => c.id === args.chatId);
+      if (!chat || chat.kind !== "group" || chat.project_id !== args.expectedProject) throw new Error("Group project changed");
+      if (args.expectedGeneration !== chat.association_generation) {
+        throw new Error("The group chat changed projects");
+      }
+      if (cmd === "chat_set_project") {
+        if (engines.has(chat.id)) throw new Error("Wait for the group chat to finish");
+        if (chat.project_id !== args.projectId) chat.association_generation++;
+        chat.project_id = args.projectId as string | null;
+        fire("chat-relinked", { chat_id: chat.id, previous_project_id: args.expectedProject, project_id: chat.project_id, association_generation: chat.association_generation });
+        return null;
+      }
+    }
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
@@ -187,11 +219,33 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         })),
       } satisfies SetupReport;
       case "setup_test_prompt": return { id: args.id, ok: true, reply: "ok", elapsed_ms: 3400, error: null, message: null, fix: null } as TestResult;
-      case "chats_recent": return [...chats].sort((a, b) => b.updated_at - a.updated_at);
+      case "chats_recent": return chats.filter(c => !c.project_id).sort((a, b) => b.updated_at - a.updated_at);
+      case "chat_info":
       case "chat_get": {
         const chat = chats.find((c) => c.id === args.id);
-        if (!chat) throw new Error("no chat");
-        return { chat, seats: seats.filter((s) => s.chat_id === chat.id), messages: messages.filter((m) => m.chat_id === chat.id).map((m) => ({ ...m })), running_group: engines.has(chat.id) };
+        if (!chat) throw new Error("no chat with id " + args.id);
+        if (cmd === "chat_info") return { ...chat };
+        const all = messages.filter(m => m.chat_id === chat.id);
+        const cursor = args.after ? all.findIndex(m => m.id === args.after) : -1;
+        if (args.after && cursor < 0) throw Error("Invalid chat cursor");
+        const n = Math.min(120, Math.max(1, Number(args.limit ?? 40)));
+        const refresh = new Set((args.refresh as string[] | undefined)?.slice(0, n));
+        const prior = all.slice(0, cursor + 1);
+        const lower = args.runningAfter ? prior.findIndex(m => m.id === args.runningAfter) : -1;
+        if (args.runningAfter && lower < 0) throw Error("Invalid running cursor");
+        const running = prior.slice(lower + 1).filter(m => m.status === "running");
+        for (const m of running.slice(0, n)) refresh.add(m.id);
+        let start = Math.max(0, all.length - Math.max(1, Number(args.limit ?? all.length)));
+        while (chat.kind === "ask" && start && all[start].exchange === all[start - 1].exchange) start--;
+        return {
+          chat: { ...chat }, seats: seats.filter(s => s.chat_id === chat.id), running_group: engines.has(chat.id),
+          messages: (cursor < 0 ? all.filter((m, i) => i >= start || m.status === "running")
+            : [...prior.filter(m => refresh.has(m.id)), ...all.slice(cursor + 1, cursor + 1 + n)]).map(m => ({ ...m })),
+          running_after: running.length > n ? running[n - 1].id : null,
+          has_newer: cursor >= 0 && cursor + 1 + n < all.length,
+          has_older: cursor < 0 && start > 0, has_answer: all.some(m => m.speaker === "seat" && m.status === "done"),
+          latest_summary: [...all].reverse().find(m => m.speaker === "summary" && m.status === "done" && m.text.trim())?.text ?? null,
+        };
       }
       case "voice_status": return { ready: true, downloading: false, progress: 0, error: null, model_bytes: 3_095_033_483, loaded: false };
       case "voice_arm": case "voice_download": return null;
@@ -239,10 +293,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "visual_delete": return null;
       case "visual_get": return { id: args.id, mime: "image/png" };
       case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
+      case "project_delete": {
+        const groups = chats.filter(c => c.project_id === args.id).map(c => c.id);
+        if (groups.some(id => engines.has(id) || messages.some(m => m.chat_id === id && m.status === "running"))) {
+          throw new Error("Stop this project's running group replies first");
+        }
+        chats = chats.filter(c => c.project_id !== args.id);
+        const index = mockProjects.findIndex(p => p.id === args.id);
+        if (index >= 0) mockProjects.splice(index, 1);
+        return { groups, threads: mockThreads.filter(t => t.project_id === args.id).map(t => t.id), cleanup_warning: null };
+      }
       case "project_group_chats": return chats.filter((c) => c.project_id === args.projectId && c.kind === "group");
       case "project_group_start": {
         const id = crypto.randomUUID();
-        chats.push({ id, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
+        chats.push({ id, association_generation: 1, project_id: args.projectId as string, kind: "group", title: "Hearthwood: Plan the bridge level", created_at: Date.now(), updated_at: Date.now() });
         seats.push({ id: crypto.randomUUID(), chat_id: id, account_id: "a1", backend: "claude", label: "Claude", session_id: null, role: "group" } as never, { id: crypto.randomUUID(), chat_id: id, account_id: "a3", backend: "codex", label: "ChatGPT", session_id: null, role: "group" } as never);
         messages.push({ id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "user", label: "You", text: "Plan the bridge level", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "seat", label: "Coordinator", text: "Two workers: terrain and props.", status: "done", exchange: 0, created_at: Date.now() } as never, { id: crypto.randomUUID(), chat_id: id, seat_id: null, speaker: "system", label: "", text: "Group chat opened from the project chat, with its last 2 messages. Everyone sees the project's instructions and files.", status: "done", exchange: 0, created_at: Date.now() } as never);
         return id;
@@ -276,18 +340,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "mcp_import_candidates": return [{ name: "blender", command: "/home/user/Apps/blender/uv", args: ["run", "blender-mcp"], env: {}, url: null, enabled: true }, { name: "cascadeur", command: null, args: [], env: {}, url: "http://127.0.0.1:8765/mcp", enabled: true }];
       case "decisions_open": return mockDecisions.filter((d) => !d.answer);
       case "decision_answer": { const d = mockDecisions.find((x) => x.id === args.id)!; d.answer = String(args.answer); fire("decision", { decision: d }); return null; }
-      case "project_chat": return {
+      case "project_chat": return args.projectId !== "p1" ? {
+        coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, ...timeline([]), decisions: [],
+      } : {
         coordinator: { ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0 },
         reviewer: { ...mockThreads[1], id: "r1", kind: "reviewer", title: "Reviewer", status: "idle", number: 0 },
         coordinator_running: true, reviewer_running: false,
-        items: [
+        ...timeline([
           { ...item("c0", "user", "You", "Fix the login bug and document the save system."), thread_id: "c1" },
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
           { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
           { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
-        ],
-        decisions: mockDecisions,
+        ]),
+        decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
       case "chat_image_add": return crypto.randomUUID();
       case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
@@ -300,17 +366,31 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "github_issue_update": case "from_issue": case "open_github": case "thread_release": return null;
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
+      case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
-      case "thread_get": { const t = mockThreads.find((x) => x.id === args.id)!; return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
+      case "thread_get": {
+        const thread = mockThreads.find(t => t.id === args.id)!;
+        const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;
+        return {
+          decisions: mockDecisions.filter(d => !d.answer && d.thread_id === thread.id),
+          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), ...(ids ? { items: mockItems.filter(i => i.thread_id === thread.id && i.kind === "assistant" && ids.includes(i.id)) } : {}), running: true,
+          dirty: args.limit ? null : true, git_error: null,
+          delivery: args.limit ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },
+        };
+      }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
+      case "thread_allow_site": throw new Error("No live website request in preview");
       case "thread_answer": { const it = mockItems.find((i) => i.id === args.itemId)!; it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
       case "files_list": return [{ name: "design.md", size: 2048, modified: Date.now(), kind: "markdown" }];
       case "file_read": return { kind: "markdown", content: "# Design\n\nThe plan.", truncated: false };
-      case "thread_send": case "thread_stop": case "thread_interrupt": case "thread_resume": case "thread_mark_done": return null;
+      case "thread_stop": case "thread_interrupt":
+        if (!mockThreads.some(t => t.id === args.id && t.kind === "worker")) throw new Error("Use the project seat controls for this thread");
+        return null;
+      case "thread_send": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
-          chat = { id: crypto.randomUUID(), project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
+          chat = { id: crypto.randomUUID(), association_generation: 0, project_id: null, kind: "ask", title: String(args.prompt).slice(0, 60), created_at: Date.now(), updated_at: Date.now() };
           chats.push(chat);
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
@@ -348,7 +428,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
       case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
-      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
+      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {
         const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group")!;
         const m = addMsg({ chat_id: String(args.chatId), seat_id: s.id, speaker: "summary", label: s.label, status: "running" });
@@ -359,5 +439,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();
+  if (cmd === "project_chat" || cmd === "thread_get" || cmd === "chat_get") {
+    const view = r as Record<string, unknown>;
+    const rows = cmd === "chat_get" ? "messages" : "items";
+    // Mock project rows are generated with a fresh timestamp on every call.
+    const revision = JSON.stringify([cmd, args.id ?? args.projectId, args.limit, (view.chat as Chat | undefined)?.association_generation, view[rows]],
+      (key, value) => cmd === "project_chat" && key === "created_at" ? undefined : value);
+    const unchanged = args.known === revision;
+    return { ...view, revision, unchanged, [rows]: unchanged ? [] : view[rows] } as T;
+  }
   return r as T;
 }

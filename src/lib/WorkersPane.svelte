@@ -19,13 +19,20 @@
 
   // The open project's workers first; done ones last.
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
-  const rows = $derived(
+  const sorted = $derived(
     [...projects.workers].sort((a, b) => {
-      const pa = a.thread.project_id === openProject ? 0 : 1, pb = b.thread.project_id === openProject ? 0 : 1;
       const da = a.thread.status === "done" ? 1 : 0, db = b.thread.status === "done" ? 1 : 0;
-      return pa - pb || da - db || (b.thread.updated_at ?? 0) - (a.thread.updated_at ?? 0);
+      return da - db || (b.thread.updated_at ?? 0) - (a.thread.updated_at ?? 0);
     }),
   );
+  // Selection only partitions the already sorted snapshot.
+  const rows = $derived.by(() => {
+    if (!openProject) return sorted;
+    const first: typeof sorted = [], rest: typeof sorted = [];
+    for (const row of sorted) (row.thread.project_id === openProject ? first : rest).push(row);
+    return first.concat(rest);
+  });
+  const activeThread = $derived(app.view.kind === "thread" ? app.view.id : null);
 </script>
 
 {#if devices.length}
@@ -43,7 +50,7 @@
   <div class="rows">
     {#each rows as w (w.thread.id)}
       {@const t = w.thread}
-      <button class="ghost wrow" class:on={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
+      <button class="ghost wrow" class:on={activeThread === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: t.project_id })}>
         <div class="row">
           <BackendMark kind={t.backend} size={14} />
           <strong class="grow name">{t.cloud ? "☁ " : ""}{t.title}</strong>

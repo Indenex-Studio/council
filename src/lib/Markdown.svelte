@@ -1,7 +1,7 @@
 <script lang="ts">
   import { renderMarkdown } from "./markdown";
-  let { text }: { text: string } = $props();
-  const html = $derived(renderMarkdown(text));
+  let { text, streaming = false }: { text: string; streaming?: boolean } = $props();
+  const html = $derived(renderMarkdown(text, !streaming));
   let root: HTMLDivElement | undefined = $state();
 
   // A Copy button on each code block (added after each render).

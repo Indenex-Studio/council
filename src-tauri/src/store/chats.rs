@@ -9,6 +9,7 @@ use serde::Serialize;
 pub struct Chat {
     pub id: String,
     pub project_id: Option<String>,
+    pub association_generation: i64,
     pub kind: String, // ask | group | project
     pub title: String,
     pub created_at: i64,
@@ -56,7 +57,7 @@ pub struct NewMessage<'a> {
 }
 
 fn chat_row(r: &Row) -> rusqlite::Result<Chat> {
-    Ok(Chat { id: r.get(0)?, project_id: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)? })
+    Ok(Chat { id: r.get(0)?, project_id: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)?, association_generation: r.get(6)? })
 }
 fn seat_row(r: &Row) -> rusqlite::Result<Seat> {
     Ok(Seat { id: r.get(0)?, chat_id: r.get(1)?, account_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(), backend: r.get(3)?, label: r.get(4)?, session_id: r.get(5)?, role: r.get(6)? })
@@ -76,7 +77,7 @@ fn msg_row(r: &Row) -> rusqlite::Result<Message> {
         created_at: r.get(10)?,
     })
 }
-const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at";
+const CHAT_COLS: &str = "id, project_id, kind, title, created_at, updated_at, association_generation";
 const SEAT_COLS: &str = "id, chat_id, account_id, backend, label, session_id, role";
 const MSG_COLS: &str = "id, chat_id, seat_id, speaker, label, text, status, elapsed_ms, error, exchange, created_at";
 
@@ -103,8 +104,41 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>) -> Result<()> {
-        self.conn().execute("UPDATE chats SET project_id = ?1 WHERE id = ?2", params![project_id, id])?;
+    // GROUP_LINK is held through dispatch on desktop and Remote. A project
+    // ID alone cannot distinguish a delayed action after an A-B-A relink.
+    pub fn check_chat_project(&self, id: &str, expected: Option<&str>, generation: i64) -> Result<Chat> {
+        let chat = self.chat(id)?;
+        if chat.project_id.as_deref() != expected || chat.association_generation != generation {
+            bail!("The chat changed projects. Reopen it before continuing.");
+        }
+        Ok(chat)
+    }
+
+    pub fn check_chat_source(&self, kind: Option<&str>, id: Option<&str>, project: &str, generation: Option<i64>) -> Result<()> {
+        if kind == Some("chat") {
+            self.check_group_dispatch(id.context("Missing source chat")?, Some(project), generation.context("Missing chat generation")?)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_group_dispatch(&self, id: &str, project: Option<&str>, generation: i64) -> Result<()> {
+        if self.check_chat_project(id, project, generation)?.kind != "group" {
+            bail!("Not a group chat");
+        }
+        Ok(())
+    }
+
+    pub fn has_running_message(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ?1 AND status = 'running')", [id], |r| r.get(0))?)
+    }
+
+    pub fn set_chat_project_opt(&self, id: &str, project_id: Option<&str>, expected: Option<&str>, generation: i64) -> Result<()> {
+        if self.conn().execute(
+            "UPDATE chats SET project_id=?1 WHERE id=?2 AND kind='group' AND project_id IS ?3 AND association_generation=?4",
+            params![project_id, id, expected, generation],
+        )? != 1 {
+            bail!("The group chat changed projects. Reopen it before continuing.");
+        }
         Ok(())
     }
 
@@ -142,12 +176,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_chat(&self, id: &str) -> Result<()> {
-        let c = self.conn();
-        c.execute("DELETE FROM events WHERE owner_kind = 'seat' AND owner_id IN (SELECT id FROM seats WHERE chat_id = ?1)", params![id])?;
-        if c.execute("DELETE FROM chats WHERE id = ?1", params![id])? == 0 {
-            bail!("no chat with id {id}");
+    pub fn delete_chat(&self, id: &str, expected: Option<&str>, generation: i64) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM events WHERE owner_kind = 'seat' AND owner_id IN (SELECT id FROM seats WHERE chat_id = ?1)", params![id])?;
+        if tx.execute("DELETE FROM chats WHERE id=?1 AND project_id IS ?2 AND association_generation=?3", params![id, expected, generation])? != 1 {
+            bail!("The chat changed projects or was deleted. Reopen it before continuing.");
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -220,6 +256,90 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// An expanded view already has the rows through `after`. Page forward
+    /// without rescanning history, and patch earlier retries by primary key.
+    pub fn message_changes(&self, chat_id: &str, after: &str, refresh: &[String], limit: u32, running_after: Option<&str>) -> Result<(Vec<Message>, bool, Option<String>)> {
+        let c = self.conn();
+        let cursor: i64 = c.query_row("SELECT rowid FROM messages WHERE chat_id=?1 AND id=?2",
+            params![chat_id, after], |r| r.get(0)).context("Invalid chat cursor")?;
+        let n = limit.clamp(1, 120) as usize;
+        let mut query = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3"))?;
+        let mut added = query.query_map(params![chat_id, cursor, (n + 1) as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = added.len() > n;
+        added.truncate(n);
+
+        // A new retry can begin on a previously completed row. The partial
+        // running index keeps this independent of the total history size.
+        // Use the stable row key even if the previous page's last retry
+        // finishes between reads. An offset would skip a still-running row.
+        let lower: i64 = match running_after {
+            Some(id) => c.query_row("SELECT rowid FROM messages WHERE chat_id=?1 AND id=?2 AND rowid<=?3",
+                params![chat_id, id, cursor], |r| r.get(0)).context("Invalid running cursor")?,
+            None => 0,
+        };
+        let mut running = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND status='running' AND rowid<=?2 AND rowid>?3 ORDER BY rowid LIMIT ?4"))?;
+        let mut changed = running.query_map(params![chat_id, cursor, lower, (n + 1) as i64], msg_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (changed.len() > n).then(|| changed[n - 1].id.clone());
+        changed.truncate(n);
+        let mut lookup = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id=?1 AND id=?2 AND rowid<=?3"))?;
+        for id in refresh.iter().take(n) {
+            if !changed.iter().any(|m| &m.id == id) {
+                if let Some(m) = lookup.query_row(params![chat_id, id, cursor], msg_row).optional()? {
+                    changed.push(m);
+                }
+            }
+        }
+        changed.append(&mut added);
+        Ok((changed, more, next))
+    }
+
+    /// Walk the chat index backwards, stopping between exchanges for side-by-side Ask.
+    pub fn recent_messages(&self, chat_id: &str, limit: u32, ask: bool) -> Result<(Vec<Message>, bool)> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id = ?1 ORDER BY rowid DESC"))?;
+        let mut messages: Vec<Message> = Vec::new();
+        let mut more = false;
+        for row in st.query_map(params![chat_id], msg_row)? {
+            let m = row?;
+            if messages.len() >= limit.max(1) as usize && (!ask || messages.last().map(|last| last.exchange) != Some(m.exchange)) {
+                more = true;
+                break;
+            }
+            messages.push(m);
+        }
+        messages.reverse();
+        if more {
+            // A retry may still be running outside the current window.
+            let mut pending = c.prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE chat_id = ?1 AND status = 'running' ORDER BY rowid"))?;
+            let mut earlier = Vec::new();
+            for row in pending.query_map(params![chat_id], msg_row)? {
+                let m = row?;
+                if !messages.iter().any(|other| other.id == m.id) {
+                    earlier.push(m);
+                }
+            }
+            earlier.append(&mut messages);
+            messages = earlier;
+        }
+        Ok((messages, more))
+    }
+
+    pub fn latest_summary(&self, chat_id: &str) -> Result<Option<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT text FROM messages WHERE chat_id = ?1 AND speaker = 'summary' AND status = 'done' ORDER BY rowid DESC")?;
+        for row in st.query_map(params![chat_id], |r| r.get::<_, String>(0))? {
+            let text = row?;
+            if !text.trim().is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn has_answer(&self, chat_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ?1 AND speaker = 'seat' AND status = 'done')", params![chat_id], |r| r.get(0))?)
+    }
+
     /// Replies left "running" by a crash or quit are not running any more.
     pub fn mark_interrupted(&self) -> Result<usize> {
         Ok(self.conn().execute("UPDATE messages SET status = 'stopped', error = 'Council was closed while this reply was running' WHERE status = 'running'", [])?)
@@ -252,6 +372,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn round_rejects_a_relinked_post_even_before_notifications_arrive() {
+        let s = Store::in_memory().unwrap();
+        let id = s.create_chat("group", "Context").unwrap().id;
+        s.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'First', 1), ('B', 'Second', 1)", []).unwrap();
+        s.set_chat_project(&id, "A").unwrap();
+        let posted = s.chat(&id).unwrap().association_generation;
+        s.check_group_dispatch(&id, Some("A"), posted).unwrap();
+        s.set_chat_project_opt(&id, Some("B"), Some("A"), posted).unwrap();
+        s.set_chat_project_opt(&id, Some("A"), Some("B"), posted + 1).unwrap();
+        assert!(s.check_group_dispatch(&id, Some("A"), posted).is_err());
+        s.check_group_dispatch(&id, Some("A"), posted + 2).unwrap();
+        assert!(s.delete_chat(&id, Some("A"), posted).is_err());
+        assert!(s.set_chat_project_opt(&id, None, Some("A"), posted).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", Some(posted)).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", None).is_err());
+        s.set_chat_project_opt(&id, None, Some("A"), posted + 2).unwrap();
+        assert!(s.check_group_dispatch(&id, None, 0).is_err());
+        s.check_group_dispatch(&id, None, posted + 3).unwrap();
+    }
+
+    #[test]
+    fn group_actions_require_the_current_association_including_unlinked() {
+        let s = Store::in_memory().unwrap();
+        let id = s.create_chat("group", "Context").unwrap().id;
+        s.check_group_dispatch(&id, None, 0).unwrap();
+        assert!(s.check_group_dispatch(&id, Some("A"), 0).is_err());
+        s.conn().execute("INSERT INTO projects(id, name, created_at) VALUES ('A', 'Test', 1)", []).unwrap();
+        s.set_chat_project_opt(&id, Some("A"), None, 0).unwrap();
+        assert!(s.check_group_dispatch(&id, None, 1).is_err());
+        assert!(s.check_group_dispatch(&id, Some("B"), 1).is_err());
+        s.check_group_dispatch(&id, Some("A"), 1).unwrap();
+        s.check_chat_source(Some("chat"), Some(&id), "A", Some(1)).unwrap();
+        assert!(s.check_chat_source(Some("chat"), None, "A", Some(1)).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "B", Some(1)).is_err());
+        assert!(s.check_chat_project(&id, None, 1).is_err());
+        s.set_chat_project_opt(&id, None, Some("A"), 1).unwrap();
+        assert!(s.check_chat_project(&id, Some("A"), 2).is_err());
+        assert!(s.check_chat_source(Some("chat"), Some(&id), "A", Some(2)).is_err());
+        s.check_chat_project(&s.create_chat("ask", "Ask").unwrap().id, None, 0).unwrap();
+        assert!(!s.has_running_message(&id).unwrap());
+        s.add_message(NewMessage { chat_id: &id, seat_id: None, speaker: "summary", label: "", text: "", status: "running", exchange: 0 }).unwrap();
+        assert!(s.has_running_message(&id).unwrap());
+    }
+
+    #[test]
+    fn running_pages_survive_completion_at_the_boundary() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_chat("ask", "A").unwrap();
+        let ids: Vec<_> = (0..81).map(|i| s.add_message(NewMessage {
+            chat_id: &a.id, seat_id: None, speaker: "seat", label: "", text: "old", status: "done", exchange: i,
+        }).unwrap().id).collect();
+        for id in &ids { s.restart_message(id).unwrap(); }
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        for size in [40, 40, 1] {
+            let (page, more, next) = s.message_changes(&a.id, &ids[80], &[], 40, after.as_deref()).unwrap();
+            assert_eq!(page.len(), size);
+            assert!(!more);
+            seen.extend(page.into_iter().map(|m| m.id));
+            if let Some(id) = &next { s.finish_message(id, "finished", "done", None, None).unwrap(); }
+            after = next;
+        }
+        assert!(after.is_none());
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn expanded_changes_page_forward_and_refresh_only_this_chats_retries() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_chat("group", "A").unwrap();
+        let b = s.create_chat("group", "B").unwrap();
+        let add = |id: &str| s.add_message(NewMessage { chat_id: id, seat_id: None, speaker: "seat", label: "", text: "row", status: "done", exchange: 0 }).unwrap().id;
+        let old = add(&a.id);
+        let cursor = add(&a.id);
+        let foreign = add(&b.id);
+        let later: Vec<_> = (0..5).map(|_| add(&a.id)).collect();
+        s.restart_message(&old).unwrap();
+        let (first, more, _) = s.message_changes(&a.id, &cursor, &[], 3, None).unwrap();
+        assert!(more);
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0].status, "running");
+        assert_eq!(first[3].id, later[2]);
+        s.finish_message(&old, "final", "done", None, None).unwrap();
+        let (last, more, _) = s.message_changes(&a.id, &later[2], &[old, foreign.clone()], 3, None).unwrap();
+        assert!(!more);
+        assert_eq!(last.len(), 3);
+        assert_eq!(last[0].text, "final");
+        assert_eq!(last[2].id, later[4]);
+        assert!(s.message_changes(&a.id, &foreign, &[], 3, None).is_err());
+    }
+
+    #[test]
+    fn recent_messages_keep_exchanges_and_older_retries() {
+        let s = Store::in_memory().unwrap();
+        let c = s.create_chat("ask", "Test").unwrap();
+        for exchange in 0..4 {
+            for speaker in ["user", "seat"] {
+                let status = if exchange == 0 && speaker == "seat" { "running" } else { "done" };
+                s.add_message(NewMessage { chat_id: &c.id, seat_id: None, speaker, label: "", text: "test", status, exchange }).unwrap();
+            }
+        }
+        let (ms, more) = s.recent_messages(&c.id, 3, true).unwrap();
+        assert!(more && s.has_answer(&c.id).unwrap());
+        assert_eq!(ms.iter().map(|m| m.exchange).collect::<Vec<_>>(), [0, 2, 2, 3, 3]);
+        assert_eq!(s.recent_messages(&c.id, 3, false).unwrap().0.len(), 4);
+        assert_eq!(s.recent_messages(&c.id, 8, true).unwrap(), (s.messages(&c.id).unwrap(), false));
+    }
+
+    #[test]
     fn chat_seat_message_lifecycle() {
         let s = Store::in_memory().unwrap();
         let c = s.create_chat("ask", "Hello").unwrap();
@@ -268,7 +497,9 @@ mod tests {
         assert_eq!(ms.len(), 2);
         assert_eq!((ms[1].text.as_str(), ms[1].status.as_str(), ms[1].elapsed_ms), ("hello", "done", Some(1200)));
 
+        let before = s.chat_revision(&c.id).unwrap();
         s.restart_message(&r.id).unwrap();
+        assert_eq!(s.chat_revision(&c.id).unwrap(), before + 1);
         assert_eq!(s.message(&r.id).unwrap().status, "running");
         assert_eq!(s.mark_interrupted().unwrap(), 1);
 
@@ -279,7 +510,7 @@ mod tests {
         assert_eq!(s.recent_chats(10).unwrap().len(), 1);
         s.set_chat_kind(&c.id, "group").unwrap();
         assert_eq!(s.chat(&c.id).unwrap().kind, "group");
-        s.delete_chat(&c.id).unwrap();
+        s.delete_chat(&c.id, None, 0).unwrap();
         assert!(s.chat(&c.id).is_err());
         assert!(s.messages(&c.id).unwrap().is_empty(), "messages cascade");
         assert_eq!(s.event_count(&seat.id), 0);

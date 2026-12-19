@@ -723,20 +723,22 @@ async fn ask_user(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<String>
 
 /// Show a decision card and wait (up to ASK_WAIT) for the user's answer.
 async fn wait_decision(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, question: &str) -> Result<String> {
+    let seat = st.store.thread(&g.thread_id)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
     let sink = st.sink();
-    let before = st.store.thread(&g.thread_id).map(|t| t.status).unwrap_or_default();
-    let _ = st.store.set_thread_status(&g.thread_id, "waiting_for_you", None);
-    emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you"}));
-    projects::status_changed(st, &g.thread_id, &before, "waiting_for_you");
+    if st.store.set_run_status(&g.thread_id, seat.generation, "waiting_for_you", None).unwrap_or(false) {
+        emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you", "generation": seat.generation, "project_id": seat.project_id}));
+        projects::status_changed(st, &g.thread_id, &seat.status, "waiting_for_you");
+    }
     sink("decision", json!({"decision": d}));
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);
     let answer = tokio::time::timeout(ASK_WAIT, rx).await;
     st.decision_waiters.lock().await.remove(&d.id);
-    let _ = st.store.set_thread_status(&g.thread_id, "working", None);
-    emit(&sink, &g.thread_id, "status", json!({"status": "working"}));
-    projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
+    if st.store.set_run_status(&g.thread_id, seat.generation, "working", None).unwrap_or(false) {
+        emit(&sink, &g.thread_id, "status", json!({"status": "working", "generation": seat.generation, "project_id": seat.project_id}));
+        projects::status_changed(st, &g.thread_id, "waiting_for_you", "working");
+    }
     match answer {
         Ok(Ok(a)) => Ok(format!("The user answered: {a}")),
         _ => Ok("The user hasn't answered yet. Their answer will be sent to you as a message when they reply. Stop here and wait for it.".into()),

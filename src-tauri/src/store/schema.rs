@@ -249,6 +249,50 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
+    // Recent seat timelines, mirrored user prompts and outstanding actions.
+    r#"
+    CREATE INDEX timeline_time ON thread_items(thread_id, created_at);
+    CREATE INDEX timeline_prompt ON thread_items(thread_id, json_extract(CASE WHEN json_valid(data) THEN data END, '$.chat')) WHERE kind = 'user';
+    CREATE INDEX timeline_open ON thread_items(thread_id) WHERE kind = 'approval' AND status = 'open';
+    CREATE INDEX messages_running ON messages(chat_id) WHERE status = 'running';
+    CREATE INDEX messages_summary ON messages(chat_id) WHERE speaker = 'summary' AND status = 'done';
+    CREATE INDEX messages_answered ON messages(chat_id) WHERE speaker = 'seat' AND status = 'done';
+    CREATE INDEX decisions_pending ON decisions(project_id, ts) WHERE answer IS NULL;
+    "#,
+    // Per-conversation validators. In-place changes (including answered approvals and
+    // finished replies) count even when neither the last row nor its timestamp changes.
+    r#"
+    ALTER TABLE threads ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER thread_items_rev_insert AFTER INSERT ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = new.thread_id;
+    END;
+    CREATE TRIGGER thread_items_rev_update AFTER UPDATE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id IN (old.thread_id, new.thread_id);
+    END;
+    CREATE TRIGGER thread_items_rev_delete AFTER DELETE ON thread_items BEGIN
+        UPDATE threads SET history_rev = history_rev + 1 WHERE id = old.thread_id;
+    END;
+    ALTER TABLE chats ADD COLUMN history_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_rev_insert AFTER INSERT ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = new.chat_id;
+    END;
+    CREATE TRIGGER messages_rev_update AFTER UPDATE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id IN (old.chat_id, new.chat_id);
+    END;
+    CREATE TRIGGER messages_rev_delete AFTER DELETE ON messages BEGIN
+        UPDATE chats SET history_rev = history_rev + 1 WHERE id = old.chat_id;
+    END;
+    "#,
+    // A thread ID survives worker restarts and project seat account changes.
+    "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    // A chat can move away and back while the client is awaiting a post.
+    r#"
+    ALTER TABLE chats ADD COLUMN association_generation INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER chat_association_changed AFTER UPDATE OF project_id ON chats
+    WHEN old.project_id IS NOT new.project_id BEGIN
+        UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -264,6 +308,37 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upgrade_from_0_1_45_preserves_history_and_tracks_in_place_edits() {
+        const PREVIOUS: usize = 15;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..PREVIOUS] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", PREVIOUS as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at) VALUES ('p', 'Project', 1);
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'read_only', 'working', 'user');
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'approval', 'open', 'Review', 1);
+            INSERT INTO chats(id, project_id, kind, created_at) VALUES ('c', 'p', 'group', 1);
+            INSERT INTO messages(id, chat_id, speaker, text, status, created_at)
+                VALUES ('m', 'c', 'seat', 'Partial', 'running', 1);
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        let revisions = || c.query_row(
+            "SELECT t.history_rev, c.history_rev FROM threads t, chats c WHERE t.id='t' AND c.id='c'",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(revisions(), (0, 0));
+        assert_eq!(c.execute("UPDATE thread_items SET status='approved' WHERE id='a' AND status='open' AND text='Review'", []).unwrap(), 1);
+        assert_eq!(revisions(), (1, 0));
+        assert_eq!(c.execute("UPDATE messages SET status='done' WHERE id='m' AND status='running' AND text='Partial'", []).unwrap(), 1);
+        super::migrate(&c).unwrap();
+        assert_eq!(revisions(), (1, 1));
+    }
+
     #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

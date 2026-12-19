@@ -48,6 +48,16 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    // Read before the rows. A concurrent write can force a redundant refresh but
+    // cannot stamp an old result with the new revision.
+    pub fn thread_revision(&self, id: &str) -> Result<i64> {
+        Ok(self.conn().query_row("SELECT history_rev FROM threads WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    pub fn chat_revision(&self, id: &str) -> Result<i64> {
+        Ok(self.conn().query_row("SELECT history_rev FROM chats WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
     /// Rows changed through this connection since it opened (to notice changes worth syncing).
     pub fn change_count(&self) -> u64 {
         self.conn.lock().unwrap_or_else(|e| e.into_inner()).total_changes()
