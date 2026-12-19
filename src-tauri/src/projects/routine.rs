@@ -65,7 +65,9 @@ pub fn stamp(st: &AppState, t: &Thread) -> Result<String> {
     // Legacy sessions carry no scoped authority. First opt-in invalidates every legacy launch.
     // A project seat must also pause on a workspace or account change before
     // the project's first grant, so its live session can never follow the move.
-    if !scoped && t.kind == "worker" {
+    // Read-only workers can record publication verdicts even before opt-in.
+    // Bind them to the same review policy as dedicated reviewer seats.
+    if !scoped && t.kind == "worker" && t.profile != "read_only" {
         return Ok("legacy".into());
     }
     let now = now_ms();

@@ -388,6 +388,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec,
                         break;
                     }
                     Some(Cmd::Stop) | None => {
+                        // Also fence a closed command channel or a direct Stop.
+                        st.grants.revoke_thread(&thread_id);
                         ctx.stopping = true;
                         terminate(pid);
                         break;

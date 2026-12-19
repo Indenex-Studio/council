@@ -1011,7 +1011,12 @@ mod github_tool_tests {
     #[tokio::test]
     async fn delayed_review_cannot_outlive_session_policy_or_target() {
         let _one = crate::github::fake_gh_tests::FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
-        for change in ["revoke", "replace", "expiry", "policy", "grant", "stop", "branch", "sha", "pass", "fail"] {
+        let scoped = ["revoke", "replace", "expiry", "policy", "grant", "stopped", "stop", "branch", "sha", "pass", "fail"];
+        let legacy = ["stop", "policy", "pass"];
+        for (kind, grants, change) in scoped.map(|c| ("reviewer", true, c)).into_iter()
+            .chain(legacy.map(|c| ("reviewer", false, c)))
+            .chain(legacy.map(|c| ("worker", false, c)))
+        {
             let start = crate::store::now_ms();
             routine::STAMP_TIME.scope(std::cell::Cell::new(start), async {
                 let dir = tempfile::tempdir().unwrap();
@@ -1019,7 +1024,7 @@ mod github_tool_tests {
                 let p = st.store.create_project(&ProjectInput {
                     name: "Fixture".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default()
                 }).unwrap();
-                let r = st.store.create_thread_kind(&p.id, "Reviewer", "-", "claude", "a", None, "read_only", "user", "reviewer").unwrap();
+                let r = st.store.create_thread_kind(&p.id, "Reviewer", "-", "claude", "a", None, "read_only", "user", kind).unwrap();
                 st.store.set_thread_worktree(&r.id, "/fixture", None, None).unwrap();
                 let r = st.store.thread(&r.id).unwrap();
                 let t = st.store.create_thread(&p.id, "Work", "-", "codex", "b", None, "edit_in_worktree", "user").unwrap();
@@ -1027,14 +1032,21 @@ mod github_tool_tests {
                 st.store.set_thread_status(&t.id, "stopped", None).unwrap();
                 let t = st.store.thread(&t.id).unwrap();
                 let expiry = start + 600_000;
-                routine::save(&st, vec![], vec![routine::Grant {
-                    scope: routine::scope(&r).unwrap(), tool: "github_issue_list".into(),
-                    operation: council_permissions::Operation::Github, target: "X/H".into(),
-                    persistent: false, expires_ms: Some(expiry), revoked: false, argv: vec![],
-                }]).unwrap();
-                let g = Grant { session: "first".into(), thread_id: r.id.clone(), owner: Owner::Reviewer,
+                if grants {
+                    routine::save(&st, vec![], vec![routine::Grant {
+                        scope: routine::scope(&r).unwrap(), tool: "github_issue_list".into(),
+                        operation: council_permissions::Operation::Github, target: "X/H".into(),
+                        persistent: false, expires_ms: Some(expiry), revoked: false, argv: vec![],
+                    }]).unwrap();
+                }
+                let owner = if kind == "worker" { Owner::Worker } else { Owner::Reviewer };
+                let g = Grant { session: "first".into(), thread_id: r.id.clone(), owner,
                     policy: routine::stamp(&st, &r).unwrap(), project_id: p.id.clone() };
                 let token = st.grants.issue(g.clone());
+                // Keep cleanup pending until the review has returned. No terminal
+                // status or process-exit callback can mask a delayed revocation.
+                let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+                st.workers.lock().await.insert(r.id.clone(), tx);
                 let (started, waiting) = tokio::sync::oneshot::channel();
                 let (release, resume) = tokio::sync::oneshot::channel();
                 let lookup = async {
@@ -1056,15 +1068,29 @@ mod github_tool_tests {
                             assert!(st.grants.get(&token).is_none() && st.grants.get(&new).is_some());
                         }
                         "expiry" => routine::STAMP_TIME.with(|clock| clock.set(expiry)),
-                        "policy" => st.settings.write().unwrap().reviewer_rules.push_str("changed"),
+                        "policy" => {
+                            st.settings.write().unwrap().reviewer_rules.push_str("changed");
+                            assert!(st.grants.active(&g));
+                            assert!(!routine::current(&st, &r.id, &g.policy), "{kind}, grants={grants}");
+                        }
                         "grant" => routine::invalidate(&st, Some(&p.id)).unwrap(),
-                        "stop" => st.store.set_thread_status(&r.id, "stopped", None).unwrap(),
+                        "stop" => {
+                            projects::stop(&st, &r.id).await.unwrap();
+                            assert!(matches!(commands.try_recv(), Ok(projects::worker::Cmd::Stop)));
+                            assert!(!st.grants.active(&g));
+                            assert!(routine::current(&st, &r.id, &g.policy));
+                        }
+                        "stopped" => st.store.set_thread_status(&r.id, "stopped", None).unwrap(),
                         "branch" => st.store.set_thread_cloud(&t.id, None, "other", "main").unwrap(),
                         _ => {}
                     }
                     release.send(()).unwrap();
                 };
                 let (result, _) = tokio::join!(review, retire);
+                if change == "stop" {
+                    assert!(st.workers.lock().await.contains_key(&r.id));
+                    assert_eq!(st.store.thread(&r.id).unwrap().status, "starting");
+                }
                 assert!(std::fs::read_to_string(log).unwrap().contains("repos/X/H/branches/topic"));
                 let rows = st.store.items(&t.id, None).unwrap();
                 if matches!(change, "pass" | "fail") {

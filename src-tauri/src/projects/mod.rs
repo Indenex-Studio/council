@@ -845,6 +845,11 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let tx = w.get(thread_id).context("This worker isn't running")?;
+    // Retire MCP authority before even queuing Stop. Holding the registry lock
+    // binds this to the current worker, even if process cleanup takes seconds.
+    if matches!(cmd, Cmd::Stop) {
+        st.grants.revoke_thread(thread_id);
+    }
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
