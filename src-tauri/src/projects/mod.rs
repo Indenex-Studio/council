@@ -989,7 +989,7 @@ pub fn delivery_of(t: &Thread) -> Option<git::Delivery> {
     if !remote && !wt.is_dir() {
         return None;
     }
-    git::delivery(wt, branch, t.base.as_deref()?, t.start_sha.as_deref()).ok()
+    git::delivery(wt, branch, t.base.as_deref().unwrap_or_default(), t.start_sha.as_deref()).ok()
 }
 
 pub fn changes(st: &AppState, thread_id: &str) -> Result<Vec<git::FileChange>> {

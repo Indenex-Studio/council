@@ -18,24 +18,32 @@ pub struct Delivery {
 pub fn delivery(wt: &Path, branch: &str, base: &str, start: Option<&str>) -> Result<Delivery> {
     let status = git(wt, &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"])?;
     let field = |prefix: &str| status.lines().find_map(|s| s.strip_prefix(prefix));
-    ensure!(field("# branch.head ") == Some(branch), "Worker branch changed");
-    let head = field("# branch.oid ").filter(|s| valid_sha(s)).context("Missing worker HEAD")?;
+    // A switched, detached or unborn HEAD still has observable worktree state.
+    // Only failure of status itself should prevent a dirty-worktree warning.
     let uncommitted = status.lines().any(|s| !s.starts_with("# "));
+    let mut result = Delivery { uncommitted, commits: None, unpushed: None, pushed: false };
 
     // One successful enumeration distinguishes absent refs from an unreachable device.
     let local = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
     let published = format!("refs/remotes/origin/{branch}");
-    let refs = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published])?;
+    let Ok(refs) = git(wt, &["for-each-ref", "--format=%(refname) %(objectname)", &local, &upstream, &published]) else {
+        return Ok(result);
+    };
     let lookup = |name: &str| refs.lines().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == name).map(|(_, sha)| sha);
     let pushed = lookup(&published);
-    let counts = start.filter(|s| valid_sha(s)).and_then(|sha| counts(wt, branch, base, head, sha, lookup(&local), lookup(&upstream), pushed).ok());
-    Ok(Delivery {
-        uncommitted,
-        commits: counts.map(|c| c.0),
-        unpushed: counts.map(|c| c.1),
-        pushed: pushed.is_some(),
-    })
+    result.pushed = pushed.is_some();
+    if base.is_empty() || field("# branch.head ") != Some(branch) {
+        return Ok(result);
+    }
+    let head = field("# branch.oid ").filter(|s| valid_sha(s));
+    if let (Some(head), Some(start)) = (head, start.filter(|s| valid_sha(s))) {
+        if let Ok((commits, unpushed)) = counts(wt, branch, base, head, start, lookup(&local), lookup(&upstream), pushed) {
+            result.commits = Some(commits);
+            result.unpushed = Some(unpushed);
+        }
+    }
+    Ok(result)
 }
 
 fn counts(wt: &Path, branch: &str, base_name: &str, head: &str, start: &str, local: Option<&str>, upstream: Option<&str>, published: Option<&str>) -> Result<(i64, i64)> {
@@ -259,6 +267,29 @@ mod tests {
     }
 
     #[test]
+    fn changed_or_detached_branch_preserves_dirty_warnings() {
+        let repo = temp_repo();
+        let r = repo.path();
+        let w = r.join("worker");
+        add_worktree(r, &w, "worker", "main").unwrap();
+        let start = head_sha(&w).unwrap();
+        git(&w, &["checkout", "-qb", "other"]).unwrap();
+        commit(&w);
+        let check = || delivery(&w, "worker", "main", Some(&start)).unwrap();
+        let clean = check();
+        assert_eq!((clean.commits, clean.unpushed, clean.summary()), (None, None, None));
+        std::fs::write(w.join("a.txt"), "modified").unwrap();
+        let d = check();
+        assert!(d.uncommitted);
+        assert_eq!((d.commits, d.unpushed), (None, None));
+        assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
+        git(&w, &["checkout", "-q", "--detach"]).unwrap();
+        let detached = check();
+        assert_eq!((detached.commits, detached.unpushed), (None, None));
+        assert_eq!(detached.summary().as_deref(), Some("uncommitted changes"));
+    }
+
+    #[test]
     fn uncertain_history_never_generates_commit_alerts() {
         let repo = temp_repo();
         let r = repo.path();
@@ -274,7 +305,6 @@ mod tests {
         std::fs::write(w.join("dirty"), "change").unwrap();
         let d = delivery(&w, "worker", "main", None).unwrap();
         assert_eq!(d.summary().as_deref(), Some("uncommitted changes"));
-        assert!(delivery(&w, "other", "main", None).is_err());
         assert!(delivery(&r.join("missing"), "worker", "main", None).is_err());
     }
 }
