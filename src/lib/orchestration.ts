@@ -53,6 +53,18 @@ export interface Agent {
   reason: string | null;
 }
 
+// Shared by project threads and Ask/group seats. A seat ID is a thread_id
+// in the native orchestration API, even before a CLI session is confirmed.
+export interface RoutingTarget {
+  id: string;
+  backend: Provider;
+  account_id: string | null;
+  generation?: number;
+  label?: string;
+  kind?: string;
+  model?: string | null;
+}
+
 export interface Snapshot {
   policy: Policy;
   models: Model[];
@@ -62,7 +74,7 @@ export interface Snapshot {
 
 export interface Decision {
   status: "selected" | "blocked";
-  provider: Provider;
+  provider: Provider | null;
   model: string | null;
   effort: string | null;
   speed: string | null;
@@ -118,7 +130,8 @@ export async function previewRouting(scope: Scope, backend: Provider, policy?: P
 // No CLI aliases or built-in model catalogue. Only use positive availability
 // evidence for the relevant account, even when two accounts share a provider.
 export function available(model: Model) {
-  return model.available === true && !/fable/i.test(model.id) && model.speeds.includes("standard");
+  return model.available === true && /^[a-z0-9][a-z0-9._\[\]:-]{0,159}$/i.test(model.id) &&
+    !/fable|^auto$/i.test(model.id) && model.speeds.includes("standard");
 }
 
 export function policyProblem(p: Policy, models: Model[]): string {
