@@ -7,6 +7,16 @@ export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
 class Draft {
+  constructor(private key: string) {}
+
+  // Resolve ownership when the recording starts. A deleted draft must never
+  // be recreated or receive text, even if its conversation ID is reused.
+  capture(join: (before: string, text: string) => string) {
+    return (text: string) => {
+      if (drafts.get(this.key) === this) this.text = join(this.text, text);
+    };
+  }
+
   private value = $state("");
   revision = 0;
   posting = $state(false);
@@ -22,7 +32,7 @@ class Draft {
 const drafts = new Map<string, Draft>();
 export function draftFor(key: string) {
   let draft = drafts.get(key);
-  if (!draft) drafts.set(key, draft = new Draft());
+  if (!draft) drafts.set(key, draft = new Draft(key));
   return draft;
 }
 

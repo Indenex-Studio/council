@@ -5,7 +5,7 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
-  import { joinText } from "../lib/voice.svelte";
+  import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { saveMessage } from "../lib/knowledge";
   import { app } from "../lib/state.svelte";
   import { chat, groupDraft } from "../lib/chat.svelte";
@@ -24,6 +24,7 @@
   const association = untrack(() => v.chat.project_id);
   const ready = $derived(chat.contextReady && v.chat.id === id && v.chat.project_id === association);
   const draft = groupDraft(id, association);
+  const onDictation = $derived(draft.capture(joinText));
   let summarizer = $state<string>("");
   let scroller: HTMLElement | undefined = $state();
 
@@ -173,10 +174,10 @@
         {/if}
       {/if}
     </div>
-    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
+    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
       <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
-      <MicButton onText={(t) => (draft.text = joinText(draft.text, t))} />
+      <MicButton onText={onDictation} />
       <select bind:value={to} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}

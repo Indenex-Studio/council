@@ -3,6 +3,14 @@ import { onForget } from "./historyCache";
 // One composer per project in this window. A keyed remount must see pending
 // sends and uploads, but a later edit (even identical text) is a new draft.
 class ProjectDraft {
+  constructor(private id: string) {}
+
+  capture(join: (before: string, text: string) => string) {
+    return (text: string) => {
+      if (drafts.get(this.id) === this) this.text = join(this.text, text);
+    };
+  }
+
   private value = $state("");
   private revision = 0;
   pending = $state<{ id: string; url: string }[]>([]);
@@ -41,7 +49,7 @@ onForget(removal => {
 export function projectDraft(id: string) {
   let draft = drafts.get(id);
   if (!draft) {
-    draft = new ProjectDraft();
+    draft = new ProjectDraft(id);
     drafts.set(id, draft);
   }
   return draft;
