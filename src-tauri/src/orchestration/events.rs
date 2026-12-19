@@ -45,6 +45,43 @@ pub fn begin(
     Ok(g)
 }
 
+/// Cloud resume has no verified model override. Preserve the original task's
+/// selection, including when the operator has since cleared a default.
+pub fn cloud_model(
+    store: &Store,
+    thread: &crate::store::Thread,
+    choice: Choice,
+) -> Result<Option<String>> {
+    ensure!(
+        choice.effort.is_none(),
+        "Cloud launches do not support effort overrides"
+    );
+    if thread.session_id.is_none() {
+        return Ok(choice.model);
+    }
+    let previous: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT body FROM orchestration_runs WHERE id=?",
+            [&thread.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let original = if let Some(s) = &previous {
+        let body: Value = serde_json::from_str(&s)?;
+        body["requested_model"].as_str().map(String::from)
+    } else {
+        thread.model.clone()
+    };
+    ensure!(
+        choice.model.is_none()
+            || choice.model == original
+            || (!choice.scoped_model && previous.is_none() && original.is_none()),
+        "Cannot change a cloud task's model on resume"
+    );
+    Ok(original)
+}
+
 fn row(account: &str, provider: &str, id: &str) -> Value {
     json!({"account_id":account,"provider":provider,"id":id,"available":true,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
 }
@@ -53,6 +90,13 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
     let entries = result["data"].as_array().context("No model list")?;
     let mut c = store.conn();
     let tx = c.transaction()?;
+    // Only replace the cache after receiving a complete list.
+    if result["nextCursor"].is_null() {
+        tx.execute(
+            "DELETE FROM orchestration_models WHERE account=?",
+            [account],
+        )?;
+    }
     for entry in entries {
         let Some(id) = entry["model"]
             .as_str()
@@ -122,7 +166,7 @@ fn usage(v: &Value) -> Option<Value> {
                 }
                 let weekly = match w["windowDurationMins"].as_i64() {
                     Some(10080) => true,
-                    None if name == "secondary" => continue,
+                    None => continue,
                     _ => false,
                 };
                 window(weekly, w["usedPercent"].as_f64(), w["resetsAt"].as_i64());
@@ -173,7 +217,10 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
             .as_str()
             .is_some_and(|wanted| wanted != m);
         if mismatch {
-            body["reason"] = json!("Provider reported a different model")
+            body["reason"] = json!("Provider returned a different ID")
+        }
+        if let Some(e) = v["result"]["reasoningEffort"].as_str() {
+            body["confirmed_effort"] = json!(e);
         }
         c.execute(
             "UPDATE orchestration_runs SET body=? WHERE id=? AND generation=?",
@@ -185,8 +232,21 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
                 params![account, m, row(&account, &provider, m).to_string()],
             )?;
         }
-        if mismatch && provider == "codex" {
-            bail!("Codex reported a different model than requested")
+        // Legacy Claude aliases resolve to a full ID. Never treat another
+        // family (or a different exact ID) as a successful pin.
+        let alias = body["requested_model"].as_str().unwrap_or_default();
+        let family = alias.trim_end_matches("[1m]");
+        let resolved_alias = provider == "claude"
+            && matches!(family, "opus" | "sonnet" | "haiku")
+            && m.split('-').any(|part| part == family);
+        if body["effort"].is_string()
+            && body["confirmed_effort"].is_string()
+            && body["effort"] != body["confirmed_effort"]
+        {
+            bail!("{provider} reported a different effort than requested")
+        }
+        if mismatch && !resolved_alias {
+            bail!("{provider} reported a different model than requested")
         }
     }
     if let Some(mut u) = sample {
@@ -264,6 +324,26 @@ mod tests {
         assert_eq!(u["input_tokens"], 55);
         assert!(u["output_tokens"].is_null() && u["remaining_pct"].is_null());
     }
+    #[test]
+    fn claude_alias_and_exact_pin_are_distinct() {
+        let st = Store::in_memory().unwrap();
+        let a = st.add_account(BackendKind::Claude, "fake", None).unwrap();
+        let init = json!({"type":"system","subtype":"init","model":"claude-sonnet-fixture"});
+        let g = begin(&st, "seat", None, &a, None, Some("sonnet"), None).unwrap();
+        observe(&st, "seat", g, &init).unwrap();
+        let g = begin(
+            &st,
+            "seat",
+            None,
+            &a,
+            None,
+            Some("claude-sonnet-exact"),
+            None,
+        )
+        .unwrap();
+        assert!(observe(&st, "seat", g, &init).is_err());
+    }
+
     #[test]
     fn actual_weekly_windows_are_not_short_windows() {
         for line in [

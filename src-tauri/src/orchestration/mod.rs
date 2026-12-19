@@ -187,6 +187,7 @@ pub fn resolve(
             scoped_model = true;
             model = Some(m.into());
             if v["pinned"] == true {
+                ensure!(pin.is_none() || pin == model, "Conflicting model pins");
                 pin = model.clone()
             }
         }
@@ -303,7 +304,17 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .or(input["account_id"].as_str());
     match resolve(store, s, kind, project, id, explicit, Some(input))
         .and_then(|c| c.check(store, account, kind))
-    {
+        .and_then(|mut c| {
+            if let Some(thread) = t.as_ref().filter(|t| t.cloud) {
+                let model = events::cloud_model(store, thread, c)?;
+                c = Choice {
+                    model,
+                    effort: None,
+                    scoped_model: false,
+                };
+            }
+            Ok(c)
+        }) {
         Ok(c) if c.model.is_some() => Ok(
             json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":"Explicit model"}),
         ),
@@ -371,6 +382,26 @@ mod tests {
         .model
         .is_none());
     }
+    #[test]
+    fn delegation_and_conflicting_pins() {
+        let st = Store::in_memory().unwrap();
+        assert_eq!(delegation_provider(&st, "p").unwrap(), "claude");
+        save(&st,&json!({"scope":"project","project_id":"p","policy":{"provider":"codex","model":"one","pinned":true}})).unwrap();
+        assert_eq!(delegation_provider(&st, "p").unwrap(), "codex");
+        assert_eq!(delegation_provider(&st, "other").unwrap(), "claude");
+        save(&st,&json!({"scope":"agent","thread_id":"t","provider":"codex","policy":{"model":"two","pinned":true}})).unwrap();
+        assert!(resolve(
+            &st,
+            &Settings::default(),
+            BackendKind::Codex,
+            Some("p"),
+            Some("t"),
+            None,
+            None
+        )
+        .is_err());
+    }
+
     #[test]
     fn reject_unsupported_and_never_invent_auto() {
         let st = Store::in_memory().unwrap();

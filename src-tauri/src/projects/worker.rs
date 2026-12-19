@@ -1146,6 +1146,22 @@ mod worker_tests {
     }
 
     #[tokio::test]
+    async fn orchestration_cloud_resume_keeps_original_request() {
+        let (state, mut thread, _) = fixture();
+        let store = &state.store;
+        let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Codex, name: "fake".into(), folder: None };
+        thread.cloud = true;
+        thread.session_id = Some("remote".into());
+        events::begin(store, &thread.id, Some(&thread.project_id), &account, Some(thread.generation), Some("initial"), None).unwrap();
+        let choice = |m: Option<&str>| crate::orchestration::resolve(store, &state.settings(), account.kind, None, None, m, None).unwrap();
+        assert_eq!(events::cloud_model(store, &thread, choice(None)).unwrap().as_deref(), Some("initial"));
+        assert!(events::cloud_model(store, &thread, choice(Some("different"))).is_err());
+        let mut effort = choice(None);
+        effort.effort = Some("medium".into());
+        assert!(events::cloud_model(store, &thread, effort).is_err());
+    }
+
+    #[tokio::test]
     async fn orchestration_switch_preserves_only_same_account() {
         let (state, thread, spec) = fixture();
         let store = &state.store;

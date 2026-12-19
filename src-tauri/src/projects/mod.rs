@@ -481,14 +481,15 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
 pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
-    let model = n.model.filter(|m| !m.trim().is_empty());
-    let mut input = json!({"scope":"agent","thread_id":"pending","provider":account.kind.as_str(),"policy":options});
-    let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some("pending"), model.as_deref(), Some(&input))?;
+    let model = n.model.filter(|m| !m.is_empty());
+    let pending = uuid::Uuid::new_v4().to_string();
+    let mut input = json!({"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options});
+    let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&pending), model.as_deref(), Some(&input))?;
     if n.cloud && choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
-    input["policy"].as_object_mut().unwrap().retain(|k, _| k == "effort" || k == "speed");
+    input["policy"].as_object_mut().context("Invalid launch settings")?.retain(|k, _| k == "effort" || k == "speed");
     if input["policy"] != json!({}) {
         input["thread_id"] = json!(thread.id);
         if let Err(e) = crate::orchestration::save(&st.store, &input) {
@@ -646,12 +647,9 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let cwd = cloud::prepare_launcher(&st, &project).await?;
     let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
-    if choice.effort.is_some() {
-        bail!("Cloud launches do not support effort overrides");
-    }
-    let model = choice.model;
+    let model = crate::orchestration::events::cloud_model(&st.store, thread, choice)?;
+    let cwd = cloud::prepare_launcher(&st, &project).await?;
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 

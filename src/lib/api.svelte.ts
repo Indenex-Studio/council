@@ -694,7 +694,7 @@ export interface OrchestrationState {
   policy: OrchestrationPolicy;
   models: (Runner & { id: string; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
   usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
-  agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; effort: string | null; speed: string; reason: string })[];
+  agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
 }
 export interface OrchestrationPreview {
   status: "selected" | "blocked";

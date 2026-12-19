@@ -304,13 +304,25 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
     let mut limits = None;
     let read = async {
         let mut listed = false;
+        let mut models = Vec::new();
+        let mut list_id = 3u64;
         let mut received = false;
         while let Some(l) = lines.next_line().await? {
             let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
-            if v["id"] == 3 {
+            if !listed && v["id"] == list_id {
                 listed = true;
-                if let Some(store) = store {
-                    let _ = events::catalog(store, &account.id, &v["result"]);
+                if let Some(page) = v["result"]["data"].as_array() {
+                    models.extend(page.iter().cloned());
+                    if let Some(cursor) = v["result"]["nextCursor"].as_str().filter(|s| !s.is_empty()) {
+                        if list_id < 22 {
+                            list_id += 1;
+                            let request = crate::backends::codex::rpc_request(list_id, "model/list", serde_json::json!({"limit":100,"cursor":cursor}));
+                            stdin.write_all(format!("{request}\n").as_bytes()).await?;
+                            listed = false;
+                        }
+                    } else if let Some(store) = store {
+                        let _ = events::catalog(store, &account.id, &serde_json::json!({"data":models}));
+                    }
                 }
             }
             if v["id"] == 2 {
