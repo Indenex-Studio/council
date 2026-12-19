@@ -208,6 +208,10 @@ pub fn effective_instructions(st: &AppState, thread: &Thread) -> Result<String> 
     })
 }
 
+pub(crate) fn scratch_dir(st: &AppState, project: &str, thread: &str) -> PathBuf {
+    st.paths.projects().join(project).join("scratch").join(thread)
+}
+
 fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: &str) -> String {
     let mut s = format!("You are a worker in Council, on the project \"{}\".\n", project.name);
     s.push_str(rules);
@@ -225,7 +229,10 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         )),
         _ => s.push_str("- Work only inside the current folder.\n"),
     }
-    if profile == PermissionProfile::EditAndPush {
+    let scratch = !thread.cloud && thread.branch.is_none() && project.repo_path.is_none();
+    if scratch {
+        s.push_str("- This is a scratch workspace. Keep the work here and do not publish it.\n");
+    } else if profile == PermissionProfile::EditAndPush {
         let who = if thread.backend == "codex" { "Built by Codex" } else { "Built by Claude" };
         s.push_str(&format!("- You may push this branch and open a pull request for it with `gh pr create`. The PR body's first line is \"{who}\"; add the label `lane: {}`", thread.backend));
         if let Some(n) = thread.issue {
@@ -240,7 +247,12 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }
     if thread.visual {
-        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+        s.push_str("- This is graphical work, and the user wants to see it as it goes. Use Council's `share_media` tool (an image, video or GLB/FBX model file's absolute path, a kind and a caption):\n  1. Concept first: before building anything, make concept art (in Tripo when the project uses it; follow the repository's asset docs), share it as kind \"concept\", then call `request_visual_signoff` and wait. Build only from an approved concept; if the user asks for changes, revise and ask again.\n  2. Progress: at each milestone, share a screenshot, render, short video or the model itself (GLB/FBX, with its animations) as kind \"progress\" with a caption saying what changed.\n");
+        if scratch {
+            s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
+        } else {
+            s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
+        }
     }
     s.push_str("- To read GitHub (pull requests, CI checks, Actions runs and their logs, releases, issues), use Council's github_* tools instead of `gh` or curl: they work without network access or approval.\n");
     s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
@@ -497,7 +509,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
-                let dir = st.paths.data.join("projects").join(&project.id).join("scratch").join(&thread.id);
+                let dir = scratch_dir(&st, &project.id, &thread.id);
                 crate::paths::private_dir(&dir)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
             }

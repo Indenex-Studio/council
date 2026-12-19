@@ -443,8 +443,8 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
         // A deleted target has no verifiable HEAD. Resolve the card as
         // expired so the requester can proceed without any visual grant.
         let head = match st.store.thread(worker) {
-            Ok(t) => super::current_head(&st, &t).await.ok(),
-            Err(_) => None,
+            Ok(t) if !request.concept_only => super::current_head(&st, &t).await.ok(),
+            _ => None,
         };
         let (resolved, item) = st.store.resolve_signoff(id, answer, head.as_deref())?;
         if let Some(it) = item {

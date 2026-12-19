@@ -427,6 +427,13 @@ the exact review and visual sign-off entries. Replacing either decision, even at
 SHA, requires a fresh confirmation. A visual request records the worker commit in
 `signoff_sha` alongside the image IDs. A changed or unknown commit, a newer request,
 or a missing pin expires the old request. Request fresh approval for that revision.
+
+A local scratch worker without a Git repository can request owner approval of
+concept images only. The card binds those image IDs to the worker and its
+scratch folder. Initializing Git before answering expires the card. Git-backed
+work requires a resolved commit even for concepts. Publication requires a
+commit-bound approval that includes a final visual from that worker.
+
 Publication failures, including a changed HEAD during confirmation, mark only the
 captured review stale and update its open timeline immediately.
 

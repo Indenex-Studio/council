@@ -358,3 +358,156 @@ async fn stale_before_first_write_updates_only_the_captured_verdict() {
         Some("passed")
     );
 }
+
+fn scratch_fixture() -> (
+    tempfile::TempDir,
+    Arc<AppState>,
+    Sink,
+    Thread,
+    crate::mcp::Grant,
+) {
+    let (root, st, sink, _, p) = setup(false);
+    st.settings.write().unwrap().notifications = false;
+    let t = st
+        .store
+        .create_thread(
+            &p.id,
+            "Art",
+            "-",
+            "claude",
+            "a",
+            None,
+            "edit_in_worktree",
+            "user",
+        )
+        .unwrap();
+    let dir = scratch_dir(&st, &p.id, &t.id);
+    fs::create_dir_all(&dir).unwrap();
+    st.store
+        .set_thread_worktree(&t.id, dir.to_str().unwrap(), None, None)
+        .unwrap();
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    st.store.set_thread_status(&t.id, "working", None).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    for kind in ["concept", "progress", "final"] {
+        st.store
+            .add_visual(crate::store::NewVisual {
+                id: kind,
+                project_id: &p.id,
+                thread_id: Some(&t.id),
+                kind,
+                caption: kind,
+                file: kind,
+                mime: "image/png",
+                by_label: "Worker",
+                by_backend: "claude",
+            })
+            .unwrap();
+    }
+    let g = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Worker,
+        thread_id: t.id.clone(),
+        project_id: p.id,
+    };
+    (root, st, sink, t, g)
+}
+
+#[tokio::test]
+async fn local_scratch_worker_can_request_a_concept_without_a_commit() {
+    let (_dir, st, sink, t, g) = scratch_fixture();
+    let p = st.store.project(&t.project_id).unwrap();
+    let instructions = brief(&p, &t, PermissionProfile::EditInWorktree, "");
+    assert!(instructions.contains("only concept images") && !instructions.contains("open_pr"));
+    for images in [json!(["progress"]), json!(["final"]), json!([1]), json!([])] {
+        let args = json!({"question":"Approve?", "images":images});
+        assert!(
+            crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args)
+                .await
+                .is_err()
+        );
+    }
+    assert!(st.store.open_decisions().unwrap().is_empty());
+    let args = json!({"question":"Approve this concept?"});
+    let request = crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+    let answer = async {
+        let card = st.store.open_decisions().unwrap().pop().unwrap();
+        assert!(card.concept_only && card.signoff_sha.is_none());
+        assert_eq!(card.images, ["concept"]);
+        coordinator::answer_decision(st.clone(), sink, &card.id, "Approve")
+            .await
+            .unwrap();
+    };
+    let (reply, _) = tokio::join!(biased; request, answer);
+    assert_eq!(reply.unwrap(), "The user answered: Approve");
+    assert_eq!(st.store.visual("concept").unwrap().status, "approved");
+    assert_eq!(st.store.visual("final").unwrap().status, "new");
+    assert!(review_gate(&st, &t).await.is_err());
+}
+
+#[tokio::test]
+async fn scratch_approval_expires_if_git_is_initialized_before_answer() {
+    let (_dir, st, sink, t, g) = scratch_fixture();
+    let args = json!({"question":"Approve?", "images":["concept"]});
+    let request = || crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+    let answer = async {
+        let card = st.store.open_decisions().unwrap().pop().unwrap();
+        let dir = scratch_dir(&st, &t.project_id, &t.id);
+        git::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        coordinator::answer_decision(st.clone(), sink, &card.id, "Approve")
+            .await
+            .unwrap();
+    };
+    let (reply, _) = tokio::join!(biased; request(), answer);
+    assert!(reply.unwrap().contains("Expired visual request"));
+    assert_eq!(st.store.visual("concept").unwrap().status, "new");
+    assert!(request().await.is_err());
+    assert!(st.store.open_decisions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn git_worker_with_unresolved_head_cannot_request_an_unpinned_concept() {
+    let (root, st, sink, t, sha) = local_fixture();
+    st.settings.write().unwrap().notifications = false;
+    st.store
+        .add_visual(crate::store::NewVisual {
+            id: "idea",
+            project_id: &t.project_id,
+            thread_id: Some(&t.id),
+            kind: "concept",
+            caption: "Idea",
+            file: "idea",
+            mime: "image/png",
+            by_label: "Worker",
+            by_backend: "codex",
+        })
+        .unwrap();
+    let g = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Worker,
+        thread_id: t.id.clone(),
+        project_id: t.project_id.clone(),
+    };
+    let args = json!({"question":"Approve?", "images":["idea"]});
+    let request = || crate::mcp::tools::call(&st, &g, "request_visual_signoff", &args);
+    let answer = async {
+        let card = st.store.open_decisions().unwrap().pop().unwrap();
+        assert!(!card.concept_only);
+        assert_eq!(card.signoff_sha.as_ref(), Some(&sha));
+        // Preserve the stored branch name but replace its checkout with an unborn HEAD.
+        let wt = root.path().join("worker");
+        fs::rename(&wt, root.path().join("saved")).unwrap();
+        fs::create_dir(&wt).unwrap();
+        git::git(&wt, &["init", "-q", "-b", t.branch.as_deref().unwrap()]).unwrap();
+        coordinator::answer_decision(st.clone(), sink, &card.id, "Approve")
+            .await
+            .unwrap();
+    };
+    let (reply, _) = tokio::join!(biased; request(), answer);
+    assert!(reply.unwrap().contains("Expired visual request"));
+    assert_eq!(st.store.visual("idea").unwrap().status, "new");
+    assert!(request()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("known commit"));
+    assert!(st.store.open_decisions().unwrap().is_empty());
+}

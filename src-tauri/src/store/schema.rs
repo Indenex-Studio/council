@@ -270,6 +270,8 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 17: Existing unpinned visual requests expire without granting approval.
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
+    // 18: Only explicitly scoped scratch requests may lack a commit.
+    "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
