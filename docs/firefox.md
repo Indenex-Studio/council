@@ -48,6 +48,11 @@ and reaps its launcher on normal exit, cancellation, timeout and isolation
 failure. This cannot guarantee termination of detached processes or
 processes on a remote device.
 
+Worker and discovery loops watch launcher exit independently of pipe EOF.
+After exit Council stops the remaining group and allows up to 500 ms to
+drain buffered stdout. The stderr reader has a separate 500 ms teardown
+limit. Late output beyond these limits can be lost.
+
 Only one `turn/start` may be outstanding. An Interrupt during that request
 waits for its reply or the session's `turn/started` event. Council sends one
 `turn/interrupt` for that ID and holds new work until completion. A refused
@@ -66,6 +71,10 @@ Council delays idle status, scratch cleanup and supervisor completion until
 the queue drains and outstanding turns and steer requests settle. If the
 output stream closes with work pending, the worker fails with a timeline
 warning. It counts unsent messages separately from uncertain deliveries.
+This includes queued prompts during initialization and inventory verification.
+Stop cancels a blocked input write and closes the session. Council treats the
+interrupted prompt as uncertain, reports the unsent queue separately and
+never retries a partial frame.
 Check the thread before manually resending anything.
 
 ## Worker interface
@@ -184,6 +193,19 @@ T74 tests check the worker lifecycle.
   next turn or the steer acknowledgement. It checks the scratch file and
   supervisor channel before releasing the fixture and verifies one final
   idle event and scratch cleanup.
+
+T111 adds the following T74 regressions and extends the discovery process-tree
+fixture to cover a descendant retaining stdout after a successful probe.
+
+- `exited_launcher_drains_final_frames_and_kills_stdout_holder` checks the
+  local app-server and cloud follower with fake launchers. Both retain the
+  final message and reap the launcher while a descendant holds stdout.
+- `stop_cancels_full_pipe_start_and_steer_without_replay` measures a full
+  stdin pipe before Stop. Both cases report one uncertain delivery and one
+  unsent message.
+- `eof_during_initialization_and_verification_counts_all_unsent` closes the
+  stream at each startup stage. Both failures preserve the cause, report
+  three unsent messages and dispatch zero prompts.
 
 On Linux Council opens the child's procfs maps handle once before the first
 RPC. The handle refers to the original address space. Council rewinds and
