@@ -94,6 +94,13 @@ pub(super) fn identity(project: &str, author: &str, info: &FileInfo) -> Result<S
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(project, author, info))?)))
 }
 
+fn verify_block(bytes: &[u8], digest: &str, pos: u64, size: u64) -> Result<()> {
+    ensure!(bytes.len() <= BLOCK && pos <= size && bytes.len() as u64 <= size-pos
+        && (!bytes.is_empty() || (pos == 0 && size == 0))
+        && digest == format!("{:x}",Sha256::digest(bytes)), "damaged artifact block");
+    Ok(())
+}
+
 /// Verify the entire ordered representation, including its block boundaries.
 /// Callers that need the bytes for Git can retain them during this same pass.
 pub(super) fn verify_blocks(db: &Connection, id: &str, info: &FileInfo, mut copy: Option<&mut Vec<u8>>) -> Result<()> {
@@ -104,9 +111,8 @@ pub(super) fn verify_blocks(db: &Connection, id: &str, info: &FileInfo, mut copy
     let mut seen = false;
     while let Some(row) = rows.next()? {
         let bytes = row.get_ref(1)?.as_blob()?;
-        ensure!(row.get::<_,u64>(0)? == pos && bytes.len() <= BLOCK
-            && (!bytes.is_empty() || (!seen && info.size == 0))
-            && row.get::<_,String>(2)? == format!("{:x}",Sha256::digest(bytes)), "damaged artifact block");
+        ensure!(row.get::<_,u64>(0)? == pos, "missing artifact block");
+        verify_block(bytes,row.get_ref(2)?.as_str()?,pos,info.size)?;
         seen = true;
         pos += bytes.len() as u64;
         ensure!(pos <= info.size, "oversized artifact");
@@ -193,7 +199,8 @@ pub(super) fn get(db: &Connection, g: &Grant, id: &str, offset: u64) -> Result<V
     let entries = list(db,g,Some(id),0)?;
     ensure!(!entries[0].is_null(), "artifact unavailable");
     let (bytes,digest): (Vec<u8>,String) = db.query_row("SELECT bytes,digest FROM blocks WHERE file=? AND pos=?", params![id,offset], |r| Ok((r.get(0)?,r.get(1)?)))?;
-    ensure!(bytes.len() <= BLOCK && format!("{:x}", Sha256::digest(&bytes)) == digest, "damaged block");
+    let size = entries[0]["file"]["size"].as_u64().context("missing artifact size")?;
+    verify_block(&bytes,&digest,offset,size)?;
     Ok(json!({"file":entries[0]["file"],"data":STANDARD.encode(bytes)}))
 }
 

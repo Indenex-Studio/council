@@ -207,11 +207,12 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     let mut bundle = download("bundle")?;
     let base = receipt["base"].as_str().unwrap();
     let head = receipt["head"].as_str().unwrap();
-    assert!(review::verify(data,&reader,base,head,b"wrong",&bundle).is_err());
-    assert!(review::verify(data,&reader,&"1".repeat(40),head,&expected,&bundle).is_err());
-    assert!(review::verify(data,&reader,base,&"2".repeat(40),&expected,&bundle).is_err());
+    review::verify(data,&source,base,head,&expected,&bundle)?;
+    assert!(review::verify(data,&source,base,head,b"wrong",&bundle).is_err());
+    assert!(review::verify(data,&source,&"1".repeat(40),head,&expected,&bundle).is_err());
+    assert!(review::verify(data,&source,base,&"2".repeat(40),&expected,&bundle).is_err());
     *bundle.last_mut().unwrap() ^= 1;
-    assert!(review::verify(data,&reader,base,head,&expected,&bundle).is_err());
+    assert!(review::verify(data,&source,base,head,&expected,&bundle).is_err());
     let verdict = json!({"id":producer.id,"ticket":ticket,"reviewed_base":base,"reviewed_commit":head,
         "passed":true,"summary":"Reviewed the binary change."});
     for key in ["ticket","reviewed_base","reviewed_commit"] {
@@ -233,6 +234,40 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
     std::fs::write(&path,&recovered)?;
     git(local.path(),&["apply",path.to_str().unwrap()]);
     assert_eq!(std::fs::read(local.path().join("binary.dat"))?,bytes);
+    Ok(())
+}
+
+#[test]
+fn receipt_and_download_reject_damaged_digest_and_missing_empty_block() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let c = begin(root.path(),"p","w")?;
+    let mut db = private::open(root.path())?;
+    let reader = Grant { owner:Owner::Coordinator,project_id:"p".into(),thread_id:"admin".into() };
+    let mut store = |name: &str, bytes: &[u8]| -> Result<String> {
+        let f = private::FileInfo { name:name.into(),size:bytes.len() as u64,
+            sha256:format!("{:x}",Sha256::digest(bytes)) };
+        private::put(&mut db,&c.source,&f,0,&STANDARD.encode(bytes))?;
+        c.id(&f)
+    };
+    let patch = store("changes.patch",b"")?;
+    let bundle = store("review.bundle",b"fixture")?;
+    db.execute("INSERT INTO launch_pins VALUES('p','w','org/repo','main','base','launch',NULL,1)",[])?;
+    db.execute("UPDATE captures SET acknowledged=1",[])?;
+    db.execute("INSERT INTO launch_reviews VALUES(?,'base','head',?,?,1)",params![c.ticket,patch,bundle])?;
+    review::receipt(&db,&reader,"w")?;
+    assert_eq!(private::get(&db,&reader,&patch,0)?["data"],"");
+    for (sql,id) in [("UPDATE blocks SET digest='bad' WHERE file=?",&bundle),
+                     ("UPDATE blocks SET pos=1 WHERE file=?",&patch)] {
+        let tx = db.transaction()?;
+        assert_eq!(tx.execute(sql,[id])?,1);
+        assert!(review::receipt(&tx,&reader,"w").is_err());
+        assert!(private::get(&tx,&reader,id,0).is_err());
+        tx.rollback()?;
+    }
+    // Preserve the fixture bytes but detach the only block from its file.
+    db.execute("UPDATE blocks SET file='detached' WHERE file=?",[&patch])?;
+    assert!(review::receipt(&db,&reader,"w").is_err());
+    assert!(private::get(&db,&reader,&patch,0).is_err());
     Ok(())
 }
 

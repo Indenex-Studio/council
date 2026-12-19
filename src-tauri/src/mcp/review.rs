@@ -5,7 +5,6 @@ use super::{private, Grant, Owner};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use sha2::{Digest,Sha256};
 use std::io::Write;
 use super::review_limits::Budget;
 use std::path::Path;
@@ -160,18 +159,8 @@ pub(super) fn receipt(db: &Connection, g: &Grant, author: &str) -> Result<Value>
     for id in [&patch,&bundle] {
         let listed = private::list(db,g,Some(id),0)?;
         ensure!(listed[0]["author"].as_str() == Some(author), "both review files must be shared with this reviewer");
-        let info = &listed[0]["file"];
-        let mut stmt = db.prepare("SELECT pos,bytes FROM blocks WHERE file=? ORDER BY pos")?;
-        let mut rows = stmt.query([id])?;
-        let mut pos = 0u64;
-        let mut hash = Sha256::new();
-        while let Some(row) = rows.next()? {
-            ensure!(row.get::<_,u64>(0)? == pos,"review file has missing blocks");
-            let bytes = row.get_ref(1)?.as_blob()?;
-            pos += bytes.len() as u64;
-            hash.update(bytes);
-        }
-        ensure!(info["size"] == pos && info["sha256"] == format!("{:x}",hash.finalize()), "review file damaged");
+        let info: private::FileInfo = serde_json::from_value(listed[0]["file"].clone())?;
+        private::verify_blocks(db,id,&info,None)?;
     }
     Ok(json!({"ticket":ticket,"base":base,"head":head,"patch":patch,"bundle":bundle,"verified_at":at}))
 }
