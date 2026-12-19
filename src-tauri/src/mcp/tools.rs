@@ -34,7 +34,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Codex only: run as a Codex cloud task (its builds and tests use the cloud, not this computer). Default: the project's setting. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting. For Claude omit device and start_from_branch, use edit_in_worktree. Set false for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -124,7 +124,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool(
             "record_review",
             "Record your review verdict on another worker's branch (read-only reviewers and the second seat only). Review the branch's current commit (e.g. `git diff <base>...<branch>`), then call this once. passed=true lets that worker's PR be opened; new commits after your review need a new review.",
-            json!({"id": id, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
+            json!({"id": id, "commit": {"type":"string","description":"For Claude cloud, required full GitHub SHA you reviewed"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found; for a fail, what must change"}}),
             &["id", "passed", "summary"],
         ));
     }
@@ -262,16 +262,24 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 bail!("backend must be claude or codex");
             }
             let project = st.store.project(&g.project_id)?;
+            let cloud = match args.get("cloud") {
+                Some(value) => value.as_bool().context("cloud must be a boolean")?,
+                None if backend == "claude" => project.worker_tools.claude_cloud_default,
+                None => project.worker_tools.cloud_default,
+            };
+            if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
+                bail!("Claude cloud starts only from the configured base");
+            }
             let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
             let issue = args["issue"].as_i64();
             let t = projects::start_thread(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
+            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud": t.cloud, "cloud_task": t.session_id}).to_string())
         }
         "list_workers" => {
             let rows: Vec<Value> = st
@@ -281,7 +289,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this"), "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
                 })
                 .collect();
@@ -289,6 +297,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "read_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            let delivery = if projects::claude_cloud::applies(&t) {
+                let p = st.store.project(&t.project_id)?;
+                match projects::cloud::remote_head(st, &p, &t).await {
+                    Ok(sha) => json!({"verified_head":sha, "completion":"unknown; check claude.ai/code for replies, progress and stop"}),
+                    Err(e) => json!({"unverified":e.to_string()}),
+                }
+            } else { Value::Null };
             let items = st.store.items(&t.id, args["since"].as_i64())?;
             let recent: Vec<Value> = items
                 .iter()
@@ -301,7 +316,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "branch": t.branch, "error": t.error, "plan": t.plan, "files_changed": changed, "items": recent}))?)
+            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent}))?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -498,6 +513,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let commit = projects::current_head(st, &t).await?;
+            if projects::claude_cloud::applies(&t) && args["commit"].as_str() != Some(commit.as_str()) {
+                bail!("Pass the full reviewed commit SHA. The verified Claude branch currently points to {commit}.");
+            }
             let (backend, by) = author(st, g);
             let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": commit, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
