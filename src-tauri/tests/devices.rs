@@ -73,7 +73,7 @@ async fn worker_runs_on_another_computer() {
         ProjectInput { name: "Hearthwood".into(), short: "hw".into(), repo_path: Some(desk_repo.to_string_lossy().into()), base_branch: Some("main".into()), default_worker_accounts: vec![claude.id.clone()], ..Default::default() },
     )
     .unwrap();
-    let laptop = DeviceConfig { name: "laptop".into(), host: "laptop".into(), council: String::new(), repos: [(project.id.clone(), "~/Hearthwood".to_string())].into() };
+    let laptop = DeviceConfig { name: "laptop".into(), host: "laptop".into(), council: String::new(), repos: [(project.id.clone(), "~/Hearthwood/".to_string())].into() };
     devices::set(&[laptop.clone()], &p.runtime);
 
     // What's there.

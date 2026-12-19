@@ -18,6 +18,7 @@ pub(crate) struct Workspace {
 }
 
 pub(crate) fn check_path(raw: &str) -> Result<()> {
+    let raw = raw.trim_end_matches('/');
     let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix('/')).context("expected an absolute path or ~/ on the device")?;
     ensure!(!raw.chars().any(char::is_control) && rest.split('/').all(|s| {
         !matches!(s, "" | "." | ".." | "~") && !(s.starts_with('@') && s.contains(':'))
@@ -26,6 +27,7 @@ pub(crate) fn check_path(raw: &str) -> Result<()> {
 }
 
 pub(crate) fn target_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    let raw = raw.trim_end_matches('/');
     check_path(raw)?;
     let path = if raw.starts_with('/') { PathBuf::from(raw) } else { home.join(&raw[2..]) };
     ensure!(path.is_absolute(), "missing absolute device home");
@@ -206,6 +208,8 @@ mod tests {
         let home = Path::new("/device/home");
         let path = target_path("~/worker", home)?;
         assert_eq!(path, home.join("worker"));
+        assert_eq!(target_path("~/worker/", home)?, path);
+        assert_eq!(target_path("/device/home/worker///", home)?, path);
         assert_eq!(target_path(path.to_str().unwrap(), home)?, path);
         for raw in ["@laptop:~/worker", "~/@laptop:~/worker", "~/~/worker", "/home/me/~/worker", "~//worker", "~/../worker", "relative", "/foo//bar", "/"] {
             assert!(target_path(raw, home).is_err(), "{raw}");
