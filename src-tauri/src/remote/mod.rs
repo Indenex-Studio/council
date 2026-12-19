@@ -501,6 +501,15 @@ mod tests {
     }
 
     #[test]
+    fn cloud_recovery_is_desktop_only() {
+        let dispatch = include_str!("dispatch.rs");
+        for name in ["recover_cloud_session", "recover_cloud_base", "abandon_cloud_capture"] {
+            assert!(!REMOTE_COMMANDS.contains(&name), "{name} advertised to paired devices");
+            assert!(!dispatch.contains(&format!("commands::{name}(")), "{name} callable by Remote");
+        }
+    }
+
+    #[test]
     fn generated_dispatch_is_current() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/gen-remote-dispatch.py");
         let ok = std::process::Command::new("python3").arg(script).arg("--check").status().map(|s| s.success()).unwrap_or(true);
