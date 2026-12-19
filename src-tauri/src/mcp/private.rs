@@ -82,6 +82,8 @@ pub(super) fn open(data: &Path) -> Result<Connection> {
           ticket TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS seal_attempts(
           ticket TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS cloud_outcomes(
+          ticket TEXT PRIMARY KEY, error TEXT, recorded_at INTEGER NOT NULL);
         -- Older verified_reviews may have relied on unrelated launcher objects.
         -- Keep the old evidence intact, but only isolated checks authorize review.
         CREATE TABLE IF NOT EXISTS isolated_reviews(

@@ -1282,7 +1282,7 @@ mod tests {
         let mut texts = vec![];
         for _ in 0..100 {
             texts = st.store.items(&th.id, None).unwrap().into_iter().map(|i| i.text).collect::<Vec<_>>();
-            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) && st.store.thread(&th.id).unwrap().status == "idle" {
+            if texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")) && st.store.thread(&th.id).unwrap().status == "failed" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1292,7 +1292,8 @@ mod tests {
         assert!(state.with_extension("done").exists() || std::path::Path::new(&format!("{}.done", state.display())).exists(), "was busy once");
         assert!(texts.iter().any(|x| x.starts_with("Cloud says: Council check-in")), "{texts:?}");
         let t1 = st.store.thread(&th.id).unwrap();
-        assert_eq!((t1.session_id.as_deref(), t1.status.as_str()), (Some("cloud-thread-1"), "idle"));
+        assert_eq!((t1.session_id.as_deref(), t1.status.as_str()), (Some("cloud-thread-1"), "failed"));
+        assert!(t1.error.unwrap().contains("outcome unknown"));
         // 3. A follow-up goes to the same cloud thread.
         command(&st, &th.id, Cmd::Send("Please add tests".into())).await.unwrap();
         for _ in 0..50 {

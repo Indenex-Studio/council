@@ -129,7 +129,37 @@ pub(crate) fn owner_recovery(data: &Path, t: &crate::store::Thread) -> Result<Ca
     })
 }
 
+const UNKNOWN: &str = "Original cloud task outcome unknown. A private capture alone cannot confirm success.";
+
+pub(crate) fn successful(data: &Path, project: &str, thread: &str) -> Result<bool> {
+    Ok(private::open(data)?.query_row("SELECT EXISTS(SELECT 1 FROM captures c JOIN cloud_outcomes o
+        ON c.ticket=o.ticket WHERE c.project=?1 AND c.author=?2 AND c.acknowledged=1 AND o.error IS NULL
+        AND c.rowid=(SELECT max(rowid) FROM captures WHERE project=?1 AND author=?2))",
+        params![project,thread],|r|r.get(0))?)
+}
+
+pub(crate) fn last_failure(data: &Path, project: &str, thread: &str) -> Result<Option<String>> {
+    let db = private::open(data)?;
+    Ok(db.query_row("SELECT CASE WHEN o.ticket IS NULL THEN ?3 ELSE o.error END
+        FROM captures c LEFT JOIN cloud_outcomes o ON c.ticket=o.ticket
+        WHERE c.project=?1 AND c.author=?2 AND c.acknowledged=1
+        AND c.rowid=(SELECT max(rowid) FROM captures WHERE project=?1 AND author=?2)",
+        params![project,thread,UNKNOWN],|r|r.get::<_,Option<String>>(0)).optional()?.flatten())
+}
+
 impl Capture {
+    /// Only the work turn writes this. Capture-only turns never replace it.
+    pub(crate) fn record_task(&self, error: Option<&str>) -> Result<()> {
+        private::open(&self.data)?.execute("INSERT OR IGNORE INTO cloud_outcomes VALUES(?,?,?)",
+            params![self.ticket,error,crate::store::now_ms()])?;
+        Ok(())
+    }
+
+    pub(crate) fn task_error(&self) -> Result<Option<String>> {
+        Ok(private::open(&self.data)?.query_row("SELECT error FROM cloud_outcomes WHERE ticket=?",
+            [&self.ticket],|r|r.get::<_,Option<String>>(0)).optional()?.unwrap_or_else(||Some(UNKNOWN.into())))
+    }
+
     fn check_budget(&self, db: &Connection) -> Result<()> {
         let used = db.query_row("SELECT attempts FROM seal_attempts WHERE ticket=?",
             [&self.ticket],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);

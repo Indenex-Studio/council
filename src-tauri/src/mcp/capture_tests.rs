@@ -262,6 +262,30 @@ async fn unpublished_patch_survives_restart_and_workspace_loss() -> Result<()> {
 }
 
 #[test]
+fn capture_success_never_replaces_the_work_outcome() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = root.path();
+    for (worker,outcome) in [("failed",Some("build failed")),("done",None),("lost",None)] {
+        let c = begin(data,"p",worker)?;
+        if worker != "lost" { c.record_task(outcome)?; }
+        drop(c);
+        let retry = pending(data,"p",worker)?.unwrap();
+        if worker == "failed" { retry.record_task(None)?; } // immutable
+        let raw = serde_json::to_vec(&json!({"base":"a".repeat(40),"head":"a".repeat(40),
+            "files":[{"name":"changes.patch","size":0,"sha256":format!("{:x}",Sha256::digest(b""))}]}))?;
+        let seal = event(&format!("{MARK} {} manifest {} {MARK}\n{MARK} {} end {:x} {MARK}",
+            retry.ticket,STANDARD.encode(&raw),retry.ticket,Sha256::digest(&raw)));
+        assert!(retry.event(&seal)?.is_some());
+        assert!(retry.acknowledged()?);
+        assert_eq!(successful(data,"p",worker)?,worker=="done");
+        let error = last_failure(data,"p",worker)?;
+        assert_eq!(error,retry.task_error()?);
+        assert_eq!(error.as_deref(),if worker=="lost" { Some(UNKNOWN) } else { outcome });
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_failed_seals_are_bounded_across_restarts() -> Result<()> {
     let root = tempfile::tempdir()?;
     let c = begin(root.path(),"p","w")?;

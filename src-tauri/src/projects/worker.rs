@@ -109,8 +109,8 @@ impl Ctx {
             return;
         }
         let old = std::mem::replace(&mut self.status, s.to_string());
-        super::status_changed(&self.st, &self.thread_id, &old, s);
         let _ = self.st.store.set_thread_status(&self.thread_id, s, error);
+        super::status_changed(&self.st, &self.thread_id, &old, s);
         emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error}));
     }
 
@@ -674,16 +674,21 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
     // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
     let mut quiet_since: Option<std::time::Instant> = None;
     let mut warned = false;
-    if ctx.queued.is_empty() && active.is_none() {
-        ctx.set_status("idle", None);
+    if active.is_none() && ctx.queued.first().map_or(true,|s|s == CLOUD_CHECK_IN) {
+        if let Some(error) = capture::last_failure(&st.paths.data,&thread.project_id,&thread_id)? {
+            ctx.queued.clear();
+            ctx.set_status("failed",Some(&error));
+        } else if ctx.queued.is_empty() {
+            ctx.set_status("idle", None);
+        }
     }
     loop {
-        let msg = if let Some(previous) = busy.take() {
+        let (msg,work) = if let Some(previous) = busy.take() {
             previous
         } else if active.is_some() && ctx.codex_thread.is_some() {
-            format!("Council check-in: {}",capture::RETRY)
+            (format!("Council check-in: {}",capture::RETRY),false)
         } else if !ctx.queued.is_empty() {
-            ctx.queued.remove(0)
+            (ctx.queued.remove(0),true)
         } else {
             match rx.recv().await {
                 Some(Cmd::Send(m)) => {
@@ -710,11 +715,21 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         }
         let ticket = active.as_ref().context("missing capture")?;
         let request = format!("{}\n{}",msg,ticket.prompt(thread.base.as_deref().unwrap_or("main"))?);
-        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket).await {
+        let turn = match cloud_turn(&mut ctx, &launch, &request, &mut rx, ticket,work).await {
             Ok(turn) => turn,
             Err(e) if ctx.codex_thread.is_some() => CloudTurn::Failed(format!("Cloud transport failed: {e}")),
-            Err(e) => return Err(e),
+            Err(e) => {
+                if work { ticket.record_task(Some(&e.to_string()))?; }
+                return Err(e);
+            }
         };
+        if work {
+            match &turn {
+                CloudTurn::Done => ticket.record_task(None)?,
+                CloudTurn::Failed(reason) => ticket.record_task(Some(reason))?,
+                CloudTurn::Dropped | CloudTurn::Stopped | CloudTurn::Busy => {}
+            }
+        }
         if ctx.codex_thread.is_none() && !matches!(&turn, CloudTurn::Stopped) {
             bail!("Capture pending. The stream ended without a cloud session ID. Desktop owner recovery required.");
         }
@@ -734,6 +749,12 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
             if !wait_or_cmd(&mut ctx, &mut rx).await { break }
             continue;
         }
+        let turn = if acknowledged && !matches!(&turn,CloudTurn::Stopped) {
+            match ticket.task_error()? {
+                Some(reason) => CloudTurn::Failed(reason),
+                None => CloudTurn::Done,
+            }
+        } else { turn };
         match turn {
             CloudTurn::Done => {
                 active = None;
@@ -746,7 +767,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                busy = Some(msg);
+                busy = Some((msg,work));
                 cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
                 if !wait_or_cmd(&mut ctx, &mut rx).await {
                     break;
@@ -833,7 +854,7 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, ticket: &capture::Capture) -> Result<CloudTurn> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, ticket: &capture::Capture, work: bool) -> Result<CloudTurn> {
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -892,7 +913,11 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                                 }
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
+                                if *ok { done = true } else {
+                                    let reason = message.clone().unwrap_or_else(|| "The cloud task failed".into());
+                                    if work { ticket.record_task(Some(&reason))?; }
+                                    failed = Some(reason);
+                                }
                             }
                             _ => {}
                         }

@@ -322,7 +322,8 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 start_queued(st, sink).await;
             }
             let what = match ch.new.as_str() {
-                "idle" if was_running => {
+                "idle" if was_running && (!t.cloud || crate::mcp::capture::successful(
+                    &st.paths.data,&t.project_id,&t.id).unwrap_or(false)) => {
                     let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
                     crate::knowledge::work_finished(st, &t, &full);
                     Some(format!("finished: {}", last_said(st, &t.id)))
