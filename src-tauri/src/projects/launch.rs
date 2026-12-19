@@ -1,5 +1,5 @@
 //! Translate a persisted worker location into the paths used by both CLI transports.
-use super::workspace::{self, Workspace, WORKER_TMP};
+use super::workspace::{self, LocalWorkspace, Workspace, WORKER_TMP};
 use crate::backends::{BackendKind, LaunchSpec, PermissionProfile};
 use crate::devices::{self, DeviceConfig};
 use anyhow::{ensure, Context, Result};
@@ -32,11 +32,14 @@ pub(super) async fn prepare(
             ws
         } else {
             let repo = repo.context("worker repository missing")?;
-            workspace::prepare_for(&spec.cwd, Path::new(repo), branch, Some(owner))?
+            let ws = workspace::prepare_for(&spec.cwd, Path::new(repo), branch, Some(owner))?;
+            spec.local_workspace = Some(LocalWorkspace::Checkout(Box::new(ws.clone())));
+            ws
         };
         apply(spec, ws)?;
     } else {
         ensure!(spec.cwd == scratch && scratch.is_absolute() && scratch.symlink_metadata()?.is_dir(), "invalid worker folder");
+        spec.local_workspace = Some(LocalWorkspace::folder(scratch)?);
         workspace::scratch(scratch, Some(owner))?;
     }
     temp_env(spec)?;
@@ -121,6 +124,78 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_spawn_rechecks_branch_and_directory_for_both_backends() -> Result<()> {
+        use crate::projects::git::git;
+        use std::fs;
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            let (home, repo, cwd) = workspace::tests::fixture()?;
+            let mut spec = worker(kind, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
+            spec.program = "/bin/pwd".into();
+            spec.branch = Some("test/topic".into());
+            prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+            let mut plan = backends::plan(&spec);
+            plan.args.clear();
+            let result = plan.spawn_piped().await?.wait_with_output().await?;
+            assert!(result.status.success());
+            assert_eq!(String::from_utf8(result.stdout)?.trim(), cwd.to_str().unwrap());
+
+            git(&cwd, &["switch", "-qc", "other"])?;
+            assert!(plan.spawn_piped().await.unwrap_err().to_string().contains("wrong branch"));
+            git(&cwd, &["switch", "-q", "test/topic"])?;
+            let original = home.path().join("original");
+            fs::rename(&cwd, &original)?;
+            fs::create_dir(&cwd)?;
+            fs::copy(original.join(".git"), cwd.join(".git"))?;
+            workspace::scratch(&cwd, None)?;
+            // Worker retries build another plan from the same spec.
+            let mut retry = backends::plan(&spec);
+            retry.args.clear();
+            assert!(retry.spawn_piped().await.unwrap_err().to_string().contains("replaced"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_busy_executable_retry_rechecks_branch() -> Result<()> {
+        let (home, repo, cwd) = workspace::tests::fixture()?;
+        let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
+        spec.branch = Some("test/topic".into());
+        spec.program = home.path().join("busy");
+        std::fs::copy("/bin/pwd", &spec.program)?;
+        let writer = std::fs::OpenOptions::new().write(true).open(&spec.program)?;
+        prepare(&mut spec, "fixture", repo.to_str(), home.path(), "worker").await?;
+        let mut plan = backends::plan(&spec);
+        plan.args.clear();
+        // Poll spawn first. Its first yield is the ETXTBSY sleep while the writer is open.
+        let (result, switched) = tokio::join!(biased;
+            plan.spawn_piped(),
+            async {
+                let switched = crate::projects::git::git(&cwd, &["switch", "-qc", "other"]);
+                drop(writer);
+                switched
+            }
+        );
+        switched?;
+        assert!(result.unwrap_err().to_string().contains("wrong branch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_folder_only_spawn_refuses_replacement() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let cwd = home.path().join("folder");
+        std::fs::create_dir(&cwd)?;
+        let mut spec = worker(BackendKind::Claude, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
+        spec.program = "/bin/true".into();
+        prepare(&mut spec, "fixture", None, &cwd, "worker").await?;
+        std::fs::rename(&cwd, home.path().join("original"))?;
+        std::fs::create_dir(&cwd)?;
+        workspace::scratch(&cwd, None)?;
+        assert!(backends::plan(&spec).spawn_piped().await.unwrap_err().to_string().contains("replaced"));
         Ok(())
     }
 

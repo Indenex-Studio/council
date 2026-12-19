@@ -9,6 +9,7 @@ pub mod codex;
 pub mod oneshot;
 pub mod turn;
 
+use crate::projects::workspace::LocalWorkspace;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,6 +97,7 @@ pub struct LaunchSpec {
     pub profile: PermissionProfile,
     pub input: InputMode,
     pub cwd: PathBuf,
+    pub(crate) local_workspace: Option<LocalWorkspace>,
     pub extra_dirs: Vec<PathBuf>,
     pub system_append: Option<String>,
     pub model: Option<String>,
@@ -166,6 +168,7 @@ impl LaunchSpec {
             repo_settings: false,
             read_repo: false,
             remote: None,
+            local_workspace: None,
             web_research: false,
             env_extra: vec![],
         }
@@ -181,6 +184,7 @@ pub struct CommandPlan {
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
     pub cwd: PathBuf,
+    pub(crate) local_workspace: Option<LocalWorkspace>,
     /// Written to stdin first (a request to `council node` on another computer).
     pub preamble: Option<String>,
 }
@@ -192,7 +196,16 @@ impl CommandPlan {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
-            match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            let mut command = self.to_command();
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            // Revalidate on every attempt, including ETXTBSY and rebuilt MCP plans. Hold
+            // the descriptor through spawn so a concurrent rename cannot redirect chdir.
+            let pinned = self.local_workspace.as_ref().map(|ws| ws.pin_for_exec(&self.cwd))
+                .transpose().map_err(std::io::Error::other)?;
+            if let Some((_, path)) = &pinned {
+                command.current_dir(path);
+            }
+            match command.spawn() {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -209,7 +222,7 @@ impl CommandPlan {
         }
     }
 
-    pub fn to_command(&self) -> tokio::process::Command {
+    fn to_command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.program);
         c.args(&self.args).current_dir(&self.cwd).kill_on_drop(true);
         for k in &self.env_remove {

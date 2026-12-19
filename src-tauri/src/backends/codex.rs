@@ -169,7 +169,7 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     }
     let (mut env_set, env_remove) = account_env(&spec.account);
     env_set.extend(spec.env_extra.iter().cloned());
-    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone(), preamble: None }
+    CommandPlan { program: spec.program.clone(), args: a.into_iter().map(OsString::from).collect(), env_set, env_remove, cwd: spec.cwd.clone(), local_workspace: spec.local_workspace.clone(), preamble: None }
 }
 
 // ---- app-server JSON-RPC messages -------------------------------------------------------------

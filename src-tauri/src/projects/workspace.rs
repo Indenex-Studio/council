@@ -43,19 +43,46 @@ fn identity(path: &Path) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LocalWorkspace {
+    Checkout(Box<Workspace>),
+    Folder(PathBuf, (u64, u64)),
+}
+
+impl LocalWorkspace {
+    pub(super) fn folder(cwd: &Path) -> Result<Self> {
+        Ok(Self::Folder(cwd.to_owned(), identity(cwd)?))
+    }
+
+    pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<(File, PathBuf)> {
+        match self {
+            Self::Checkout(ws) => ws.pin_for_exec(cwd),
+            Self::Folder(expected, id) => {
+                ensure!(cwd == expected, "worker launch directory mismatch");
+                pin_worker(cwd, *id)
+            }
+        }
+    }
+}
+
+fn pin_worker(cwd: &Path, id: (u64, u64)) -> Result<(File, PathBuf)> {
+    let (dir, path) = pinned(cwd)?;
+    let m = dir.metadata()?;
+    ensure!((m.dev(), m.ino()) == id, "worker folder was replaced");
+    let (tmp, _) = pinned(&path.join(WORKER_TMP))?;
+    ensure!(tmp.metadata()?.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
+    Ok((dir, path))
+}
+
 impl Workspace {
-    /// Called by the executing node, after all arguments and environment are ready. Keep the
+    /// Called on the execution host, after all arguments and environment are ready. Keep the
     /// descriptor alive until exec so a rename cannot redirect the final chdir.
     pub(crate) fn pin_for_exec(&self, cwd: &Path) -> Result<(File, PathBuf)> {
         ensure!(cwd == self.cwd, "worker launch directory mismatch");
-        let (dir, path) = pinned(cwd)?;
-        let m = dir.metadata()?;
-        ensure!((m.dev(), m.ino()) == self.directories[0], "worker folder was replaced");
+        let pinned = pin_worker(cwd, self.directories[0])?;
         let current = inspect(cwd, &self.repo, &self.branch)?;
         ensure!(&current == self, "worker workspace changed since preparation");
-        let (tmp, _) = pinned(&path.join(WORKER_TMP))?;
-        ensure!(tmp.metadata()?.mode() & 0o7777 == 0o700, "worker scratch is no longer private");
-        Ok((dir, path))
+        Ok(pinned)
     }
 
     pub fn validate(&self, branch: &str) -> Result<()> {
@@ -239,11 +266,11 @@ pub(super) fn empty_dir(path: &Path, depth: usize) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+    pub(in crate::projects) fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
         let home = tempfile::tempdir()?;
         let repo = home.path().join("repo");
         fs::create_dir(&repo)?;
