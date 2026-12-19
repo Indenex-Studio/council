@@ -92,6 +92,7 @@ struct Ctx {
     label: String,
     status: String,
     interrupting: bool,
+    claude_submitted: bool,
     stopping: bool,
     raw: Vec<String>,
     /// Timeline item ID to the originating CLI request.
@@ -164,6 +165,7 @@ impl Ctx {
             label: account.name.clone(),
             status: "starting".into(),
             interrupting: false,
+            claude_submitted: false,
             stopping: false,
             raw: vec![],
             approvals: HashMap::new(),
@@ -243,6 +245,7 @@ impl Ctx {
     }
 
     fn complete_claude(&mut self, ok: bool) {
+        self.claude_submitted = false;
         if let Some(ids) = self.heartbeat.claude_done(ok && !self.interrupting) {
             self.receipt(ids);
         }
@@ -472,11 +475,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     }
                     Some(Cmd::Heartbeat) => send_heartbeat(&mut ctx, &mut stdin, false).await?,
                     Some(Cmd::PendingAnswers) => send_heartbeat(&mut ctx, &mut stdin, true).await?,
-                    Some(Cmd::Send(text)) => {
-                        if !ctx.interrupting && !st.store.delivery_paused(&thread_id)? {
-                            send(&mut ctx, &mut stdin, text).await?;
-                        }
-                    }
+                    Some(Cmd::Send(text)) => dispatch_message(&mut ctx, &mut stdin, Some(text)).await?,
                     Some(Cmd::Answer { item_id, allow, remember, reply }) => {
                         let result = answer(&mut ctx, &mut stdin, &item_id, allow, remember).await;
                         let broken = result.as_ref().is_err_and(|e| e.is::<std::io::Error>());
@@ -614,9 +613,44 @@ pub(super) async fn capture_answer_turn(st: &Arc<AppState>, sink: &Sink, id: &st
     wire
 }
 
+async fn dispatch_message(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: Option<String>) -> Result<()> {
+    if ctx.interrupting || ctx.st.store.delivery_paused(&ctx.thread_id)? { return Ok(()); }
+    if let Some(text) = text {
+        send(ctx, stdin, text).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn cancel_first_claude(st: &Arc<AppState>, sink: &Sink, id: &str, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    let mut ctx = fixture_context(st, sink, id);
+    let mut wire = Vec::new();
+    let Some(Cmd::Send(first)) = rx.recv().await else { panic!("missing first message") };
+    dispatch_message(&mut ctx, &mut wire, Some(first)).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+    interrupt(&mut ctx, &mut wire).await.unwrap();
+    assert!(!ctx.interrupting && !ctx.claude_submitted);
+    assert_eq!(st.store.thread(id).unwrap().status, "idle");
+    assert!(st.store.delivery_paused(id).unwrap());
+    send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
+    assert!(wire.is_empty());
+    super::resume(st.clone(), sink.clone(), id, None).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::PendingAnswers)));
+    send_heartbeat(&mut ctx, &mut wire, true).await.unwrap();
+    assert!(ctx.claude_submitted);
+    ctx.complete_claude(true);
+    let sent = String::from_utf8(wire).unwrap();
+    assert_eq!(sent.matches("Pending answer").count(), 1);
+    assert!(!sent.contains("Canceled task"));
+    assert!(st.store.answer_recipients().unwrap().is_empty());
+}
+
 async fn send(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpin), text: String) -> Result<()> {
     match ctx.kind {
-        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
+        BackendKind::Claude => {
+            write_line(stdin, &claude::user_message_line(&text)).await?;
+            ctx.claude_submitted = true;
+        }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => {
                 ctx.queued.push(text);
@@ -678,6 +712,14 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl tokio::io::AsyncWrite + Unpi
     ctx.interrupting = true;
     ctx.queued.clear();
     ctx.retire(None, None)?;
+    // A canceled command can own a slot before it owns a CLI turn.
+    // There will be no completion event to release that slot.
+    if ctx.kind == BackendKind::Claude && !ctx.claude_submitted {
+        ctx.interrupting = false;
+        ctx.status = ctx.st.store.thread(&ctx.thread_id)?.status;
+        ctx.set_status("idle", None);
+        return Ok(());
+    }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
         BackendKind::Codex => {
@@ -992,6 +1034,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launch: Clo
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         interrupting: false,
+        claude_submitted: false,
         stopping: false,
         raw: vec![],
         approvals: HashMap::new(),

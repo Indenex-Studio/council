@@ -1151,6 +1151,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_interrupt_before_first_submission_settles_and_resume_delivers_pending_answer() {
+        let (_dir, st, sink, _, p) = setup(false);
+        let t = st.store.create_thread(&p.id,"Task","Canceled task","claude","a",None,"read_only","user").unwrap();
+        let d = st.store.add_decision(&p.id,&t.id,"Worker","Which?",&[],None).unwrap();
+        st.store.answer_decision(&d.id,"Pending answer").unwrap();
+        st.store.route_answer(&t.id,&d.id,false).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Cmd::Send(t.task.clone())).unwrap();
+        st.workers.lock().await.insert(t.id.clone(),tx);
+        interrupt(&st,&t.id).await.unwrap();
+        worker::cancel_first_claude(&st,&sink,&t.id,rx).await;
+    }
+
+    #[tokio::test]
     async fn interrupted_waiter_keeps_late_answer_until_resume_and_cannot_restore_working() {
         let (_dir, st, sink, _, p) = setup(false);
         let t = st.store.create_thread(&p.id,"Task","Task","claude","a",None,"read_only","user").unwrap();
