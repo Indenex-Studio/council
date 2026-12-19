@@ -370,9 +370,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
+        const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;
         return {
           decisions: mockDecisions.filter(d => !d.answer && d.thread_id === thread.id),
-          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), ...(args.messageId ? { items: mockItems.filter(i => i.thread_id === thread.id && i.kind === "assistant" && i.id === args.messageId) } : {}), running: true,
+          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), ...(ids ? { items: mockItems.filter(i => i.thread_id === thread.id && i.kind === "assistant" && ids.includes(i.id)) } : {}), running: true,
           dirty: args.limit ? null : true, git_error: null,
           delivery: args.limit ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },
         };

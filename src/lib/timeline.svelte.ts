@@ -1,3 +1,4 @@
+import { ReplyRecovery } from "./replyRecovery";
 import { tick } from "svelte";
 import { endsReply, OpeningThread } from "./openingThread";
 import { projects } from "./projects.svelte";
@@ -57,6 +58,7 @@ type Stream = {
   text: string; turn: symbol; turnId?: string; messageId?: string; phase?: { paused: boolean };
 };
 const streams = new Map<string, Stream>();
+export const streamEntries = () => streams.entries();
 export const streamVersion = (id: string) => streams.get(id);
 // A pause after a new working boundary protects only that turn's text.
 export function pauseStream(id: string) {
@@ -248,10 +250,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   start() {
     const stop = observeThreads((e, prior) => this.event(e, prior));
     const reconnect = onEvent("remote-reconnected", () => {
-      if (!this.active || !this.view) return;
-      for (const id of Object.keys(this.live)) {
-        const message = streams.get(id)?.messageId;
-        if (message) void this.recover(id, message);
+      if (!this.active) return;
+      for (const [id, stream] of streams) {
+        if (!stream.messageId || (this.worker ? id !== this.id : stream.project_id && stream.project_id !== this.id)) continue;
+        if (this.view && !seatFor(this.view, id) && !this.loading) continue;
+        this.queue(id, stream).add(stream.messageId);
+        this.recover(id);
       }
     });
     const forget = onForget(removal => {
@@ -308,11 +312,18 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (e.kind === "pr") {
       if (v && "thread" in v) this.view = { ...v, thread: { ...v.thread, pr_url: e.url } };
       this.opening?.record(e);
+      if (v && "thread" in v && !v.thread.cloud && !this.opening) void this.metadata();
       return;
     }
     const patch = progressPatch(e);
     const newer = seat && (e.generation ?? -1) > (seat.generation ?? -1);
     if (seat && !newer && !matchesRun(seat, e)) return;
+    const terminal = e.kind === "status" && endsReply(e);
+    if (e.kind === "process" || newer) this.recovery.delete(id);
+    if (terminal && prior?.messageId) this.queue(id, prior).complete(prior.messageId);
+    const recovery = this.recovery.get(id);
+    if (recovery && (e.kind === "status" || (e.kind === "delta" && prior?.messageId !== e.message_id)) &&
+        !recovery.queue.advance(terminal ? e : undefined)) return;
     this.opening?.record(e);
     if (e.kind === "process") {
       this.runningKnown = true;
@@ -352,7 +363,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (pending.account !== undefined && e.account_id !== undefined && pending.account !== e.account_id) return;
       if (pending.generation === e.generation && patch) Object.assign(pending.patch, patch);
       if (pending.generation === e.generation && e.kind === "status") pending.status = e;
-      if (!this.worker && (!patch || e.kind === "status")) pending.refresh = true;
+      if (!this.worker && (!patch || (e.kind === "status" && !recovery))) pending.refresh = true;
     }
     const restart = seat && restartPatch(seat, e);
     if (!v || !seat || (newer && !restart)) {
@@ -366,12 +377,12 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         if (endsReply(e)) delete this.live[id];
         else if (this.live[id] && !streamText(id)) delete this.live[id];
         if (endsReply(e) && prior?.messageId) {
-          void this.recover(id, prior.messageId);
+          this.recover(id);
           return;
         }
         if (this.opening) return;
         if (this.worker) void this.metadata();
-        if (!this.loading && !(e.turn_id && e.status === "idle")) this.schedule();
+        if (!this.loading && !(e.turn_id && (e.status === "idle" || (terminal && recovery)))) this.schedule();
       }
       return;
     }
@@ -410,39 +421,62 @@ export class Timeline<T extends ProjectChat | ThreadView> {
 
   // A terminal event or brief disconnect can overtake the persisted item.
   // Recover just that row, even if a later reply is already streaming.
-  private async recover(id: string, message: string) {
-    const owner = this.view && seatFor(this.view, id);
-    if (!owner) return;
-    try {
-      const fresh = await api.threadGet(id, 0, message);
-      const v = this.view;
-      const seat = v && seatFor(v, id);
-      if (!this.active || !v || !seat || fresh.thread.id !== id ||
-          [seat, fresh.thread].some(t => t.generation !== owner.generation ||
-            t.account_id !== owner.account_id || t.project_id !== owner.project_id)) return;
-      const answer = fresh.items.find(i => i.id === message && i.thread_id === id && i.kind === "assistant");
-      const current = streams.get(id);
-      if (current?.messageId === message && (answer || !fresh.running || ["failed", "idle", "usage_limit"].includes(fresh.thread.status))) {
-        clearStream(id);
-        delete this.live[id];
-      }
-      if (!answer || v.items.some(i => i.id === message)) return;
-      const event = { kind: "item", thread_id: id, generation: seat.generation, item: answer } as const;
-      historyCache.item(event);
-      this.cached = undefined;
-      const items = v.items.slice();
-      const index = items.findIndex(i => i.created_at > answer.created_at);
-      items.splice(index < 0 ? items.length : index, 0, answer);
-      this.view = { ...v, items, revision: "" };
-      if (this.loading) this.schedule();
-    } catch (error) {
-      if (this.active) this.error = String(error);
+  private recovery = new Map<string, { stream: Pick<Stream, "generation" | "account_id" | "project_id">; queue: ReplyRecovery }>();
+
+  private queue(id: string, stream: Stream) {
+    let entry = this.recovery.get(id);
+    if (!entry || entry.stream.generation !== stream.generation || entry.stream.account_id !== stream.account_id) {
+      const { generation, account_id, project_id } = stream;
+      this.recovery.set(id, entry = { stream: { generation, account_id, project_id }, queue: new ReplyRecovery() });
     }
+    return entry.queue;
   }
 
-  private async checkRunning(request: number, statusRequest: number) {
+  private recover(id: string) {
+    if (this.loading && this.progress) return;
+    const entry = this.recovery.get(id);
+    if (!entry) return;
+    const { stream, queue } = entry;
+    const current = () => {
+      const seat = this.view && seatFor(this.view, id);
+      return this.active && this.recovery.get(id) === entry && !!seat &&
+        stream.generation === seat.generation && (stream.account_id === undefined || stream.account_id === seat.account_id) &&
+        (!stream.project_id || stream.project_id === seat.project_id);
+    };
+    void queue.drain(current, key => !!this.view?.items.some(i => i.id === key && i.thread_id === id), async ids => {
+      try {
+        const fresh = await api.threadGet(id, 0, ids.length === 1 ? ids[0] : ids);
+        const v = this.view;
+        const seat = v && seatFor(v, id);
+        if (!current() || !v || !seat || fresh.thread.id !== id || fresh.thread.generation !== seat.generation ||
+            fresh.thread.account_id !== seat.account_id || fresh.thread.project_id !== seat.project_id) return;
+        const answers = fresh.items.filter(i => ids.includes(i.id) && i.thread_id === id && i.kind === "assistant");
+        const live = streams.get(id)?.messageId;
+        if (live && ids.includes(live) && (answers.some(i => i.id === live) || !fresh.running ||
+            ["failed", "idle", "usage_limit"].includes(fresh.thread.status))) {
+          clearStream(id);
+          delete this.live[id];
+        }
+        const items = v.items.slice();
+        for (const answer of answers) {
+          if (items.some(i => i.id === answer.id)) continue;
+          historyCache.item({ kind: "item", thread_id: id, generation: seat.generation, item: answer });
+          const index = items.findIndex(i => i.created_at > answer.created_at);
+          items.splice(index < 0 ? items.length : index, 0, answer);
+        }
+        if (items.length === v.items.length) return;
+        this.cached = undefined;
+        this.view = { ...v, items, revision: "" };
+        if (this.loading) this.schedule();
+      } catch (error) {
+        if (current()) this.error = String(error);
+      }
+    });
+  }
+
+  private async checkRunning(request: number) {
     const changed = processSnapshot();
-    const current = () => this.active && this.request === request && this.gitRequest === statusRequest && changed(this.id) === undefined;
+    const current = () => this.active && this.request === request && changed(this.id) === undefined;
     try {
       const running = await api.threadRunning(this.id);
       if (current() && this.view) {
@@ -601,7 +635,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.view = { ...(safe ? v : this.preview(v as T)), ...this.git } as T;
       this.runningKnown = !opening?.needsLivenessCheck;
       if (this.worker && ((!this.gitReady && !this.gitPending) || opening?.needsWorktreeCheck)) void this.metadata();
-      if (opening?.needsLivenessCheck) void this.checkRunning(request, this.gitRequest);
+      if (opening?.needsLivenessCheck) void this.checkRunning(request);
       if (restore) {
         await tick();
         restore();
@@ -628,6 +662,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         this.loading = false;
         this.opening = undefined;
         this.progress = undefined;
+        for (const id of this.recovery.keys()) {
+          if (this.view && seatFor(this.view, id)) this.recover(id);
+          else this.recovery.delete(id);
+        }
         this.changes.clear();
         if (this.followup) this.schedule();
       }

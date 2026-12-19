@@ -790,8 +790,8 @@ export const api = {
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
-  threadGet: (id: string, limit?: number, key?: string) => invoke<ThreadView>("thread_get",
-    limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
+  threadGet: (id: string, limit?: number, key?: string | string[]) => invoke<ThreadView>("thread_get",
+    Array.isArray(key) ? { id, limit, messageIds: key } : limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
     invoke<void>("thread_allow_site", { id, itemId, generation, site }),

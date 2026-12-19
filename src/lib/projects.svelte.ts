@@ -1,6 +1,7 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
-import { clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
+import { streamEntries, clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
+import { ReplyRecovery } from "./replyRecovery";
 import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
@@ -79,12 +80,23 @@ class ProjectStore {
     this.started = true;
     observeThreads((e, prior) => this.onEvent(e, prior));
     await onEvent("remote-reconnected", () => {
+      // Bind the gap to the visit and the message visible at reconnect.
+      // A later delta may already belong to a different reply.
       const view = this.view;
-      if (view && streamVersion(view.thread.id)?.messageId) void this.refreshHeader(view, "header");
+      const worker = view?.thread.id ?? this.opening?.id;
+      if (worker) {
+        this.workerRecovery.add(streamVersion(worker)?.messageId);
+        if (view) this.recoverWorker(view);
+      }
+      if (this.chatReading && !this.chat) {
+        for (const [id, partial] of streamEntries()) {
+          if (partial.messageId) this.seatQueue(id).add(partial.messageId);
+        }
+      }
       for (const seat of [this.chat?.coordinator, this.chat?.reviewer]) {
         if (!seat) continue;
-        const message = streamVersion(seat.id)?.messageId;
-        if (message) void this.recoverSeat(seat.id, message);
+        this.seatQueue(seat.id).add(streamVersion(seat.id)?.messageId);
+        this.recoverSeat(seat.id);
       }
     });
     await onEvent<unknown>("projects-changed", () => void this.load());
@@ -147,7 +159,14 @@ class ProjectStore {
   private changedWhileOpening = new Set<string>();
   private seatTransitions = new Map<string, Extract<ThreadEvent, { kind: "status" }>>();
   private seatAnswers = new Map<string, Item>();
-  private missingWhileOpening = new Map<string, string>();
+  private workerRecovery = new ReplyRecovery();
+  private seatRecovery = new Map<string, ReplyRecovery>();
+
+  private seatQueue(id: string) {
+    let queue = this.seatRecovery.get(id);
+    if (!queue) this.seatRecovery.set(id, queue = new ReplyRecovery());
+    return queue;
+  }
 
   private clearStream(id: string) {
     clearStream(id);
@@ -179,7 +198,7 @@ class ProjectStore {
       this.chatLive = {};
       this.changedWhileOpening.clear();
       this.seatAnswers.clear();
-      this.missingWhileOpening.clear();
+      this.seatRecovery.clear();
     }
     if (!projectId) return;
     if (this.chatReading) {
@@ -223,9 +242,9 @@ class ProjectStore {
       }
       this.chat = chat;
       this.chatLive = live;
-      for (const [id, message] of this.missingWhileOpening) {
-        if ((id === chat.coordinator?.id || id === chat.reviewer?.id) && !chat.items.some(i => i.id === message))
-          void this.recoverSeat(id, message);
+      for (const id of this.seatRecovery.keys()) {
+        if (id === chat.coordinator?.id || id === chat.reviewer?.id) this.recoverSeat(id);
+        else this.seatRecovery.delete(id);
       }
       this.changedWhileOpening.clear();
     } catch (e) {
@@ -233,7 +252,6 @@ class ProjectStore {
     } finally {
       if (visit === this.chatVisit) {
         this.seatAnswers.clear();
-        this.missingWhileOpening.clear();
         this.chatReading = false;
         if (this.chatDirty) {
           this.chatDirty = false;
@@ -278,6 +296,7 @@ class ProjectStore {
   }
   async openThread(id: string | null) {
     ++this.threadVisit;
+    this.workerRecovery = new ReplyRecovery();
     ++this.headerRequest;
     ++this.runningRequest;
     this.opening = null;
@@ -302,7 +321,8 @@ class ProjectStore {
       else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = streamText(id) ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
-      if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree", 0, opening.missingMessage);
+      const started = this.recoverWorker(this.view, opening.needsLivenessCheck);
+      if (!started && opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
     } catch (e) {
       if (this.opening === opening) this.error = String(e);
     } finally {
@@ -326,39 +346,57 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm", retries = 2, missing?: string) {
-    const request = ++this.headerRequest;
-    const running = scope === "worktree" ? null : ++this.runningRequest;
+  private recoverWorker(view: ThreadView, worktreeOnly = false) {
+    const queue = this.workerRecovery;
+    let started = false;
+    void queue.drain(() => this.workerRecovery === queue && this.view === view,
+      id => this.itemPositions.has(id), (ids, revision) => {
+        started = true;
+        const scope = worktreeOnly || queue.revision !== revision ? "worktree" : "header";
+        return this.refreshHeader(view, scope, 0, ids);
+      });
+    return started;
+  }
+
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm" | "delivery", retries = 2, missing?: string[]) {
+    // A PR push changes Git metadata only. It cannot supersede a pending
+    // status read or cancel confirmation of a missed completion.
+    const request = scope === "delivery" ? this.headerRequest : ++this.headerRequest;
+    const running = scope === "worktree" || scope === "delivery" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     const pr = this.prRevision;
-    const before = streamVersion(view.thread.id);
     const reconcile = idleSnapshot();
-    const message = missing ?? before?.messageId;
+    const before = streamVersion(view.thread.id);
+    const messages = missing ?? (running !== null && before?.messageId ? [before.messageId] : []);
+    const message = messages.length === 1 ? messages[0] : messages;
     try {
       const id = view.thread.id;
-      const fresh = message ? await api.threadGet(id, 0, message) : await api.threadGet(id, 0);
+      const fresh = messages.length ? await api.threadGet(id, 0, message) : await api.threadGet(id, 0);
       if (this.view !== view) return;
       // A newer header supersedes metadata, but cannot replace a missing row.
-      const answer = message && fresh.items.find(i => i.id === message && i.thread_id === id && i.kind === "assistant");
-      if (answer) {
+      for (const answer of fresh.items) {
+        if (answer.thread_id !== id || answer.kind !== "assistant" || !messages.includes(answer.id)) continue;
         if (!this.itemPositions.has(answer.id)) {
           const index = this.insertAnswer(view.items, answer);
           for (let i = index; i < view.items.length; ++i) this.itemPositions.set(view.items[i].id, i);
         }
-        if (streamVersion(id)?.messageId === message) this.clearStream(id);
+        if (streamVersion(id)?.messageId === answer.id) this.clearStream(id);
       }
       if (request !== this.headerRequest) return;
       // An exit supersedes liveness, but the worktree check still matters
       // for the removal prompt. A new registration supersedes both reads.
-      view.dirty = fresh.dirty;
-      view.delivery = fresh.delivery;
+      if (pr === this.prRevision) {
+        view.dirty = fresh.dirty;
+        view.delivery = fresh.delivery;
+      }
       // Opening already merged the events and may have a newer registry
       // probe pending. Its Git follow-up must not replace either result.
       if (running === null) return;
       const current = view.thread;
       const latest = running === this.runningRequest;
       const partial = streamVersion(current.id);
+      if (messages.length && partial && (!partial.messageId || !messages.includes(partial.messageId))) return;
       const sameFinished = turnFinished(fresh.thread.status) && before?.messageId && partial?.messageId === before.messageId;
       const newerText = partial !== undefined && partial !== before && !sameFinished;
       if (latest && turnFinished(fresh.thread.status)) {
@@ -369,8 +407,7 @@ class ProjectStore {
         // The delta might precede or follow the backend's idle snapshot.
         // Bound Git metadata reads per status. If still ambiguous after
         // two confirmations, keep the live reply until the next event.
-        const distinctMessage = message && partial?.messageId && message !== partial.messageId;
-        if (newerText && !distinctMessage && retries > 0) window.setTimeout(() => {
+        if (newerText && retries > 0) window.setTimeout(() => {
           if (this.view === view && request === this.headerRequest && running === this.runningRequest)
             void this.refreshHeader(view, "confirm", retries - 1);
         }, 150);
@@ -407,26 +444,33 @@ class ProjectStore {
     this.chat = { ...chat, items };
   }
 
-  private async recoverSeat(id: string, message: string) {
-    const visit = this.chatVisit;
-    const before = streamVersion(id);
-    const changed = processSnapshot();
-    try {
-      const fresh = await api.threadGet(id, 0, message);
-      if (visit !== this.chatVisit || !this.chat) return;
-      const role = this.chat.coordinator?.id === id ? "coordinator" : "reviewer";
-      const seat = this.chat[role];
-      if (seat?.id !== id) return;
-      const answer = fresh.items.find(i => i.id === message && i.thread_id === id && i.kind === "assistant");
-      if (answer) this.publishSeatAnswer(answer);
-      const current = streamVersion(id);
-      if (changed(id) !== undefined || (current !== before && current?.messageId !== message)) return;
-      if (answer || !fresh.running || turnFinished(fresh.thread.status)) this.clearStream(id);
-      this.chat = { ...this.chat, [role]: { ...seat, status: fresh.thread.status, error: fresh.thread.error },
-        [role + "_running"]: fresh.running };
-    } catch (e) {
-      if (visit === this.chatVisit) this.error = String(e);
-    }
+  private recoverSeat(id: string) {
+    const queue = this.seatQueue(id);
+    const current = () => this.seatRecovery.get(id) === queue;
+    void queue.drain(current, key => !!this.chat?.items.some(item => item.id === key), async (ids, revision) => {
+      try {
+        const fresh = await api.threadGet(id, 0, ids.length === 1 ? ids[0] : ids);
+        if (!current() || !this.chat) return;
+        const role = this.chat.coordinator?.id === id ? "coordinator" : "reviewer";
+        const seat = this.chat[role];
+        if (seat?.id !== id) return;
+        const answers = fresh.items.filter(i => ids.includes(i.id) && i.thread_id === id && i.kind === "assistant");
+        for (const answer of answers) this.publishSeatAnswer(answer);
+        const partial = streamVersion(id);
+        const saved = partial && answers.some(i => i.id === partial.messageId);
+        if (saved) this.clearStream(id);
+        // A later failure may have already cleared the newer stream. Its
+        // status still wins over a delayed recovery of an earlier answer.
+        if (queue.revision !== revision) return;
+        if (partial && (!partial.messageId || !ids.includes(partial.messageId))) return;
+        if (partial && !saved && (!fresh.running || turnFinished(fresh.thread.status))) this.clearStream(id);
+        const updated = turnFinished(seat.status) ? seat : { ...seat, status: fresh.thread.status, error: fresh.thread.error };
+        this.chat = { ...this.chat, [role]: updated,
+          [role + "_running"]: fresh.running };
+      } catch (e) {
+        if (current()) this.error = String(e);
+      }
+    });
   }
 
   private onEvent(e: ThreadEvent, prior: ReturnType<typeof streamVersion>) {
@@ -435,6 +479,13 @@ class ProjectStore {
     let missing: string | undefined;
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
+    if (e.kind === "process" || e.kind === "status" ||
+        (e.kind === "delta" && (!prior || e.message_id !== prior.messageId))) {
+      const terminal = e.kind === "status" && endsReply(e) ? e : undefined;
+      const queue = this.opening?.id === id || this.view?.thread.id === id
+        ? this.workerRecovery : this.seatRecovery.get(id);
+      if (queue && !queue.advance(terminal)) return;
+    }
     if (e.kind === "process") {
       // A new generation also ends the previous stream when its exit was missed.
       this.clearStream(id);
@@ -467,12 +518,15 @@ class ProjectStore {
         if (seat) {
           const role = c.coordinator?.id === id ? "coordinator" : "reviewer";
           this.chat = { ...c, [role]: { ...c[role], status: e.status, error: e.error ?? null } };
-          if (missing) void this.recoverSeat(id, missing);
-        } else if (!c && this.chatReading && missing) this.missingWhileOpening.set(id, missing);
+          if (missing) {
+            this.seatQueue(id).complete(missing);
+            this.recoverSeat(id);
+          }
+        } else if (!c && this.chatReading && missing) this.seatQueue(id).complete(missing);
       } else if (seat) this.scheduleChat();
-      else if (!c && this.chatProject) this.changedWhileOpening.add(id);
+      else if (!c && this.chatProject && e.kind !== "status") this.changedWhileOpening.add(id);
     }
-    if (missing && this.opening?.id === id) this.opening.missingMessage = missing;
+    if (missing && this.opening?.id === id) this.workerRecovery.complete(missing);
     this.opening?.record(e);
     const v = this.view;
     if (!v || v.thread.id !== e.thread_id) return;
@@ -480,6 +534,7 @@ class ProjectStore {
       case "pr":
         ++this.prRevision;
         v.thread.pr_url = e.url;
+        if (!v.thread.cloud) void this.refreshHeader(v, "delivery");
         break;
       case "process":
         ++this.runningRequest;
@@ -501,7 +556,12 @@ class ProjectStore {
       case "status":
         v.thread.status = e.status;
         v.thread.error = e.error ?? null;
-        void this.refreshHeader(v, "header", 2, missing);
+        if (missing) {
+          ++this.headerRequest;
+          ++this.runningRequest;
+          this.workerRecovery.complete(missing);
+          this.recoverWorker(v);
+        } else void this.refreshHeader(v, "header");
         break;
       case "delta":
         this.live = streamText(id) ?? "";
