@@ -155,7 +155,24 @@ fn mcp_config_json(council: Option<&McpLaunch>, servers: &[crate::settings::McpS
 
 /// A user message line for `--input-format stream-json`.
 pub fn user_message_line(text: &str) -> String {
-    json!({"type": "user", "message": {"role": "user", "content": text}}).to_string()
+    let (text, imgs) = split_images(text);
+    if imgs.is_empty() {
+        return json!({"type": "user", "message": {"role": "user", "content": text}}).to_string();
+    }
+    use base64::Engine;
+    let mut content = vec![];
+    for p in &imgs {
+        let Ok(bytes) = std::fs::read(p) else { continue };
+        let mime = match p.extension().and_then(|e| e.to_str()) {
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => "image/png",
+        };
+        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}));
+    }
+    content.push(json!({"type": "text", "text": if text.trim().is_empty() { "(image)".to_string() } else { text }}));
+    json!({"type": "user", "message": {"role": "user", "content": content}}).to_string()
 }
 
 /// Ask a running session to stop its current turn (the process stays up).
@@ -483,6 +500,25 @@ mod tests {
         let denied = after(&a, "--disallowedTools").unwrap();
         assert!(!denied.split(',').any(|r| r == "WebSearch" || r == "WebFetch"));
         assert!(denied.contains("Bash(curl:*)"), "commands still have no network");
+    }
+
+    #[test]
+    fn pasted_images_become_image_blocks() {
+        let d = tempfile::tempdir().unwrap();
+        let img = d.path().join("a.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let msg = format!("look at this\n{}", image_marker(&img));
+        let v: Value = serde_json::from_str(&user_message_line(&msg)).unwrap();
+        let c = v["message"]["content"].as_array().unwrap();
+        assert_eq!(c[0]["type"], "image");
+        assert_eq!(c[0]["source"]["media_type"], "image/png");
+        assert_eq!(c[1]["text"], "look at this");
+        let plain: Value = serde_json::from_str(&user_message_line("hi")).unwrap();
+        assert_eq!(plain["message"]["content"], "hi");
+        let x = super::super::codex::turn_start_params("t", &msg);
+        assert_eq!(x["input"][0]["text"], "look at this");
+        assert_eq!(x["input"][1]["type"], "localImage");
+        assert_eq!(x["input"][1]["path"], img.to_string_lossy().as_ref());
     }
 
     #[test]

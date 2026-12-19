@@ -109,12 +109,46 @@ pub fn add_bytes(st: &AppState, project_id: &str, bytes: &[u8], kind: &str, capt
     st.store.add_visual(NewVisual { id: &id, project_id, thread_id: None, kind, caption: &caption, file: &file, mime, by_label, by_backend: "user" })
 }
 
+/// Images the user pasted into a chat (shown in the timeline and sent to the model; not in Visuals).
+pub fn chat_dir(data: &Path) -> PathBuf {
+    data.join("chat-images")
+}
+
+/// Save a pasted image (PNG, JPEG, WebP or GIF, at most 20 MB): its id and file.
+pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> {
+    let (mime, ext) = sniff(&bytes[..bytes.len().min(64)]).filter(|(m, _)| m.starts_with("image/")).context("Only images can be pasted (PNG, JPEG, WebP or GIF)")?;
+    let _ = mime;
+    if bytes.len() > 20 * 1_048_576 {
+        bail!("That image is over 20 MB");
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let d = chat_dir(&st.paths.data);
+    std::fs::create_dir_all(&d)?;
+    let path = d.join(format!("{id}.{ext}"));
+    std::fs::write(&path, bytes)?;
+    Ok((id, path))
+}
+
+/// A pasted image's file by id.
+pub fn chat_image(data: &Path, id: &str) -> Option<(PathBuf, String)> {
+    uuid::Uuid::parse_str(id).ok()?;
+    for (ext, mime) in [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")] {
+        let p = chat_dir(data).join(format!("{id}.{ext}"));
+        if p.is_file() {
+            return Some((p, mime.to_string()));
+        }
+    }
+    None
+}
+
 /// The stored file and its type for `council-visual://localhost/<id>[/name]`.
 pub fn locate(st: &AppState, url_path: &str) -> Option<(PathBuf, String)> {
     let id = url_path.trim_start_matches('/').split('/').next()?;
     uuid::Uuid::parse_str(id).ok()?;
-    let v = st.store.visual(id).ok()?;
-    Some((dir(&st.paths.data, &v.project_id).join(&v.file), v.mime))
+    match st.store.visual(id) {
+        Ok(v) => Some((dir(&st.paths.data, &v.project_id).join(&v.file), v.mime)),
+        Err(_) => chat_image(&st.paths.data, id),
+    }
 }
 
 /// Parse `bytes=a-b`, `bytes=a-` or `bytes=-n` against a file length: (start, end inclusive).

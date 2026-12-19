@@ -422,3 +422,27 @@ mod tests {
         assert_eq!(classify_error_text("disk full"), BackendError::Other);
     }
 }
+
+/// Pasted images travel inside a message's text as `[[council-image:<path>]]` lines (messages are plain
+/// strings through Council's queues); each CLI gets them as real images when the message is sent.
+pub const IMAGE_MARK: &str = "[[council-image:";
+
+pub fn image_marker(path: &std::path::Path) -> String {
+    format!("{IMAGE_MARK}{}]]", path.display())
+}
+
+/// The message's text without the markers, and the images' paths.
+pub fn split_images(text: &str) -> (String, Vec<PathBuf>) {
+    let mut out = vec![];
+    let mut imgs = vec![];
+    for l in text.lines() {
+        match l.trim().strip_prefix(IMAGE_MARK).and_then(|r| r.strip_suffix("]]")) {
+            Some(p) => imgs.push(PathBuf::from(p)),
+            None => out.push(l),
+        }
+    }
+    if imgs.is_empty() {
+        return (text.to_string(), imgs);
+    }
+    (out.join("\n").trim_end().to_string(), imgs)
+}

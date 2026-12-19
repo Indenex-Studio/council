@@ -258,8 +258,16 @@ pub fn thread_resume_params(spec: &LaunchSpec, thread_id: &str) -> Value {
     p
 }
 
+/// Text plus pasted images (`localImage`: Codex reads the file itself).
+fn input(text: &str) -> Value {
+    let (text, imgs) = split_images(text);
+    let mut v = vec![json!({"type": "text", "text": if text.trim().is_empty() && !imgs.is_empty() { "(image)".to_string() } else { text }})];
+    v.extend(imgs.iter().map(|p| json!({"type": "localImage", "path": p})));
+    json!(v)
+}
+
 pub fn turn_steer_params(thread_id: &str, turn_id: &str, text: &str) -> Value {
-    json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": [{"type": "text", "text": text}]})
+    json!({"threadId": thread_id, "expectedTurnId": turn_id, "input": input(text)})
 }
 
 pub fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
@@ -267,7 +275,7 @@ pub fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
 }
 
 pub fn turn_start_params(thread_id: &str, text: &str) -> Value {
-    json!({"threadId": thread_id, "input": [{"type": "text", "text": text}]})
+    json!({"threadId": thread_id, "input": input(text)})
 }
 
 /// Answer to `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`.

@@ -172,6 +172,7 @@ pub fn run() {
             commands::mcp_import_candidates,
             commands::project_chat,
             commands::project_chat_send,
+            commands::chat_image_add,
             commands::decision_answer,
             commands::seat_stop,
             commands::seat_interrupt,

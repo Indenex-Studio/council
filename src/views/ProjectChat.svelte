@@ -8,7 +8,7 @@
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
+  import { api, visualUrl, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
@@ -16,6 +16,41 @@
 
   let { project }: { project: Project } = $props();
   let text = $state("");
+  // Images pasted, dropped or attached, saved and waiting to go with the next message.
+  let pending = $state<{ id: string; url: string }[]>([]);
+  let adding = $state(0);
+  let picker: HTMLInputElement | undefined = $state();
+  let dragging = $state(false);
+  const readUrl = (f: Blob) => new Promise<string>((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
+  async function addImages(files: Blob[]) {
+    for (const f of files.filter((f) => f.type.startsWith("image/"))) {
+      adding++;
+      try {
+        const url = await readUrl(f);
+        const id = await api.chatImageAdd(url);
+        pending = [...pending, { id, url }];
+      } catch (e) {
+        projects.error = String(e);
+      } finally {
+        adding--;
+      }
+    }
+  }
+  function onPaste(e: ClipboardEvent) {
+    const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter((f): f is File => !!f);
+    if (files.length) {
+      e.preventDefault();
+      void addImages(files);
+    }
+  }
+  function onDrop(e: DragEvent) {
+    dragging = false;
+    const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+    if (files.length) {
+      e.preventDefault();
+      void addImages(files);
+    }
+  }
   let scroller: HTMLElement | undefined = $state();
   let expanded = $state<Record<string, boolean>>({});
   let picking = $state(false);
@@ -67,11 +102,13 @@
     });
   }
   async function send() {
-    if (!text.trim()) return;
+    if ((!text.trim() && !pending.length) || adding) return;
     const t = text;
-    const ok = await projects.run(() => api.projectChatSend(project.id, t));
+    const imgs = pending.map((p) => p.id);
+    const ok = await projects.run(() => api.projectChatSend(project.id, t, imgs));
     if (ok !== undefined) {
       text = "";
+      pending = [];
       await projects.openChat(project.id);
     }
   }
@@ -213,7 +250,7 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
         {@const s = seatOf(i)}
         <div class="assistant" data-item={i.id}>
@@ -258,9 +295,15 @@
   {#each openDecisions as d (d.id)}<DecisionCard {d} />{/each}
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
-  <div class="composer card">
-    <textarea rows="3" bind:value={text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done?" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!text.trim() || !project.coordinator_account_id}>Send</button></div>
+  <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
+    {#if pending.length || adding}
+      <div class="pending">
+        {#each pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (pending = pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
+        {#if adding}<span class="small muted">Adding…</span>{/if}
+      </div>
+    {/if}
+    <textarea rows="3" bind:value={text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={(t) => (text = joinText(text, t))} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={(!text.trim() && !pending.length) || !!adding || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 
@@ -302,6 +345,14 @@
   .ilist { overflow: auto; display: flex; flex-direction: column; }
   .irow { text-align: left; gap: 8px; padding: 4px 6px; }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
+  .composer.dragging { outline: 2px dashed var(--accent); }
+  .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .thumb { position: relative; }
+  .thumb img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); display: block; }
+  .thumb .x { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); line-height: 1; }
+  .attach { padding: 4px 8px; }
+  .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+  .imgs img { max-height: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
   textarea { resize: vertical; }
   .hov { opacity: 0; }
   .user:hover .hov, .hov:focus-within { opacity: 1; }

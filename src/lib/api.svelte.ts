@@ -709,7 +709,9 @@ export const api = {
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string) => invoke<ProjectChat>("project_chat", { projectId }),
-  projectChatSend: (projectId: string, text: string) => invoke<void>("project_chat_send", { projectId, text }),
+  projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
+  /** Save a pasted image (a data: URL); returns its id for the message. */
+  chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),
   decisionsOpen: () => invoke<Decision[]>("decisions_open"),
   seatStop: (projectId: string, kind: "coordinator" | "reviewer") => invoke<void>("seat_stop", { projectId, kind }),

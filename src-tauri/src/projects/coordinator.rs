@@ -180,17 +180,29 @@ fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
 
 /// A message from the user in the project chat.
 pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str) -> Result<()> {
-    crate::chats::validate_prompt(text)?;
+    chat_send_with(st, sink, project_id, text, &[]).await
+}
+
+/// A message from the user in the project chat, with pasted images (ids from `add_chat_image`).
+pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, text: &str, images: &[String]) -> Result<()> {
+    let files: Vec<std::path::PathBuf> = images.iter().map(|id| crate::visuals::chat_image(&st.paths.data, id).map(|(p, _)| p).context("A pasted image went missing; paste it again")).collect::<Result<_>>()?;
+    if images.len() > 10 {
+        bail!("At most 10 images per message");
+    }
+    if files.is_empty() {
+        crate::chats::validate_prompt(text)?;
+    }
+    let marks: String = files.iter().map(|p| format!("\n{}", crate::backends::image_marker(p))).collect();
     let project = st.store.project(project_id)?;
     let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
     let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
     let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
-    let chat = json!({"chat": uuid::Uuid::new_v4().to_string()});
+    let chat = if images.is_empty() { json!({"chat": uuid::Uuid::new_v4().to_string()}) } else { json!({"chat": uuid::Uuid::new_v4().to_string(), "images": images}) };
     let me = st.settings().user_name;
     if to_coordinator {
         let c = seat(&st, &project, "coordinator")?;
         let notes = take_notes(&st, project_id);
-        let sent = if notes.is_empty() { text.to_string() } else { format!("{}\n\n{text}", notes.join("\n")) };
+        let sent = if notes.is_empty() { format!("{text}{marks}") } else { format!("{}\n\n{text}{marks}", notes.join("\n")) };
         for n in &notes {
             let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
             emit_item(&sink, &it);
@@ -207,7 +219,7 @@ pub async fn chat_send(st: Arc<AppState>, sink: Sink, project_id: &str, text: &s
                 context.push_str(&format!("[Coordinator said]: {}\n\n", i.text.chars().take(4000).collect::<String>()));
             }
         }
-        let sent = format!("{context}[{me}]: {text}");
+        let sent = format!("{context}[{me}]: {text}{marks}");
         deliver(&st, &sink, &r.id, "user", &me, text, &sent, Some(chat)).await?;
     }
     Ok(())

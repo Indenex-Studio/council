@@ -289,6 +289,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         ],
         decisions: mockDecisions,
       };
+      case "chat_image_add": return crypto.randomUUID();
       case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }

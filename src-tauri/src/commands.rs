@@ -785,9 +785,18 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String) -> R<projec
 }
 
 #[tauri::command]
-pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String) -> R<()> {
+pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>) -> R<()> {
     let sink = st.sink();
-    projects::coordinator::chat_send(st.inner().clone(), sink, &project_id, &text).await.map_err(err)
+    projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default()).await.map_err(err)
+}
+
+/// Save an image pasted or dropped into a chat box (base64); its id goes with the message.
+#[tauri::command]
+pub fn chat_image_add(st: State<'_, Shared>, data: String) -> R<String> {
+    use base64::Engine;
+    let b64 = data.split_once(',').filter(|(h, _)| h.starts_with("data:")).map(|(_, d)| d).unwrap_or(&data);
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "That isn't an image".to_string())?;
+    crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)
 }
 
 #[tauri::command]
