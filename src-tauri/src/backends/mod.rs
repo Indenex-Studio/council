@@ -99,6 +99,7 @@ pub struct LaunchSpec {
     pub extra_dirs: Vec<PathBuf>,
     pub system_append: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub mcp: Option<McpLaunch>,
     /// Session/thread id to resume.
     pub resume: Option<String>,
@@ -150,6 +151,7 @@ impl LaunchSpec {
             extra_dirs: vec![],
             system_append: None,
             model: None,
+            effort: None,
             mcp: None,
             resume: None,
             new_session_id: None,

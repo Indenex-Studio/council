@@ -323,11 +323,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
-    spec.model = thread.model.clone().or(match account.kind {
-        BackendKind::Claude => Some(s.claude_model.clone()),
-        BackendKind::Codex => Some(s.codex_model.clone()),
-    })
-    .filter(|m| !m.is_empty());
+    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+    spec.model = choice.model;
+    spec.effort = choice.effort;
     // Research: the coordinator and read-only workers (they change nothing, so reading the web is safe).
     spec.web_research = s.web_research && (thread.kind == "coordinator" || (!seat && profile == PermissionProfile::ReadOnly));
     if spec.web_research && !seat {
@@ -477,15 +475,27 @@ pub struct NewThread {
 
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
+    start_configured(st, sink, n, json!({})).await
+}
+
+pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Result<Thread> {
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.trim().is_empty());
-    if let Some(m) = &model {
-        if !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)) {
-            bail!("Model name {m:?} has unexpected characters");
-        }
+    let mut input = json!({"scope":"agent","thread_id":"pending","provider":account.kind.as_str(),"policy":options});
+    let choice = crate::orchestration::resolve(&st.store, &st.settings(), account.kind, Some(&project.id), Some("pending"), model.as_deref(), Some(&input))?;
+    if n.cloud && choice.effort.is_some() {
+        bail!("Cloud launches do not support effort overrides");
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    input["policy"].as_object_mut().unwrap().retain(|k, _| k == "effort" || k == "speed");
+    if input["policy"] != json!({}) {
+        input["thread_id"] = json!(thread.id);
+        if let Err(e) = crate::orchestration::save(&st.store, &input) {
+            st.store.delete_thread(&thread.id)?;
+            return Err(e);
+        }
+    }
     if let Some(i) = n.issue {
         if i <= 0 {
             st.store.delete_thread(&thread.id)?;
@@ -637,7 +647,11 @@ pub async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: 
     let s = st.settings();
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
     let cwd = cloud::prepare_launcher(&st, &project).await?;
-    let model = thread.model.clone().or(Some(s.codex_model.clone())).filter(|m| !m.is_empty());
+    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+    if choice.effort.is_some() {
+        bail!("Cloud launches do not support effort overrides");
+    }
+    let model = choice.model;
     worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first).await
 }
 
@@ -911,13 +925,20 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
 pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
     let account = st.store.account(account_id)?;
-    if st.store.thread(thread_id)?.cloud {
+    let before = st.store.thread(thread_id)?;
+    let model = model.filter(|m| !m.is_empty());
+    crate::orchestration::resolve(&st.store, &st.settings(), account.kind, Some(&before.project_id), Some(thread_id), model.as_deref(), None)?;
+    if before.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }
     stop_and_wait(&st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
-    let handoff = handoff_summary(&st, &thread, &old)?;
+    if before.generation != thread.generation {
+        bail!("The worker changed during the switch");
+    }
+    let resume = thread.account_id.as_deref() == Some(account_id) && thread.backend == account.kind.as_str() && thread.session_id.is_some();
+    let handoff = if resume { None } else { Some(handoff_summary(&st, &thread, &old)?) };
     {
         let workers = st.workers.lock().await;
         if workers.contains_key(thread_id) || st.store.thread(thread_id)?.generation != thread.generation {
@@ -925,27 +946,44 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
         }
         st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
     }
-    note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
+    if resume {
+        note(&st, &sink, thread_id, "Resuming this account's session with the new launch settings.");
+    } else {
+        note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
+    }
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, handoff).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
 pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<String> {
     let items = st.store.items(&thread.id, None)?;
     let mut s = format!("You're taking over this task from {old}. Their session can't be moved, so here is where things stand.\n\nTask:\n{}\n", thread.task);
+    s.push_str("\nDecisions (recorded answers):\n");
+    for d in st.store.decisions(&thread.project_id)?.iter().filter(|d| d.thread_id == thread.id && d.answer.is_some()).take(5) {
+        s.push_str(&format!("- {:.180} → {:.220}\n", d.question, d.answer.as_deref().unwrap_or_default()));
+    }
+    s.push_str("\nTests (observed commands only, verify outcomes):\n");
+    for it in items.iter().rev().filter(|i| i.kind == "tool" && ["test", "check", "build"].iter().any(|k| i.text.contains(*k))).take(5) {
+        s.push_str(&format!("- {:.200} [{}]\n", it.text, it.status.as_deref().unwrap_or("unknown")));
+    }
+    s.push_str("\nIssues (recent errors, may be resolved):\n");
+    for it in items.iter().rev().filter(|i| i.kind == "error" || i.status.as_deref() == Some("error")).take(4) {
+        s.push_str(&format!("- {:.200}\n", it.text));
+    }
     let said: Vec<&Item> = items.iter().filter(|i| i.kind == "assistant").collect();
     if !said.is_empty() {
         s.push_str("\nTheir last messages:\n");
         for i in said.iter().rev().take(3).rev() {
-            s.push_str(&format!("- {}\n", i.text.chars().take(1500).collect::<String>()));
+            s.push_str(&format!("- {}\n", i.text.chars().take(500).collect::<String>()));
         }
     }
+    s.push_str("\nFiles and recent work:\n");
     let tools: Vec<&str> = items.iter().filter(|i| i.kind == "tool").map(|i| i.text.as_str()).collect();
     if !tools.is_empty() {
         s.push_str(&format!("\nThey ran {} tool calls; the last few:\n", tools.len()));
-        for t in tools.iter().rev().take(8).rev() {
+        for t in tools.iter().rev().take(3).rev() {
             s.push_str(&format!("- {}\n", t.chars().take(200).collect::<String>()));
         }
     }

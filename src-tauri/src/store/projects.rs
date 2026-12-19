@@ -496,7 +496,7 @@ impl Store {
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.conn().execute(
-            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=NULL, last_activity=NULL,
+            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=CASE WHEN backend=?2 AND account_id=?3 THEN session_id END, last_activity=NULL,
              plan=NULL, error=NULL, status='idle', generation=generation+1, updated_at=?5 WHERE id=?1",
             params![id, backend, account_id, model, now_ms()],
         )?;

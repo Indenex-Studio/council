@@ -119,15 +119,17 @@ async fn codex_disable_list(st: &AppState, program: &std::path::Path) -> Vec<Str
 
 /// Launch spec for a chat seat: no tools, its own empty folder, the user's model choice.
 pub async fn seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf) -> Result<LaunchSpec> {
+    scoped_seat_spec(st, account, cwd, None, None).await
+}
+
+async fn scoped_seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf, project: Option<&str>, seat: Option<&str>) -> Result<LaunchSpec> {
     let s = st.settings();
     let program = setup::find_cli(account.kind, &s, &st.paths.home)?;
     let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
     spec.input = InputMode::OneShot;
-    spec.model = match account.kind {
-        BackendKind::Claude => Some(s.claude_model.clone()),
-        BackendKind::Codex => Some(s.codex_model.clone()),
-    }
-    .filter(|m| !m.is_empty());
+    let choice = crate::orchestration::resolve(&st.store, &s, account.kind, project, seat, None, None)?;
+    spec.model = choice.model;
+    spec.effort = choice.effort;
     if account.kind == BackendKind::Codex {
         spec.disable_features = codex_disable_list(st, &program).await;
     }
@@ -153,7 +155,8 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
-        let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        let chat = st.store.chat(&chat_id)?;
+        let mut spec = scoped_seat_spec(&st, &account, seat_dir(&st, &seat.id)?, chat.project_id.as_deref(), Some(&seat.id)).await?;
         if st.settings().chunked_replies {
             spec.system_append = Some(CHUNKED_REPLIES.to_string());
         }

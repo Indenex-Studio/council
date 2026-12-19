@@ -28,6 +28,10 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
                 "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done"},
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
+                "model": {"type":"string", "description":"Exact model ID for the selected backend. No fallback."},
+                "effort": {"type":"string", "enum":["low","medium","high","xhigh","max"]},
+                "speed": {"type":"string", "enum":["standard"]},
+                "pinned": {"type":"boolean", "description":"Requires model. Explicit models are always exact."},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
@@ -265,10 +269,16 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
             let issue = args["issue"].as_i64();
-            let t = projects::start_thread(
+            let mut options = json!({});
+            for key in ["effort","speed","pinned","model"] {
+                if let Some(v) = args.get(key) { options[key] = v.clone(); }
+            }
+            if backend != "codex" && args["cloud"] == true { bail!("Only Codex supports cloud here"); }
+            let t = projects::start_configured(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud: backend == "codex" && args["cloud"].as_bool().unwrap_or(project.worker_tools.cloud_default), device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                options,
             )
             .await?;
             Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
