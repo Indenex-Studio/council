@@ -162,6 +162,8 @@ while True:
             changes = [{"kind": {"type": "update" if editing else "add"}, "path": path,
                         "pathUri": (Path.cwd() / path).as_uri(),
                         "diff": "@@ -1 +1,2 @@\n-Expected contents\n+# Revised\n+Body\n" if editing else "Expected contents\n"}]
+            if "probe-hello" in text:
+                changes = [{"kind": {"type": "add"}, "path": "hello.txt", "diff": "hi\n"}]
             note("item/started", {**scope, "item": {"type": "fileChange", "id": "c2", "status": "inProgress", "changes": changes}})
             request = {"jsonrpc": "2.0", "id": 900 + turn, "method": "item/fileChange/requestApproval",
                        "params": {**scope, "itemId": "c2", "reason": "Misleading other.txt", "grantRoot": None, "startedAtMs": 1770073200123}}
@@ -216,6 +218,7 @@ while True:
                     assert response["id"] == request["id"] and response["result"] == {"decision": "decline"}
                     send(request)
                     note("item/fileChange/patchUpdated", {**scope, "itemId": "c2", "changes": []})
+                    note("item/completed", {"item": {"type": "agentMessage", "id": "ack", "text": "Replacement replay sent"}})
                     assert read().get("method") == "turn/steer"  # no second reply
                     note("turn/completed", {"threadId": TID, "turn": {"id": tid, "status": "completed", "items": []}})
                 elif "item-complete" in text:

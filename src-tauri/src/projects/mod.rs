@@ -1402,6 +1402,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_approval_requires_matching_live_hello_evidence() {
+        let (_dir, st, sink, _events, proj) = setup(true);
+        let mut launch = new(&proj, &st, BackendKind::Codex, "Hello probe");
+        launch.task = "file-approval-fixture probe-hello".into();
+        let th = start_thread(st.clone(), sink.clone(), launch).await.unwrap();
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        let card = open_approval(&st, &th.id);
+        let row = st.store.item(&card.id).unwrap();
+        assert!(row.data.is_none());
+        assert!(probe_approval(&st, &th.id, &row, false));
+        assert!(!probe_approval(&st, "other", &row, true));
+        answer(&st, &th.id, &row.id, false, false).await.unwrap();
+        wait_status(&st, &th.id, &["idle"]).await;
+        // Neither the stale summary nor a cached copy of the full evidence suffices.
+        assert!(!probe_approval(&st, &th.id, &row, false));
+        assert!(!probe_approval(&st, &th.id, &card, true));
+        stop_and_wait(&st, &th.id).await;
+    }
+
+    #[tokio::test]
     async fn probe_approval_denies_missing_or_prohibited_live_evidence() {
         let (_dir, st, sink, _events, proj) = setup(true);
         for mode in ["missing", "blank", "outside", "network"] {
@@ -1591,6 +1611,11 @@ mod tests {
                 assert!(answer(&st, &th.id, &card.id, allow, false).await.is_err());
             }
             if scenario == "patch-replaced" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Replacement replay sent") {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
                 command(&st, &th.id, Cmd::Send("Finish".into())).await.unwrap();
                 wait_status(&st, &th.id, &["idle"]).await;
                 assert_eq!(st.store.items(&th.id, None).unwrap().iter().filter(|i| i.kind == "approval").count(), 1);
