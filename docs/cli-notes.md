@@ -376,6 +376,28 @@ when GitHub confirms it descends from the launch commit. A checkpoint may still 
 After confirming completion, have a local reviewer inspect that exact commit and pass its
 full SHA to `record_review` as `commit`. A new push requires another review.
 
+#### Ownership, recovery and draft PRs
+
+Council reserves each branch in SQLite before starting a local, device or cloud worker.
+The reservation covers the project, matching GitHub repositories and shared checkout paths
+until the thread is removed. GitHub ancestry proves the commit descends from the base.
+It cannot prove who pushed it. Other installations and people with write access can still
+change the branch. Stop the remote session before removing its thread or reusing its branch.
+
+While Claude launches, Council refuses to mark the thread done or delete it or its project.
+Council saves the validated receipt before waiting for CLI exit. A later CLI error retains
+the receipt. If the app exits before the receipt reaches SQLite, check claude.ai/code manually.
+Council cannot discover that session reliably or safely retry creation.
+
+GitHub accepts a mutable branch for PR creation and offers no expected-head condition there.
+For both cloud backends Council checks the reviewed SHA again after label setup, creates only
+a draft and verifies the returned PR URL, repository, branch, base, open draft state and head SHA.
+If verification fails, the verdict becomes stale. A draft may already exist on GitHub.
+Inspect it before retrying. Repositories without draft support cannot use this flow.
+Council never promotes the draft. Check the latest SHA and review again after any push before
+marking it ready. Use repository rules to dismiss stale approvals and require current checks.
+Council cannot prevent another actor from promoting or changing a PR after verification.
+
 ## Open questions for later milestones
 
 1. **Codex without the user's MCP servers and connectors.** Solved for `exec` chat seats (finding 10).

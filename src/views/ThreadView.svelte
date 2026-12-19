@@ -197,18 +197,18 @@
         {/if}
         {#if !t.cloud}<button class="ghost" onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
-        {#if t.status !== "done"}<button class="ghost" onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
-        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
+        {#if t.status !== "done"}<button class="ghost" disabled={claudeWeb && busy} onclick={() => projects.run(() => api.threadMarkDone(id))}>Mark done</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>{t.cloud ? "Open reviewed draft" : "Push and open PR"}</button>{/if}
         {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
-        <button class="ghost danger" onclick={remove}>Remove</button>
+        <button class="ghost danger" disabled={claudeWeb && busy} onclick={remove}>Remove</button>
       </div>
       {#if prOpen}
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" onclick={openPr}>Push and open PR</button>
-          <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+          <button class="primary" onclick={openPr}>{t.cloud ? "Open reviewed draft" : "Push and open PR"}</button>
+          <span class="small muted grow">{#if t.cloud}Council verifies the reviewed commit and leaves the PR in draft. Check the current SHA on GitHub before marking it ready.{:else}Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.{/if}</span>
         </div>
       {/if}
       {#if shown}
@@ -304,7 +304,7 @@
             </div>
           {:else if i.kind === "review"}
             <div class="approval card review" class:passed={i.status === "passed"} class:failed={i.status === "failed"}>
-              <div class="small muted">Review by {i.label} · {i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
+              <div class="small muted">Review by {i.label} · {i.status === "stale" ? "stale" : i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
               <Markdown text={i.text} />
             </div>
           {:else if i.kind === "note"}

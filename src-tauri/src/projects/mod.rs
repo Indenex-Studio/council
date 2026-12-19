@@ -641,17 +641,21 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
     let repo = project.github_repo.clone().context("Set the project's GitHub repo first (Project → Settings)")?;
     if t.cloud {
         let (branch, base) = (t.branch.clone().context("No branch")?, t.base.clone().unwrap_or_else(|| "main".into()));
-        if claude_cloud::applies(&t) {
-            review_gate(st, &t).await?;
-        } else {
-            cloud::remote_head(st, &project, &t).await?.context("The worker's branch isn't on GitHub yet")?;
-        }
+        let (reviewed, review) = reviewed_head(st, &t).await?;
         let summary = st.store.items(thread_id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
         let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
         let title = if title.trim().is_empty() { t.title.clone() } else { title.trim().to_string() };
-        let url = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend).await?;
+        let draft = crate::github::open_pr_for_pushed(st, &repo, &branch, &base, &title, &body, &t.backend, &reviewed).await;
+        let url = match draft {
+            Ok(url) => url,
+            Err(e) => {
+                invalidate_review(st, &review)?;
+                note(st, sink, thread_id, &format!("Draft unverified. A fresh review is required. {e:#}"));
+                return Err(e);
+            }
+        };
         st.store.set_thread_pr(thread_id, &url)?;
-        note(st, sink, thread_id, &format!("Opened a pull request: {url}"));
+        note(st, sink, thread_id, &format!("Verified draft {url} at {reviewed}. Check its current head again before marking ready."));
         emit(sink, thread_id, "status", json!({"status": t.status}));
         return Ok(url);
     }
@@ -676,8 +680,16 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
 pub async fn update_pr(st: &AppState, sink: &Sink, thread_id: &str, url: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
     if t.cloud {
-        // Codex cloud pushes the branch itself; the PR already shows what's on GitHub.
-        note(st, sink, thread_id, &format!("The branch is pushed from the cloud; {url} shows its latest commits."));
+        let (reviewed, review) = reviewed_head(st, &t).await?;
+        let p = st.store.project(&t.project_id)?;
+        let repo = p.github_repo.as_deref().context("Missing GitHub repo")?;
+        let branch = t.branch.as_deref().context("Missing cloud branch")?;
+        let base = t.base.as_deref().context("Missing cloud base")?;
+        if let Err(e) = crate::github::verify_cloud_draft(st, repo, branch, base, url, &reviewed).await {
+            invalidate_review(st, &review)?;
+            return Err(e);
+        }
+        note(st, sink, thread_id, &format!("Verified draft {url} at {reviewed}."));
         return Ok(());
     }
     let (Some(wt), Some(branch)) = (&t.worktree_path, &t.branch) else { bail!("This worker has no branch") };
@@ -736,14 +748,28 @@ fn empty_dir(d: &Path) {
 /// A worker's branch may be pushed by the coordinator or the worker itself only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
 pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
+    reviewed_head(st, t).await.map(|_| ())
+}
+
+/// Invalidate only the verdict we used, even if a newer one arrived while GitHub was responding.
+fn invalidate_review(st: &AppState, review: &Item) -> Result<()> {
+    let mut data = review.data.clone().unwrap_or_default();
+    data["invalidated"] = json!(true);
+    st.store.update_item(&review.id, None, Some(&data), Some("stale"))?;
+    Ok(())
+}
+
+async fn reviewed_head(st: &AppState, t: &Thread) -> Result<(String, Item)> {
     let head = current_head(st, t).await?;
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
+    if d["invalidated"] == true { bail!("The previous review is stale. Review the current head again."); }
     if d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }
     if d["commit"].as_str() != Some(head.as_str()) {
+        if t.cloud { invalidate_review(st, &r)?; }
         bail!("The branch has new commits since the review passed; it needs a new review");
     }
     if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
@@ -762,7 +788,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
             bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
         }
     }
-    Ok(())
+    Ok((head, r))
 }
 
 /// Release a claimed issue: remove the labels and comment where the work stands.
@@ -1302,6 +1328,35 @@ mod tests {
         }
         std::fs::write(d.path().join("repo/private-file"), "local").unwrap();
         (d, st, sink, proj)
+    }
+
+    #[tokio::test]
+    async fn cloud_pr_races_invalidate_the_review_and_never_publish_ready() {
+        let (d, st, sink, proj) = web_fixture();
+        let mut req = new(&proj, &st, BackendKind::Claude, "review me");
+        req.cloud = true;
+        let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+        let head = "a".repeat(40);
+        std::fs::write(d.path().join("comparison"), "ahead").unwrap();
+        for mode in ["before", "during", "ready", "stable"] {
+            std::fs::write(d.path().join("race"), mode).unwrap();
+            std::fs::write(d.path().join("head"), &head).unwrap();
+            let review = st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"commit":head})), Some("passed"), None).unwrap();
+            let result = open_pr(&st, &sink, &t.id, "test", false).await;
+            assert_eq!(d.path().join("created").exists(), mode != "before");
+            let saved = st.store.thread(&t.id).unwrap();
+            if mode == "stable" {
+                assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
+                assert!(saved.pr_url.is_some());
+            } else {
+                assert!(result.is_err(), "accepted a {mode} race");
+                assert!(saved.pr_url.is_none());
+                assert_eq!(st.store.item(&review.id).unwrap().status.as_deref(), Some("stale"));
+                // Even restoring the old SHA must not revive a revoked verdict.
+                std::fs::write(d.path().join("head"), &head).unwrap();
+                assert!(review_gate(&st, &t).await.is_err());
+            }
+        }
     }
 
     #[tokio::test]

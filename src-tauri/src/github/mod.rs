@@ -274,15 +274,39 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
+/// Keep the PR a draft even after verification. Council never marks it ready.
+pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    if reviewed.len() != 40 || !reviewed.bytes().all(|b| b.is_ascii_hexdigit())
+        || branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
+        bail!("Branch changed before draft creation. Review the current head again.");
+    }
+    let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    let url = out.lines().last().unwrap_or("").trim();
+    verify_cloud_draft(st, repo, branch, base, url, reviewed).await
+        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
+    Ok(url.into())
+}
+
+pub async fn verify_cloud_draft(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: &str) -> Result<()> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let prefix = format!("https://github.com/{repo}/pull/");
+    if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
+        bail!("Unexpected GitHub draft URL");
+    }
+    let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
+    if v["url"] != url || v["state"] != "OPEN" || v["isDraft"] != true || v["isCrossRepository"] != false
+        || v["headRefName"] != branch || v["baseRefName"] != base || v["headRefOid"] != reviewed {
+        bail!("Draft {url} does not match the reviewed branch and SHA {reviewed}. Do not mark it ready.");
+    }
+    Ok(())
 }
 
 /// The latest commit of a branch on GitHub, if it exists.

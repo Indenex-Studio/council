@@ -131,7 +131,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. If the worker already has an open PR, this pushes its newly reviewed commits to it (same review rules). Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. For cloud workers this creates or verifies a draft only. The user must check its head before marking it ready. For local workers with an open PR, this pushes newly reviewed commits. Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -536,6 +536,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let state = crate::github::pr_state(st, &url).await?.state;
                 if state == "OPEN" {
                     projects::review_gate(st, &t).await?;
+                    if t.cloud {
+                        if !confirm(st, g, &format!("Verify the reviewed commit on cloud draft {url}?")).await? {
+                            bail!("The user declined");
+                        }
+                        projects::update_pr(st, &sink, &t.id, &url).await?;
+                        return Ok(format!("Verified the reviewed commit on draft {url}. Leave promotion to the user."));
+                    }
                     if !confirm(st, g, &format!("Push the newly reviewed commits on `{}` to its pull request {url}? A reviewer passed them.", t.branch.clone().unwrap_or_default())).await? {
                         bail!("The user declined");
                     }
@@ -545,11 +552,18 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             projects::review_gate(st, &t).await?;
             let title = args["title"].as_str().unwrap_or("");
-            if !confirm(st, g, &format!("Push branch `{}` and open a pull request \"{}\"? A reviewer passed it. If the repo auto-merges, it merges once CI passes.", t.branch.clone().unwrap_or_default(), if title.trim().is_empty() { &t.title } else { title })).await? {
+            let branch = t.branch.as_deref().unwrap_or_default();
+            let subject = if title.trim().is_empty() { &t.title } else { title };
+            let question = if t.cloud {
+                format!("Open a draft pull request for reviewed cloud branch `{branch}` ({subject})? Check its head on GitHub before marking ready.")
+            } else {
+                format!("Push branch `{branch}` and open a pull request “{subject}”? A reviewer passed it. If the repo auto-merges, it merges once CI passes.")
+            };
+            if !confirm(st, g, &question).await? {
                 bail!("The user declined");
             }
             let url = projects::open_pr(st, &sink, &t.id, title, args["closes"].as_bool().unwrap_or(false)).await?;
-            Ok(format!("Opened {url}"))
+            Ok(if t.cloud { format!("Verified draft {url}. Leave promotion to the user.") } else { format!("Opened {url}") })
         }
         "approve_worker_request" => {
             let t = worker_of(st, g, s(args, "id")?)?;
