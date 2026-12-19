@@ -505,3 +505,49 @@ it("New chat leaves a project group for an empty Ask composer without losing its
     expect(target.textContent).not.toContain("Loading…");
   } finally { await unmount(ask); }
 });
+
+it.each(["away", "edited", "same text", "rejected"])("settles a delayed Ask send against its original draft (%s)", async mode => {
+  const accounts = app.accounts;
+  app.accounts = [{ id: "seat", kind: "claude", name: "Test" } as typeof accounts[number]];
+  vi.spyOn(api, "chatGet").mockImplementation(async id => ({
+    chat: { id, kind: "ask", project_id: null }, seats: [], messages: [],
+  } as unknown as ChatView));
+  const accepted = deferred<void>();
+  const send = vi.spyOn(api, "askSend").mockImplementation(async () => {
+    await accepted.promise;
+    if (mode === "rejected") throw Error("declined");
+    return { chat_id: "A" };
+  });
+  await chat.open("A");
+  const component = mount(Ask, { target });
+  try {
+    const a = draftFor("ask:A"), b = draftFor("ask:B");
+    a.text = "submitted";
+    b.text = "destination";
+    await tick();
+    action("Send").click();
+    expect(send).toHaveBeenCalledExactlyOnceWith("A", "submitted", ["seat"]);
+    await chat.open("B");
+    await tick();
+    expect(action("Send").disabled).toBe(false);
+    if (mode === "edited" || mode === "same text") {
+      await chat.open("A");
+      await tick();
+      expect(action("Send").disabled).toBe(true);
+      a.text = "newer";
+      if (mode === "same text") a.text = "submitted";
+      await chat.open("B");
+    }
+    accepted.resolve();
+    await vi.waitFor(() => expect(a.posting).toBe(false));
+    expect(chat.view?.chat.id).toBe("B");
+    expect(chat.error).toBeNull();
+    expect(b.text).toBe("destination");
+    await chat.open("A");
+    await tick();
+    expect(target.querySelector("textarea")?.value).toBe(mode === "away" ? "" : mode === "edited" ? "newer" : "submitted");
+  } finally {
+    await unmount(component);
+    app.accounts = accounts;
+  }
+});

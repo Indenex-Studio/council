@@ -21,7 +21,6 @@
 
   const draft = $derived(draftFor("ask:" + (chat.view?.chat.id ?? "new")));
   const onDictation = $derived(draft.capture(joinText));
-  let sending = $state(false);
   let scroller: HTMLElement | undefined = $state();
 
   const v = $derived(chat.view);
@@ -47,24 +46,14 @@
     return app.accounts.find((a) => a.id === s?.account_id)?.name ?? "removed account";
   }
 
-  async function send() {
-    if (!draft.text.trim() || chosen.length === 0 || sending) return;
-    sending = true;
-    const owner = draft;
-    const text = owner.text;
-    const ok = await chat.send(text, chosen);
-    sending = false;
-    if (ok) {
-      if (owner.text === text) owner.text = "";
+  function send() {
+    if (!draft.text.trim() || chosen.length === 0 || draft.posting) return;
+    void chat.send(draft.text, chosen, () => {
       // Your question near the top, its answers growing below it.
-      const id = chat.view?.chat.id;
-      setTimeout(() => {
-        if (chat.view?.chat.id !== id) return;
-        const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
-        const el = all?.[all.length - 1];
-        if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
-      }, 60);
-    }
+      const all = scroller?.querySelectorAll<HTMLElement>("[data-item]");
+      const el = all?.[all.length - 1];
+      if (scroller && el) scroller.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 12), behavior: "smooth" });
+    });
   }
   function onKey(e: KeyboardEvent) {
     if (isSend(e)) {
@@ -144,7 +133,7 @@
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
         <MicButton onText={onDictation} />
-        <button class="primary" onclick={send} disabled={chat.verificationFailed || (!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || sending}>Send</button>
+        <button class="primary" onclick={send} disabled={chat.verificationFailed || (!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || draft.posting}>Send</button>
       </div>
     </div>
     {/if}
