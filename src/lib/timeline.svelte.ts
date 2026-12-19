@@ -1,5 +1,5 @@
 import { tick } from "svelte";
-import { OpeningThread } from "./openingThread";
+import { endsReply, OpeningThread } from "./openingThread";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
 import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, type Progress } from "./historyCache";
@@ -74,10 +74,6 @@ onForget(removal => {
 });
 const observers = new Set<(e: ThreadEvent) => void>();
 let listening = false;
-function ended(e: ThreadEvent) {
-  return (e.kind === "item" && e.item.kind === "assistant") ||
-    (e.kind === "status" && !["working", "starting", "waiting_for_you"].includes(e.status));
-}
 export function streamText(id: string) {
   return streams.get(id);
 }
@@ -99,7 +95,7 @@ export function observeThreads(cb: (e: ThreadEvent) => void) {
         clearStream(e.thread_id);
       }
       if (e.kind === "delta") streams.set(e.thread_id, (streams.get(e.thread_id) ?? "") + e.text);
-      else if (ended(e)) streams.delete(e.thread_id);
+      else if (endsReply(e)) streams.delete(e.thread_id);
       if (e.kind === "activity" || e.kind === "plan") historyCache.progress(e);
       else historyCache.item(e);
       for (const notify of observers) notify(e);
@@ -240,7 +236,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       this.live[id] = streams.get(id) ?? (this.live[id] ?? "") + e.text;
       return;
     }
-    if (ended(e)) delete this.live[id];
+    if (endsReply(e)) delete this.live[id];
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval") {
       this.verified = false;
       this.cached = undefined;
@@ -259,8 +255,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (e.kind === "item" && this.limit && v && !v.items.some(i => i.id === e.item.id) &&
         (this.limit > PAGE || this.worker)) this.limit++;
     if (this.worker && e.kind === "status") {
-      void this.metadata();
       if (this.opening) return;
+      void this.metadata();
     }
     if (e.kind === "item" || e.kind === "item_updated") this.cached = undefined;
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
@@ -376,7 +372,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         }
       }
       this.view = { ...v, ...this.git } as T;
-      if (this.worker && !this.gitRequest) void this.metadata();
+      if (this.worker && (!this.gitRequest || opening?.needsWorktreeCheck)) void this.metadata();
       if (opening?.needsLivenessCheck) void this.checkRunning(request, this.gitRequest);
       if (restore) {
         await tick();
