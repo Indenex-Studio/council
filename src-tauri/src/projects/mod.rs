@@ -401,6 +401,21 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     for base in project.base_branch.iter().chain(n.start_from.iter()) {
         workspace::check_branch(base)?;
     }
+    // Resolve the route once, before persisting anything. A device can have its
+    // own checkout even when the controller has no local repository.
+    let device = n.device.unwrap_or_else(|| {
+        let settings = st.settings();
+        if n.visual { settings.visual_device } else { settings.default_device }
+    });
+    let device = Some(device).filter(|d| !d.is_empty());
+    if n.start_from.is_some() {
+        if n.cloud {
+            bail!("Cloud workers cannot continue from start_from_branch. Set cloud=false and select a computer with a checkout.");
+        }
+        if device.is_none() && (project.repo_path.is_none() || project.base_branch.is_none()) {
+            bail!("start_from_branch requires a local Git repository and base branch or a configured device checkout.");
+        }
+    }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
     if let Some(i) = n.issue {
         if i <= 0 {
@@ -416,11 +431,6 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     if n.cloud {
         return start_cloud_thread(st, sink, &project, &account, thread, &n.created_by).await;
     }
-    // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
-    // that computer's apps; its images come back through share_media).
-    let s = st.settings();
-    let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
-    let device = Some(device).filter(|d| !d.is_empty());
     let setup = (|| -> Result<()> {
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
@@ -1138,6 +1148,32 @@ mod tests {
             let mut input = project_input(&project);
             input.base_branch = Some(base.into());
             assert!(normalize(&st, input).is_err(), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_continuations_fail_before_thread_creation() {
+        for (cloud, device, expected) in [
+            (true, None, "Cloud workers cannot continue"),
+            (true, Some("fixture"), "Cloud workers cannot continue"),
+            (false, None, "requires a local Git repository"),
+            (false, Some(""), "requires a local Git repository"),
+        ] {
+            let (_home, st, sink, events, project) = setup(cloud);
+            for title in ["Continue", ""] {
+                // Even the store's invalid-title check must not run before routing.
+                let mut request = new(&project, &st, BackendKind::Codex, title);
+                request.start_from = Some("feature/worker".into());
+                request.cloud = cloud;
+                request.device = device.map(String::from);
+                let result = start_thread(st.clone(), sink.clone(), request).await;
+                let error = result.err().expect("unsupported continuation was accepted");
+                assert!(error.to_string().contains(expected), "{error:#}");
+                assert!(st.store.threads(Some(&project.id)).unwrap().is_empty());
+                assert!(events.lock().unwrap().is_empty());
+                assert!(!st.paths.projects().join(&project.id).join("scratch").exists());
+                assert!(!cloud::launcher_dir(&st, &project.id).exists());
+            }
         }
     }
 

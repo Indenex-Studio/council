@@ -32,7 +32,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
-                "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
+                "start_from_branch": {"type": "string", "description": "Continue from this pushed branch. Requires cloud=false and a local or device Git checkout."},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
                 "cloud": {"type": "boolean", "description": "Codex only: run as a Codex cloud task (its builds and tests use the cloud, not this computer). Default: the project's setting. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
