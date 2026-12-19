@@ -223,9 +223,13 @@ pub(crate) fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) ->
     check_branch(branch)?;
     let remote = fetch_branch(&root, base)?;
     let local = format!("refs/heads/{base}");
-    let start = if git(&root, &["rev-parse", "-q", "--verify", &remote]).is_ok() { &remote } else { &local };
+    // Even a fully qualified revision can resolve through a tag. Require an exact
+    // tracking ref or its exact offline local fallback, then pin the object ID.
+    let start = git(&root, &["show-ref", "--verify", "--hash", &remote])
+        .or_else(|_| git(&root, &["show-ref", "--verify", "--hash", &local]))
+        .with_context(|| format!("No tracking or local branch for {base:?} on the device"))?;
     metadata_at(&root, &repo.canonicalize()?)?;
-    git(&root, &["worktree", "add", "-q", "-b", branch, dest, start])?;
+    git(&root, &["worktree", "add", "-q", "-b", branch, dest, &start])?;
     Ok(())
 }
 
@@ -329,6 +333,41 @@ pub(super) mod tests {
         git(&repo, &["branch", "feature/valid"])?;
         add_worktree(&repo, &dest, "new", "feature/valid")?;
         assert_eq!(git(&dest, &["rev-parse", "HEAD"])?, git(&repo, &["rev-parse", "refs/remotes/origin/feature/valid"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn device_worktrees_ignore_tags_spelling_full_branch_refs() -> Result<()> {
+        let (home, repo, _) = fixture()?;
+        // An empty local origin makes the fallback deterministic and keeps fetch offline.
+        let origin = home.path().join("origin.git");
+        git(&repo, &["init", "-q", "--bare", origin.to_str().unwrap()])?;
+        git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()])?;
+        let decoy = git(&repo, &["rev-parse", "HEAD"])?;
+        for reference in ["refs/remotes/origin/topic", "refs/heads/topic"] {
+            git(&repo, &["tag", reference, &decoy])?;
+        }
+        let missing = home.path().join("missing");
+        assert!(add_worktree(&repo, &missing, "must-not-exist", "topic").is_err());
+        assert!(!missing.exists());
+        assert!(git(&repo, &["show-ref", "--verify", "refs/heads/must-not-exist"]).is_err());
+
+        let advance = |message: &str| -> Result<String> {
+            git(&repo, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--allow-empty", "-qm", message])?;
+            git(&repo, &["rev-parse", "HEAD"])
+        };
+        let local = advance("local fallback")?;
+        git(&repo, &["update-ref", "refs/heads/topic", &local])?;
+        let fallback = home.path().join("fallback");
+        add_worktree(&repo, &fallback, "offline", "topic")?;
+        assert_eq!(git(&fallback, &["rev-parse", "HEAD"])?, local);
+
+        let tracking = advance("cached tracking branch")?;
+        git(&repo, &["update-ref", "refs/remotes/origin/topic", &tracking])?;
+        let preferred = home.path().join("preferred");
+        add_worktree(&repo, &preferred, "preferred", "topic")?;
+        assert_eq!(git(&preferred, &["rev-parse", "HEAD"])?, tracking);
         Ok(())
     }
 
