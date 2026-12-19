@@ -1,6 +1,7 @@
 // Projects, threads and workers, with live updates from running workers.
 import { api, type Chat, onEvent, type Decision, type FileInfo, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
 import { OpeningThread } from "./openingThread";
+import { observeThreads, streamText } from "./timeline.svelte";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
@@ -70,7 +71,7 @@ class ProjectStore {
   async init() {
     if (this.started) return;
     this.started = true;
-    await onEvent<ThreadEvent>("thread-event", (e) => this.onEvent(e));
+    observeThreads(e => this.onEvent(e));
     await onEvent<unknown>("projects-changed", () => void this.load());
     await onEvent<unknown>("settings-changed", async () => {
       const { app } = await import("./state.svelte");
@@ -128,7 +129,6 @@ class ProjectStore {
   private chatDirty = false;
   // Only retain streaming text, never whole histories. Events may arrive
   // before the initial snapshot identifies the two seat threads.
-  private streams = new Map<string, string>();
   private changedWhileOpening = new Set<string>();
 
   async openChat(projectId: string | null) {
@@ -163,7 +163,7 @@ class ProjectStore {
       const live: Record<string, string> = {};
       for (const seat of [chat.coordinator, chat.reviewer]) {
         if (!seat) continue;
-        const text = this.streams.get(seat.id);
+        const text = streamText(seat.id);
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
       }
@@ -214,7 +214,7 @@ class ProjectStore {
       if (this.opening !== opening) return;
       this.itemPositions = opening.merge(view);
       this.view = view;
-      this.live = this.streams.get(id) ?? "";
+      this.live = streamText(id) ?? "";
     } catch (e) {
       if (this.opening === opening) this.error = String(e);
     } finally {
@@ -229,13 +229,10 @@ class ProjectStore {
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
     if (e.kind === "delta") {
-      const text = (this.streams.get(id) ?? "") + e.text;
-      this.streams.set(id, text);
-      if (seat) this.chatLive[id] = text;
+      if (seat) this.chatLive[id] = streamText(id) ?? "";
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if ((e.kind === "item" && e.item.kind === "assistant") ||
           (e.kind === "status" && !["working", "starting"].includes(e.status))) {
-        this.streams.delete(id);
         if (seat) delete this.chatLive[id];
       }
       if (seat) this.scheduleChat();

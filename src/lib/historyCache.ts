@@ -72,6 +72,7 @@ export class HistoryCache {
           v.coordinator?.id !== item.thread_id && v.reviewer?.id !== item.thread_id) continue;
       const items = v.items.slice();
       const index = items.findIndex(i => i.id === item.id);
+      if (index >= 0 && event.kind === "item") continue;
       if (index >= 0) items[index] = item;
       else if (event.kind === "item") {
         if ("coordinator" in v && item.data?.chat && items.some(i => i.data?.chat === item.data?.chat)) continue;

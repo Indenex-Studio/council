@@ -1,3 +1,5 @@
+import { onForget } from "./historyCache";
+
 // One composer per project in this window. A keyed remount must see pending
 // sends and uploads, but a later edit (even identical text) is a new draft.
 class ProjectDraft {
@@ -32,6 +34,10 @@ class ProjectDraft {
 }
 
 const drafts = new Map<string, ProjectDraft>();
+onForget(removal => {
+  if (!removal) drafts.clear();
+  else if (removal.kind === "project") drafts.delete(removal.id);
+});
 export function projectDraft(id: string) {
   let draft = drafts.get(id);
   if (!draft) {

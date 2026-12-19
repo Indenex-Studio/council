@@ -146,6 +146,35 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("merges a worker completion during cached validation without reviving the stream", async () => {
+  const worker = {
+    thread: { id: "W", status: "working" }, items: [], running: true, revision: "r1",
+  } as unknown as ThreadView;
+  historyCache.put("W", worker);
+  const read = deferred<ThreadView>();
+  vi.mocked(api.threadGet).mockReturnValueOnce(read.promise).mockResolvedValueOnce(worker);
+  const timeline = new Timeline<ThreadView>("W", true, () => undefined);
+  const stop = timeline.start();
+  try {
+    const emit = listeners.get("thread-event")!;
+    const item = { id: "reply", thread_id: "W", kind: "assistant", text: "original" };
+    emit({ kind: "delta", thread_id: "W", text: "partial" });
+    emit({ kind: "item", thread_id: "W", item });
+    emit({ kind: "item_updated", thread_id: "W", item: { ...item, text: "edited" } });
+    emit({ kind: "status", thread_id: "W", status: "done" });
+    read.resolve({ ...worker, unchanged: true });
+    await vi.waitFor(() => expect(timeline.verified).toBe(true));
+    emit({ kind: "item", thread_id: "W", item });
+    expect(timeline.view?.running).toBe(false);
+    expect(timeline.view?.items.map(i => i.text)).toEqual(["edited"]);
+    expect(timeline.live.W).toBeUndefined();
+    const back = new Timeline<ThreadView>("W", true, () => undefined);
+    expect(back.view?.items.map(i => i.text)).toEqual(["edited"]);
+  } finally {
+    stop();
+  }
+});
+
 it("paints A before IPC on A-B-A and reuses its rows only after a matching revision", async () => {
   const a = snapshot("A", "cached");
   const get = vi.mocked(api.projectChat);

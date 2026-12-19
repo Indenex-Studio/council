@@ -4,10 +4,16 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import App from "../App.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
-import { api, type Item, type Project, type ProjectChat, type WorkerRow } from "./api.svelte";
+import { api, type Item, type Project, type ProjectChat, type WorkerRow, type Thread, type ThreadEvent } from "./api.svelte";
+import { PAGE } from "./historyCache";
+
+let emit: (e: ThreadEvent) => void;
 
 vi.mock("./api.svelte", () => ({
-  isRemote: false, remoteState: {}, onEvent: async () => () => {},
+  isRemote: false, remoteState: {}, onEvent: async (name: string, cb: typeof emit) => {
+    if (name === "thread-event") emit = cb;
+    return () => {};
+  },
   api: {
     selftestMode: async () => null, backupStatus: async () => null,
     updateStatus: async () => null, artifactsList: async () => [],
@@ -15,10 +21,12 @@ vi.mock("./api.svelte", () => ({
   },
 }));
 
-function history(id: string): ProjectChat {
+function history(id: string, label = id): ProjectChat {
+  const items = Array.from({ length: 1000 }, (_, i) =>
+    ({ id: String(i), thread_id: id, kind: "note", text: label + i } as Item));
   return {
-    coordinator: null, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
-    items: Array.from({ length: 1000 }, (_, i) => ({ id: String(i), kind: "note", text: id + i } as Item)),
+    coordinator: { id, project_id: id } as Thread, reviewer: null, coordinator_running: false, reviewer_running: false, decisions: [],
+    has_older: true, revision: label, unchanged: false, items: items.slice(-PAGE),
   };
 }
 
@@ -58,21 +66,24 @@ it("switches the shell before history arrives and ignores superseded responses",
   requests[2](history("199"));
   await tick();
   await tick();
-  expect(document.querySelectorAll("main .note")).toHaveLength(1000);
+  expect(document.querySelectorAll("main .note")).toHaveLength(PAGE);
+  expect(api.projectChat).toHaveBeenCalledWith("199", PAGE);
   for (let i = 0; i < 10; i++) {
     click(b);
-    expect(projects.chat).toBeNull();
+    emit({ kind: "delta", thread_id: "worker", text: "progress" });
+    expect(document.querySelector("main .note")).toBeNull();
     click(a);
+    expect(document.querySelector("main .note")?.textContent).toBe("199960");
   }
   // DOM flush proxy only. Deliberately avoid wall-time assertions on shared CI.
   const warm = times.slice(3).sort((x, y) => x - y);
   console.info("click to shell ms, cold ABA", times.slice(0, 3), "warm upper median", warm[10], "group calls", groups);
-  requests.at(-1)!(history("latest"));
+  requests.at(-1)!(history("199", "latest"));
   await tick();
   requests[1](history("198"));
-  requests[0](history("old"));
+  requests[0](history("199", "old"));
   await tick();
-  expect(projects.chat?.items[0].text).toBe("latest0");
+  expect(document.querySelector("main .note")?.textContent).toBe("latest960");
   expect(groups).toBe(2);
   const composer = () => document.querySelector<HTMLTextAreaElement>('main textarea[aria-label="Message"]')!;
   function type(text: string) {

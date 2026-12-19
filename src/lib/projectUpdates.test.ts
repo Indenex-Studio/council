@@ -28,6 +28,7 @@ it("retains seat deltas during navigation and cancels the departing project's ti
     const snapshot = (id: string): ProjectChat => ({
       coordinator: { id, project_id: id } as Thread, reviewer: null,
       coordinator_running: true, reviewer_running: false, items: [], decisions: [],
+      has_older: false, revision: "", unchanged: false,
     });
     const open = (id: string) => {
       app.view = { kind: "project", section: "chat", id };
@@ -110,6 +111,7 @@ it("merges completion into a delayed worker snapshot once, without fetching anot
     snapshot.resolve({
       thread: { id: "worker", status: "working" } as Thread,
       items: [item], running: true, dirty: null, delivery: null,
+      decisions: [], has_older: false, revision: "", unchanged: false,
     });
     await opening;
     expect(projects.view?.thread.status).toBe("done");
@@ -131,6 +133,7 @@ it("publishes slow seat refreshes during sustained activity and drains one trail
     const snapshot = (title: string): ProjectChat => ({
       coordinator: { id: "seat", project_id: "P", title } as Thread, reviewer: null,
       coordinator_running: true, reviewer_running: false, items: [], decisions: [],
+      has_older: false, revision: "", unchanged: false,
     });
     const reads = Array.from({ length: 4 }, () => deferred<ProjectChat>());
     const get = vi.mocked(api.projectChat).mockReset().mockResolvedValueOnce(snapshot("initial"));
@@ -178,6 +181,7 @@ it.each(["event first", "snapshot first"])("deduplicates worker completions and 
   snapshot.resolve({
     thread: { id } as Thread, items: [{ ...item, text: "persisted" }],
     running: true, dirty: null, delivery: null,
+      decisions: [], has_older: false, revision: "", unchanged: false,
   });
   await opening;
   create();
@@ -207,6 +211,7 @@ it.each([
     emit({ kind: "status", thread_id: id, status, error: "turn ended" });
     snapshot.resolve({
       thread: { id, status: "working" } as Thread, items: [], running, dirty: null, delivery: null,
+      decisions: [], has_older: false, revision: "", unchanged: false,
     });
     await opening;
     expect(projects.view?.thread.status).toBe(status);

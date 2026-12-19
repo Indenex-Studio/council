@@ -1,4 +1,5 @@
 import { tick } from "svelte";
+import { OpeningThread } from "./openingThread";
 import { api, onEvent, type Decision, type ProjectChat, type ThreadEvent, type ThreadView } from "./api.svelte";
 
 import { historyCache, onForget, PAGE, MAX_WINDOW } from "./historyCache";
@@ -52,7 +53,11 @@ function ended(e: ThreadEvent) {
   return (e.kind === "item" && e.item.kind === "assistant") ||
     (e.kind === "status" && !["working", "starting", "waiting_for_you"].includes(e.status));
 }
-function observe(cb: (e: ThreadEvent) => void) {
+export function streamText(id: string) {
+  return streams.get(id);
+}
+
+export function observeThreads(cb: (e: ThreadEvent) => void) {
   observers.add(cb);
   if (!listening) {
     listening = true;
@@ -75,6 +80,8 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   gitReady = $state(false);
   active = true;
   private request = 0;
+  private opening?: OpeningThread;
+  private trailing = false;
   private gitRequest = 0;
   private limit: number | undefined = PAGE;
   private timer?: ReturnType<typeof setTimeout>;
@@ -112,7 +119,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   }
 
   start() {
-    const stop = observe(e => this.event(e));
+    const stop = observeThreads(e => this.event(e));
     const forget = onForget(removal => {
       if (removal && !(removal.kind === this.kind && removal.id === this.id) &&
           !(removal.kind === "project" && removal.id === this.projectId)) return;
@@ -126,7 +133,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     const decisions = onEvent<{ decision: Decision }>("decision", e => {
       if (this.worker ? e.decision.thread_id === this.id : e.decision.project_id === this.id) {
         this.verified = false;
-        this.request++;
+        this.invalidate();
         this.schedule();
       }
     });
@@ -140,8 +147,19 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     };
   }
 
+  private invalidate() {
+    this.request++;
+    this.opening = undefined;
+    this.loading = false;
+    this.trailing = false;
+  }
+
   private schedule() {
     if (this.timer || !this.active) return;
+    if (this.loading) {
+      this.trailing = true;
+      return;
+    }
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.refresh();
@@ -155,6 +173,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (this.worker && id !== this.id) return;
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.thread_id !== id) return;
     if (v && "coordinator" in v && v.coordinator?.id !== id && v.reviewer?.id !== id) return;
+    this.opening?.record(e);
     if (!v && e.kind === "delta") return;
     if (e.kind === "delta") {
       this.live[id] = streams.get(id) ?? (this.live[id] ?? "") + e.text;
@@ -171,7 +190,10 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if ((e.kind === "item" || e.kind === "item_updated") && e.item.kind === "approval" && !this.worker) {
       this.verified = false;
     }
-    if (this.loading && (v || this.worker)) this.request++;
+    // Worker events merge into the pending page. Approval changes always
+    // require a fresh read before exposing controls.
+    if (this.loading && (e.kind === "item" || e.kind === "item_updated") &&
+        ((!this.worker && v) || e.item.kind === "approval")) this.invalidate();
     if (v && "coordinator" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const snapshot = historyCache.get<T>(this.kind, this.id, this.scope);
       if (snapshot && this.limit === PAGE) this.view = this.verified ? snapshot : this.preview(snapshot);
@@ -184,12 +206,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
     if (v && "thread" in v && (e.kind === "item" || e.kind === "item_updated")) {
       const items = v.items.slice();
       const index = items.findIndex(i => i.id === e.item.id);
+      if (index >= 0 && e.kind === "item") return;
       if (index >= 0) items[index] = e.item;
       else if (e.kind === "item") items.push(e.item);
       this.view = { ...v, items };
-      // Don't let an in-flight snapshot undo this event. Retry the expanded window.
-      if (!this.loading) return;
+      if (e.item.kind !== "approval") return;
     }
+    if (this.opening && e.kind !== "status") return;
     this.schedule();
   }
 
@@ -217,6 +240,7 @@ export class Timeline<T extends ProjectChat | ThreadView> {
   async refresh() {
     if (!this.active) return;
     const request = ++this.request;
+    const opening = this.opening = this.worker ? new OpeningThread(this.id) : undefined;
     this.loading = true;
     this.error = "";
     try {
@@ -236,6 +260,13 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       const v = response.unchanged && cached
         ? { ...response, items: cached.items, has_older: cached.has_older, unchanged: false }
         : response;
+      if (opening && "thread" in v) {
+        // Never mutate a retained page or validate new rows with its old revision.
+        v.thread = { ...v.thread };
+        v.items = v.items.slice();
+        opening.merge(v);
+        if (opening.changedItems) v.revision = "";
+      }
       const restore = this.restore ? anchor(this.scroller()) : undefined;
       this.restore = false;
       this.syncLive(v);
@@ -267,7 +298,14 @@ export class Timeline<T extends ProjectChat | ThreadView> {
         this.error = String(e);
       }
     } finally {
-      if (this.active && request === this.request) this.loading = false;
+      if (this.active && request === this.request) {
+        this.loading = false;
+        this.opening = undefined;
+        if (this.trailing) {
+          this.trailing = false;
+          this.schedule();
+        }
+      }
     }
   }
 }

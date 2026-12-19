@@ -9,6 +9,10 @@ export class OpeningThread {
 
   constructor(readonly id: string) {}
 
+  get changedItems() {
+    return this.added.size > 0 || this.updates.size > 0;
+  }
+
   record(e: ThreadEvent) {
     if (e.thread_id !== this.id) return;
     switch (e.kind) {
