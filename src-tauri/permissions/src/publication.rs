@@ -10,6 +10,82 @@ pub fn verify_review(expected: Option<&str>, current: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bind the owner's confirmation to the exact decisions, even if another
+/// reviewer subsequently passes the very same commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub commit: String,
+    review: String,
+    signoff: Option<String>,
+}
+
+impl std::fmt::Display for Approval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.commit)
+    }
+}
+
+pub struct Decision<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    pub status: Option<&'a str>,
+    pub data: Option<&'a serde_json::Value>,
+}
+
+impl Approval {
+    /// Both decisions must be the latest entries in one consistent timeline read.
+    pub fn capture(
+        branch: &str,
+        commit: &str,
+        review: Option<Decision<'_>>,
+        visual: bool,
+        signoff: Option<Decision<'_>>,
+    ) -> Result<Self> {
+        use anyhow::Context;
+        let review = review.context("No review yet: start a read-only reviewer on this branch")?;
+        let d = review.data.context("Missing review data")?;
+        ensure!(
+            review.status == Some("passed") && d["passed"] == true,
+            "The latest review failed: {}",
+            review.text
+        );
+        ensure!(
+            d["branch"] == branch && d["commit"] == commit,
+            "The branch has new commits since the review passed. Review again."
+        );
+        verify_review(d["expected_sha"].as_str(), commit)?;
+        let signoff = if visual {
+            let decision = signoff.context("The user hasn't signed off the visuals yet")?;
+            let d = decision.data.context("Missing visual decision data")?;
+            ensure!(
+                decision.status == Some("approved") && d["approved"] == true,
+                "The user asked for changes to the visuals: {}",
+                decision.text
+            );
+            ensure!(
+                d["branch"] == branch && d["commit"] == commit,
+                "The branch has new commits since the user signed off the visuals. Ask again."
+            );
+            Some(decision.id.to_owned())
+        } else {
+            None
+        };
+        Ok(Self {
+            commit: commit.to_owned(),
+            review: review.id.to_owned(),
+            signoff,
+        })
+    }
+
+    pub fn recheck(&self, latest: Result<Self>) -> Result<()> {
+        ensure!(
+            latest? == *self,
+            "Review or visual sign-off changed during publication. Confirm again."
+        );
+        Ok(())
+    }
+}
+
 pub fn branch_head(branch: &str, mut git: impl FnMut(&[&str]) -> Result<String>) -> Result<String> {
     ensure!(
         !branch.is_empty()
@@ -107,6 +183,51 @@ mod tests {
         }
         for invalid in ["HEAD", &SHA[..8], &"x".repeat(40)] {
             assert!(verify_review(Some(invalid), invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_publication_rejects_same_commit_supersession() {
+        use serde_json::json;
+        let snapshot = |review, passed, signoff, approved, head| {
+            let data = json!({"commit":SHA,"expected_sha":SHA,"branch":"topic","passed":passed,"approved":approved});
+            Approval::capture(
+                "topic",
+                head,
+                Some(Decision {
+                    id: review,
+                    text: "review",
+                    status: Some(if passed { "passed" } else { "failed" }),
+                    data: Some(&data),
+                }),
+                true,
+                Some(Decision {
+                    id: signoff,
+                    text: "visual",
+                    status: Some(if approved { "approved" } else { "changes" }),
+                    data: Some(&data),
+                }),
+            )
+        };
+        let initial = snapshot("r1", true, "v1", true, SHA).unwrap();
+        initial
+            .recheck(snapshot("r1", true, "v1", true, SHA))
+            .unwrap();
+        for latest in [
+            snapshot("r2", false, "v1", true, SHA),
+            snapshot("r1", true, "v2", false, SHA),
+            snapshot("r2", true, "v1", true, SHA),
+            snapshot("r1", true, "v2", true, SHA),
+            snapshot("r1", true, "v1", true, OTHER),
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let publish = async { initial.recheck(rx.await.unwrap()) };
+            let replace = async {
+                tokio::task::yield_now().await;
+                tx.send(latest).unwrap();
+            };
+            let (result, _) = tokio::join!(publish, replace);
+            assert!(result.is_err());
         }
     }
 

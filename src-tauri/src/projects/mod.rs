@@ -14,6 +14,7 @@ use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{Item, Project, ProjectInput, Thread};
 use anyhow::{bail, Context, Result};
+use council_permissions::publication::{Approval, Decision};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -646,8 +647,8 @@ pub async fn open_pr(st: &AppState, sink: &Sink, thread_id: &str, title: &str, c
 /// Revalidate the exact snapshot that was shown before waiting for confirmation.
 /// Never resolve a replacement worker branch or repository after the owner answers.
 pub(crate) async fn publish_reviewed(
-    st: &AppState, sink: &Sink, t: &Thread, repo: &str, approved: &str,
-    title: &str, closes: bool, existing: Option<&str>, authorize: impl Fn() -> Result<()>,
+    st: &AppState, sink: &Sink, t: &Thread, repo: &str, approved: &Approval,
+    title: &str, closes: bool, existing: Option<&str>, authorize: impl Fn() -> Result<()> + Sync,
 ) -> Result<String> {
     let branch = t.branch.as_deref().context("No worker branch")?;
     let base = t.base.as_deref().unwrap_or("main");
@@ -661,27 +662,30 @@ pub(crate) async fn publish_reviewed(
             now.project_id != t.project_id || st.store.project(&t.project_id)?.github_repo.as_deref() != Some(repo) {
             bail!("The publication target changed. Review again.");
         }
-        authorize()
+        authorize()?;
+        // Cloud callers check the remote tip immediately before this callback.
+        // Local publication also requires the original clean checkout and branch.
+        let head = if now.cloud { approved.commit.clone() } else { local_head(&now)? };
+        approved.recheck(latest_approval(st, &now, &head))
     };
-    check()?;
-    if review_gate(st, t).await? != approved { bail!("The reviewed commit changed during confirmation"); }
     check()?;
     if !t.cloud {
         let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
-        crate::github::push_branch(st, repo, wt, branch, approved, &check).await?;
+        crate::github::push_branch(st, repo, wt, branch, &approved.commit, &check).await?;
     }
     check()?;
     if let Some(url) = existing {
-        if crate::github::branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
+        if crate::github::branch_head(st, repo, branch).await?.as_deref() != Some(approved.commit.as_str()) {
             bail!("Remote branch changed after review");
         }
+        check()?;
         note(st, sink, &t.id, &format!("Verified reviewed commit {approved} on {url}"));
         return Ok(url.into());
     }
     let summary = st.store.items(&t.id, None)?.iter().rev().find(|i| i.kind == "assistant").map(|i| i.text.clone()).unwrap_or_default();
     let body = crate::github::pr_body(&t.backend, t.issue, closes, &summary);
     let title = if title.trim().is_empty() { &t.title } else { title.trim() };
-    let url = crate::github::open_pr_for_pushed(st, repo, branch, base, title, &body, &t.backend, approved, &check).await?;
+    let url = crate::github::open_pr_for_pushed(st, repo, branch, base, title, &body, &t.backend, &approved.commit, &check).await?;
     st.store.set_thread_pr(&t.id, &url)?;
     note(st, sink, &t.id, &format!("Opened a pull request: {url}"));
     emit(sink, &t.id, "status", json!({"status": t.status}));
@@ -732,35 +736,23 @@ fn empty_dir(d: &Path) {
 
 /// Return the exact commit eligible for publication only when the latest review
 /// passed and covers the branch's current commit, and nothing is left uncommitted.
-pub async fn review_gate(st: &AppState, t: &Thread) -> Result<String> {
+pub async fn review_gate(st: &AppState, t: &Thread) -> Result<Approval> {
     let head = current_head(st, t).await?;
-    let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
-    let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
-    let d = r.data.clone().unwrap_or_default();
-    if d["passed"] != true {
-        bail!("The latest review failed: {}", r.text);
-    }
-    if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
-        bail!("The branch has new commits since the review passed; it needs a new review");
-    }
-    council_permissions::publication::verify_review(d["expected_sha"].as_str(), &head)?;
-    if let Some(wt) = t.worktree_path.as_deref().filter(|_| !t.cloud) {
+    latest_approval(st, t, &head)
+}
+
+fn latest_approval(st: &AppState, t: &Thread, head: &str) -> Result<Approval> {
+    if !t.cloud {
+        let wt = t.worktree_path.as_deref().context("No worktree")?;
         if git::is_dirty(Path::new(wt))? {
-            bail!("The worktree has uncommitted changes. Ask the worker to commit (and get them reviewed) first.");
+            bail!("The worktree has uncommitted changes. Ask the worker to commit and get a fresh review.");
         }
     }
-    if t.visual {
-        let s = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "signoff");
-        let Some(s) = s else { bail!("This is graphical work: the user hasn't signed off its visuals yet. Share the final images and call request_visual_signoff") };
-        let d = s.data.clone().unwrap_or_default();
-        if d["approved"] != true {
-            bail!("The user asked for changes to the visuals: {}", s.text);
-        }
-        if d["branch"].as_str() != t.branch.as_deref() || d["commit"].as_str() != Some(head.as_str()) {
-            bail!("The branch has new commits since the user signed off the visuals; share the latest and ask again");
-        }
-    }
-    Ok(head)
+    let items = st.store.items(&t.id, None)?;
+    let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind).map(|i| Decision {
+        id: &i.id, text: &i.text, status: i.status.as_deref(), data: i.data.as_ref(),
+    });
+    Approval::capture(t.branch.as_deref().context("No worker branch")?, head, latest("review"), t.visual, latest("signoff"))
 }
 
 /// Release a claimed issue: remove the labels and comment where the work stands.

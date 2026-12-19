@@ -149,11 +149,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str, &(dyn Fn() -> Result<()> + Sync))>) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
+            if let Some((branch, commit, check)) = publication {
+                if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
+                    bail!("Remote branch changed during label lookup");
+                }
+                check()?;
+            }
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -207,7 +213,7 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels).await?;
+        ensure_labels(st, repo, &ch.add_labels, None).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -276,7 +282,7 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 }
 
 /// Create a PR only for the reviewed commit already on GitHub. Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, approved: &str, check: impl Fn() -> Result<()>) -> Result<String> {
+pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, approved: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
@@ -284,7 +290,7 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
         bail!("Remote branch changed before label setup");
     }
     check()?;
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, approved, &check))).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(approved) {
         bail!("The remote branch no longer matches the approved commit");
     }
@@ -568,6 +574,48 @@ pub(crate) mod fake_gh_tests {
         println!("RELEASES {}", &releases(&st, r, 2).await.unwrap()[..]);
         assert!(pr_view(&st, r, &json!("--repo x")).await.is_err());
         assert!(actions_runs(&st, r, &json!({"branch": "--evil"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn same_commit_supersession_after_label_setup_blocks_pr() {
+        use crate::{projects, store::ProjectInput};
+        let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (st, log) = state_with_fake_gh(dir.path());
+        let p = st.store.create_project(&ProjectInput {
+            name: "Test".into(), short: "fx".into(), github_repo: Some("X/H".into()), ..Default::default()
+        }).unwrap();
+        let sha = "0123456789012345678901234567890123456789";
+        for kind in ["review", "signoff"] {
+            std::fs::write(&log, "").unwrap();
+            let t = st.store.create_thread_kind(&p.id, "Example", "Test", "codex", "a", None, "edit_in_worktree", "user", "worker").unwrap();
+            st.store.set_thread_cloud(&t.id, None, "topic", "main").unwrap();
+            st.store.set_thread_visual(&t.id, true).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            let decision = |kind: &str, ok: bool| {
+                let status = match (kind, ok) {
+                    ("review", true) => "passed", ("review", false) => "failed",
+                    (_, true) => "approved", (_, false) => "changes",
+                };
+                st.store.add_item(&t.id, kind, "Fixture", "verdict", Some(&json!({
+                    "commit": sha, "expected_sha": sha, "branch": "topic", "approved": ok, "passed": ok
+                })), Some(status), None).unwrap();
+            };
+            decision("review", true);
+            decision("signoff", true);
+            let initial = projects::review_gate(&st, &t).await.unwrap();
+            // Deterministic interleaving at the last authorization callback after gh returned.
+            let check = || {
+                if std::fs::read_to_string(&log).unwrap_or_default().contains("label|create") {
+                    decision(kind, false);
+                }
+                Ok(())
+            };
+            let err = projects::publish_reviewed(&st, &st.sink(), &t, "X/H", &initial, "", false, None, check).await.unwrap_err();
+            assert!(err.to_string().contains(if kind == "review" { "latest review failed" } else { "asked for changes" }), "{err}");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(calls.contains("label|create") && !calls.contains("pr|create"), "{calls}");
+        }
     }
 
     #[tokio::test]
