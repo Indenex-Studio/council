@@ -249,8 +249,6 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX topics_source ON topics(source_id);
     CREATE UNIQUE INDEX topics_dedupe ON topics(source_id, dedupe);
     "#,
-    // Inline replies on Ask and group messages. Thread items already have JSON data.
-    "ALTER TABLE messages ADD COLUMN reply TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -261,11 +259,34 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    // T22 independently assigns the next schema version to timeline indexes.
+    // Detect this additive field by capability so either upgrade order works.
+    let has_reply: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'reply')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_reply {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN reply TEXT;")?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_upgrade_is_independent_of_timeline_version() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in super::MIGRATIONS {
+            c.execute_batch(sql).unwrap();
+        }
+        let version = (super::MIGRATIONS.len() + 1) as i64;
+        c.pragma_update(None, "user_version", version).unwrap();
+        super::migrate(&c).unwrap();
+        c.prepare("SELECT reply FROM messages").unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), version);
+    }
+
     #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

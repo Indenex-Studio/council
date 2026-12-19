@@ -656,21 +656,21 @@ mod tests {
 
     #[test]
     fn replies_stay_in_their_project_and_thread() {
-        use crate::replies::{resolve, Conversation::*};
+        use crate::replies::{resolve, Conversation};
         let s = Store::in_memory().unwrap();
         let p = s.create_project(&input("P")).unwrap();
         let c = s.create_thread_kind(&p.id, "C", "-", "claude", "a1", None, "read_only", "user", "coordinator").unwrap();
         let w = s.create_thread(&p.id, "W", "task", "codex", "a2", None, "read_only", "user").unwrap();
         let i = s.add_item(&c.id, "assistant", "C", "hello", None, None, None).unwrap();
         let source = Some(i.id.as_str());
-        assert!(resolve(&s, Project("another"), source).is_err());
-        assert!(resolve(&s, Thread(&w.id), source).is_err());
-        let q = resolve(&s, Project(&p.id), source).unwrap().unwrap();
+        assert!(resolve(&s, Conversation::Project("another"), source).is_err());
+        assert!(resolve(&s, Conversation::Thread(&w.id), source).is_err());
+        let q = resolve(&s, Conversation::Project(&p.id), source).unwrap().unwrap();
         let data = serde_json::json!({"reply": q});
         let sent = s.add_item(&c.id, "user", "Me", "why", Some(&data), None, None).unwrap();
         assert_eq!(s.item(&sent.id).unwrap().data, Some(data));
         let tool = s.add_item(&w.id, "approval", "tool", "allow?", None, None, None).unwrap();
-        assert!(resolve(&s, Thread(&w.id), Some(&tool.id)).is_err());
+        assert!(resolve(&s, Conversation::Thread(&w.id), Some(&tool.id)).is_err());
     }
 
     #[test]
