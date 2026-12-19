@@ -461,27 +461,23 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
     let device = Some(device).filter(|d| !d.is_empty());
     let setup = (|| -> Result<()> {
+        let base = project.base_branch.as_deref().unwrap_or("main");
+        let pattern = match account.kind {
+            BackendKind::Claude => &s.claude_branch_pattern,
+            BackendKind::Codex => &s.codex_branch_pattern,
+        };
+        let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
+        if device.is_some() || (project.repo_path.is_some() && project.base_branch.is_some()) {
+            st.store.reserve_branch(&thread.id, &project, &branch, base)?;
+        }
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
-            let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
-            let s = st.settings();
-            let pattern = match account.kind {
-                BackendKind::Claude => &s.claude_branch_pattern,
-                BackendKind::Codex => &s.codex_branch_pattern,
-            };
-            let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
-                let s = st.settings();
-                let pattern = match account.kind {
-                    BackendKind::Claude => &s.claude_branch_pattern,
-                    BackendKind::Codex => &s.codex_branch_pattern,
-                };
-                let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
                 let dir = worktree_dir(&st, &project.id, &branch);
                 let start = match &n.start_from {
                     Some(b) => {
@@ -559,6 +555,9 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let settings = st.settings();
     let pattern = if claude { &settings.claude_branch_pattern } else { &settings.codex_branch_pattern };
     let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
+    if let Err(e) = st.store.reserve_branch(&thread.id, project, &branch, &base) {
+        return fail(e);
+    }
     let env = (!claude).then(|| project.worker_tools.codex_cloud_env.trim().to_string()).filter(|e| !e.is_empty());
     st.store.set_thread_cloud(&thread.id, env.as_deref(), &branch, &base)?;
     let thread = st.store.thread(&thread.id)?;
@@ -1250,6 +1249,40 @@ mod tests {
     fn new(proj: &Project, st: &AppState, kind: BackendKind, title: &str) -> NewThread {
         let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap();
         NewThread { project_id: proj.id.clone(), title: title.into(), task: "Do the thing".into(), account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None, visual: false, cloud: false, device: None, start_from: None }
+    }
+
+    #[tokio::test]
+    async fn branch_ownership_precedes_local_and_cloud_side_effects() {
+        let (_dir, st, sink, _, project) = setup(true);
+        let mut input = project_input(&project);
+        input.github_repo = Some("org/demo".into());
+        let project = update_project(&st, &project.id, input).unwrap();
+        let pattern = st.settings().claude_branch_pattern;
+        st.settings.write().unwrap().codex_branch_pattern = pattern;
+        let branch = "claude/dm-42-fix";
+        let owner = st.store.insert_thread(&project.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user", "worker", true).unwrap();
+        st.store.reserve_branch(&owner.id, &project, branch, "main").unwrap();
+        for cloud in [false, true] {
+            let mut req = new(&project, &st, BackendKind::Codex, "Fix");
+            req.issue = Some(42);
+            req.cloud = cloud;
+            let err = start_thread(st.clone(), sink.clone(), req).await.unwrap_err();
+            assert!(err.to_string().contains("Cannot reserve branch"), "{err}");
+        }
+        assert!(!worktree_dir(&st, &project.id, branch).exists());
+        assert_eq!(st.store.threads(Some(&project.id)).unwrap().len(), 1);
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let race = |backend: &'static str| {
+                let t = st.store.create_thread(&project.id, "Other", "task", backend, "a", None, "edit_in_worktree", "user").unwrap();
+                barrier.wait();
+                st.store.reserve_branch(&t.id, &project, "shared/branch", "main").is_ok()
+            };
+            let a = scope.spawn(move || race("claude"));
+            let b = scope.spawn(move || race("codex"));
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
     }
 
     #[tokio::test]

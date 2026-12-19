@@ -422,6 +422,26 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// SQLite serializes competing writes, including launches from another connection.
+    /// Reserve before touching Git or a device. Keep ownership until thread removal.
+    pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET branch=?1, base=?2
+             WHERE id=?3 AND project_id=?4 AND branch IS NULL AND status='starting'
+             AND EXISTS (SELECT 1 FROM projects WHERE id=?4 AND github_repo IS ?5 AND repo_path IS ?6)
+             AND NOT EXISTS (
+                SELECT 1 FROM threads t JOIN projects p ON t.project_id=p.id
+                WHERE t.branch=?1 AND (p.id=?4 OR p.github_repo=?5 COLLATE NOCASE OR p.repo_path=?6
+                    OR (t.cloud=1 AND t.backend='claude' AND substr(t.cloud_env,1,instr(t.cloud_env,'@')-1)=?5 COLLATE NOCASE))
+             )",
+            params![branch, base, id, project.id, project.github_repo, project.repo_path],
+        )?;
+        if changed != 1 {
+            bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
+        }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         self.set_thread(id, "worktree_path", &path)?;
         self.set_thread(id, "branch", &branch)?;
