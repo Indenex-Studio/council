@@ -146,6 +146,20 @@ pub(crate) fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<()
     Ok(())
 }
 
+// Git's worktree.useRelativePaths writes the backlink relative to the per-worktree
+// metadata directory. Both endpoints must still be regular files, never symlinks.
+fn verify_backlink(own: &Path, marker: &Path) -> Result<()> {
+    let file = own.join("gitdir");
+    ensure!(marker.symlink_metadata()?.is_file() && file.symlink_metadata()?.is_file(), "unsafe worktree marker");
+    let text = fs::read_to_string(file)?;
+    let link = text.trim_end_matches(['\r', '\n']);
+    ensure!(!link.is_empty() && !link.chars().any(char::is_control), "malformed worktree backlink");
+    // Path::join also handles the absolute format by replacing the base.
+    let target = own.join(link);
+    ensure!(target.symlink_metadata()?.is_file() && target.canonicalize()? == marker, "wrong worktree backlink");
+    Ok(())
+}
+
 fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     ensure!(cwd.is_absolute() && repo.is_absolute(), "worker paths must be absolute");
     ensure!(cwd.symlink_metadata().context("worker folder missing")?.is_dir(), "unsafe worker folder");
@@ -158,8 +172,7 @@ fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Workspace> {
     let directories = [identity(&cwd)?, identity(&common)?, identity(&own)?];
     let ws = Workspace { branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(), cwd, common, own, repo, directories };
     ws.validate(branch)?;
-    let marker = ws.cwd.join(".git");
-    ensure!(marker.symlink_metadata()?.is_file() && Path::new(fs::read_to_string(ws.own.join("gitdir"))?.trim_end_matches('\n')) == marker, "wrong worktree backlink");
+    verify_backlink(&ws.own, &ws.cwd.join(".git"))?;
     git(&ws.cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     ensure!(git(&ws.cwd, &["ls-files", "-z", "--", WORKER_TMP])?.is_empty(), "worker scratch path is tracked");
     ensure!(git(&ws.cwd, &["ls-tree", "-z", "HEAD", "--", WORKER_TMP])?.is_empty(), "worker scratch path exists in HEAD");
@@ -363,6 +376,23 @@ pub(super) mod tests {
         fs::write(tmp.join("output"), b"test")?;
         assert_eq!(git(&cwd, &["status", "--porcelain"])?, "");
         assert_eq!(fs::read_to_string(ws.common.join("info/exclude"))?.matches("/.council-tmp/").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn relative_backlink_is_resolved_from_worktree_metadata_only() -> Result<()> {
+        let (_home, repo, cwd) = fixture()?;
+        let (_, own) = metadata_at(&cwd, &cwd)?;
+        let backlink = own.join("gitdir");
+        fs::write(&backlink, "../../../../worker space/.git\n")?;
+        let ws = prepare(&cwd, &repo, "test/topic")?;
+        ws.pin_for_exec(&cwd)?;
+        fs::write(own.join("wrong"), "not the marker")?;
+        fs::write(&backlink, "wrong\n")?;
+        assert!(ws.pin_for_exec(&cwd).is_err());
+        symlink(cwd.join(".git"), own.join("alias"))?;
+        fs::write(&backlink, "alias\n")?;
+        assert!(verify_backlink(&own, &cwd.join(".git")).is_err());
         Ok(())
     }
 
