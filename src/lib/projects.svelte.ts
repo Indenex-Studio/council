@@ -155,12 +155,26 @@ class ProjectStore {
     // in a *new* turn only protects the text received after this read began.
     const start = current.phase?.start ?? 0;
     if (current.phase !== before.phase && start === (before.phase?.start ?? 0)) return;
-    const text = current.text.slice(Math.max(before.text.length, start));
+    this.keepSuffix(id, current, Math.max(before.text.length, start), current.phase?.paused ?? false);
+  }
+
+  // Approval can be observed via an event or only on reconnect. Once
+  // text follows a new working boundary, only that suffix can resume.
+  private pauseStream(id: string) {
+    const current = this.streams.get(id);
+    if (!current || current.phase?.paused) return;
+    const start = current.phase?.start ?? 0;
+    if (start && start < current.text.length) this.keepSuffix(id, current, start, true);
+    else this.streams.set(id, { ...current, phase: { start: 0, paused: true } });
+  }
+
+  private keepSuffix(id: string, current: PartialReply, start: number, paused: boolean) {
+    const text = current.text.slice(start);
     if (!text) {
       this.clearStream(id);
       return;
     }
-    this.streams.set(id, { text, buffer: Symbol(), phase: { start: 0, paused: current.phase?.paused ?? false } });
+    this.streams.set(id, { text, buffer: Symbol(), phase: { start: 0, paused } });
     if (this.view?.thread.id === id) this.live = text;
     if (this.chatLive[id] !== undefined) this.chatLive[id] = text;
   }
@@ -214,7 +228,7 @@ class ProjectStore {
         if (transition) {
           seat.status = transition.status;
           seat.error = transition.error ?? null;
-        }
+        } else if (seat.status === "waiting_for_you") this.pauseStream(seat.id);
         const text = this.streams.get(seat.id)?.text;
         if (text) live[seat.id] = text;
         if (this.changedWhileOpening.has(seat.id)) this.scheduleChat();
@@ -278,6 +292,7 @@ class ProjectStore {
       // Use the merged result so a newer registration wins over a stale read.
       if (view.running === false) this.clearStream(id);
       else if (wasIdle) this.reconcileIdle(id, before);
+      else if (view.thread.status === "waiting_for_you") this.pauseStream(id);
       this.live = this.streams.get(id)?.text ?? "";
       if (opening.needsLivenessCheck) void this.refreshLiveness(this.view);
       if (opening.needsWorktreeCheck) void this.refreshHeader(this.view, "worktree");
@@ -304,9 +319,9 @@ class ProjectStore {
     }
   }
 
-  private async refreshHeader(view: ThreadView, scope: "worktree" | "header") {
+  private async refreshHeader(view: ThreadView, scope: "worktree" | "header" | "confirm") {
     const request = ++this.headerRequest;
-    const running = scope === "header" ? ++this.runningRequest : null;
+    const running = scope === "worktree" ? null : ++this.runningRequest;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     const before = this.streams.get(view.thread.id);
@@ -326,11 +341,22 @@ class ProjectStore {
       const latest = running === this.runningRequest;
       const partial = this.streams.get(current.id);
       const newerText = partial !== undefined && partial !== before;
-      if (latest && fresh.thread.status === "idle") this.reconcileIdle(current.id, before);
+      if (latest && fresh.thread.status === "idle") {
+        // A retry belongs to the same turn. Don't keep slicing off its
+        // earlier deltas if another one arrives during confirmation.
+        if (scope !== "confirm" || !newerText) this.reconcileIdle(current.id, before);
+        // The delta might precede or follow the backend's idle snapshot.
+        // Coalesce bursts and confirm with a header only, unless superseded.
+        if (newerText) window.setTimeout(() => {
+          if (this.view === view && request === this.headerRequest && running === this.runningRequest)
+            void this.refreshHeader(view, "confirm");
+        }, 150);
+      }
       if (!newerText) this.applyRunning(view, running, fresh.running);
       // A fresh header can finish a missed turn. Do not regress a terminal
       // status to working on a late response from the previous turn.
       const acceptStatus = latest && !newerText && ["starting", "working", "waiting_for_you"].includes(current.status);
+      if (acceptStatus && fresh.thread.status === "waiting_for_you") this.pauseStream(current.id);
       view.thread = {
         ...fresh.thread,
         status: acceptStatus ? fresh.thread.status : current.status,
@@ -370,13 +396,12 @@ class ProjectStore {
     } else if (e.kind === "item" || e.kind === "item_updated" || e.kind === "status") {
       if (this.chatReading && e.kind === "status") this.seatTransitions.set(id, e);
       if (endsReply(e)) this.clearStream(id);
+      else if (e.kind === "status" && e.status === "waiting_for_you") this.pauseStream(id);
       else if (e.kind === "status") {
         const partial = this.streams.get(id);
         if (partial) {
-          const paused = e.status === "waiting_for_you";
-          const continuing = paused || partial.phase?.paused;
-          const start = continuing ? partial.phase?.start ?? 0 : partial.text.length;
-          this.streams.set(id, { ...partial, phase: { start, paused } });
+          const start = partial.phase?.paused ? 0 : partial.text.length;
+          this.streams.set(id, { ...partial, phase: { start, paused: false } });
         }
       }
       if (seat) this.scheduleChat();

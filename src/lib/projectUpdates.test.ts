@@ -713,14 +713,15 @@ it("a late idle snapshot preserves a new worker generation, even with identical 
   }
 });
 
-it.each(["worker", "coordinator", "reviewer"])(
-  "an idle read retires the prior turn even when the new %s turn pauses", async role => {
+it.each(["worker", "coordinator", "reviewer"].flatMap(role =>
+  ["idle", "waiting_for_you", "snapshot-only"].map(status => ({ role, status }))))(
+  "a $status read retires the prior turn when the new $role turn pauses", async ({ role, status }) => {
     await projects.init();
     vi.useFakeTimers();
-    const id = "turn-" + role;
+    const id = "turn-" + role + status;
     const worker = role === "worker";
     const live = () => worker ? projects.live : projects.chatLive[id];
-    const snapshot = { id, status: "idle" } as Thread;
+    const snapshot = { id, status: status === "snapshot-only" ? "waiting_for_you" : status } as Thread;
     const chat = deferred<ProjectChat>();
     const thread = deferred<ThreadView>();
     try {
@@ -729,10 +730,11 @@ it.each(["worker", "coordinator", "reviewer"])(
         .mockResolvedValue(workerSnapshot(id, true));
       else vi.mocked(api.projectChat).mockReset().mockReturnValueOnce(chat.promise);
       emit({ kind: "delta", thread_id: id, text: "old" });
+      if (status === "snapshot-only") emit({ kind: "status", thread_id: id, status: "working" });
       const opening = worker ? projects.openThread(id) : projects.openChat(id);
-      emit({ kind: "status", thread_id: id, status: "working" });
+      if (status !== "snapshot-only") emit({ kind: "status", thread_id: id, status: "working" });
       emit({ kind: "delta", thread_id: id, text: "new" });
-      emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      if (status !== "snapshot-only") emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
       if (worker) thread.resolve({ ...workerSnapshot(id, true), thread: snapshot });
       else chat.resolve({
         coordinator: role === "coordinator" ? snapshot : null, reviewer: role === "reviewer" ? snapshot : null,
@@ -748,6 +750,40 @@ it.each(["worker", "coordinator", "reviewer"])(
     } finally {
       await projects.openThread(null);
       await projects.openChat(null);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["idle", "working", "approval", "more text"] as const)(
+  "rechecks an idle header overtaken by text without overriding %s", async outcome => {
+    await projects.init();
+    vi.useFakeTimers();
+    const id = "confirm-" + outcome;
+    const confirmation = deferred<ThreadView>();
+    const idle = workerSnapshot(id, true);
+    idle.thread.status = "idle";
+    try {
+      const get = vi.mocked(api.threadGet).mockReset().mockResolvedValueOnce(workerSnapshot(id, true))
+        .mockResolvedValueOnce(idle).mockReturnValueOnce(confirmation.promise)
+        .mockReturnValue(outcome === "approval" ? deferred<ThreadView>().promise : Promise.resolve(workerSnapshot(id, true)));
+      await projects.openThread(id);
+      emit({ kind: "status", thread_id: id, status: "working" });
+      emit({ kind: "delta", thread_id: id, text: "last" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(get.mock.calls).toEqual([[id], [id, 0], [id, 0]]);
+      expect(projects.live).toBe("last");
+      if (outcome === "more text") emit({ kind: "delta", thread_id: id, text: " part" });
+      if (outcome === "approval") emit({ kind: "status", thread_id: id, status: "waiting_for_you" });
+      confirmation.resolve(outcome === "working" ? workerSnapshot(id, true) : idle);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(projects.view?.thread.status).toBe(outcome === "approval" ? "waiting_for_you" :
+        outcome === "more text" ? "working" : outcome);
+      expect(projects.live).toBe(outcome === "idle" ? "" : outcome === "more text" ? "last part" : "last");
+      expect(get).toHaveBeenCalledTimes(outcome === "approval" || outcome === "more text" ? 4 : 3);
+    } finally {
+      await projects.openThread(null);
       await vi.advanceTimersByTimeAsync(300);
       vi.useRealTimers();
     }
