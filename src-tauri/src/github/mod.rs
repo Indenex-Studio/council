@@ -3,8 +3,8 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+
 pub mod review;
-pub use review::branch_head;
 
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
@@ -290,6 +290,11 @@ pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &
     ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
     let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
     Ok(url.lines().last().unwrap_or("").trim().to_string())
+}
+
+/// The latest commit of a branch on GitHub, if it exists.
+pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
+    review::branch_head(st, repo, branch).await
 }
 
 pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {

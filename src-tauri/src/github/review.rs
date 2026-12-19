@@ -11,26 +11,46 @@ const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 5;
 const FILE_CHUNK: usize = 12_000;
 
-async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
-    enabled(st)?;
+fn validate_repo(repo: &str) -> Result<()> {
     check_repo(repo)?;
     ensure!(
         repo.len() <= 140 && !repo.split('/').any(|s| matches!(s, "." | "..")),
         "Invalid project repository"
     );
+    Ok(())
+}
+
+async fn request(st: &AppState, repo: &str, route: &str, branch: Option<&str>) -> Result<Option<Vec<u8>>> {
+    enabled(st)?;
+    validate_repo(repo)?;
     let endpoint = format!("repos/{repo}/{route}");
-    let mut cmd = gh_command(st, &a(&["api", &endpoint, "--hostname", "github.com", "--method", "GET"]))?;
+    let mut args = a(&["api", &endpoint]);
+    if let Some(name) = branch {
+        // gh follows rename redirects. Only emit a SHA for the exact requested name.
+        args.extend(["-q".into(), format!("select(.name == {}) | .commit.sha", json!(name))]);
+    }
+    args.extend(a(&["--hostname", "github.com", "--method", "GET"]));
+    let mut cmd = gh_command(st, &args)?;
     // Don't expose CLI diagnostics or buffer an unlimited diff. kill_on_drop also covers timeout.
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).env_remove("GH_DEBUG");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("GH_DEBUG");
     tokio::time::timeout(Duration::from_secs(90), async {
         let mut child = cmd.spawn()?;
         let mut bytes = Vec::new();
-        child.stdout.take().unwrap().take(MAX_RESPONSE + 1).read_to_end(&mut bytes).await?;
+        let limit = if branch.is_some() { 4096 } else { MAX_RESPONSE };
+        let mut stdout = child.stdout.take().unwrap().take(limit + 1);
+        let mut stderr = child.stderr.take().unwrap().take(4097);
+        let mut diagnostics = Vec::new();
+        tokio::try_join!(stdout.read_to_end(&mut bytes), stderr.read_to_end(&mut diagnostics))?;
+        ensure!(diagnostics.len() <= 4096, "GitHub diagnostics exceeded limit");
         ensure!(
-            bytes.len() <= MAX_RESPONSE as usize,
-            "GitHub response exceeds 8 MiB; review incomplete"
+            bytes.len() <= limit as usize,
+            "GitHub response exceeds {limit} bytes; review incomplete"
         );
         if !child.wait().await?.success() {
+            let message = String::from_utf8_lossy(&diagnostics);
+            if message.trim() == "Branch not found" || message.trim_end().ends_with("(HTTP 404)") {
+                return Ok(None);
+            }
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
                 if v["status"] == "404" || v["message"] == "Branch not found" {
                     return Ok(None);
@@ -38,21 +58,29 @@ async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
             }
             bail!("GitHub read failed; check repository access and rate limits");
         }
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        Ok(Some(bytes))
     })
     .await
     .context("GitHub read timed out")?
 }
 
+async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
+    request(st, repo, route, None)
+        .await?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(Into::into)
+}
+
 fn sha(s: &str) -> Result<&str> {
     ensure!(
-        s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
         "Expected a full commit SHA"
     );
     Ok(s)
 }
 
-pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
+pub(super) async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
     ensure!(
         branch.len() <= 255
             && !branch.starts_with('-')
@@ -64,11 +92,10 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
         "Invalid branch name"
     );
-    let Some(v) = get(st, repo, &format!("branches/{branch}")).await? else {
+    let Some(bytes) = request(st, repo, &format!("branches/{branch}"), Some(branch)).await? else {
         return Ok(None);
     };
-    ensure!(v["name"] == branch, "Branch was renamed; check the current name");
-    Ok(Some(sha(v["commit"]["sha"].as_str().context("Missing branch SHA")?)?.into()))
+    Ok(Some(sha(std::str::from_utf8(&bytes)?.trim())?.into()))
 }
 
 #[derive(Deserialize)]

@@ -32,13 +32,36 @@ async fn project_review_reads() {
         settings.claude_path = format!("{fake}/fake_claude_worker.sh");
         settings.codex_path = format!("{fake}/fake_codex_appserver.py");
     }
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let branch = "topic/work";
+    git::git(&repo, &["init", "-q", "-b", branch]).unwrap();
+    let commit = |msg: &str| {
+        git::git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                msg,
+            ],
+        )
+        .unwrap();
+        git::git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned()
+    };
+    let first = commit("first");
+    let second = commit("second");
     let p = st
         .store
         .create_project(&ProjectInput {
             name: "P".into(),
             short: "p".into(),
             instructions: String::new(),
-            repo_path: None,
+            repo_path: Some(repo.display().to_string()),
             base_branch: None,
             github_repo: Some("X/H".into()),
             coordinator_backend: None,
@@ -54,13 +77,18 @@ async fn project_review_reads() {
         .unwrap();
     let target = st
         .store
-        .create_thread(&p.id, "Cloud", "work", "codex", "a", None, "edit_in_worktree", "user")
+        .create_thread(&p.id, "Local", "work", "codex", "a", None, "edit_in_worktree", "user")
         .unwrap();
-    let branch = "topic/work";
-    st.store.set_thread_cloud(&target.id, None, branch, "main").unwrap();
+    // Persist a local target without dispatching a worker.
+    st.store
+        .conn()
+        .execute(
+            "UPDATE threads SET branch=?1, base='main', worktree_path=?2 WHERE id=?3",
+            rusqlite::params![branch, repo.to_str().unwrap(), target.id],
+        )
+        .unwrap();
+    let target = st.store.thread(&target.id).unwrap();
     let base = "a".repeat(40);
-    let first = "b".repeat(40);
-    let second = "c".repeat(40);
     let path = "src/a b.rs";
     let mut files = vec![json!({"filename":path,"patch":"+a"}); 6];
     files[5]["patch"] = json!("x".repeat(3001));
@@ -88,6 +116,13 @@ async fn project_review_reads() {
             .unwrap();
         let reviewer = st.store.thread(&reviewer.id).unwrap();
         let mut spec = worker_spec(&st, &reviewer).await.unwrap();
+        let brief = spec.system_append.as_ref().unwrap();
+        assert!(!brief.contains("Commit your work") && !brief.contains("Edit files"));
+        for tool in ["github_branch_head", "github_compare", "github_file_at_commit", "expected_sha"] {
+            assert!(brief.contains(tool));
+            assert!(coordinator::prompt(&st, &p, "coordinator").contains(tool));
+        }
+        assert!(!coordinator::prompt(&st, &p, "coordinator").contains("git fetch origin"));
         attach_worker_tools(&st, &reviewer, &mut spec);
         assert_eq!(spec.profile, PermissionProfile::ReadOnly);
         spec.disable_mcp.push("council".into());
@@ -105,15 +140,19 @@ async fn project_review_reads() {
             assert!(!args.iter().any(|s| s == "mcp_servers.council.enabled=false"));
         }
         let list = rpc(&st, token, "tools/list", json!({})).await;
+        let schema = &list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "record_review")
+            .unwrap()["inputSchema"];
+        assert!(schema["required"].as_array().unwrap().iter().any(|s| s == "expected_sha"));
+        assert_eq!(schema["properties"]["expected_sha"]["pattern"], "^[a-f0-9]{40}$");
         for name in ["github_branch_head", "github_compare", "github_file_at_commit"] {
             assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
         }
         for head in [&first, &second] {
-            fs::write(
-                log.with_extension("log.head"),
-                json!({"name":branch,"commit":{"sha":head}}).to_string(),
-            )
-            .unwrap();
+            fs::write(log.with_extension("log.head"), head).unwrap();
             assert_eq!(read(&st, token, "github_branch_head", json!({"branch":branch})).await["sha"], *head);
             let diff = read(&st, token, "github_compare", json!({"base":base,"head":head})).await;
             assert_eq!(diff["files"][0]["patch"], "+a");
@@ -137,11 +176,58 @@ async fn project_review_reads() {
             assert!(calls.contains(&format!("repos/X/H/contents/src/a%20b.rs?ref={head}|")));
             assert!(calls.lines().all(|s| s.ends_with("|--hostname|github.com|--method|GET")));
         }
-        let stale = json!({"id":target.id,"passed":true,"summary":"tested","reviewed_sha":first});
-        assert!(call(&st, token, "record_review", stale, true).await.contains("branch changed"));
-        let current = json!({"id":target.id,"passed":true,"summary":"tested","reviewed_sha":second});
-        assert!(call(&st, token, "record_review", current, false).await.contains("cccccccc"));
+        let count = || {
+            st.store
+                .items(&target.id, None)
+                .unwrap()
+                .iter()
+                .filter(|i| i.kind == "review")
+                .count()
+        };
+        let previous = count();
+        let mut verdict = json!({"id":target.id,"passed":true,"summary":"tested","commit":second});
+        assert!(call(&st, token, "record_review", verdict.clone(), true)
+            .await
+            .contains("expected_sha"));
+        verdict["expected_sha"] = json!(first);
+        assert!(call(&st, token, "record_review", verdict.clone(), true)
+            .await
+            .contains("branch moved"));
+        assert_eq!(count(), previous);
+        verdict["expected_sha"] = json!(second);
+        verdict["commit"] = json!(first);
+        call(&st, token, "record_review", verdict, false).await;
+        let data = st
+            .store
+            .items(&target.id, None)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|i| i.kind == "review")
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(data["commit"], second);
+        assert_eq!(data["expected_sha"], second);
+        review::review_gate(&st, &target).await.unwrap();
+        st.store
+            .add_item(
+                &target.id,
+                "review",
+                "old",
+                "legacy",
+                Some(&json!({"passed":true,"commit":second,"branch":branch})),
+                Some("passed"),
+                None,
+            )
+            .unwrap();
+        assert!(review_gate(&st, &target).await.is_err());
+        fs::write(log.with_extension("log.head"), "a".repeat(39)).unwrap();
+        call(&st, token, "github_branch_head", json!({"branch":branch}), true).await;
         let before = fs::read(&log).unwrap();
+        for invalid in ["../other", "a?b", "bad.lock", ".hidden", "x//y", "a%2fb", "refs/x#frag", "x\\y"] {
+            assert!(crate::github::branch_head(&st, "X/H", invalid).await.is_err());
+        }
         for (name, args) in [
             ("github_branch_head", json!({"branch":branch,"repo":"Y/Z"})),
             ("github_branch_head", json!({"branch":"--hostname"})),
