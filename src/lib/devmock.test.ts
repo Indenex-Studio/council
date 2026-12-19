@@ -260,4 +260,117 @@ describe("preview reference validation and event isolation", () => {
     const thread = await invoke<ThreadView>("thread_get", { id: "t1" });
     expect(thread.items.find((i) => i.id === "i6")).toMatchObject({ status: "approved", thread_id: "t1" });
   });
+
+  const readChat = (id: string) => invoke<ChatView>("chat_get", { id });
+  async function ask(...accountIds: string[]) {
+    const { chat_id } = await invoke<{ chat_id: string }>("ask_send", { prompt: "Hello", accountIds });
+    return chat_id;
+  }
+
+  it("requires two distinct project group participants before storing anything", async () => {
+    const projectId = "p2";
+    const start = (accountIds: string[]) => invoke<string>("project_group_start", { projectId, accountIds });
+    await expect(start(["a1"])).rejects.toThrow("two seats");
+    await expect(start(["a1", "a1"])).rejects.toThrow("two seats");
+    await expect(start(["a1", "missing"])).rejects.toThrow();
+    expect(await invoke("project_group_chats", { projectId })).toEqual([]);
+    const chat = await readChat(await start(["a1", "a1", "a3"]));
+    expect(chat.seats.map((s) => s.account_id)).toEqual(["a1", "a3"]);
+  });
+
+  it("does not convert a single Ask seat even after multiple replies", async () => {
+    const chatId = await ask("a1", "a1");
+    await vi.runAllTimersAsync();
+    const before = await readChat(chatId);
+    await expect(invoke("group_start", { chatId })).rejects.toThrow("two seats");
+    expect(await readChat(chatId)).toEqual(before);
+  });
+
+  it("waits for Ask replies and converts the chat exactly once", async () => {
+    const chatId = await ask("a1", "a3");
+    const convert = () => invoke("group_start", { chatId });
+    await expect(convert()).rejects.toThrow("Wait");
+    expect((await readChat(chatId)).chat.kind).toBe("ask");
+    await vi.runAllTimersAsync();
+    const changed = vi.fn();
+    mock.mockListen("chat-event", changed);
+    await convert();
+    const converted = await readChat(chatId);
+    expect(converted.seats.filter((s) => s.role === "group").map((s) => s.account_id)).toEqual(["a1", "a3"]);
+    expect(converted.messages.filter((m) => m.speaker === "system")).toHaveLength(1);
+    await convert();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(await readChat(chatId)).toEqual(converted);
+    await expect(invoke("reply_retry", { messageId: converted.messages[1].id })).rejects.toThrow("Only Ask");
+  });
+
+  it.each([true, false])("answers only an open approval on its owning thread once (allow=%s)", async (allow) => {
+    const events = vi.fn();
+    mock.mockListen("thread-event", events);
+    const read = () => invoke<ThreadView>("thread_get", { id: "t1" });
+    const before = await read();
+    await expect(invoke("thread_answer", { id: "t1", itemId: "i1", allow })).rejects.toThrow();
+    await expect(invoke("thread_answer", { id: "t2", itemId: "i6", allow })).rejects.toThrow();
+    expect(await read()).toEqual(before);
+    expect(events).not.toHaveBeenCalled();
+    const request = { id: "t1", itemId: "i6", remember: true };
+    await invoke("thread_answer", { ...request, allow });
+    await expect(invoke("thread_answer", { ...request, allow: !allow })).rejects.toThrow();
+    expect((await read()).items.find((i) => i.id === "i6")?.status).toBe(allow ? "approved_for_thread" : "denied");
+    expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a running reply once and retries only the inactive Ask seat", async () => {
+    const id = await ask("a1");
+    const [prompt, reply] = (await readChat(id)).messages;
+    const target = { messageId: reply.id };
+    await expect(invoke("reply_retry", target)).rejects.toThrow("still running");
+    await invoke("reply_stop", target);
+    const stopped = await readChat(id);
+    expect(stopped.messages[1].status).toBe("stopped");
+    await expect(invoke("reply_stop", target)).rejects.toThrow();
+    await expect(invoke("reply_stop", { messageId: prompt.id })).rejects.toThrow();
+    await expect(invoke("reply_retry", { messageId: prompt.id })).rejects.toThrow("Only Ask");
+    expect(await readChat(id)).toEqual(stopped);
+    await invoke("reply_retry", target);
+    expect((await readChat(id)).messages[1]).toMatchObject({
+      id: reply.id, created_at: reply.created_at, status: "running", elapsed_ms: null, error: null, text: "",
+    });
+    await vi.runAllTimersAsync();
+    await expect(invoke("reply_stop", target)).rejects.toThrow();
+    expect((await readChat(id)).messages[1].status).toBe("done");
+  });
+
+  it("removes completed usage-limit timers and resets errors on retry", async () => {
+    const id = await ask("a2");
+    await vi.runAllTimersAsync();
+    const reply = (await readChat(id)).messages[1];
+    expect(reply.status).toBe("usage_limit");
+    await expect(invoke("reply_stop", { messageId: reply.id })).rejects.toThrow();
+    await invoke("reply_retry", { messageId: reply.id });
+    expect((await readChat(id)).messages[1]).toMatchObject({ status: "running", error: null, elapsed_ms: null });
+  });
+
+  it("protects group history and stops summaries independently of the active round", async () => {
+    const initial = await group("p1");
+    const chatId = initial.chat.id;
+    for (const m of initial.messages) {
+      await expect(invoke("reply_retry", { messageId: m.id })).rejects.toThrow("Only Ask");
+      await expect(invoke("reply_stop", { messageId: m.id })).rejects.toThrow();
+    }
+    expect(await readChat(chatId)).toEqual(initial);
+    await invoke("group_summarize", { chatId, accountId: "a1" });
+    const summary = (await readChat(chatId)).messages.at(-1)!;
+    await invoke("group_run", { chatId, rounds: 2 });
+    await invoke("reply_stop", { messageId: summary.id });
+    const active = await readChat(chatId);
+    expect(active.running_group).toBe(true);
+    expect(active.messages.at(-2)?.status).toBe("stopped");
+    await invoke("reply_stop", { messageId: active.messages.at(-1)!.id });
+    await vi.runAllTimersAsync();
+    const stopped = await readChat(chatId);
+    expect(stopped.running_group).toBe(false);
+    expect(stopped.messages).toHaveLength(initial.messages.length + 2);
+    expect(stopped.messages.at(-1)?.status).toBe("stopped");
+  });
 });

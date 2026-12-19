@@ -68,6 +68,7 @@ function stream(msg: Message, done?: () => void) {
   if (acct?.id === "a2") {
     // Simulate an account at its usage limit.
     const t = window.setTimeout(() => {
+      timers.delete(msg.id);
       Object.assign(msg, { status: "usage_limit", elapsed_ms: 900, error: "You've hit your weekly limit · resets Dec 18, 9pm" });
       fire("account-limit", { account_id: acct.id, limited: true, resets_at: null });
       fire("chat-event", { kind: "finished", chat_id: msg.chat_id, message_id: msg.id });
@@ -92,7 +93,26 @@ function stream(msg: Message, done?: () => void) {
   };
   timers.set(msg.id, window.setTimeout(step, 400));
 }
-const engines = new Map<string, boolean>();
+
+// Track the current round reply separately from summaries in the same chat.
+const engines = new Map<string, string>();
+
+function clearReplyTimer(id: string) {
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+}
+
+function stopReply(m: Message) {
+  if (!timers.has(m.id)) throw new Error("That reply isn't running");
+  clearReplyTimer(m.id);
+  Object.assign(m, { status: "stopped", elapsed_ms: Date.now() - m.created_at });
+  fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id });
+  if (engines.get(m.chat_id) === m.id) {
+    engines.delete(m.chat_id);
+    fire("group-state", { chat_id: m.chat_id, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 });
+  }
+}
+
 function runGroup(chat: Chat, rounds: number, only: unknown) {
   if (chat.kind !== "group") throw new Error("Not a group chat");
   const chatId = chat.id;
@@ -102,16 +122,16 @@ function runGroup(chat: Chat, rounds: number, only: unknown) {
   if (engines.has(chatId)) throw new Error("A round is already running");
   rounds = Math.min(5, Math.max(1, rounds));
   const order = Array.from({ length: rounds }, (_, r) => participants.map((s) => ({ r: r + 1, s }))).flat();
-  engines.set(chatId, true);
   const next = () => {
     const item = order.shift();
-    if (!item || !engines.get(chatId)) {
+    if (!item) {
       engines.delete(chatId);
       fire("group-state", { chat_id: chatId, running: false, round: 0, rounds, speaker: null, error: null, trimmed: 0 });
       return;
     }
-    fire("group-state", { chat_id: chatId, running: true, round: item.r, rounds, speaker: item.s.label, error: null, trimmed: 0 });
     const m = addMsg({ chat_id: chatId, seat_id: item.s.id, speaker: "seat", label: item.s.label, status: "running", exchange: item.r });
+    engines.set(chatId, m.id);
+    fire("group-state", { chat_id: chatId, running: true, round: item.r, rounds, speaker: item.s.label, error: null, trimmed: 0 });
     fire("chat-event", { kind: "changed", chat_id: chatId });
     stream(m, () => {
       if (m.status !== "done") {
@@ -248,7 +268,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
   }
   if (cmd === "group_post" || cmd === "group_stop" || cmd === "group_summarize" || cmd === "project_group_to_coordinator") {
-    byId(chats, args.chatId);
+    if (byId(chats, args.chatId).kind !== "group") throw new Error("Not a group chat");
   }
   const r = ((): unknown => {
     switch (cmd) {
@@ -381,7 +401,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const history = projectChat(owner.id).items.filter((m) => m.kind === "user" || m.kind === "assistant");
         const requested = args.accountIds as string[] | undefined;
         const ids = requested?.length ? requested : [owner.coordinator_account_id, owner.reviewer_account_id];
-        const participants = [...new Set(ids)].flatMap((id) => id ? [byId(accounts, id)] : []);
+        const participants = [...new Set(ids)].flatMap((id) => id == null ? [] : [byId(accounts, id)]);
+        if (participants.length < 2) throw new Error("A group chat needs at least two seats");
         const id = crypto.randomUUID();
         const title = owner.name + ": " + (history.find((m) => m.kind === "user")?.text ?? "Group chat");
         chats.push({ id, project_id: owner.id, kind: "group", title, created_at: Date.now(), updated_at: Date.now() });
@@ -402,7 +423,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_delete": {
         const chat = byId(chats);
         engines.delete(chat.id);
-        for (const m of messages) if (m.chat_id === chat.id) clearTimeout(timers.get(m.id));
+        for (const m of messages) if (m.chat_id === chat.id) clearReplyTimer(m.id);
         messages = messages.filter((m) => m.chat_id !== chat.id);
         seats = seats.filter((s) => s.chat_id !== chat.id);
         return remove(chats);
@@ -480,7 +501,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "workers_list": return (scope ? scoped(mockThreads) : mockThreads).map((t) => ({ thread: t, project_name: projectById(t.project_id).name, account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
       case "thread_get": { const t = byId(mockThreads); return { thread: t, items: mockItems.filter((i) => i.thread_id === t.id), running: true, dirty: true, delivery: { uncommitted: true, unpushed: 2, pushed: false, commits: 2 } }; }
       case "thread_changes": byId(mockThreads); return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];
-      case "thread_answer": { const thread = byId(mockThreads); const it = byId(mockItems.filter((i) => i.thread_id === thread.id), args.itemId); it.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied"; fire("thread-event", { thread_id: it.thread_id, kind: "item_updated", item: it }); return null; }
+      case "thread_answer": {
+        const thread = byId(mockThreads);
+        const item = byId(mockItems, args.itemId);
+        if (item.thread_id !== thread.id || item.kind !== "approval" || item.status !== "open") {
+          throw new Error("That request isn't open any more");
+        }
+        item.status = args.allow ? (args.remember ? "approved_for_thread" : "approved") : "denied";
+        fire("thread-event", { thread_id: thread.id, kind: "item_updated", item });
+        return null;
+      }
       case "files_list": return scoped(files).map(({ name, size, modified, kind }) => ({ name, size, modified, kind }));
       case "file_upload": {
         const name = String(args.name);
@@ -527,31 +557,55 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "reply_stop": {
         const m = byId(messages, args.messageId);
         byId(chats, m.chat_id);
-        clearTimeout(timers.get(m.id));
-        Object.assign(m, { status: "stopped", elapsed_ms: Date.now() - m.created_at });
-        fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id });
-        engines.delete(m.chat_id);
+        stopReply(m);
         return null;
       }
       case "reply_retry": {
         const m = byId(messages, args.messageId);
-        byId(chats, m.chat_id);
-        Object.assign(m, { status: "running", text: "", error: null, created_at: Date.now() });
+        const chat = byId(chats, m.chat_id);
+        if (chat.kind !== "ask" || m.speaker !== "seat") throw new Error("Only Ask replies can be retried");
+        if (timers.has(m.id)) throw new Error("That reply is still running");
+        if (!seats.some((s) => s.id === m.seat_id && s.chat_id === chat.id && s.role === "ask")) {
+          throw new Error("Reply has no Ask seat");
+        }
+        if (!messages.some((p) => p.chat_id === chat.id && p.speaker === "user" && p.exchange === m.exchange)) {
+          throw new Error("Missing prompt for this reply");
+        }
+        Object.assign(m, { status: "running", text: "", error: null, elapsed_ms: null });
         stream(m);
         fire("chat-event", { kind: "changed", chat_id: m.chat_id });
         return null;
       }
       case "group_start": {
         const chat = byId(chats, args.chatId);
-        for (const s of seats.filter((x) => x.chat_id === chat.id && x.role === "ask")) seats.push({ ...s, id: crypto.randomUUID(), role: "group", session_id: null });
+        if (chat.kind === "group") return null;
+        if (chat.kind !== "ask") throw new Error("Only Ask chats can become group chats");
+        if (messages.some((m) => m.chat_id === chat.id && m.status === "running")) {
+          throw new Error("Wait for the answers to finish (or stop them) first");
+        }
+        const participants = seats.filter((s) => s.chat_id === chat.id && s.role === "ask");
+        if (participants.length < 2) throw new Error("A group chat needs at least two seats");
+        for (const s of participants) seats.push({ ...s, id: crypto.randomUUID(), role: "group", session_id: null });
         chat.kind = "group";
         addMsg({ chat_id: chat.id, speaker: "system", text: "Group chat started. Everyone now sees the whole conversation." });
+        fire("chat-event", { kind: "changed", chat_id: chat.id });
         return null;
       }
-      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
+      case "group_post": {
+        if (typeof args.text !== "string" || !args.text.trim()) throw new Error("Enter a prompt");
+        addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: args.text });
+        fire("chat-event", { kind: "changed", chat_id: args.chatId });
+        return null;
+      }
       case "group_run": runGroup(byId(chats, args.chatId), Number(args.rounds), args.only); return null;
-      case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
+      case "group_stop": {
+        const replyId = engines.get(String(args.chatId));
+        if (!replyId) throw new Error("Nothing is running in this chat");
+        stopReply(byId(messages, replyId));
+        return null;
+      }
       case "group_summarize": {
+        if (engines.has(String(args.chatId))) throw new Error("Wait for the round to finish first");
         const s = seats.find((x) => x.chat_id === args.chatId && x.account_id === args.accountId && x.role === "group");
         if (!s) throw new Error("Seat not found");
         const m = addMsg({ chat_id: String(args.chatId), seat_id: s.id, speaker: "summary", label: s.label, status: "running" });
