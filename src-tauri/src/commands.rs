@@ -583,6 +583,12 @@ pub fn thread_changes(st: State<'_, Shared>, id: String) -> R<Vec<projects::git:
     projects::changes(&st, &id).map_err(err)
 }
 
+/// Check only the process registry, without loading the timeline or Git state.
+#[tauri::command]
+pub async fn thread_running(st: State<'_, Shared>, id: String) -> R<bool> {
+    Ok(projects::is_running(&st, &id).await)
+}
+
 #[tauri::command]
 pub async fn workers_list(st: State<'_, Shared>) -> R<Vec<projects::WorkerRow>> {
     projects::workers(&st).await.map_err(err)

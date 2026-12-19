@@ -769,6 +769,7 @@ export const api = {
   threadRerunDenied: (id: string, itemId: string) => invoke<void>("thread_rerun_denied", { id, itemId }),
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
+  threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),
   workersList: () => invoke<WorkerRow[]>("workers_list"),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),

@@ -31,11 +31,17 @@ export class OpeningThread {
     }
   }
 
+  // Only a status event received during this read can invalidate its
+  // process snapshot. A stored failure alone requires no extra request.
+  get needsLivenessCheck() {
+    return this.patch.status === "failed" || this.patch.status === "usage_limit";
+  }
+
   merge(view: ThreadView) {
     Object.assign(view.thread, this.patch);
     const status = this.patch.status;
     // A failed or rate-limited turn can leave the CLI alive. In those
-    // cases only the backend snapshot tells us whether it is running.
+    // cases display the snapshot until the registry check completes.
     if (status === "done" || status === "stopped") view.running = false;
     if (status === "working" || status === "waiting_for_you") view.running = true;
 
