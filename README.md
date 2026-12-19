@@ -29,6 +29,8 @@ To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actio
 releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the
 `TAURI_SIGNING_PRIVATE_KEY` repo secret.
 
+For the move to Indenex-Studio, follow the [repository transfer checklist](docs/TRANSFER.md) before publishing.
+
 ### Videos
 
 WebM plays as is. For MP4/MOV (H.264), install the decoder once in the distrobox:
