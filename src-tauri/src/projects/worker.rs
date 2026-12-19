@@ -34,6 +34,15 @@ pub struct Registration {
     pub(super) tx: mpsc::UnboundedSender<Cmd>,
 }
 
+impl Registration {
+    pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
+        if self.generation != generation {
+            bail!("The running seat changed. Refresh before trying again.");
+        }
+        self.tx.send(cmd).map_err(|_| anyhow::anyhow!("This seat has stopped"))
+    }
+}
+
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
 async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
@@ -1032,6 +1041,13 @@ mod registry_tests {
         assert!(register(&st, &sink, &id, "a", 0, tx.clone()).await.is_err());
         let next = register(&st, &sink, &id, "a", first, tx).await.unwrap().generation;
         assert!(next > first);
+        {
+            let workers = st.workers.lock().await;
+            assert!(workers[&id].send_for_generation(first, Cmd::Stop).is_err());
+            workers[&id].send_for_generation(next, Cmd::Interrupt).unwrap();
+        }
+        let mut rx = _rx;
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
         // A delayed cleanup for the previous generation must be a no-op.
         unregister(&st.workers, &sink, &id, first).await;
         assert_eq!(st.workers.lock().await[&id].generation, next);

@@ -860,7 +860,7 @@ async fn control_seat(st: &AppState, project: &str, kind: &str, id: &str, accoun
     let workers = st.workers.lock().await;
     let stopping = matches!(&cmd, projects::worker::Cmd::Stop);
     st.store.check_seat(project, kind, id, account, generation, stopping).map_err(err)?;
-    workers.get(id).ok_or("This seat is no longer running")?.send(cmd).map_err(err)
+    workers.get(id).ok_or("This seat is no longer running")?.send_for_generation(generation, cmd).map_err(err)
 }
 
 #[tauri::command]
