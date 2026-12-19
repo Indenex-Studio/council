@@ -445,6 +445,7 @@ export function visualUrl(id: string): string {
 }
 
 export interface ProjectChat {
+  has_older: boolean;
   coordinator: Thread | null;
   reviewer: Thread | null;
   coordinator_running: boolean;
@@ -501,6 +502,7 @@ export interface IssueChange {
 }
 
 export interface ThreadView {
+  has_older: boolean;
   thread: Thread;
   items: Item[];
   running: boolean;
@@ -713,7 +715,7 @@ export const api = {
   projectUpdate: (id: string, project: ProjectInput) => invoke<Project>("project_update", { id, project }),
   projectDelete: (id: string) => invoke<void>("project_delete", { id }),
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
-  projectChat: (projectId: string) => invoke<ProjectChat>("project_chat", { projectId }),
+  projectChat: (projectId: string, limit?: number) => invoke<ProjectChat>("project_chat", { projectId, limit }),
   projectChatSend: (projectId: string, text: string, images: string[] = []) => invoke<void>("project_chat_send", { projectId, text, images }),
   /** Save a pasted image (a data: URL); returns its id for the message. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
@@ -758,7 +760,7 @@ export const api = {
   threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
-  threadGet: (id: string) => invoke<ThreadView>("thread_get", { id }),
+  threadGet: (id: string, limit?: number) => invoke<ThreadView>("thread_get", { id, limit }),
   threadSend: (id: string, text: string) => invoke<void>("thread_send", { id, text }),
   threadAnswer: (id: string, itemId: string, allow: boolean, remember = false) => invoke<void>("thread_answer", { id, itemId, allow, remember }),
   threadInterrupt: (id: string) => invoke<void>("thread_interrupt", { id }),
