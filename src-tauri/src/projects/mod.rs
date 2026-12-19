@@ -738,8 +738,16 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 }
 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
+    command_checked(st, thread_id, cmd, || Ok(())).await
+}
+
+async fn command_checked(st: &AppState, thread_id: &str, cmd: Cmd, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let w = st.workers.lock().await;
-    let tx = w.get(thread_id).context("This worker isn't running")?;
+    let (owner, tx) = w.get(thread_id).context("This worker isn't running")?;
+    if matches!(&cmd, Cmd::Send(_)) {
+        check()?;
+        crate::outgoing::authorize(&st.store, thread_id, owner)?;
+    }
     tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
 }
 
@@ -755,18 +763,21 @@ pub async fn send_reply(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &s
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
-    let data = reply.as_ref().map(|q| serde_json::json!({"reply": q}));
     let attempt = crate::outgoing::Attempt::begin(send_id, ("thread", thread_id, text, reply_to))?;
+    attempt.bind_worker(&st.store, &thread)?;
+    let account = st.store.account(thread.account_id.as_deref().unwrap_or_default())?;
+    let data = json!({"reply": reply, "recipient_names": {"worker": account.name}});
+    let check = || attempt.bind_worker(&st.store, &st.store.thread(thread_id)?);
     let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
     let labelled = crate::replies::context(&labelled, reply.as_ref());
-    let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(), async {
+    let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, Some(&data), async {
         if is_running(&st, thread_id).await {
-            command(&st, thread_id, Cmd::Send(labelled)).await
+            command_checked(&st, thread_id, Cmd::Send(labelled), check).await
         } else if thread.cloud {
             start_cloud(st.clone(), sink.clone(), &thread, Some(labelled)).await
         } else {
             let spec = worker_spec(&st, &thread).await?;
-            worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(labelled)).await
+            worker::spawn_checked(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(labelled), check).await
         }
     }).await?;
     if delivered && from != "Coordinator" && from != "Council" && thread.kind == "worker" {

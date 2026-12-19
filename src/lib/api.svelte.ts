@@ -673,7 +673,7 @@ export const api = {
   replyStop: (messageId: string) => invoke<void>("reply_stop", { messageId }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
-  groupPost: (chatId: string, text: string, replyTo: ReplyTarget | null = null, sendId?: string) => invoke<void>("group_post", { chatId, text, replyTo, sendId }),
+  groupPost: (chatId: string, text: string, replyTo: ReplyTarget | null = null, sendId?: string, only: string | null = null) => invoke<void>("group_post", { chatId, text, replyTo, sendId, only }),
   groupRun: (chatId: string, rounds: number, only: string | null = null) => invoke<void>("group_run", { chatId, rounds, only }),
   groupStop: (chatId: string) => invoke<void>("group_stop", { chatId }),
   groupSummarize: (chatId: string, accountId: string) => invoke<void>("group_summarize", { chatId, accountId }),

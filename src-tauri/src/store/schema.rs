@@ -259,6 +259,16 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    // Store the original routing independently of the editable seat settings.
+    // Scope the record to its owner so deleting a conversation also removes it.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS send_routes (
+        id TEXT PRIMARY KEY,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+        chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+        route TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS delivery_ref ON thread_items(ref) WHERE kind='user' AND ref IS NOT NULL;")?;
     // T22 independently assigns the next schema version to timeline indexes.
     // Detect this additive field by capability so either upgrade order works.
     let has_reply: bool = conn.query_row(

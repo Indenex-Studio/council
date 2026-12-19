@@ -56,7 +56,7 @@
     const only = named?.id ?? (draft.recipient || null);
     const ok = await draft.submit(async (text, reply, _, sendId) =>
       !!await chat.run(async () => {
-        await api.groupPost(id, text, reply, sendId);
+        await api.groupPost(id, text, reply, sendId, only);
         return true;
       }));
     if (ok && idle) await chat.run(() => api.groupRun(id, 1, only));

@@ -167,22 +167,55 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 pub async fn deliver(st: &Arc<AppState>, sink: &Sink, thread_id: &str, item_kind: &str, label: &str, shown: &str, sent: &str, data: Option<serde_json::Value>) -> Result<()> {
     let it = st.store.add_item(thread_id, item_kind, label, shown, data.as_ref(), None, None)?;
     emit_item(sink, &it);
-    enqueue(st, sink, thread_id, sent).await
+    enqueue(st, sink, thread_id, sent, || Ok(())).await
 }
 
-async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str) -> Result<()> {
+async fn enqueue(st: &Arc<AppState>, sink: &Sink, thread_id: &str, sent: &str, check: impl FnOnce() -> Result<()>) -> Result<()> {
     if super::is_running(st, thread_id).await {
-        super::command(st, thread_id, super::worker::Cmd::Send(sent.to_string())).await
+        super::command_checked(st, thread_id, super::worker::Cmd::Send(sent.to_string()), check).await
     } else {
         let t = st.store.thread(thread_id)?;
         let spec = super::worker_spec(st, &t).await?;
-        super::worker::spawn(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string())).await
+        let owner = spec.account.id.clone();
+        super::worker::spawn_checked(st.clone(), sink.clone(), thread_id.to_string(), spec, Some(sent.to_string()), || {
+            check()?;
+            crate::outgoing::authorize(&st.store, thread_id, &owner)
+        }).await
     }
 }
 
 fn mentions_reviewer(text: &str, reviewer_name: Option<&str>) -> bool {
     let t = text.to_lowercase();
     t.contains("@reviewer") || reviewer_name.map(|n| t.contains(&format!("@{}", n.to_lowercase()))).unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct ProjectRoute {
+    both: bool,
+    recipients: Vec<(&'static str, String)>,
+}
+
+impl ProjectRoute {
+    fn current(store: &crate::store::Store, project: &Project, text: &str) -> Result<Self> {
+        let reviewer = project.reviewer_account_id.as_deref().map(|id| store.account(id)).transpose()?;
+        let mentioned = mentions_reviewer(text, reviewer.as_ref().map(|a| a.name.as_str()));
+        let mut recipients = vec![];
+        if project.both_reply || !mentioned {
+            let id = project.coordinator_account_id.as_deref().context("Pick a coordinator account before sending")?;
+            recipients.push(("coordinator", store.account(id)?.id));
+        }
+        if mentioned || (project.both_reply && reviewer.is_some()) {
+            recipients.push(("reviewer", reviewer.context("Pick a reviewer account before sending")?.id));
+        }
+        Ok(Self { both: project.both_reply, recipients })
+    }
+
+    fn check(&self, store: &crate::store::Store, project: &str, text: &str) -> Result<()> {
+        if *self != Self::current(store, &store.project(project)?, text)? {
+            bail!("Recipients changed during delivery. Check delivery history before retrying.");
+        }
+        Ok(())
+    }
 }
 
 /// A message from the user in the project chat.
@@ -206,11 +239,25 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     }
     let marks: String = files.iter().map(|p| format!("\n{}", crate::backends::image_marker(p))).collect();
     let project = st.store.project(project_id)?;
-    let reviewer_name = project.reviewer_account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name);
-    let to_reviewer = project.reviewer_account_id.is_some() && (project.both_reply || mentions_reviewer(text, reviewer_name.as_deref()));
-    let to_coordinator = project.both_reply || !to_reviewer || !mentions_reviewer(text, reviewer_name.as_deref());
+    let route = ProjectRoute::current(&st.store, &project, text)?;
     let attempt = crate::outgoing::Attempt::begin(send_id, ("project", project_id, text, images, reply_to))?;
-    let mut chat = json!({"chat": attempt.id});
+    st.store.bind_route(&attempt.id, Some(project_id), None, None, &serde_json::to_string(&route)?)?;
+    let mut seats = Vec::new();
+    for (role, account) in &route.recipients {
+        let t = seat(&st, &project, role)?;
+        crate::outgoing::authorize(&st.store, &t.id, account)?;
+        seats.push(t);
+    }
+    let ids = seats.iter().map(|t| &t.id).collect::<Vec<_>>();
+    st.store.bind_route(&format!("{}:seats", attempt.id), Some(project_id), None, None, &serde_json::to_string(&ids)?)?;
+    let roles = seats.iter().map(|t| &t.kind).collect::<Vec<_>>();
+    let mut names = json!({});
+    let mut delivery = json!({});
+    for (role, account) in &route.recipients {
+        delivery[*role] = json!("not_attempted");
+        names[*role] = json!(st.store.account(account)?.name);
+    }
+    let mut chat = json!({"chat": attempt.id, "recipients": roles, "recipient_names": names, "delivery": delivery});
     if !images.is_empty() {
         chat["images"] = json!(images);
     }
@@ -219,8 +266,8 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
     if let Some(q) = reply {
         chat["reply"] = json!(q);
     }
-    if to_coordinator {
-        let c = seat(&st, &project, "coordinator")?;
+    if let Some(c) = seats.iter().find(|t| t.kind == "coordinator") {
+        route.check(&st.store, project_id, text)?;
         attempt.deliver(&st.store, &sink, &c.id, &me, text, Some(&chat), async {
             let notes = take_notes(&st, project_id);
             let sent = if notes.is_empty() { format!("{body}{marks}") } else { format!("{}\n\n{body}{marks}", notes.join("\n")) };
@@ -228,11 +275,12 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
                 let it = st.store.add_item(&c.id, "note", "Council", n, None, None, None)?;
                 emit_item(&sink, &it);
             }
-            enqueue(&st, &sink, &c.id, &sent).await
+            enqueue(&st, &sink, &c.id, &sent, || route.check(&st.store, project_id, text)).await
         }).await?;
+        chat["delivery"]["coordinator"] = json!("sent");
     }
-    if to_reviewer {
-        let r = seat(&st, &project, "reviewer")?;
+    if let Some(r) = seats.iter().find(|t| t.kind == "reviewer") {
+        route.check(&st.store, project_id, text)?;
         // The reviewer sees what the coordinator said since the reviewer last spoke.
         let mut context = String::new();
         if let Some(c) = st.store.seat_thread(project_id, "coordinator")? {
@@ -242,9 +290,9 @@ pub async fn chat_send_with_reply(st: Arc<AppState>, sink: Sink, project_id: &st
             }
         }
         let sent = format!("{context}[{me}]: {body}{marks}");
-        attempt.deliver(&st.store, &sink, &r.id, &me, text, Some(&chat), enqueue(&st, &sink, &r.id, &sent)).await?;
+        attempt.deliver(&st.store, &sink, &r.id, &me, text, Some(&chat), enqueue(&st, &sink, &r.id, &sent, || route.check(&st.store, project_id, text))).await?;
     }
-    Ok(())
+    route.check(&st.store, project_id, text)
 }
 
 fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
@@ -428,19 +476,11 @@ pub struct ChatView {
 pub async fn chat_view(st: &AppState, project_id: &str) -> Result<ChatView> {
     let coordinator = st.store.seat_thread(project_id, "coordinator")?;
     let reviewer = st.store.seat_thread(project_id, "reviewer")?;
-    let mut items: Vec<Item> = vec![];
-    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
     for t in [&coordinator, &reviewer].into_iter().flatten() {
-        for i in st.store.items(&t.id, None)? {
-            if let Some(cid) = i.data.as_ref().and_then(|d| d["chat"].as_str()) {
-                if !seen.insert(cid.to_string()) {
-                    continue;
-                }
-            }
-            items.push(i);
-        }
+        rows.extend(st.store.items(&t.id, None)?.into_iter().map(|i| (t.kind.as_str(), i)));
     }
-    items.sort_by_key(|i| i.created_at);
+    let items = crate::outgoing::merge_project(rows);
     Ok(ChatView {
         coordinator_running: match &coordinator { Some(t) => super::is_running(st, &t.id).await, None => false },
         reviewer_running: match &reviewer { Some(t) => super::is_running(st, &t.id).await, None => false },
@@ -495,6 +535,74 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn partial_delivery_survives_reload_and_rejects_changed_recipients() {
+        use crate::{paths::Paths, store::{ProjectInput, Store}};
+        use tokio::sync::mpsc::unbounded_channel;
+        let root = Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = Arc::new(AppState::new(Paths::under(root), Store::in_memory().unwrap(), Default::default()));
+        let s = &st.store;
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let mut settings = ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), both_reply: true,
+            coordinator_account_id: Some(a.id.clone()), reviewer_account_id: Some(b.id.clone()),
+            ..Default::default()
+        };
+        let project = s.create_project(&settings).unwrap();
+        let c = s.create_thread_kind(&project.id, "C", "-", "claude", &a.id, None, "read_only", "user", "coordinator").unwrap();
+        let r = s.create_thread_kind(&project.id, "R", "-", "codex", &b.id, None, "read_only", "user", "reviewer").unwrap();
+        let (tx, mut first) = unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), (a.id.clone(), tx));
+        let (closed, rx) = unbounded_channel();
+        drop(rx);
+        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), closed));
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = || chat_send_with_reply(st.clone(), st.sink(), &project.id, "hello", &[], None, Some(&token));
+        assert!(send().await.is_err());
+        assert!(first.try_recv().is_ok());
+        let history = chat_view(&st, &project.id).await.unwrap().items;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status.as_deref(), Some("failed"));
+        let primary = s.items(&c.id, None).unwrap().remove(0);
+        assert_eq!(primary.data.as_ref().unwrap()["delivery"]["reviewer"], "failed");
+        assert_eq!(history[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"failed"}));
+
+        let (tx, mut second) = unbounded_channel();
+        st.workers.lock().await.insert(r.id.clone(), (b.id.clone(), tx));
+        settings.both_reply = false;
+        s.update_project(&project.id, &settings).unwrap();
+        assert!(send().await.unwrap_err().to_string().contains("Recipients changed"));
+        settings.both_reply = true;
+        settings.reviewer_account_id = Some(a.id.clone());
+        s.update_project(&project.id, &settings).unwrap();
+        assert!(send().await.is_err());
+        settings.coordinator_account_id = None;
+        s.update_project(&project.id, &settings).unwrap();
+        assert!(send().await.is_err());
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+
+        settings.coordinator_account_id = Some(a.id.clone());
+        settings.reviewer_account_id = Some(b.id.clone());
+        s.update_project(&project.id, &settings).unwrap();
+        let row = s.items(&r.id, None).unwrap().remove(0);
+        // Simulate interruption after reserving a row, before recording the result.
+        s.update_item(&row.id, None, None, Some("sending")).unwrap();
+        assert!(send().await.unwrap_err().to_string().contains("uncertain"));
+        let history = chat_view(&st, &project.id).await.unwrap().items;
+        assert_eq!(history[0].data.as_ref().unwrap()["delivery"]["reviewer"], "sending");
+        assert!(second.try_recv().is_err());
+        s.update_item(&row.id, None, None, Some("failed")).unwrap();
+        send().await.unwrap();
+        assert!(first.try_recv().is_err() && second.try_recv().is_ok());
+        let history = chat_view(&st, &project.id).await.unwrap().items;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"sent"}));
+        s.remove_account(&b.id).unwrap();
+        assert!(send().await.is_err());
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    }
 
     #[test]
     fn mentions() {

@@ -238,3 +238,38 @@ test("ProjectChat quote clicks expand a paginated view before locating the origi
     target.remove();
   }
 });
+
+test("reloaded bubbles expose every seat outcome and never imply a model finished", async () => {
+  const { default: DeliveryStatus } = await import("./DeliveryStatus.svelte");
+  const target = document.createElement("div");
+  const base = (await mockInvoke<ThreadView>("thread_get", { id: "t1" })).items[0];
+  const item = JSON.parse(JSON.stringify({ ...base, status: "sent", data: {
+    recipient_names: { coordinator: "First", reviewer: "Second" },
+    delivery: { coordinator: "sent", reviewer: "failed" },
+  }}));
+  const view = mount(DeliveryStatus, { target, props: { item } });
+  expect(target.textContent).toContain("Coordinator (First) · Queued");
+  expect(target.textContent).toContain("Reviewer (Second) · Failed");
+  await unmount(view);
+  for (const [status, label] of [["sending", "Delivery unconfirmed"], ["failed", "Failed"], ["sent", "Queued"]]) {
+    const bubble = mount(DeliveryStatus, { target, props: { item: { ...base, status }, worker: true } });
+    expect(target.textContent).toContain("Worker · " + label);
+    await unmount(bubble);
+  }
+});
+
+test("changing the group recipient cannot turn a retry into a new send", async () => {
+  const id = await mockInvoke<string>("project_group_start", { projectId: "p1" });
+  const group = await mockInvoke<ChatView>("chat_get", { id });
+  const draft = draftFor("GroupChat:" + id);
+  draft.text = "which one?";
+  const send = () => draft.submit(async (text, replyTo, _, sendId) => {
+    await mockInvoke("group_post", { chatId: id, text, replyTo, sendId, only: draft.recipient || null });
+    return false;
+  });
+  await send();
+  draft.recipient = group.seats[0].id;
+  await expect(send()).rejects.toThrow("Recipients changed");
+  const after = await mockInvoke<ChatView>("chat_get", { id });
+  expect(after.messages.length).toBe(group.messages.length + 1);
+});

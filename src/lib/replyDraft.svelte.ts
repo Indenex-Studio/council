@@ -28,7 +28,7 @@ class Draft {
     const { text, reply } = this;
     const images = this.pending.map(p => p.id);
     const target = reply ? { id: reply.id, revision: reply.revision } : null;
-    const payload = JSON.stringify([text, target, images, this.recipient]);
+    const payload = JSON.stringify([text, target, images]);
     if (this.attempt?.payload !== payload) {
       // getRandomValues also works on Remote pages without randomUUID.
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");

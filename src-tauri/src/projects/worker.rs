@@ -28,7 +28,7 @@ pub enum Cmd {
     Stop,
 }
 
-pub type Workers = tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>;
+pub type Workers = tokio::sync::Mutex<HashMap<String, (String, mpsc::UnboundedSender<Cmd>)>>;
 
 pub fn emit(sink: &Sink, thread_id: &str, kind: &str, extra: Value) {
     let mut v = json!({"thread_id": thread_id, "kind": kind});
@@ -44,6 +44,10 @@ pub fn emit_item(sink: &Sink, item: &Item) {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    spawn_checked(st, sink, thread_id, spec, first, || Ok(())).await
+}
+
+pub(super) async fn spawn_checked(st: Arc<AppState>, sink: Sink, thread_id: String, spec: LaunchSpec, first: Option<String>, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
     {
@@ -51,7 +55,8 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, spec: Launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
+        check()?;
+        w.insert(thread_id.clone(), (spec.account.id.clone(), tx.clone()));
     }
     if let Some(m) = first {
         let _ = tx.send(Cmd::Send(m));
@@ -389,7 +394,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread_id: String, mut spec: LaunchS
                     let _ = tx2.send(Cmd::Send(q));
                 }
                 if let Some(e) = st.workers.lock().await.get_mut(&thread_id) {
-                    *e = tx2;
+                    e.1 = tx2;
                 }
                 rx = rx2;
                 continue;
@@ -620,7 +625,8 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, launc
         if w.contains_key(&thread_id) {
             bail!("This worker is already running");
         }
-        w.insert(thread_id.clone(), tx.clone());
+        crate::outgoing::authorize(&st.store, &thread_id, &launch.account.id)?;
+        w.insert(thread_id.clone(), (launch.account.id.clone(), tx.clone()));
     }
     tokio::spawn(async move {
         let r = run_cloud(st.clone(), sink.clone(), thread_id.clone(), launch, rx, first).await;

@@ -493,6 +493,22 @@ impl Store {
             .optional()?)
     }
 
+    // T22 can omit the reviewer mirror before the view receives its page.
+    // Persist each outcome on the primary row too, in the same SQLite update.
+    pub(crate) fn record_delivery(&self, item: &Item, status: &str) -> Result<Item> {
+        if item.data.as_ref().and_then(|v| v["chat"].as_str()).is_none() {
+            return self.update_item(&item.id, None, None, Some(status));
+        }
+        let role = self.thread(&item.thread_id)?.kind;
+        let key = item.ref_.as_deref().context("Missing delivery receipt")?;
+        self.conn().execute(
+            "UPDATE thread_items SET status=CASE WHEN id=?1 THEN ?2 ELSE status END,
+             data=json_set(data, '$.delivery.' || ?3, ?2) WHERE kind='user' AND ref=?4",
+            params![item.id, status, role, key],
+        )?;
+        self.item(&item.id)
+    }
+
     pub fn update_item(&self, id: &str, text: Option<&str>, data: Option<&serde_json::Value>, status: Option<&str>) -> Result<Item> {
         let c = self.conn();
         if let Some(t) = text {
@@ -686,6 +702,28 @@ mod tests {
             }
         }
         assert_eq!(calls, [1, 2, 2]);
+    }
+
+    #[test]
+    fn retries_cannot_silently_switch_workers_or_ask_accounts() {
+        use crate::{backends::BackendKind, outgoing::{Attempt, authorize}};
+        let s = Store::in_memory().unwrap();
+        let a = s.add_account(BackendKind::Claude, "First", None).unwrap();
+        let b = s.add_account(BackendKind::Codex, "Second", None).unwrap();
+        let p = s.create_project(&input("P")).unwrap();
+        let w = s.create_thread(&p.id, "W", "task", "claude", &a.id, None, "read_only", "user").unwrap();
+        let attempt = Attempt::begin(None, "worker").unwrap();
+        attempt.bind_worker(&s, &w).unwrap();
+        s.set_thread_runner(&w.id, "codex", &b.id, None).unwrap();
+        assert!(attempt.bind_worker(&s, &s.thread(&w.id).unwrap()).is_err());
+        assert!(authorize(&s, &w.id, &a.id).is_err(), "stale live process");
+        let ask = Attempt::begin(None, "ask").unwrap();
+        let chat = s.create_chat("ask", "fixture").unwrap();
+        ask.bind_chat(&s, &chat.id, [&a.id, &b.id]).unwrap();
+        assert!(ask.bind_chat(&s, &chat.id, [&a.id]).is_err());
+        ask.bind_chat(&s, &chat.id, [&a.id, &b.id]).unwrap();
+        s.remove_account(&b.id).unwrap();
+        assert!(authorize(&s, &w.id, &b.id).is_err());
     }
 
     #[test]

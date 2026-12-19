@@ -348,6 +348,10 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
         }
         None => st.store.create_chat("ask", &title_from(&prompt))?,
     };
+    let mut recipients = account_ids;
+    recipients.sort();
+    recipients.dedup();
+    attempt.bind_chat(&st.store, &chat.id, &recipients)?;
     let mut seats = st.store.seats(&chat.id)?;
     for a in &accounts {
         if !seats.iter().any(|s| s.role == "ask" && s.account_id == a.id) {
@@ -369,6 +373,7 @@ pub async fn ask_send_reply(st: Arc<AppState>, app: Sink, chat_id: Option<String
         if st.store.find_message(&receipt)?.is_some() {
             continue;
         }
+        st.store.account(&a.id)?;
         let m = st.store.insert_message(&receipt, NewMessage { chat_id: &chat.id, seat_id: Some(&seat.id), speaker: "seat", label: &seat.label, text: "", status: "running", exchange }, None)?;
         start_reply(st.clone(), app.clone(), seat, m.id, prompt.clone(), Mode::Ask, CancellationToken::new()).await;
     }
@@ -444,10 +449,10 @@ pub async fn group_start(st: Arc<AppState>, app: Sink, chat_id: String) -> Resul
 }
 
 pub async fn group_post(st: Arc<AppState>, app: Sink, chat_id: String, text: String) -> Result<()> {
-    group_post_reply(st, app, chat_id, text, None, None).await
+    group_post_reply(st, app, chat_id, text, None, None, None).await
 }
 
-pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, text: String, reply_to: Option<&crate::replies::Target>, send_id: Option<&str>) -> Result<()> {
+pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, text: String, reply_to: Option<&crate::replies::Target>, send_id: Option<&str>, only: Option<&str>) -> Result<()> {
     let reply = crate::replies::resolve(&st.store, crate::replies::Conversation::Chat(&chat_id), reply_to)?;
     validate_prompt(&text)?;
     let chat = st.store.chat(&chat_id)?;
@@ -456,6 +461,17 @@ pub async fn group_post_reply(st: Arc<AppState>, app: Sink, chat_id: String, tex
     }
     let user_name = st.settings().user_name;
     let attempt = crate::outgoing::Attempt::begin(send_id, ("group", &chat_id, &text, reply_to))?;
+    let seats = st.store.seats(&chat_id)?;
+    let recipients: Vec<_> = seats.iter().filter(|s| s.role == "group").map(|s| (&s.id, &s.account_id)).collect();
+    if only.is_some_and(|id| !recipients.iter().any(|(seat, _)| seat.as_str() == id)) {
+        bail!("That recipient is no longer in this group");
+    }
+    attempt.bind_chat(&st.store, &chat_id, (&chat.project_id, &recipients, only))?;
+    for (seat, account) in recipients {
+        if only.is_none() || only == Some(seat.as_str()) {
+            st.store.account(account)?;
+        }
+    }
     if st.store.find_message(&attempt.id)?.is_none() {
         st.store.insert_message(&attempt.id, NewMessage { chat_id: &chat_id, seat_id: None, speaker: "user", label: &user_name, text: &text, status: "done", exchange: 0 }, reply.as_ref())?;
     }

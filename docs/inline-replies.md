@@ -14,6 +14,14 @@ thread records its own delivery state. A failed enqueue can be retried, an
 accepted enqueue is skipped, and an interrupted enqueue with unknown outcome
 requires checking the conversation. Acceptance means the local worker queue
 accepted the message. Council cannot guarantee execution by an external CLI.
+The server records the original routing in `send_routes`. Retrying with a
+different account, seat set or project routing fails. Group posts pass the
+selected seat in `only`. Before enqueue, Council checks the configured account
+against the account that owns the running queue. A user bubble shows each
+seat's recorded queue outcome. An interrupted send stays unconfirmed until
+its outcome is known. The primary project row stores the delivery map as
+well, since T22 can omit mirrored rows during the bounded read.
+
 Drafts and retry tokens are window-local. Sent messages survive restart.
 
 ## T22 integration

@@ -71,6 +71,22 @@ impl Store {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(crate) fn bind_route(&self, id: &str, project: Option<&str>, thread: Option<&str>, chat: Option<&str>, route: &str) -> Result<()> {
+        let db = self.conn();
+        db.execute(
+            "INSERT INTO send_routes(id,project_id,thread_id,chat_id,route) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+            params![id, project, thread, chat, route],
+        )?;
+        let matches: bool = db.query_row(
+            "SELECT project_id IS ?2 AND thread_id IS ?3 AND chat_id IS ?4 AND route = ?5 FROM send_routes WHERE id = ?1",
+            params![id, project, thread, chat, route], |r| r.get(0),
+        )?;
+        if !matches {
+            bail!("Recipients changed. Restore the original recipients to retry, or review the delivery history and compose a new message.");
+        }
+        Ok(())
+    }
+
     // ---- accounts -------------------------------------------------------------------------
 
     pub fn accounts(&self) -> Result<Vec<Account>> {

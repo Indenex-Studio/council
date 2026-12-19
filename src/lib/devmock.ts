@@ -191,11 +191,20 @@ const indexMock: IndexTopic[] = [
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const delivered = new Map<string, unknown>();
+const delivered = new Map<string, { route: string; response: unknown }>();
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
-  const key = args.sendId ? JSON.stringify([cmd, args]) : null;
-  if (key && delivered.has(key)) return delivered.get(key) as T;
+  const { accountIds, only, ...payload } = args;
+  const key = args.sendId ? JSON.stringify([cmd, payload]) : null;
+  const project = mockProjects.find(p => p.id === args.projectId);
+  const route = JSON.stringify([Array.isArray(accountIds) ? [...accountIds].sort() : null, only,
+    project?.coordinator_account_id, project?.reviewer_account_id, project?.both_reply,
+    mockThreads.find(t => t.id === args.id)?.account_id]);
+  const previous = key && delivered.get(key);
+  if (previous) {
+    if (previous.route !== route) throw new Error("Recipients changed. Check delivery history before retrying.");
+    return previous.response as T;
+  }
   const r = ((): unknown => {
     switch (cmd) {
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
@@ -329,7 +338,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const rows = project ? projectItems(String(args.projectId)) : mockItems.filter(m => m.thread_id === args.id);
         const reply = mockQuote(args.replyTo, rows);
         const m = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), {
-          thread_id: project ? "c1" : args.id, data: { reply, images: args.images },
+          thread_id: project ? "c1" : args.id, status: "sent",
+          data: { reply, images: args.images, delivery: project ? { coordinator: "sent" } : undefined },
         });
         if (project) rows.push(m);
         else {
@@ -407,6 +417,6 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       default: throw new Error(`mock: unknown command ${cmd}`);
     }
   })();
-  if (key) delivered.set(key, r);
+  if (key) delivered.set(key, { route, response: r });
   return r as T;
 }

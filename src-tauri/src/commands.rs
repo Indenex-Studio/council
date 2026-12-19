@@ -179,8 +179,8 @@ pub async fn group_start(st: State<'_, Shared>, app: AppHandle, chat_id: String)
 }
 
 #[tauri::command]
-pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, reply_to: Option<crate::replies::Target>, send_id: Option<String>) -> R<()> {
-    chats::group_post_reply(st.inner().clone(), chats::tauri_sink(app), chat_id, text, reply_to.as_ref(), send_id.as_deref()).await.map_err(err)
+pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, reply_to: Option<crate::replies::Target>, send_id: Option<String>, only: Option<String>) -> R<()> {
+    chats::group_post_reply(st.inner().clone(), chats::tauri_sink(app), chat_id, text, reply_to.as_ref(), send_id.as_deref(), only.as_deref()).await.map_err(err)
 }
 
 #[tauri::command]

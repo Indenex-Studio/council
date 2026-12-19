@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeliveryStatus from "../lib/DeliveryStatus.svelte";
   import QuotedMessage from "../lib/QuotedMessage.svelte";
   import { chooseReply, draftFor } from "../lib/replyDraft.svelte";
   import type { Source } from "../lib/inlineReply";
@@ -248,7 +249,7 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /></span></div><QuotedMessage quote={i.data?.reply} {scroller} /><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /></span></div><QuotedMessage quote={i.data?.reply} {scroller} /><Markdown text={i.text} /><DeliveryStatus item={i} worker /></div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id}><Markdown text={i.text} /><div class="mact"><button class="ghost tiny" onclick={() => replyTo(i)}>Reply</button><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}

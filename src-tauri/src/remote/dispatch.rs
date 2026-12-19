@@ -25,7 +25,7 @@ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String>
         "reply_stop" => res(commands::reply_stop(app.state(), arg(&a, "messageId")?).await),
         "reply_retry" => res(commands::reply_retry(app.state(), app.clone(), arg(&a, "messageId")?).await),
         "group_start" => res(commands::group_start(app.state(), app.clone(), arg(&a, "chatId")?).await),
-        "group_post" => res(commands::group_post(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "text")?, arg(&a, "replyTo")?, arg(&a, "sendId")?).await),
+        "group_post" => res(commands::group_post(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "text")?, arg(&a, "replyTo")?, arg(&a, "sendId")?, arg(&a, "only")?).await),
         "group_run" => res(commands::group_run(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "rounds")?, arg(&a, "only")?).await),
         "group_stop" => res(commands::group_stop(app.state(), arg(&a, "chatId")?).await),
         "group_summarize" => res(commands::group_summarize(app.state(), app.clone(), arg(&a, "chatId")?, arg(&a, "accountId")?).await),
