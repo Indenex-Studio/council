@@ -35,7 +35,11 @@ pub fn repo_root(p: &Path) -> Result<PathBuf> {
 }
 
 pub fn current_branch(repo: &Path) -> Result<String> {
-    Ok(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string())
+    // Abbreviated revisions change spelling when a tag shares the branch name.
+    let head = git(repo, &["symbolic-ref", "--quiet", "HEAD"]).context("Check out a local branch first")?;
+    let branch = head.trim_end_matches(['\r', '\n']).strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty()).context("HEAD does not point to a local branch")?;
+    Ok(branch.to_owned())
 }
 
 /// Lowercase ASCII words joined by `-`, at most 40 characters.

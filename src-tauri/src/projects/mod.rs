@@ -1140,6 +1140,25 @@ mod tests {
     }
 
     #[test]
+    fn default_base_follows_symbolic_head_despite_tag_and_branch_collisions() {
+        let (_home, st, _sink, _events, project) = setup(true);
+        let repo = Path::new(project.repo_path.as_deref().unwrap());
+        git::git(repo, &["branch", "heads/main"]).unwrap();
+        git::git(repo, &["tag", "main"]).unwrap();
+        git::git(repo, &["commit", "-q", "--allow-empty", "-m", "advance main"]).unwrap();
+        let mut input = project_input(&project);
+        input.base_branch = None;
+        let normalized = normalize(&st, input.clone()).unwrap();
+        assert_eq!(normalized.base_branch.as_deref(), Some("main"));
+        let base = git::branch_commit(repo, normalized.base_branch.as_deref().unwrap()).unwrap();
+        assert_eq!(base, git::git(repo, &["rev-parse", "HEAD"]).unwrap().trim());
+        assert_ne!(base, git::branch_commit(repo, "heads/main").unwrap());
+
+        git::git(repo, &["switch", "--detach", "-q", "HEAD"]).unwrap();
+        assert!(normalize(&st, input).is_err());
+    }
+
+    #[test]
     fn project_base_must_be_a_local_branch() {
         let (_home, st, _sink, _events, project) = setup(true);
         let repo = Path::new(project.repo_path.as_deref().unwrap());
