@@ -1,0 +1,16 @@
+{
+  "deferred": true,
+  "reason": "Missing candidate pin.",
+  "required_checks": [
+    "remote.dispatch",
+    "rust.lib",
+    "rust.integration",
+    "store.migrations",
+    "frontend.check",
+    "frontend.test",
+    "frontend.build",
+    "native.build",
+    "security.review",
+    "release.verify"
+  ]
+}

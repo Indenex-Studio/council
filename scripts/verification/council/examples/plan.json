@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "repository": "Indenex-Studio/council",
+  "source_revision": "5d08f5ff7a878800d5ebf2ef093b08dcb53c5abd",
+  "base_revision": "7c9a3479147d88c45d78f40d99be3422bbfe44b5",
+  "integration_candidate": "6100034d5ae56d49ed46d9d32964db4b0dc84d05",
+  "policy_revision": "sha256:541322be99aaa65f07c16ceb573c6958333795c236294c45d3589542009c1e0b",
+  "required_checks": [
+    {
+      "check_id": "remote.dispatch",
+      "input_fingerprint": "sha256:ba5ef37a325fe96e7f160dcfcd23f134d56649a49b38ce4bcb5334f3bd341c7c",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "rust.lib",
+      "input_fingerprint": "sha256:ef073a3f0db447050bfe45dc2fc09f739dd30e1404850278c03b9c468bb4cdf2",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [
+        "remote.dispatch"
+      ],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "rust.integration",
+      "input_fingerprint": "sha256:94d6de797bb81a02b8ae43a592f80d6ee612c6ae03685e25fd12940920ac0831",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [
+        "rust.lib"
+      ],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "store.migrations",
+      "input_fingerprint": "sha256:bdd04db54f13777179baa0369163392c34cf6959f928ca4c84fb3146728c0155",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [
+        "rust.lib"
+      ],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "frontend.check",
+      "input_fingerprint": "sha256:91b8443159431de534aafa1695255f7fb2894267666628ee96589518e7308133",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "frontend.test",
+      "input_fingerprint": "sha256:e20774608b1f368dec551988302e9cec4f190e80a2d6197e88f8532eeed92c33",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "frontend.build",
+      "input_fingerprint": "sha256:d0c414520f109ec3773bb69b08e2f9a8d596db920d9f0f51f4e27b0571dc3e47",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [
+        "frontend.check",
+        "frontend.test"
+      ],
+      "required_artifacts": [
+        "frontend.dist"
+      ],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "native.build",
+      "input_fingerprint": "sha256:1cae2fd17cadbe31de44fba57b59b9fce0b9abb6488c940c053139684c4cba3a",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [
+        "rust.lib",
+        "frontend.check",
+        "frontend.test"
+      ],
+      "required_artifacts": [
+        "native.council-linux-x86_64"
+      ],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "security.review",
+      "input_fingerprint": "sha256:c9ed324d08b9869c08ed96004a757f78cae852eefaa8dea3babcf45c915e90c5",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [
+        "security.report"
+      ],
+      "selection_reason": "Diverged base and head require full verification."
+    },
+    {
+      "check_id": "release.verify",
+      "input_fingerprint": "sha256:40254752422de11457e066e0980ec6ccb70d52c9ecbce0744bab00d6017c5a1d",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [
+        "council-linux-x86_64",
+        "council-linux-x86_64.sig",
+        "council.png",
+        "latest.json"
+      ],
+      "selection_reason": "Diverged base and head require full verification."
+    }
+  ],
+  "exclusions": []
+}
