@@ -1,0 +1,627 @@
+//! Build decisions from local evidence only. Requests may never supply a registry.
+use super::*;
+
+pub(super) fn layers(
+    store: &Store,
+    provider: &str,
+    project: Option<&str>,
+    agent: Option<&str>,
+    replacement: Option<&Value>,
+) -> Result<Vec<Value>> {
+    layers_on(&store.conn(), provider, project, agent, replacement)
+}
+
+pub(super) fn layers_on(
+    c: &rusqlite::Connection,
+    provider: &str,
+    project: Option<&str>,
+    agent: Option<&str>,
+    replacement: Option<&Value>,
+) -> Result<Vec<Value>> {
+    let replacement = replacement.filter(|x| x.get("policy").is_some());
+    let replace_key = replacement.map(key).transpose()?;
+    let mut layers = Vec::new();
+    for (scope, id, p) in [
+        ("global", Some(""), ""),
+        ("provider", Some(""), provider),
+        ("project", project, ""),
+        ("project", project, provider),
+        ("agent", agent, ""),
+        ("agent", agent, provider),
+    ] {
+        let Some(id) = id else { continue };
+        let k = json!([scope, id, p]).to_string();
+        let value = if replace_key.as_deref() == Some(&k) {
+            replacement.unwrap()["policy"].clone()
+        } else {
+            read(c, &k)?
+        };
+        if value["provider"].as_str().is_some_and(|p| p != provider) {
+            bail!("Provider restriction conflicts with account");
+        }
+        validate(&value, Some(provider))?;
+        layers.push(value);
+    }
+    Ok(layers)
+}
+
+fn evidence(
+    store: &Store,
+    provider: &str,
+    account: Option<&str>,
+    cloud: bool,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let c = store.conn();
+    let account = account.context("Select an account to verify model and allowance")?;
+    let mut query =
+        c.prepare("SELECT body FROM orchestration_models WHERE account=?1 ORDER BY model")?;
+    let mut models = vec![];
+    for s in query.query_map([account], |r| r.get::<_, String>(0))? {
+        let mut m: Value = serde_json::from_str(&s?)?;
+        if m["provider"] != provider || m["account_id"] != account {
+            continue;
+        }
+        subscription::apply(&c, &mut m, cloud)?;
+        models.push(m);
+    }
+    Ok((models, balances(&c, provider, account)?))
+}
+
+fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<Vec<Value>> {
+    windows(c, provider, account, false)
+}
+
+fn windows(
+    c: &rusqlite::Connection,
+    provider: &str,
+    account: &str,
+    recovery: bool,
+) -> Result<Vec<Value>> {
+    let mut usage = vec![];
+    {
+        // Token-only events and partial updates must not hide a fresh
+        // exhausted window. Never extend an observation's freshness.
+        let now = crate::store::now_ms();
+        let mut balance = json!({"account_id":account,"provider":provider,"observed_at_ms":now});
+        let mut q = c.prepare(
+            "SELECT body FROM orchestration_usage WHERE account=? ORDER BY json_extract(body,'$.observed_at_ms') DESC,rowid DESC",
+        )?;
+        for s in q.query_map([account], |r| r.get::<_, String>(0))? {
+            let u: Value = serde_json::from_str(&s?)?;
+            let Some(at) = u["observed_at_ms"].as_i64() else {
+                continue;
+            };
+            if u["account_id"] != account
+                || u["provider"] != provider
+                || at > now
+                || (!recovery && at < now - 900_000)
+            {
+                continue;
+            }
+            for (pct, reset) in [
+                ("remaining_pct", "reset_at_ms"),
+                ("weekly_remaining_pct", "weekly_reset_at_ms"),
+            ] {
+                // A missing or expired reset on a positive reading cannot
+                // release another window. Active dated holds can span days.
+                if recovery
+                    && u[pct].as_f64().is_some_and(|v| v > 0.)
+                    && !u[reset].as_i64().is_some_and(|r| r > now)
+                {
+                    continue;
+                }
+                if balance[pct].is_null() && u[pct].is_number() {
+                    balance[pct] = u[pct].clone();
+                    balance[reset] = u[reset].clone();
+                    balance["observed_at_ms"] = json!(at);
+                }
+            }
+            if balance["remaining_pct"].is_number() && balance["weekly_remaining_pct"].is_number() {
+                break;
+            }
+        }
+        if balance["remaining_pct"].is_number() || balance["weekly_remaining_pct"].is_number() {
+            usage.push(balance);
+        }
+    }
+    Ok(usage)
+}
+
+// Only a new balance can release an expired hold. An independent exhausted
+// window still blocks recovery, even if the latest event omitted that window.
+pub(crate) fn has_exhausted_window(store: &Store, account: &str) -> Result<bool> {
+    let kind = store.account(account)?.kind;
+    let now = crate::store::now_ms();
+    Ok(windows(&store.conn(), kind.as_str(), account, true)?
+        .iter()
+        .any(|u| {
+            [
+                ("remaining_pct", "reset_at_ms"),
+                ("weekly_remaining_pct", "weekly_reset_at_ms"),
+            ]
+            .iter()
+            .any(|(pct, reset)| {
+                u[*pct].as_f64() == Some(0.) && u[*reset].as_i64().is_none_or(|r| r <= 0 || r > now)
+            })
+        }))
+}
+
+// Ask the planner to apply its task-kind and visual risk floors before
+// translating its vocabulary. Never reinterpret unknown levels as routine.
+fn risk(facts: &Value, visual: bool) -> Result<Value> {
+    let p = planner::plan(
+        &json!({"tasks":[{"id":"candidate","task_kind":facts["task_kind"],"risk":facts["risk"],"visual":visual}]}),
+    );
+    Ok(json!(match p["briefs"]["candidate"]["risk"].as_str() {
+        Some("routine") => "low",
+        Some("standard") => "medium",
+        Some("high") => "high",
+        Some("critical") => "critical",
+        _ => bail!("Invalid planner risk: {}", p["reason"]),
+    }))
+}
+
+// Shared by launch and destination pickers. Keep soft preferences out of
+// the constraint set so a suggested model never disables another choice.
+pub(super) fn constraints(policies: &[Value], account: Option<&str>) -> Result<Value> {
+    let mut pin = json!({});
+    let mut denied = Vec::new();
+    let mut allowed: Option<Vec<Value>> = None;
+    for p in policies {
+        if let Some(want) = p["account_id"].as_str() {
+            ensure!(Some(want) == account, "Account conflicts with pin");
+        }
+        if let Some(ids) = p["allowed"].as_array() {
+            allowed
+                .get_or_insert_with(|| ids.clone())
+                .retain(|v| ids.contains(v));
+        }
+        denied.extend(p["denied"].as_array().into_iter().flatten().cloned());
+        if p["pinned"] == true {
+            for k in ["model", "effort", "speed"] {
+                if !p[k].is_null() {
+                    ensure!(pin[k].is_null() || pin[k] == p[k], "Conflicting pins");
+                    pin[k] = p[k].clone();
+                    pin["pinned"] = json!(true);
+                }
+            }
+        }
+    }
+    if let Some(ids) = allowed {
+        pin["allowed"] = json!(ids);
+    }
+    pin["denied"] = json!(denied);
+    Ok(pin)
+}
+
+pub(super) fn select(
+    store: &Store,
+    s: &Settings,
+    kind: BackendKind,
+    account: Option<&str>,
+    project: Option<&str>,
+    id: Option<&str>,
+    explicit: Option<&str>,
+    options: Option<&Value>,
+) -> Result<Choice> {
+    let provider = kind.as_str();
+    let thread = id.and_then(|i| store.thread(i).ok());
+    let cloud = thread
+        .as_ref()
+        .map_or_else(|| options.is_some_and(|o| o["cloud"] == true), |t| t.cloud);
+
+    // Codex resume cannot change models. Feed the retained request into
+    // the same exact-model checks as a new explicit selection, before the
+    // legacy fast path. A provider-reported model alone is not a request.
+    let retained = if let Some(t) = thread.as_ref().filter(|t| {
+        t.cloud && t.backend == "codex" && t.session_id.is_some() && provider == "codex"
+    }) {
+        ensure!(
+            t.account_id.as_deref() == account && Some(t.project_id.as_str()) == project,
+            "Codex cloud destination changed"
+        );
+        events::cloud_request(store, t)?
+    } else {
+        None
+    };
+    if let (Some(request), Some(original)) = (explicit, retained.as_deref()) {
+        ensure!(request == original, "Cannot change a cloud task's model on resume");
+    }
+    let explicit = retained.as_deref().or(explicit);
+
+    let facts = if let Some(t) = thread.as_ref() {
+        dispatch::facts(store, &t.id)?
+    } else {
+        options.map(|o| o["task"].clone()).unwrap_or_default()
+    };
+    let review = facts["review_of"].is_string()
+        || matches!(facts["task_kind"].as_str(), Some("review" | "code_review"));
+    let role = if review {
+        "reviewer"
+    } else {
+        thread.as_ref().map_or("worker", |t| t.kind.as_str())
+    };
+    let mut policies = layers(store, provider, project, id, options)?;
+    if let Some(request) = options.and_then(|o| o.get("request")) {
+        validate(request, Some(provider))?;
+        policies.push(request.clone());
+    }
+    let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
+    let pin = constraints(&policies, account)?;
+    // A pre-routing local thread can name an alias absent from model/list.
+    // Never extend this exception to a new selection or a different runner.
+    let existing = thread.as_ref().is_some_and(|t| {
+        t.backend == provider
+            && t.account_id.as_deref() == account
+            && t.model.as_deref() == explicit
+            && !t.cloud
+            && t.session_id.as_deref().is_some_and(|s| !s.is_empty())
+    });
+    let previously_routed = existing && explicit.is_some() && store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_managed WHERE id=?1)
+         OR EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1 AND
+           (account IS NOT ?2 OR json_extract(body,'$.requested_model') IS NOT ?3 OR json_extract(body,'$.effort') IS NOT NULL))",
+        params![id,account,explicit],|r|r.get::<_,bool>(0))?;
+    let mut enabled = facts.get("complexity").is_some()
+        || facts.get("context_tokens").is_some()
+        || facts["task_kind"].is_string()
+        || facts["risk"].is_string()
+        || review
+        || explicit.is_some() && (!existing || previously_routed);
+    for p in &policies {
+        enabled |=
+            p.get("allowed").is_some() || p.get("denied").is_some() || p["effort"].is_string();
+        for layer in [p, &p["role_defaults"][role]] {
+            for k in [
+                "profile",
+                "model",
+                "effort",
+                "speed",
+                "preferred",
+                "fallbacks",
+                "cross_provider_review",
+            ] {
+                if !layer[k].is_null() {
+                    if k == "cross_provider_review" && input[k] == "require" {
+                        continue;
+                    }
+                    input[k] = layer[k].clone();
+                    enabled |= matches!(k, "profile" | "model" | "preferred" | "fallbacks")
+                        || (k == "cross_provider_review" && role == "reviewer")
+                        || (k == "effort" && layer != p);
+                }
+            }
+        }
+    }
+    if cloud {
+        ensure!(
+            input["effort"].is_null() && pin["effort"].is_null() && facts["effort"].is_null(),
+            "Cloud cannot enforce requested or inherited effort"
+        );
+    }
+    if cloud && provider == "claude" {
+        // Layers and constraints already checked the destination. Only model,
+        // effort and speed pins need enforcement by the web session itself.
+        ensure!(
+            !enabled
+                && !review
+                && facts["visual"] != true
+                && explicit.is_none()
+                && s.claude_model.is_empty()
+                && input["speed"] == "standard"
+                && pin["pinned"] != true,
+            "Claude web sessions cannot enforce model, effort, speed or routing policy"
+        );
+    }
+    if !enabled {
+        return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);
+    }
+    if let Some(author) = facts["review_of"].as_str() {
+        let target = store.thread(author)?;
+        ensure!(
+            Some(target.project_id.as_str()) == project && target.kind == "worker",
+            "Invalid review target"
+        );
+        input["author_provider"] = json!(target.backend);
+    } else if role == "reviewer" {
+        if let Some(p) = project {
+            if let Some(a) = store.project(p)?.coordinator_account_id {
+                input["author_provider"] = json!(store.account(&a)?.kind.as_str())
+            }
+        }
+    }
+    for k in [
+        "task_kind",
+        "risk",
+        "complexity",
+        "blocking",
+        "context_tokens",
+        "visual",
+    ] {
+        if !facts[k].is_null() {
+            input[k] = facts[k].clone()
+        }
+    }
+    if let Some(t) = thread.as_ref() {
+        input["visual"] = json!(t.visual);
+        if t.session_id.is_some() && t.account_id.as_deref() == account {
+            let model:Option<String>=store.conn().query_row("SELECT json_extract(body,'$.confirmed_model') FROM orchestration_runs WHERE id=? AND account=?",params![t.id,account],|r|r.get(0)).optional()?.flatten();
+            input["session_model"] = json!(model);
+        }
+    }
+    input["risk"] = risk(&facts, input["visual"] == true)?;
+    input["scopes"] = json!({"global":pin});
+    let mut hard = json!({"provider":provider,"pinned":true});
+    if let Some(m) = explicit.filter(|m| !m.is_empty()) {
+        model_id(m)?;
+        hard["model"] = json!(m);
+    }
+    for field in ["effort", "speed"] {
+        if let Some(v) = options
+            .and_then(|o| o["request"].get(field))
+            .or_else(|| facts.get(field))
+        {
+            hard[field] = v.clone();
+        }
+    }
+    input["scopes"]["task"] = hard.clone();
+    let (models, usage) = evidence(store, provider, account, cloud)?;
+    input["models"] = Value::Array(models);
+    input["usage"] = Value::Array(usage);
+    input["now_ms"] = json!(crate::store::now_ms());
+    let out = policy::route(&input);
+    ensure!(
+        out["status"] == "selected",
+        "Routing blocked: {}",
+        out["reason"].as_str().unwrap_or("no route")
+    );
+    ensure!(
+        out["provider"] == provider && out["speed"] == "standard",
+        "Unsupported route"
+    );
+    for field in ["provider", "model", "effort", "speed"] {
+        ensure!(
+            hard[field].is_null() || hard[field] == out[field],
+            "Route changed explicit {field}"
+        );
+    }
+    let model = out["model"].as_str().context("Missing model")?;
+    model_id(model)?;
+    validate(&json!({"effort":out["effort"]}), Some(provider))?;
+    Ok(Choice {
+        model: Some(model.to_string()),
+        effort: if cloud {
+            None
+        } else {
+            out["effort"].as_str().map(String::from)
+        },
+        scoped_model: true,
+        reason: if cloud {
+            "Codex cloud, provider-managed effort".into()
+        } else {
+            out["reason"]
+                .as_str()
+                .unwrap_or("Selected by policy")
+                .to_owned()
+        },
+    })
+}
+
+/// An explicit backend or account is a hard boundary. For a flexible worker
+/// first qualify each provider against its own scopes, then rank the finalists.
+pub fn delegate(
+    st: &crate::state::AppState,
+    project: &crate::store::Project,
+    args: &Value,
+    options: &Value,
+) -> Result<crate::backends::Account> {
+    use crate::projects::coordinator::pick_account;
+    let named = args
+        .get("account")
+        .map(|v| v.as_str().context("Expected account"))
+        .transpose()?;
+    if let (Some(backend), Some(provider)) = (args.get("backend"), args.get("provider")) {
+        ensure!(backend == provider, "Conflicting backend and provider");
+    }
+    let backend = args
+        .get("backend")
+        .or_else(|| args.get("provider"))
+        .map(|v| v.as_str().context("Expected backend or provider"))
+        .transpose()?;
+    if let Some(p) = backend {
+        BackendKind::parse(p)?;
+    }
+    let all = st.store.accounts()?;
+    let named = if let Some(n) = named {
+        ensure!(!n.trim().is_empty(), "Expected account");
+        let mut matches = all.iter().filter(|a| {
+            backend.is_none_or(|p| p == a.kind.as_str())
+                && (a.id == n || a.name.eq_ignore_ascii_case(n))
+        });
+        let a = matches.next().context("No matching account")?;
+        ensure!(matches.next().is_none(), "Ambiguous account name");
+        Some(a)
+    } else {
+        None
+    };
+    let mut common = json!({});
+    for k in [
+        json!(["global", "", ""]),
+        json!(["project", project.id, ""]),
+    ] {
+        let p = read(&st.store.conn(), &k.to_string())?;
+        common
+            .as_object_mut()
+            .unwrap()
+            .extend(p.as_object().context("Invalid policy")?.clone());
+    }
+    let restricted = common["account_id"]
+        .as_str()
+        .map(|id| st.store.account(id))
+        .transpose()?;
+    let fixed = backend
+        .or_else(|| named.map(|a| a.kind.as_str()))
+        .or(common["provider"].as_str())
+        .or_else(|| restricted.as_ref().map(|a| a.kind.as_str()));
+    let review = args["review_of"].is_string() || args["task_kind"] == "review";
+    let legacy = !review
+        && args.get("complexity").is_none()
+        && args.get("context_tokens").is_none()
+        && !args["task_kind"].is_string()
+        && !args["model"].is_string()
+        && !args["risk"].is_string()
+        && !args["effort"].is_string()
+        && ![
+            "profile",
+            "preferred",
+            "fallbacks",
+            "model",
+            "role_defaults",
+            "allowed",
+            "denied",
+            "account_id",
+            "effort",
+        ]
+        .iter()
+        .any(|k| common.get(*k).is_some());
+    let fixed = fixed
+        .or((args["cloud"] == true).then_some("codex"))
+        .or(legacy.then_some("claude"));
+    let mut request = json!({"role":if review{"reviewer"}else{"worker"},"speed":"standard","now_ms":crate::store::now_ms()});
+    for k in [
+        "profile",
+        "preferred",
+        "fallbacks",
+        "model",
+        "cross_provider_review",
+    ] {
+        if let Some(value) = common.get(k) {
+            request[k] = value.clone()
+        }
+    }
+    for k in [
+        "risk",
+        "task_kind",
+        "complexity",
+        "context_tokens",
+        "blocking",
+        "visual",
+        "model",
+    ] {
+        if let Some(value) = args.get(k) {
+            request[k] = value.clone()
+        }
+    }
+    request["risk"] = risk(args, args["visual"] == true)?;
+    if args["model"].is_string() {
+        request["scopes"] = json!({"task":{"model":args["model"],"pinned":true}});
+    }
+    if let Some(id) = args["review_of"].as_str() {
+        let t = st.store.thread(id)?;
+        ensure!(
+            t.project_id == project.id && t.kind == "worker",
+            "Invalid review target"
+        );
+        request["author_provider"] = json!(t.backend);
+    }
+    let mut accounts = vec![];
+    let mut models = vec![];
+    let mut usage = vec![];
+    let mut last_error = None;
+    let limits = crate::chats::limits(st);
+    for provider in ["claude", "codex"] {
+        if fixed.is_some_and(|p| p != provider) {
+            continue;
+        }
+
+        let first = pick_account(st, project, provider, named.map(|a| a.id.as_str())).ok();
+        let mut candidates: Vec<_> = all
+            .iter()
+            .filter(|a| a.kind.as_str() == provider && named.is_none_or(|n| a.id == n.id))
+            .collect();
+        candidates.sort_by_key(|a| first.as_ref().is_none_or(|f| f.id != a.id));
+        for account in candidates {
+            if limits
+                .iter()
+                .any(|l| l.account_id == account.id && l.limited)
+            {
+                continue;
+            }
+            let mut opt = options.clone();
+            let mut task = opt
+                .as_object_mut()
+                .context("Invalid launch")?
+                .remove("task")
+                .unwrap_or_else(|| json!({}));
+            // Validate exactly the supplied constraints during candidate
+            // selection, including provider-only and account-only pins.
+            if backend.is_some() {
+                opt["provider"] = json!(provider);
+            }
+            if named.is_some() {
+                opt["account_id"] = json!(account.id);
+            }
+            task["visual"] = json!(args["visual"] == true);
+            for k in ["effort", "speed"] {
+                if let Some(v) = args.get(k) {
+                    task[k] = v.clone();
+                }
+            }
+            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default } else { project.worker_tools.cloud_default });
+            for k in ["complexity", "context_tokens"] {
+                if let Some(v) = args.get(k) {
+                    task[k] = v.clone();
+                }
+            }
+            let input = json!({"cloud":cloud,"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
+            let c = match select(
+                &st.store,
+                &st.settings(),
+                account.kind,
+                Some(&account.id),
+                Some(&project.id),
+                Some("candidate"),
+                args["model"].as_str(),
+                Some(&input),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            if fixed.is_some() {
+                return Ok(account.clone());
+            }
+            let (catalog, obs) = evidence(&st.store, provider, Some(&account.id), cloud)?;
+            if let Some(mut model) = catalog
+                .into_iter()
+                .find(|m| m["id"].as_str() == c.model.as_deref())
+            {
+                if c.effort.is_some() {
+                    model["efforts"] = json!([c.effort]);
+                }
+                models.push(model);
+                usage.extend(obs);
+                accounts.push(account.clone());
+                break;
+            }
+        }
+    }
+    if accounts.is_empty() {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No eligible delegation account")));
+    }
+    request["models"] = Value::Array(models);
+    request["usage"] = Value::Array(usage);
+    request["now_ms"] = json!(crate::store::now_ms());
+    let out = policy::route(&request);
+    ensure!(
+        out["status"] == "selected",
+        "No verified delegation route: {}",
+        out["reason"]
+    );
+    accounts
+        .into_iter()
+        .find(|a| out["provider"] == a.kind.as_str())
+        .context("Selected provider unavailable")
+}

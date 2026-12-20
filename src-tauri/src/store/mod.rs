@@ -12,7 +12,7 @@ mod parked;
 mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
-pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
+pub use projects::{CloudMonitor, validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
 pub use followups::Followup;
@@ -75,6 +75,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
+        crate::orchestration::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -235,18 +236,5 @@ mod tests {
         s.remove_account(&acc[0].id).unwrap();
         s.seed_accounts(h).unwrap();
         assert_eq!(s.accounts().unwrap().len(), 2, "seeding runs only on first start");
-    }
-}
-
-impl Store {
-    /// Verify the owner decision and its selected final images together.
-    pub(crate) fn check_visual_signoff(&self, t: &Thread, head: &str, item: Option<&Item>) -> Result<()> {
-        let c = self.conn();
-        let tx = c.unchecked_transaction()?;
-        if t.visual || item.is_some() || signoff::latest(&tx, &t.id)?.is_some() {
-            let item = item.context("The user hasn't signed off the visuals yet")?;
-            signoff::verify_approval(&tx, t, head, item)?;
-        }
-        Ok(())
     }
 }

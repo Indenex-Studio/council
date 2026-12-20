@@ -2,14 +2,20 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
-if a[:2]==['exec','resume']:
+if '--cloud' in a and a[0]!='exec':
+    assert '--model' not in a and '--effort' not in a
+    if (root/'expected-folder').exists():
+        assert os.environ.get('CLAUDE_CONFIG_DIR')==(root/'expected-folder').read_text()
+probe = a in (['exec','--help'], ['exec','resume','--help'])
+if not probe and a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)
 if a[0]=='issue' or a[:2]==['label','create']:
     with (root/'writes').open('a') as log:
         print(' '.join(a[:2]),a[a.index('--repo')+1],file=log)
-# Deterministic barriers for replacing an approval during a provider operation.
-if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
+# Pause help separately from a prompt that has reached the transport.
+phase = ' '.join(a if probe else a[:2])
+if (root/'pause').is_file() and (root/'pause').read_text() == phase:
     import time
     (root/'waiting').touch()
     for _ in range(1000):
@@ -18,14 +24,27 @@ if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
         time.sleep(.01)
     else:
         sys.exit('test barrier timed out')
+if probe:
+    with (root/'probes').open('a') as log:
+        print(phase,file=log)
+    print('--cloud --json')
+    sys.exit(0)
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
 if a[:2]==['exec','resume']:
     assert a[-2]=='cloud-thread-1'
+    assert '-m' not in a and '--model' not in a
     if a[-1]=='busy':
         sys.exit('Error: remote thread already has an active turn')
     print('{"type":"thread.started","thread_id":"cloud-thread-1"}')
     if a[-1]=='drop':
         sys.exit('Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.')
+    print('{"type":"turn.completed","usage":{}}')
+elif a[:2]==['exec','--cloud']:
+    assert a[:5]==['exec','--cloud','--json','--env','frozen']
+    model = (root/'expected-model').read_text() if (root/'expected-model').exists() else None
+    assert a[5:-1] == (['-m',model] if model else []) and 'Do the thing' in a[-1]
+    with (root/'launches').open('a') as log: print('cloud-thread-1',file=log)
+    print(json.dumps(dict(type='thread.started',thread_id='cloud-thread-1',model=model)))
     print('{"type":"turn.completed","usage":{}}')
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])

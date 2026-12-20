@@ -13,6 +13,7 @@
 //! work unchanged.
 
 use crate::backends::CommandPlan;
+use crate::projects::workspace::{self, DeviceWorktree};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,7 +47,13 @@ pub fn set(devices: &[DeviceConfig], runtime: &std::path::Path) {
 }
 
 pub fn get(name: &str) -> Result<DeviceConfig> {
-    DEVICES.get_or_init(|| RwLock::new(vec![])).read().unwrap_or_else(|p| p.into_inner()).iter().find(|d| d.name == name).cloned().with_context(|| format!("No device called {name:?} (Settings → Devices)"))
+    let devices = DEVICES.get_or_init(|| RwLock::new(vec![])).read().unwrap_or_else(|p| p.into_inner());
+    let mut matches = devices.iter().filter(|d| d.name == name);
+    let d = matches.next().with_context(|| format!("No device called {name:?} (Settings → Devices)"))?;
+    if matches.next().is_some() {
+        bail!("More than one device called {name:?} (Settings → Devices)");
+    }
+    Ok(d.clone())
 }
 
 pub fn all() -> Vec<DeviceConfig> {
@@ -64,9 +71,7 @@ pub fn validate(d: &DeviceConfig) -> Result<()> {
         bail!("Council's path on the device may only use letters, digits and . _ / ~ -");
     }
     for p in d.repos.values() {
-        if !(p.starts_with('/') || p.starts_with("~/")) || p.contains('\n') {
-            bail!("Repo folders on a device are full paths (or start with ~/)");
-        }
+        workspace::check_path(p).context("invalid device repository folder")?;
     }
     Ok(())
 }
@@ -211,26 +216,37 @@ pub fn repo_on(d: &DeviceConfig, project_id: &str) -> Result<String> {
     d.repos.get(project_id).cloned().with_context(|| format!("Set this project's repo folder on {} first (Settings → Devices)", d.name))
 }
 
-/// Make the worker's worktree on the device: fetch the base branch and branch off what's on GitHub
-/// (the device's checkout may be behind). Returns the folder there.
-pub fn add_worktree(d: &DeviceConfig, project_id: &str, branch: &str, base: &str) -> Result<String> {
-    let repo = repo_on(d, project_id)?;
-    let dir = format!("~/.local/share/council/device-worktrees/{project_id}/{}", branch.replace('/', "-"));
-    let _ = git(&d.name, &repo, &["fetch", "-q", "origin", base]);
-    let start = if git(&d.name, &repo, &["rev-parse", "-q", "--verify", &format!("origin/{base}")]).is_ok() { format!("origin/{base}") } else { base.to_string() };
-    git(&d.name, &repo, &["worktree", "add", "-q", "-b", branch, &dir, &start]).with_context(|| format!("making the worktree on {}", d.name))?;
+pub(crate) fn worktree(d: &DeviceConfig, project: &str, branch: &str, cwd: &str) -> Result<DeviceWorktree> {
+    // Persisted settings and worker rows may predate validation.
+    validate(d)?;
+    workspace::check_path(cwd)?;
+    let expected = workspace::device_dir(project, branch)?;
+    // Reject wrong project/branch components before any SSH probe. Only the
+    // node can additionally check the home prefix of an absolute locator.
+    let path = std::path::Path::new(cwd);
+    if (path.is_absolute() && !path.ends_with(&expected[2..])) ||
+        (!path.is_absolute() && path != std::path::Path::new(&expected)) {
+        bail!("Wrong device worktree for this project and branch");
+    }
+    let repo = repo_on(d, project)?;
+    Ok(DeviceWorktree { project: project.into(), branch: branch.into(), cwd: cwd.into(), repo })
+}
+
+/// Send one operation to the selected device, including the repo mapping.
+/// Legacy helpers must reject this operation before doing any work.
+pub fn add_worktree(d: &DeviceConfig, project: &str, branch: &str, base: &str) -> Result<String> {
+    let dir = workspace::device_dir(project, branch)?;
+    let target = worktree(d, project, branch, &dir)?;
+    workspace::check_branch(base)?;
+    let req = json!({"op":"add_worker_worktree", "target":target, "base":base});
+    run_blocking(d, &req, Duration::from_secs(240))
+        .with_context(|| format!("making the worktree on {} (both computers need updated Council)", d.name))?;
     Ok(dir)
 }
 
-pub fn remove_worktree(device: &str, project_id: &str, dir: &str, force: bool) -> Result<()> {
-    let d = get(device)?;
-    let repo = repo_on(&d, project_id)?;
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(dir);
-    git(device, &repo, &args).map(|_| ())
+pub(crate) fn remove_worktree(d: &DeviceConfig, target: DeviceWorktree, force: bool) -> Result<()> {
+    let req = json!({"op":"remove_worker_worktree", "target":target, "force":force});
+    run_blocking(d, &req, Duration::from_secs(120)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -252,6 +268,21 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stale_worker_paths_fail_before_ssh() {
+        let d = DeviceConfig {
+            name: "laptop".into(), host: "laptop".into(),
+            repos: [("p".into(), "~/Repo With Spaces".into())].into(), ..Default::default()
+        };
+        let dir = workspace::device_dir("p", "test/task").unwrap();
+        assert!(worktree(&d, "p", "test/task", &dir).is_ok());
+        assert!(worktree(&d, "p", "test/task", &format!("{dir}-other")).is_err());
+        assert!(worktree(&d, "p", "test/task", &dir.replace("/p/", "/p-extra/")).is_err());
+        assert!(worktree(&d, "p", "test/task", &format!("{dir}/../test-task")).is_err());
+        assert!(worktree(&d, "p", "test/task", &format!("@laptop:{dir}")).is_err());
+        assert!(worktree(&d, "p", "test/task", &dir.replace("~/", "/home/Linux Laptop/")).is_ok());
     }
 
     #[test]

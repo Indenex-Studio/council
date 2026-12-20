@@ -91,8 +91,108 @@ pub struct ProjectInput {
     pub board: Option<String>,
 }
 
+/// Only timestamps and Council-defined labels. Never store CLI diagnostics here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CloudMonitor {
+    pub state: String,
+    /// Only a matching receipt from the current exec stream sets this.
+    /// A saved session ID or a new registration cannot renew the binding.
+    pub stream_generation: Option<i64>,
+    /// A restored observer has no turn reservation. Older monitor snapshots
+    /// default to false so an interrupted live turn is never assumed passive.
+    pub passive: bool,
+    pub since: i64,
+    pub last_event: Option<i64>,
+    pub last_activity: Option<i64>,
+    pub activity: Option<String>,
+    pub last_busy: Option<i64>,
+    pub last_check: Option<i64>,
+    pub transport_error: Option<i64>,
+    pub warned: bool,
+    pub disconnected: bool,
+}
+
+/// Derived on read. Never persist a relative age or a connectivity verdict.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CloudStatus {
+    pub connectivity: &'static str,
+    pub provider_status: &'static str,
+    pub passive_reconciliation: &'static str,
+    pub provider_progress_age_minutes: Option<i64>,
+    pub inactivity_age_minutes: Option<i64>,
+    pub busy_age_minutes: Option<i64>,
+}
+
+impl CloudMonitor {
+    pub(crate) const QUIET_MS: i64 = 45 * 60_000;
+
+    fn age_ms(at: Option<i64>, now: i64) -> Option<i64> {
+        at.filter(|&at| at > 0 && at <= now).map(|at| now - at)
+    }
+
+    /// Only an observed provider item counts. Neither a local check nor an
+    /// active-turn rejection establishes when the task last made progress.
+    pub fn progress_age_minutes(&self, now: i64) -> Option<i64> {
+        Self::age_ms(self.last_activity, now).map(|ms| ms / 60_000)
+    }
+
+    // T186 could move since forward on a local send or turn.started. A
+    // retained provider item takes precedence. Without one, measure the
+    // observation window from launch, never from updated_at or a busy note.
+    pub(crate) fn restore_clock(&mut self, started_at: Option<i64>, now: i64) {
+        self.last_activity = self.last_activity.filter(|&at| at > 0 && at <= now);
+        if self.last_activity.is_none() { self.activity = None; }
+        self.since = self.last_activity.or_else(|| {
+            started_at.into_iter().chain([self.since]).filter(|&at| at > 0 && at <= now).min()
+        }).unwrap_or(0);
+    }
+
+    pub(crate) fn inactivity_ms(&self, now: i64) -> Option<i64> {
+        Self::age_ms(self.last_activity, now).or_else(|| Self::age_ms(Some(self.since), now))
+    }
+
+    pub(crate) fn quiet(&self, now: i64) -> bool {
+        self.inactivity_ms(now).is_some_and(|ms| ms >= Self::QUIET_MS)
+    }
+
+    pub(crate) fn status(&self, generation: i64, now: i64) -> CloudStatus {
+        let connected = !self.passive && !self.disconnected
+            && self.stream_generation == Some(generation)
+            && matches!(self.state.as_str(), "live" | "stale")
+            && Self::age_ms(self.last_event, now).is_some_and(|ms| ms < Self::QUIET_MS);
+        let busy = Self::age_ms(self.last_busy, now);
+        let provider_status = if self.quiet(now) && !matches!(self.state.as_str(), "completed" | "failed") {
+            "stale"
+        } else if connected {
+            "live"
+        } else if self.state == "busy" && !self.passive && busy.is_some_and(|ms| ms < Self::QUIET_MS) {
+            "busy_at_last_attempt"
+        } else {
+            "unknown"
+        };
+        CloudStatus {
+            connectivity: if connected { "confirmed" } else { "unknown" },
+            provider_status,
+            passive_reconciliation: "unsupported",
+            provider_progress_age_minutes: self.progress_age_minutes(now),
+            inactivity_age_minutes: self.inactivity_ms(now).map(|ms| ms / 60_000),
+            busy_age_minutes: busy.map(|ms| ms / 60_000),
+        }
+    }
+
+    pub(crate) fn detach(&mut self, now: i64) {
+        self.disconnected = true;
+        self.stream_generation = None;
+        self.state = if self.quiet(now) { "stale" } else { "unknown" }.into();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
+    pub cloud_monitor: Option<CloudMonitor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_status: Option<CloudStatus>,
     pub id: String,
     pub project_id: String,
     pub number: i64,
@@ -128,6 +228,17 @@ pub struct Thread {
     pub cloud_env: Option<String>,
 }
 
+impl Thread {
+    pub(crate) fn codex_history_only(&self) -> bool {
+        self.kind == "worker" && self.cloud && self.backend == "codex" && self.profile == "read_only"
+    }
+}
+
+fn valid_codex_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Item {
     pub id: String,
@@ -140,6 +251,102 @@ pub struct Item {
     #[serde(rename = "ref")]
     pub ref_: Option<String>,
     pub created_at: i64,
+}
+
+// The timeline row is also the durable outbox entry. Never reconstruct the
+// queue from user text, timestamps, or messages from before this feature.
+const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+
+// Shared by the v24 reconciliation and the atomic launch claim. T191's
+// native reservations have no started_at yet. A legacy start stamp is
+// permitted only for Codex, after the v23 classifier established provenance.
+pub(super) const UNSENT_LAUNCH: &str = "
+    kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
+    AND visual=0 AND cloud_monitor IS NULL
+    AND (backend='codex' OR (backend='claude' AND started_at IS NULL))
+    AND profile IN ('edit_in_worktree','edit_and_push')
+    AND length(trim(branch))>0 AND length(trim(base))>0
+    AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
+    AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
+    AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+        AND (i.kind IN ('assistant','tool') OR (i.kind='user' AND i.status GLOB 'cloud_*')))";
+
+impl Store {
+    pub(crate) fn cloud_head(&self, thread: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1"),
+            [thread], item_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn enqueue_codex_followup(&self, t: &Thread, label: &str, text: &str) -> Result<Item> {
+        self.enqueue_codex_receipt(t, label, text, None)
+    }
+
+    // The unique (ref, thread_id) receipt index also prevents a second
+    // supervisor from inserting the same transport request concurrently.
+    pub(crate) fn enqueue_codex_receipt(&self, t: &Thread, label: &str, text: &str, receipt: Option<&str>) -> Result<Item> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let c = self.conn();
+        let data = serde_json::json!({"session": t.session_id, "account": t.account_id, "env": t.cloud_env});
+        c.query_row(
+            &format!("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at,ref)
+             SELECT ?1,id,'user',?2,?3,?4,CASE WHEN EXISTS (
+                 SELECT 1 FROM thread_items WHERE thread_id=?5 AND kind='user'
+                 AND status IN ('cloud_pending','cloud_rejected','cloud_uncertain'))
+                 THEN 'cloud_pending' ELSE 'cloud_queued' END,?6,?11
+             FROM threads WHERE id=?5 AND generation=?7 AND cloud=1 AND backend='codex'
+               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND cloud_phase='sent' AND length(trim(session_id))>0
+               AND session_id=?8 AND account_id=?9 AND cloud_env IS ?10 AND status!='done'
+             RETURNING {ITEM_COLS}"),
+            params![id, label, text, data.to_string(), t.id, now_ms(), t.generation, t.session_id, t.account_id, t.cloud_env, receipt],
+            item_row,
+        ).context("The cloud worker changed. Refresh before sending.")
+    }
+
+    // Compare and swap the oldest unresolved item only. Bind recovery to
+    // the original remote task even when the local generation has changed.
+    pub(crate) fn cloud_transition(&self, thread: &str, generation: i64, id: &str, from: &str, to: &str) -> Result<Item> {
+        let c = self.conn();
+        c.query_row(&format!(
+            "UPDATE thread_items SET status=?1 WHERE id=?2 AND thread_id=?3 AND status=?4
+             AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
+             AND EXISTS (SELECT 1 FROM threads WHERE id=?3 AND generation=?5 AND cloud=1 AND backend='codex'
+                AND cloud_phase='sent' AND length(trim(session_id))>0 AND status!='done'
+                AND (profile IN ('edit_in_worktree','edit_and_push') OR
+                     (profile='read_only' AND kind='worker' AND ?4='cloud_uncertain'
+                      AND ?1='cloud_acknowledged' AND status IN ('stopped','idle','failed','usage_limit')
+                      AND started_at IS NOT NULL AND length(trim(reserved_repo))>0
+                      AND length(trim(account_id))>0 AND EXISTS (
+                          SELECT 1 FROM accounts a WHERE a.id=threads.account_id AND a.kind='codex')))
+                AND session_id=json_extract(thread_items.data,'$.session')
+                AND account_id=json_extract(thread_items.data,'$.account')
+                AND json_type(thread_items.data,'$.env') IN ('text','null')
+                AND cloud_env IS json_extract(thread_items.data,'$.env'))
+             RETURNING {ITEM_COLS}"),
+            params![to, id, thread, from, generation],
+            item_row,
+        ).context("Cloud queue or task changed. Check the oldest pending message.")
+    }
+
+    // A crash between spawn and receipt cannot be distinguished from an
+    // accepted message. A retry timer, in contrast, follows a known rejection.
+    pub(crate) fn pause_cloud(&self, run: Option<(&str, i64)>) -> Result<Vec<Item>> {
+        Self::pause_cloud_rows(&self.conn(), run)
+    }
+
+    fn pause_cloud_rows(c: &rusqlite::Connection, run: Option<(&str, i64)>) -> Result<Vec<Item>> {
+        let mut stmt = c.prepare(&format!(
+            "UPDATE thread_items SET status=CASE status
+               WHEN 'cloud_sending' THEN 'cloud_uncertain'
+               WHEN 'cloud_retry' THEN 'cloud_rejected' ELSE 'cloud_pending' END
+             WHERE kind='user' AND status IN ('cloud_sending','cloud_retry','cloud_queued')
+             AND (?1 IS NULL OR (thread_id=?1 AND EXISTS (SELECT 1 FROM threads WHERE id=?1 AND generation=?2)))
+             RETURNING {ITEM_COLS}"))?;
+        let rows = stmt.query_map(params![run.map(|r| r.0), run.map(|r| r.1)], item_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 fn project_row(r: &Row) -> rusqlite::Result<Project> {
@@ -199,9 +406,121 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
         generation: r.get(27)?,
+        cloud_monitor: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
+        cloud_status: None,
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";
+
+// Project cloud evidence even when auto-resume is off or the CLI is
+// unavailable. Reading a thread must never change its snapshot or history.
+fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Thread> {
+    let mut t = thread_row(r)?;
+    if !t.cloud || t.backend != "codex" || t.kind != "worker" { return Ok(t); }
+    let now = now_ms();
+    t.last_activity = None; // pre-monitor builds also stored local busy messages here
+    if t.error.as_deref() == Some("Council was closed while this worker was running. Resume to continue.") {
+        t.error = None;
+    }
+    let history = t.codex_history_only();
+    let sent = r.get::<_, String>("cloud_phase")? == "sent";
+    let pinned = sent && t.session_id.as_deref().is_some_and(valid_codex_id) && t.generation >= 0;
+    let saved = t.cloud_monitor.take();
+    t.cloud_monitor = if pinned {
+        retained_monitor(c, &t, saved, now)?
+    } else if sent && !history && t.session_id.is_none() {
+        // A creation attempt may have local diagnostics before its receipt.
+        saved.filter(|m| m.last_event.is_none() && m.last_activity.is_none() && m.last_busy.is_none())
+    } else {
+        None
+    };
+    if let Some(m) = &mut t.cloud_monitor {
+        m.restore_clock(t.started_at, now);
+        if !pinned || t.status != "working" || m.passive || m.stream_generation != Some(t.generation) {
+            m.stream_generation = None;
+            m.disconnected = true;
+        }
+        if !history && !matches!(m.state.as_str(), "completed" | "failed" | "unsupported" | "unavailable") {
+            let status = m.status(t.generation, now);
+            if status.provider_status == "stale" {
+                m.state = "stale".into();
+            } else if (m.state == "live" && status.connectivity != "confirmed")
+                || ((m.passive || t.status != "working") && matches!(m.state.as_str(), "busy" | "connecting"))
+            {
+                m.detach(now);
+            }
+        }
+    }
+    let mut status = t.cloud_monitor.as_ref().unwrap_or(&CloudMonitor::default()).status(t.generation, now);
+    if history { status.provider_status = "unknown"; }
+    t.cloud_status = Some(status);
+    Ok(t)
+}
+
+// T208 read-only history stays inert. Writable pre-monitor workers may
+// recover historical items only with a matching provider receipt.
+fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMonitor>, now: i64) -> rusqlite::Result<Option<CloudMonitor>> {
+    use crate::backends::codex::{rejected_busy, stream_error};
+    let (receipts, conflicts): (i64, i64) = c.query_row(
+        "SELECT count(*) FILTER (WHERE json_extract(raw,'$.type')='thread.started'),
+             count(*) FILTER (WHERE json_type(raw,'$.thread_id') IS NOT 'text'
+             OR json_extract(raw,'$.thread_id') IS NOT ?2)
+         FROM events WHERE owner_kind='thread' AND owner_id=?1
+           AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started'
+                    OR json_type(raw,'$.thread_id') IS NOT NULL END",
+        params![t.id, t.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if conflicts > 0 {
+        // Preserve the timeline, but do not attribute it to a conflicting
+        // session or enable acknowledgement for that session.
+        return Ok(None);
+    }
+    // Never replace a writable T186 snapshot with older timeline events.
+    if saved.is_some() && !t.codex_history_only() { return Ok(saved); }
+    let mut monitor = saved.unwrap_or_default();
+    if receipts > 0 {
+        // v0.1.47 stored exec events. Only a terminal record at the end
+        // of this session's stream certifies a previous turn outcome.
+        // Read typed fields only. A later start or malformed tail is unknown.
+        let tail: (Option<String>, i64, String) = c.query_row(
+            "WITH tail AS (
+                SELECT raw, ts FROM events WHERE owner_kind='thread' AND owner_id=?1
+                ORDER BY seq DESC, id DESC LIMIT 1
+             ) SELECT CASE WHEN json_valid(raw) THEN CAST(json_extract(raw,'$.type') AS TEXT) END,
+               ts, CASE WHEN NOT json_valid(raw) THEN '' WHEN json_extract(raw,'$.type')='turn.failed'
+                   THEN CAST(coalesce(json_extract(raw,'$.error.message'),json_extract(raw,'$.message'),'') AS TEXT)
+                   ELSE '' END FROM tail",
+            [&t.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let (event, at, message) = tail;
+        if at > monitor.last_event.unwrap_or(0) && at <= now {
+            monitor.state = match event.as_deref() {
+                Some("turn.completed") => "completed",
+                Some("turn.failed") if !rejected_busy(&message) && !stream_error(&message) => "failed",
+                _ => "unknown",
+            }.into();
+            if monitor.state != "unknown" { monitor.last_event = Some(at); }
+        }
+    }
+    monitor.last_activity = monitor.last_activity.filter(|at| *at > 0 && *at <= now);
+    if monitor.last_activity.is_none() && (receipts > 0 || t.codex_history_only()) {
+        // Use the whole local timeline, independent of the visible page.
+        // System notes, busy checks and user prompts are not progress.
+        monitor.last_activity = c.query_row(
+            "SELECT max(created_at) FROM thread_items WHERE thread_id=?1
+             AND kind IN ('assistant','tool') AND created_at BETWEEN 1 AND ?2",
+            params![t.id, now], |row| row.get(0),
+        )?;
+    }
+    if monitor.last_event.is_some_and(|at| at <= 0 || at > now || monitor.last_activity.is_some_and(|last| last > at))
+        || !matches!(monitor.state.as_str(), "completed" | "failed")
+    {
+        monitor.state = "unknown".into();
+    }
+    monitor.passive = t.codex_history_only();
+    monitor.disconnected = true;
+    Ok(Some(monitor))
+}
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -367,6 +686,10 @@ impl Store {
     /// Persist placement in the initial insert. A crash before branch setup must never turn a cloud request into a local worker.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, cloud: bool) -> Result<Thread> {
+        self.create_configured_thread(project_id,title,task,backend,account_id,model,profile,created_by,kind,&serde_json::json!({}),&serde_json::json!({}),false,cloud)
+    }
+
+    pub fn create_configured_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, facts: &serde_json::Value, policy: &serde_json::Value, managed: bool, cloud: bool) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -382,20 +705,35 @@ impl Store {
         }
         self.project(project_id)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let c = self.conn();
+        let mut connection = self.conn();
+        let c = connection.transaction()?;
         // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
         let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
             "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind, cloud) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12, ?13)",
             params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind, cloud],
         )?;
-        drop(c);
+        // Persist provenance before this worker can enter the queue. A later
+        // status change, policy removal or failed start cannot confer legacy rights.
+        if managed {
+            c.execute("INSERT INTO orchestration_managed(id) VALUES(?)", [&id])?;
+        }
+        if facts != &serde_json::json!({}) {
+            c.execute("INSERT INTO orchestration_tasks(id,body) VALUES(?,?)", params![id,facts.to_string()])?;
+        }
+        if policy != &serde_json::json!({}) {
+            let scope=serde_json::json!(["agent",id,""]).to_string();
+            c.execute("INSERT INTO orchestration_policy VALUES(?,?)", params![scope,policy.to_string()])?;
+        }
+        c.commit()?;
+        drop(connection);
         self.thread(&id)
     }
 
     pub fn thread(&self, id: &str) -> Result<Thread> {
-        self.conn()
-            .query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"), params![id], thread_row)
+        let c = self.conn();
+        c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id = ?1"),
+            params![id], |r| thread_with_history(&c, r))
             .optional()?
             .with_context(|| format!("no thread with id {id}"))
     }
@@ -427,8 +765,8 @@ impl Store {
 
     pub fn threads(&self, project_id: Option<&str>) -> Result<Vec<Thread>> {
         let c = self.conn();
-        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE (?1 IS NULL OR project_id = ?1) ORDER BY number"))?;
-        let rows = st.query_map(params![project_id], thread_row)?;
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE (?1 IS NULL OR project_id = ?1) ORDER BY number"))?;
+        let rows = st.query_map(params![project_id], |r| thread_with_history(&c, r))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -549,17 +887,23 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
+        let t = self.thread(id)?;
+        self.pin_codex_receipt(id, generation, t.account_id.as_deref().unwrap_or_default(), t.cloud_env.as_deref(), reported)
+    }
+
     /// A second identity invalidates the stream, including the first event after reconnect.
     /// Commit the quarantine before returning an error so restart cannot reuse either ID.
-    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
+    pub(crate) fn pin_codex_receipt(&self, id: &str, generation: i64, account: &str, env: Option<&str>, reported: &str) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved: Option<String> = tx.query_row(
-            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND generation=?2",
-            params![id, generation], |r| r.get(0),
+            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+               AND generation=?2 AND account_id=?3 AND cloud_env IS ?4 AND profile IN ('edit_in_worktree','edit_and_push')",
+            params![id, generation, account, env], |r| r.get(0),
         )?;
-        let valid = !reported.is_empty() && reported.len() <= 256 && !reported.starts_with('-')
-            && reported.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let valid = valid_codex_id(reported);
         if !valid || saved.as_deref().is_some_and(|old| old != reported) {
             let old = saved.as_deref().unwrap_or("(none)");
             let new = if valid { reported } else { "(invalid)" };
@@ -587,15 +931,65 @@ impl Store {
     }
     /// Publish a new generation only if the single-use dispatch claim succeeds.
     pub(crate) fn begin_codex_run(&self, id: &str, account: &str, generation: i64, create: bool) -> Result<Thread> {
+        if generation < 0 || generation == i64::MAX { bail!("Invalid Codex cloud generation"); }
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let t = Self::claim_run(&tx, id, account, generation)?;
+        let mut t = Self::claim_run(&tx, id, account, generation)?;
         if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+        if t.codex_history_only() { bail!("Read-only Codex history cannot start a worker"); }
+        let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)",
+            [id], |r| r.get(0))?;
         if create {
+            if generation != 0 || prior { bail!("A Codex cloud launch was already attempted"); }
             Self::consume_dispatch(&tx, id)?;
-        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(coalesce(session_id,''))>0 FROM threads WHERE id=?1",
+        } else if !t.session_id.as_deref().is_some_and(valid_codex_id)
+            || !tx.query_row("SELECT cloud_phase='sent' FROM threads WHERE id=?1",
             [id], |r| r.get::<_, bool>(0))? {
             bail!("Unconfirmed Codex cloud session");
+        } else if prior {
+            // Reattaching a monitor advances the local generation, but the
+            // provider task and its requested/confirmed model are unchanged.
+            let changed = tx.execute(
+                "UPDATE orchestration_runs SET generation=?1, body=json_set(body,'$.generation',?1)
+                 WHERE id=?2 AND generation=?3 AND account=?4 AND project=?5 AND provider='codex'
+                   AND json_extract(body,'$.generation')=?3 AND json_extract(body,'$.thread_id')=?2
+                   AND json_extract(body,'$.account_id')=?4 AND json_extract(body,'$.provider')='codex'
+                   AND json_extract(body,'$.project_id')=?5",
+                params![t.generation, id, generation, account, t.project_id],
+            )?;
+            if changed != 1 { bail!("Codex cloud run identity changed during restore"); }
+        }
+        if !create {
+            // The planner counts a failed status as at least one attempt,
+            // even on older tasks with no counters. A passive status change
+            // must not erase that floor or count as another attempt.
+            if t.status == "failed" {
+                tx.execute(
+                    "INSERT INTO orchestration_tasks(id,body,attempts) VALUES(?,'{}',1)
+                     ON CONFLICT(id) DO UPDATE SET attempts=max(attempts,1)",
+                    [id],
+                )?;
+            }
+            // A second connection may replace a generation without going
+            // through startup recovery. Never drain its in-flight rows.
+            Self::pause_cloud_rows(&tx, Some((id, t.generation)))?;
+            // Invalidate the old stream and save the baseline in the same
+            // transaction as the generation change, before publishing a sender.
+            let now = now_ms();
+            let saved = t.cloud_monitor.take();
+            let mut monitor = retained_monitor(&tx, &t, saved, now)?.context("Conflicting Codex history")?;
+            monitor.restore_clock(t.started_at, now);
+            monitor.passive = true;
+            if monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
+                monitor.stream_generation = None;
+                monitor.disconnected = true;
+            } else {
+                monitor.detach(now);
+            }
+            tx.execute("UPDATE threads SET cloud_monitor=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&monitor)?])?;
+            t.cloud_status = Some(monitor.status(t.generation, now));
+            t.cloud_monitor = Some(monitor);
         }
         tx.commit()?;
         Ok(t)
@@ -609,8 +1003,23 @@ impl Store {
     // Return the pre-start status for notifications. Commit both writes before
     // publishing a sender or issuing any tool grants. Failure rolls back both.
     pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        self.begin_prepared_run(id,account,generation,None)
+    }
+
+    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>)->Result<Thread>{
         let mut c = self.conn();
         let tx = c.transaction()?;
+        if let Some(target)=switch {
+            tx.execute("INSERT OR IGNORE INTO orchestration_managed(id)
+                SELECT id FROM threads WHERE id=?1 AND ?4 IS NOT NULL AND
+                (backend IS NOT ?2 OR account_id IS NOT ?3 OR model IS NOT ?4)",
+                params![id,target.backend,account,target.model])?;
+            if tx.execute("UPDATE threads SET session_id=CASE WHEN backend=?2 AND account_id=?3 THEN session_id END,
+                backend=?2,account_id=?3,model=?4,plan=NULL WHERE id=?1 AND generation=?5",
+                params![id,target.backend,account,target.model,generation])? != 1 {
+                bail!("Session changed before switch");
+            }
+        }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if thread.cloud { bail!("Cloud workers cannot run locally"); }
         if tx.execute(
@@ -649,6 +1058,28 @@ impl Store {
         )? == 1)
     }
 
+    #[cfg(test)]
+    pub fn save_cloud_monitor(&self, id: &str, generation: i64, monitor: &CloudMonitor) -> Result<()> {
+        let t = self.thread(id)?;
+        self.save_codex_observation(id, generation, t.account_id.as_deref().unwrap_or_default(),
+            t.session_id.as_deref(), t.cloud_env.as_deref(), monitor)
+    }
+
+    // A local observation must not advance updated_at. Bind every write,
+    // including a late provider event, to the actual launch destination.
+    pub(crate) fn save_codex_observation(&self, id: &str, generation: i64, account: &str,
+        session: Option<&str>, env: Option<&str>, monitor: &CloudMonitor) -> Result<()> {
+        if self.conn().execute(
+            "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1
+                AND backend='codex' AND cloud_phase='sent' AND account_id=?4
+                AND session_id IS ?5 AND cloud_env IS ?6 AND profile IN ('edit_in_worktree','edit_and_push')",
+            params![id, generation, serde_json::to_string(monitor)?, account, session, env],
+        )? != 1 {
+            bail!("Cloud worker changed during monitoring");
+        }
+        Ok(())
+    }
+
     pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
         let col = match field {
             "session_id" => "session_id",
@@ -668,6 +1099,95 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// Publish the reservation, first message and queue entry together.
+    /// Neither launcher may run until claim_cloud_queue wins the status change.
+    pub(crate) fn queue_cloud_launch(
+        &self,
+        t: &Thread,
+        project: &Project,
+        branch: &str,
+        base: &str,
+        env: Option<&str>,
+        label: &str,
+    ) -> Result<Item> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        let changed = tx.execute(
+            &format!(
+                "UPDATE threads SET branch=?1, base=?5, reserved_repo=?3, reserved_path=?4,
+                cloud_env=?7, cloud_phase='pending', status='queued', updated_at=?8
+                WHERE id=?6 AND project_id=?2 AND branch IS NULL AND status='starting'
+                AND cloud=1 AND generation=0 AND session_id IS NULL AND cloud_phase=''
+                AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3
+                    AND repo_path IS ?4 AND coalesce(base_branch,'main')=?5)
+                AND NOT EXISTS ({BRANCH_OWNER})"
+            ),
+            params![
+                branch,
+                project.id,
+                project.github_repo,
+                project.repo_path,
+                base,
+                t.id,
+                env,
+                now
+            ],
+        )?;
+        if changed != 1 {
+            bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at)
+            VALUES(?1,?2,'user',?3,?4,?5)",
+            params![id, t.id, label, t.task, now],
+        )?;
+        let item = tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?"),
+            [&id],
+            item_row,
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// A second supervisor (including another SQLite connection) cannot
+    /// dispatch or report failure against the winner's launch.
+    pub(crate) fn claim_cloud_queue(&self, id: &str) -> Result<Option<Thread>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let changed = tx.execute(
+            &format!("UPDATE threads SET status='starting', started_at=?2, updated_at=?2,
+                cloud_phase=CASE backend WHEN 'codex' THEN 'configured' ELSE '' END
+             WHERE id=?1 AND cloud=1 AND status='queued' AND cloud_phase='pending'
+               AND {UNSENT_LAUNCH}
+               AND NOT EXISTS (SELECT 1 FROM orchestration_runs WHERE id=?1)"),
+            params![id, now_ms()],
+        )?;
+        if changed != 1 {
+            tx.execute("UPDATE threads SET status='failed',error='Unverified cloud queue entry. Check provider before retrying.'
+                WHERE id=?1 AND cloud=1 AND status='queued'", [id])?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let t = tx.query_row(
+            &format!("SELECT {THREAD_COLS} FROM threads WHERE id=?"),
+            [id],
+            thread_row,
+        )?;
+        tx.commit()?;
+        Ok(Some(t))
+    }
+
+    pub(crate) fn fail_cloud_start(&self, t: &Thread, message: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='failed',error=?3,updated_at=?4
+             WHERE id=?1 AND generation=?2 AND cloud=1 AND status='starting'",
+            params![t.id, t.generation, message, now_ms()],
+        )? == 1)
+    }
+
     /// SQLite serializes competing writes, including launches from another connection.
     /// Reserve before touching Git or a device. Keep ownership until thread removal.
     pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
@@ -698,6 +1218,28 @@ impl Store {
         Ok(())
     }
 
+    /// Reserve new workers before creating their worktree. Pre-upgrade rows
+    /// can acquire a binding only after their Git identity has been verified.
+    pub(crate) fn check_device_mapping(&self, id: &str, device: &str, host: &str, repo: &str, bind: bool) -> Result<()> {
+        let conn = self.conn();
+        let repo = repo.trim_end_matches('/');
+        if bind {
+            conn.execute(
+                "INSERT INTO worker_devices(thread_id,device,host,repo) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(thread_id) DO NOTHING",
+                params![id, device, host, repo],
+            )?;
+        }
+        let matches: Option<bool> = conn.query_row(
+            "SELECT device=?2 AND host=?3 AND repo=?4 FROM worker_devices WHERE thread_id=?1",
+            params![id, device, host, repo], |r| r.get(0),
+        ).optional()?;
+        if matches == Some(false) || (bind && matches.is_none()) {
+            bail!("This worker's device or repository mapping changed. Restore the original mapping in Settings → Devices.");
+        }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         let n = self.conn().execute(
             "UPDATE threads SET worktree_path=?2, updated_at=?5 WHERE id=?1 AND cloud=0 AND branch IS ?3 AND base IS ?4",
@@ -708,7 +1250,7 @@ impl Store {
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.conn().execute(
-            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=NULL, last_activity=NULL,
+            "UPDATE threads SET backend=?2, account_id=?3, model=?4, session_id=CASE WHEN backend=?2 AND account_id=?3 THEN session_id END, last_activity=NULL,
              plan=NULL, error=NULL, status='idle', generation=generation+1, updated_at=?5 WHERE id=?1",
             params![id, backend, account_id, model, now_ms()],
         )?;
@@ -748,6 +1290,7 @@ impl Store {
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
+        self.pause_cloud(None)?;
         let c = self.conn();
         c.execute("UPDATE threads SET status='failed', error='Cloud launch interrupted. Check the provider manually. No automatic retry.'
                    WHERE cloud=1 AND status IN ('starting','working','waiting_for_you')
@@ -758,7 +1301,11 @@ impl Store {
                    WHERE cloud=1 AND backend='claude' AND status='starting' AND session_id IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
-            "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
+            "UPDATE threads SET status = 'stopped', error = CASE
+               WHEN cloud=1 AND backend='codex' AND profile='read_only' THEN NULL
+               WHEN cloud=1 AND backend='codex' THEN 'Local monitoring stopped. Codex task status unknown. Resume restores only the local monitor.'
+               ELSE 'Council was closed while this worker was running. Resume to continue.' END
+             WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
         )?;
         Ok(ids)
@@ -867,7 +1414,7 @@ impl Store {
         items.reverse();
         if more {
             let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
-                WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open' ORDER BY rowid"))?;
+                WHERE thread_id = ?1 AND ((kind = 'approval' AND status = 'open') OR ({CLOUD_OPEN})) ORDER BY rowid"))?;
             let mut earlier = Vec::new();
             for row in pending.query_map(params![id], item_row)? {
                 let approval = row?;
@@ -1055,6 +1602,54 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_clock_survives_local_reconciliation_without_inventing_progress() {
+        let start = 1_000_000;
+        let now = start + 65 * 60_000;
+        for progress in [None, Some(start)] {
+            let mut m = CloudMonitor {
+                last_activity: progress, since: now, last_check: Some(now),
+                last_busy: Some(now), state: "live".into(), ..Default::default()
+            };
+            for generation in 1..=2 {
+                m.restore_clock(Some(start), now);
+                m.detach(now);
+                let status = m.status(generation, now);
+                assert_eq!(status.connectivity, "unknown");
+                assert_eq!(status.provider_status, "stale");
+                assert_eq!(status.inactivity_age_minutes, Some(65));
+                assert_eq!(status.provider_progress_age_minutes, progress.map(|_| 65));
+                assert_eq!(status.busy_age_minutes, Some(0));
+                m = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            }
+        }
+        let mut invalid = CloudMonitor {
+            last_activity: Some(now + 1), since: -1, ..Default::default()
+        };
+        invalid.restore_clock(None, now);
+        assert_eq!(invalid.inactivity_ms(now), None);
+        assert_eq!(invalid.progress_age_minutes(now), None);
+    }
+
+    #[test]
+    fn cloud_connectivity_needs_fresh_current_stream_evidence() {
+        let now = 10_000_000;
+        let mut m = CloudMonitor {
+            state: "live".into(), last_event: Some(now), last_activity: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+        m.stream_generation = Some(3);
+        assert_eq!(m.status(3, now).connectivity, "confirmed");
+        assert_eq!(m.status(4, now).connectivity, "unknown");
+        assert_eq!(m.status(3, now + CloudMonitor::QUIET_MS).connectivity, "unknown");
+        m.passive = true;
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+        m.passive = false;
+        m.detach(now);
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+    }
 
     fn input(name: &str) -> ProjectInput {
         ProjectInput {

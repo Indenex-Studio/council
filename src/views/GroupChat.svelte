@@ -14,6 +14,7 @@
   import { chat, groupDraft } from "../lib/chat.svelte";
   import { api } from "../lib/api.svelte";
   import Reply from "../lib/Reply.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import { projects } from "../lib/projects.svelte";
 
@@ -126,6 +127,7 @@
       </label>
     </div>
     <button class="ghost" onclick={newChat}>New chat</button>
+    <RoutingDialog projectId={v.chat.project_id} targets={seats} disabled={!ready} label="Seat models" />
     <button class="ghost danger" onclick={remove} disabled={!ready || running}>Delete</button>
   </div>
 

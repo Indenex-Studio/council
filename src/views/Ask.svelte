@@ -16,6 +16,7 @@
   import Reply from "../lib/Reply.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import GroupChat from "./GroupChat.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
 
   // Seats: on unless signed out or limited, or the user turned them off.
   let overrides = $state<Record<string, boolean>>({});
@@ -88,6 +89,7 @@
       {#if v}
         {#if canGroup}<button onclick={startGroup} disabled={anyRunning || !chat.contextReady} title={anyRunning ? "Wait for the answers to finish" : "Let the models see and answer each other"}>Start group chat</button>{/if}
         <button class="ghost" onclick={() => chat.open(null)}>New chat</button>
+        <RoutingDialog targets={v.seats.filter(s => s.role === "ask")} disabled={!chat.contextReady} label="Seat models" />
         <button class="ghost danger" onclick={remove} disabled={anyRunning || !chat.contextReady}>Delete</button>
       {/if}
     </div>
