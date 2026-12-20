@@ -1,8 +1,15 @@
 """Council shadow planner for Verification v1. Only Git metadata is inspected."""
 
+import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
+import re
+from select import select
+import subprocess
+import sys
+import time
 
 
 REPOSITORY = "Indenex-Studio/council"
@@ -76,6 +83,8 @@ def digest(value):
 def inputs_for(check_id, source, policy_revision, profile, fingerprints):
     """Expected inputs only. Gate prerequisites consume no output artifacts."""
     recipe = RECIPES[check_id]
+    if any(RECIPES[dep].required_artifacts for dep in recipe.dependencies):
+        raise Deferred("Verified prerequisite bytes needed before planning.")
     return {
         "source_tree": digest(source),
         "dependencies": digest({
@@ -121,3 +130,223 @@ def _plan(base, head, candidate, tree, policy_revision, profile, reasons):
         "required_checks": checks,
         "exclusions": exclusions,
     }
+
+
+class Deferred(Exception):
+    """Report only fixed local diagnostics, never candidate-controlled output."""
+
+
+def select_checks(paths, *, diverged=False, structural=False):
+    """Union affected areas, then close over every gate. Unknowns expand to all."""
+    def full(reason):
+        return dict.fromkeys(RECIPES, reason)
+
+    if diverged:
+        return full("Diverged base and head require full verification.")
+    if structural or not paths:
+        return full("Structural change or empty comparison requires full verification.")
+
+    reasons = {}
+
+    def require(reason, *checks):
+        for name in checks:
+            reasons.setdefault(name, reason)
+
+    for path in sorted(paths):
+        if path in ("README.md", "docs/PLAN.md", "docs/MEETINGS.md", "docs/cli-notes.md"):
+            continue
+        if path.startswith(("scripts/verification/", ".github/", ".cargo/")):
+            return full("Verification, workflow or policy surface changed.")
+        if path in ("src-tauri/src/updater.rs", "src/lib/updates.svelte.ts",
+                    "src/lib/UpdateBanner.svelte", "scripts/install.sh", "scripts/release.sh",
+                    "src-tauri/tauri.conf.json", "src-tauri/src/lib.rs", "src-tauri/src/main.rs"):
+            return full("Update, release or application bootstrap changed.")
+        if path in ("package.json", "package-lock.json", "src-tauri/Cargo.toml",
+                    "src-tauri/Cargo.lock", "src-tauri/build.rs", "tsconfig.json",
+                    "svelte.config.js", "vite.config.ts", "vitest.config.ts"):
+            return full("Build, toolchain or shared dependency inputs changed.")
+        if path in (*REMOTE, "src/lib/api.svelte.ts", "src/lib/devmock.ts",
+                    "src/lib/remote.svelte.ts", "src/lib/RemoteSettings.svelte",
+                    "public/sw.js") or path.startswith("src-tauri/src/remote/"):
+            require("Remote, command or client IPC contract changed.",
+                    "remote.dispatch", "rust.integration", "frontend.build",
+                    "native.build", "security.review")
+        elif path.startswith("src-tauri/src/store/") and path.endswith(".rs"):
+            require("Persistent data or schema changed.",
+                    "store.migrations", "rust.integration", "native.build",
+                    "frontend.build", "security.review")
+        elif path.startswith("src-tauri/src/") and path.endswith(".rs"):
+            require("Backend code and its security boundary changed.",
+                    "rust.integration", "native.build", "security.review")
+        elif (path.startswith("src-tauri/tests/") and path.endswith((".rs", ".py", ".sh"))
+              or path.startswith("docs/samples/") and path.endswith(".jsonl")):
+            require("Rust tests, fakes or embedded CLI samples changed.",
+                    "rust.integration", "security.review")
+        elif path.startswith("src/") and path.endswith(".test.ts"):
+            require("Frontend test code changed.",
+                    "frontend.check", "frontend.test", "security.review")
+        elif (path.startswith("src/") and path.endswith((".svelte", ".ts", ".css"))
+              or path in ("index.html", "public/icon-256.png", "public/icon-512.png",
+                          "public/manifest.webmanifest")):
+            require("Client code or assets embedded in the executable changed.",
+                    "frontend.build", "native.build", "security.review")
+        else:
+            return full("Unclassified input requires full verification.")
+
+    # Reverse topological order visits each prerequisite after its dependents.
+    for name in reversed(RECIPES):
+        if name in reasons:
+            require(f"Prerequisite of {name}.", *RECIPES[name].dependencies)
+    return reasons
+
+
+def git(repo, *args):
+    """Read local metadata with a fixed environment and bounded output/time."""
+    env = {
+        "PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+    }
+    command = ["git", "--no-pager", "--no-lazy-fetch", "--no-replace-objects",
+               "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args]
+    deadline = time.monotonic() + 3
+    data = bytearray()
+    with subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select([proc.stdout], [], [], remaining)[0]:
+                    raise Deferred("Git inspection timed out.")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > 2 * 1024 * 1024:
+                    raise Deferred("Git metadata exceeds the inspection limit.")
+            if proc.wait(timeout=remaining):
+                raise Deferred("Local Git metadata unavailable.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return bytes(data)
+
+
+def snapshot(repo, revision):
+    # NUL framing preserves tabs and newlines. No checkout, files, attributes,
+    # diff drivers, rename heuristics, filters or submodule traversal.
+    entries = {}
+    for record in git(repo, "ls-tree", "-rz", "--full-tree", revision).split(b"\0"):
+        if record:
+            info, path = record.split(b"\t", 1)
+            if path in entries:
+                raise Deferred("Ambiguous tree entries.")
+            entries[path] = info
+    return entries
+
+
+def inspect_revisions(repo, base, head, candidate):
+    for label, pin in (("base", base), ("head", head), ("candidate", candidate)):
+        if not pin:
+            raise Deferred(f"Missing {label} pin.")
+        if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", pin) or not int(pin, 16):
+            raise Deferred(f"Invalid {label} pin.")
+
+    meta = git(repo, "rev-parse", "--is-shallow-repository", "--show-object-format",
+               "--show-prefix").splitlines()
+    if meta not in ([b"false", b"sha1", b""], [b"false", b"sha256", b""]):
+        raise Deferred("A complete local repository root is required.")
+    width = 40 if meta[1] == b"sha1" else 64
+    if any(len(pin) != width for pin in (base, head, candidate)):
+        raise Deferred("Pins must match the repository object format.")
+    for pin in (base, head):
+        if git(repo, "cat-file", "-t", pin) != b"commit\n":
+            raise Deferred("Base and head must be commits.")
+    ancestors = git(repo, "merge-base", "--all", base, head).split()
+    if len(ancestors) != 1:
+        raise Deferred("A unique common ancestor is required.")
+    ancestor = ancestors[0].decode("ascii")
+    kind = git(repo, "cat-file", "-t", candidate)
+    if kind == b"commit\n":
+        if candidate == head:
+            if ancestor != base:
+                raise Deferred("Head alone does not integrate the base.")
+        else:
+            parents = git(repo, "rev-list", "-1", "--parents", candidate).decode().split()
+            if parents != [candidate, base, head]:
+                raise Deferred("Candidate parents do not match base and head.")
+        tree = git(repo, "rev-parse", "--verify", candidate + "^{tree}").decode().strip()
+    elif kind == b"tree\n":
+        # The trusted caller owns provenance for an explicit integration tree.
+        tree = candidate
+    else:
+        raise Deferred("Candidate must be a tree or commit.")
+
+    views = {pin: snapshot(repo, pin) for pin in dict.fromkeys((base, head, ancestor, tree))}
+    changed = set()
+    structural = False
+    for before, after in ((base, head), (ancestor, head), (base, tree)):
+        left, right = views[before], views[after]
+        for path in left.keys() | right.keys():
+            if left.get(path) == right.get(path):
+                continue
+            if (path not in left or path not in right
+                    or left[path][:6] != right[path][:6]
+                    or not left[path].startswith((b"100644 blob ", b"100755 blob "))
+                    or not re.fullmatch(rb"[a-zA-Z0-9_./@-]+", path)):
+                structural = True
+            else:
+                changed.add(path.decode("ascii"))
+    return tree, select_checks(changed, diverged=ancestor != base, structural=structural)
+
+
+PROFILE_KEYS = ("environment", "toolchain", "dependencies")
+
+
+def pinned_digest(name, value):
+    if not value or not re.fullmatch("sha256:[0-9a-f]{64}", value) or not int(value[7:], 16):
+        raise Deferred(f"Missing or invalid {name} digest.")
+    return value
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("recipes", help="describe fixed recipes without running them")
+    plan = commands.add_parser("plan", allow_abbrev=False, help="inspect local Git objects")
+    plan.add_argument("--repo", default=".", help="trusted local Council repository root")
+    for name in ("base", "head", "candidate", "policy-revision", *PROFILE_KEYS):
+        plan.add_argument("--" + name, action="append", metavar="PIN")
+    args = parser.parse_args(argv)
+    if args.command == "recipes":
+        print(json.dumps({k: asdict(v) for k, v in RECIPES.items()}, indent=2))
+        return 0
+
+    def pin(name):
+        values = getattr(args, name)
+        if values and len(values) != 1:
+            raise Deferred("Ambiguous input pins.")
+        return values[0] if values else None
+
+    required = list(RECIPES)
+    try:
+        base, head, candidate = pin("base"), pin("head"), pin("candidate")
+        tree, reasons = inspect_revisions(args.repo, base, head, candidate)
+        policy = pinned_digest("policy revision", pin("policy_revision"))
+        required = [name for name in RECIPES if name in reasons]
+        profile = {name: pinned_digest(name, pin(name)) for name in PROFILE_KEYS}
+        document = _plan(base, head, candidate, tree, policy, profile, reasons)
+    except Deferred as exc:
+        reason = str(exc)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        reason = "Could not inspect local Git metadata."
+    else:
+        print(json.dumps(document, indent=2))
+        return 0
+    print(json.dumps({"deferred": True, "reason": reason,
+                      "required_checks": required}, indent=2), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
