@@ -163,6 +163,10 @@ pub struct Settings {
     pub auto_approve: String,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,
+    /// Hand off finished local and Codex cloud work by itself: start an independent reviewer for each finished
+    /// commit, send failed reviews back for correction, and mark passed work done so dependent work
+    /// starts (see projects::autopilot). Independent of `auto_approve`.
+    pub autonomous_handoffs: bool,
 }
 
 impl Default for Settings {
@@ -219,6 +223,7 @@ impl Default for Settings {
             text_size: 15,
             ui_zoom: 100,
             chunked_replies: true,
+            autonomous_handoffs: false,
             coordinator_delegates: true,
             web_research: true,
             auto_approve: "reads".into(),
