@@ -1,4 +1,4 @@
-//! Pure proposal for the first independent review of a completed implementation.
+//! Pure proposal for one independent review slot of a completed implementation.
 //! Only a trusted host snapshot may supply these facts. The host must resolve
 //! policy (including inherited pins and current coverage) for this candidate,
 //! recheck eligibility and capacity, and atomically insert the returned key
@@ -21,7 +21,7 @@ struct Snapshot {
     reviewer: Reviewer,
     policy: Policy,
     available_slots: u32,
-    // Complete, task-scoped latest review state. Unknown state must hold.
+    // Latest slot verdict plus task-wide invalidations. Unknown state must hold.
     review_state: String,
     // Durable keys include pending and consumed proposals, even after revocation.
     proposed: Vec<[String; 3]>,
@@ -51,7 +51,7 @@ struct Policy {
     allowed: bool,
 }
 
-fn valid_head(s: &str) -> bool {
+pub(super) fn valid_head(s: &str) -> bool {
     s.len() == 40
         && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         && s.bytes().any(|c| c != b'0')
@@ -61,7 +61,7 @@ fn decide(s: Snapshot) -> Result<Value, &'static str> {
     let r = s.reviewer;
     let p = s.policy;
     for id in [&s.project_id, &s.task_id, &s.author_account, &r.account_id] {
-        if id.is_empty() || id.trim() != id {
+        if id.is_empty() || id.len() > 256 || id.trim() != id || id.chars().any(char::is_control) {
             return Err("invalid_identity");
         }
     }
