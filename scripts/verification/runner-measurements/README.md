@@ -77,17 +77,75 @@ Limits are 1 MiB per source manifest, 8 MiB combined and 256 flags of up to
 256 printable ASCII characters each. T223 applies its per-call file and
 time limits separately. Its cooperative deadline cannot interrupt blocked I/O.
 
+## Authenticated receipt handoff
+
+[bridge.py](bridge.py) consumes this export through the protected host. It
+has no default verifier, transport, launcher or issuer. It supports the
+structural T229 target of the pinned T214 adapter. Other targets and the
+external review and release checks stay outside this bridge.
+
+Supply **both** exact Rust and npm [T223 inventory documents](https://github.com/Indenex-Studio/council/blob/a1689f48380da228fd17f99fff0199e8115cf6c3/scripts/verification/environment/README.md#advisory-suitability-before-launch)
+separately from the two collector reports. Use the same protected snapshot
+for all four. T223 checks the installed tool versions and hashes, manifest,
+lock and complete archive set against independent host requirements. The
+bridge also compares the following host manifest bytes with those inventories.
+
+* `image` contains the image SHA-256 as 64 lowercase ASCII hex digits.
+* Each `*.version` contains the exact ASCII version without a line ending.
+* `offline_inputs` contains the two complete T223 `inputs` maps keyed by
+  `rust` and `npm`, encoded as sorted compact JSON with ASCII escaping.
+  Keep npm archive SHA-512 values intact. The existing installed-content,
+  native library and environment manifests remain required.
+
+Inject the T214 host containing only the policy record, the reviewed
+modules and a protected implementation of `bridge.Host` outside worker
+control. Use the existing enrollment and execution authorities. No JSON
+field or successful collection can substitute for these calls.
+
+| Host method | Required behavior |
+| --- | --- |
+| `current()` | Revalidate enrollment, snapshot, target, grant and revocation. Return the immutable grant and trusted Unix milliseconds. Bind the exact enrollment ID to the runner, executor and approved profile. Include independent T223 requirements as bytes, a fresh collection request ID, the original plan binding, one nonzero 32-byte challenge, run ID and sorted direct T202 component pairs. |
+| `authenticate(grant, purpose, raw)` | Authenticate the exact bytes, current issuer, enrollment, snapshot and run for each of `collector.rust`, `collector.npm`, `inventory.rust` and `inventory.npm`. Only literal `True` qualifies. A file digest or a matching name cannot establish provenance. |
+| `claim_and_handoff(capture, receive)` | Atomically revalidate and durably consume request ID, challenge and run ID before execution. Retain the original capture independently. Invoke `receive(original_capture, raw_result, evidence)` on the same thread inside the matching [T217 Pending::handoff](https://github.com/Indenex-Studio/council/blob/9c767368a27df7d69efb3fc731597293db3b19f2/src-tauri/src/optimization/execution.rs). Bind the original grant to the native run. Never echo a submitted result or reconstruct private evidence from it. |
+
+```python
+session = bridge.Bridge(p, collector, suitability, host, protected_transport)
+delivered = session.handoff(
+    enrollment=enrollment_id, check_id=check_id, plan=exact_plan_bytes,
+    facts=facts, snapshot=snapshot, exported=result, inventories=inventories,
+    consume=evaluate_inside_host,
+)
+```
+
+`Capture.expected` holds the six independent T214 expectations for the
+T217 grant. The native host still measures the actual invocation, checks
+the exit and re-reads immutable artifacts and logs. It must use the exact
+environment and toolchain manifest bytes. T214's dependency digest includes
+the dependency snapshot and direct gate fingerprints. Keep the separate
+T202 component keys in `Grant.components` and `Evidence.dependencies`.
+
+`consume(raw_result, evidence)` is synchronous and host-only. Delivery can
+include an authenticated failed check. The return value conveys no pass,
+approval or permission to skip a gate. Missing authentication, a changed
+capture, revocation or interruption closes the handoff. The session retains
+4096 attempts without eviction. Enforce durable replay prevention across
+sessions on the host. Keep the grant's exclusive end inside all validity
+windows, including T214 and T223 age limits. Recheck at use and enforce a
+host deadline. Roll back by disconnecting the bridge and leaving verification
+outstanding. Keep previously consumed identifiers spent.
+
 ## Offline verification and rollback
 
 Run from the repository root with Python 3.11+, Linux and the two pinned
 commits already in the local Studio object database.
 
 ```sh
-timeout 15s python3 -I -B scripts/verification/runner-measurements/test_exporter.py -v
+timeout 15s python3 -I -B -m unittest discover -s scripts/verification/runner-measurements -p 'test_*.py' -v
 ```
 
-The tests stage seven pinned Python blobs and five synthetic tool files in
-private RAM directories and remove them on exit. The synthetic run produced
+The 25 tests stage seven pinned Python blobs and five synthetic tool files in
+private RAM directories and remove them on exit. Bridge tests use a simulated
+host and receipt. No native backend or real identity provider is involved. The synthetic run produced
 672 environment, 1510 toolchain and 1234 dependency manifest bytes. The two
 collector reports were 420 and 316 bytes. T214 marked all three runner
 records `unverified` without an independent issuer. No production runner
