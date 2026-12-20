@@ -346,6 +346,10 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
     }
     s.push_str("- To read GitHub (pull requests, CI checks, Actions runs and their logs, releases, issues), use Council's github_* tools instead of `gh` or curl: they work without network access or approval.\n");
     s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
+    // Only local launches prepare this folder; on a device there is none.
+    if thread.worktree_path.as_deref().is_some_and(|p| crate::devices::split(p).is_none()) {
+        s.push_str(&format!("- For test data, use the private folder `{WORKER_TMP}/{WORKER_TESTS}` in your work folder (also $TMPDIR/{WORKER_TESTS}). It already exists, so don't create another; Council empties it after each turn.\n"));
+    }
     s.push_str("- Follow the repository's own rules (COORDINATION.md, AGENTS.md or CLAUDE.md at its root) if it has them.\n");
     s.push_str("- Keep a short checklist of steps with your TODO/plan tool and keep it up to date.\n");
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n");
@@ -920,6 +924,52 @@ fn worker_tmp(wt: &Path, common: Option<&Path>) -> Result<PathBuf> {
     Ok(tmp)
 }
 
+/// A private folder for test data inside the already checked worker temp folder.
+const WORKER_TESTS: &str = "council-tests";
+
+fn worker_tests(tmp: &Path) -> Result<PathBuf> {
+    workspace::check_dir(tmp)?;
+    let (_guard, parent) = workspace::pinned(tmp)?;
+    if parent.canonicalize()? != tmp {
+        bail!("The worker temp folder changed while preparing it");
+    }
+    private_child(&parent, WORKER_TESTS, || {})?;
+    Ok(tmp.join(WORKER_TESTS))
+}
+
+/// Create or reuse `name` in a pinned parent (`workspace::pinned`, guard still held) with mode 0700.
+/// A link is refused, and the mode is set only through the descriptor whose owner was checked.
+/// `created` runs between creating and opening, so tests can replace the folder there.
+fn private_child(parent: &Path, name: &str, mut created: impl FnMut()) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let path = parent.join(name);
+    let mut retried = false;
+    loop {
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        created();
+        // Not O_PATH: fchmod needs a real descriptor.
+        let dir = match std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path) {
+            // Cleaning from the previous turn may remove it just before this open.
+            Err(e) if e.kind() == ErrorKind::NotFound && !retried => {
+                retried = true;
+                continue;
+            }
+            opened => opened.with_context(|| format!("opening the worker folder {name}"))?,
+        };
+        // SAFETY: geteuid has no preconditions.
+        if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+            bail!("The worker folder {name} belongs to a different user");
+        }
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+}
+
 /// Only clean a managed local worker directory. Never follow a replacement
 /// symlink or walk scratch through a persisted device locator.
 pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
@@ -949,14 +999,19 @@ fn empty_dir(d: &Path) {
     if workspace::check_dir(d).is_err() { return; }
     let Ok((_guard, pinned)) = workspace::pinned(d) else { return };
     if pinned.canonicalize().ok().as_deref() != Some(d) { return; }
-    let Ok(entries) = std::fs::read_dir(pinned) else { return };
+    let Ok(entries) = std::fs::read_dir(&pinned) else { return };
     for e in entries.flatten() {
         let p = e.path();
         // Codex keeps its sandbox's mount targets here while a session runs.
         if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("codex-")) {
             continue;
         }
-        let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        let real_dir = p.is_dir() && !p.is_symlink();
+        let _ = if real_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        // This also runs between turns, so the test folder must still be there for the next one.
+        if real_dir && p.file_name().is_some_and(|n| n == WORKER_TESTS) {
+            let _ = private_child(&pinned, WORKER_TESTS, || {});
+        }
     }
 }
 
@@ -1742,6 +1797,122 @@ mod tests {
         assert!(tmp.is_dir(), "the folder stays");
         assert!(!tmp.join("x").exists() && !tmp.join("sub").exists());
         assert!(tmp.join("codex-bwrap-x").exists(), "Codex's own entries stay");
+    }
+
+    #[test]
+    fn worker_tests_folder_is_private_survives_cleaning_and_rejects_links() -> Result<()> {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (home, repo, wt) = workspace::tests::fixture()?;
+        let tmp = worker_tmp(&wt, Some(&repo.join(".git")))?;
+        let dir = worker_tests(&tmp)?;
+        assert_eq!(dir, tmp.join(WORKER_TESTS));
+        fs::create_dir(dir.join("codex-like"))?;
+        fs::write(dir.join("data"), "x")?;
+        assert_eq!(worker_tests(&tmp)?, dir);
+        assert!(dir.join("data").exists(), "preparing again keeps the contents");
+        assert!(workspace::git(&wt, &["status", "--porcelain"])?.is_empty());
+        empty_dir(&tmp);
+        assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+
+        let outside = home.path().join("other work");
+        fs::create_dir(&outside)?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))?;
+        fs::write(outside.join("keep"), "user data")?;
+        fs::remove_dir(&dir)?;
+        symlink(&outside, &dir)?;
+        assert!(worker_tests(&tmp).is_err());
+        assert_eq!(fs::metadata(&outside)?.permissions().mode() & 0o777, 0o755);
+        empty_dir(&tmp);
+        assert!(dir.symlink_metadata().is_err(), "the link goes, its target stays");
+        assert_eq!(fs::read(outside.join("keep"))?, b"user data");
+        symlink(home.path().join("missing"), &dir)?;
+        assert!(worker_tests(&tmp).is_err());
+        assert!(!home.path().join("missing").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn private_child_refuses_links_and_retries_once() -> Result<()> {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let tmp = base.join("tmp");
+        let outside = base.join("outside");
+        for d in [&tmp, &outside] {
+            fs::create_dir(d)?;
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(outside.join("keep"), "user data")?;
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tmp.join(WORKER_TESTS);
+        let (_guard, parent) = workspace::pinned(&tmp)?;
+
+        // New, then existing with a wider mode.
+        private_child(&parent, WORKER_TESTS, || {})?;
+        assert_eq!(mode(&dir), 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        private_child(&parent, WORKER_TESTS, || {})?;
+        assert_eq!(mode(&dir), 0o700);
+
+        // Removed once before the open: made again. Removed every time: one retry, then an error.
+        let mut calls = 0;
+        private_child(&parent, WORKER_TESTS, || {
+            calls += 1;
+            if calls == 1 { fs::remove_dir(&dir).unwrap(); }
+        })?;
+        assert_eq!((calls, mode(&dir)), (2, 0o700));
+        calls = 0;
+        assert!(private_child(&parent, WORKER_TESTS, || {
+            calls += 1;
+            fs::remove_dir(&dir).unwrap();
+        }).is_err());
+        assert_eq!(calls, 2);
+
+        // Swapped for a link after creation (as cleaning could race), then a link that was already there.
+        calls = 0;
+        assert!(private_child(&parent, WORKER_TESTS, || {
+            calls += 1;
+            fs::remove_dir(&dir).unwrap();
+            symlink(&outside, &dir).unwrap();
+        }).is_err());
+        assert_eq!(calls, 1, "a link is never retried");
+        assert!(private_child(&parent, WORKER_TESTS, || {}).is_err());
+        assert_eq!(mode(&outside), 0o755);
+
+        // Cleaning drops the link only; a real folder comes back empty and private.
+        empty_dir(&tmp);
+        assert!(dir.symlink_metadata().is_err());
+        assert_eq!(mode(&outside), 0o755);
+        assert_eq!(fs::read(outside.join("keep"))?, b"user data");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        fs::write(dir.join("data"), "x")?;
+        empty_dir(&tmp);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+
+        // A plain file is refused too.
+        fs::remove_dir(&dir)?;
+        fs::write(&dir, "x")?;
+        assert!(private_child(&parent, WORKER_TESTS, || {}).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_local_editing_briefs_mention_the_tests_folder() -> Result<()> {
+        let (_t, st, _, _, project) = setup(false);
+        let mut t = st.store.create_thread(&project.id, "t", "task", "claude", "a", None, "edit_in_worktree", "user")?;
+        let mentions = |t: &Thread, p| brief(&project, t, p, "").contains(WORKER_TESTS);
+        t.worktree_path = Some("/work/here".into());
+        assert!(mentions(&t, PermissionProfile::EditInWorktree));
+        assert!(mentions(&t, PermissionProfile::EditAndPush));
+        assert!(!mentions(&t, PermissionProfile::ReadOnly));
+        t.worktree_path = Some(crate::devices::remote_path("laptop", "~/work"));
+        assert!(!mentions(&t, PermissionProfile::EditInWorktree));
+        Ok(())
     }
 
     #[tokio::test]

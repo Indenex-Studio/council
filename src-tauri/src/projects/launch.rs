@@ -42,6 +42,9 @@ struct Prepared {
 
 fn local_tmp(spec: &mut LaunchSpec) -> Result<()> {
     let tmp = super::worker_tmp(&spec.cwd, spec.checkout.as_ref().map(|c| c.common.as_path()))?;
+    if spec.profile != PermissionProfile::ReadOnly {
+        super::worker_tests(&tmp)?;
+    }
     let tmp = tmp.to_str().context("invalid worker temp directory")?;
     spec.env_extra = ["TMPDIR", "TMP", "TEMP"].iter().map(|k| (k.to_string(), tmp.to_owned())).collect();
     Ok(())
@@ -194,12 +197,17 @@ mod tests {
     #[test]
     fn local_paths_with_spaces_keep_local_git_and_scratch_roots() -> Result<()> {
         let (_home, repo, cwd) = workspace::tests::fixture()?;
+        let tests = cwd.join(super::super::WORKER_TMP).join(super::super::WORKER_TESTS);
+        let mut reader = worker(BackendKind::Claude, PermissionProfile::ReadOnly, cwd.to_str().unwrap());
+        local_tmp(&mut reader)?;
+        assert!(!tests.exists(), "read-only workers get no test folder");
         for kind in [BackendKind::Codex, BackendKind::Claude] {
             let mut spec = worker(kind, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
             spec.branch = Some("test/topic".into());
             let checkout = workspace::inspect(&cwd, &repo, "test/topic")?;
             apply(&mut spec, checkout.clone())?;
             local_tmp(&mut spec)?;
+            assert!(tests.is_dir());
             let plan = backends::plan(&spec);
             assert!(plan.preamble.is_none());
             assert_eq!(plan.cwd, cwd);
