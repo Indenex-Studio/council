@@ -222,6 +222,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/invoke/{cmd}", post(invoke))
         .route("/api/events", get(events))
         .route("/api/visual/{id}", get(visual))
+        .route("/api/chat-image", post(chat_image))
         .route("/api/upload/visual", post(upload_visual))
         .route("/api/upload/voice", post(upload_voice))
         .route("/api/whoami", get(whoami))
@@ -372,6 +373,20 @@ fn to_axum(r: tauri::http::Response<Vec<u8>>) -> Response {
 async fn visual(State(ctx): State<Ctx>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(String::from);
     to_axum(crate::visuals::respond(&ctx.st, &format!("/{id}"), range.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct ChatImageRequest {
+    id: String,
+    scope: crate::visuals::ImageScope,
+}
+
+async fn chat_image(State(ctx): State<Ctx>, Json(req): Json<ChatImageRequest>) -> Response {
+    let image = tokio::task::spawn_blocking(move || crate::visuals::read_chat_image(&ctx.st, &req.id, &req.scope)).await;
+    match image {
+        Ok(Some((bytes, mime))) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn upload_visual(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {

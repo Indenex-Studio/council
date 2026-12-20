@@ -137,7 +137,13 @@
     {/if}
     {#each v.messages as m (m.id)}
       {#if m.speaker === "user"}
-        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div><MessageImages ids={m.images} /><Markdown text={m.text} /></div>
+        <div class="user" data-item={m.id}>
+          <div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div>
+          {#if ready}
+            <MessageImages ids={m.images} scope={{ kind: "chat", chatId: id, projectId: association, generation, messageId: m.id }} />
+          {/if}
+          <Markdown text={m.text} />
+        </div>
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}

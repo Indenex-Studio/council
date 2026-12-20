@@ -1,6 +1,7 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
+import { imageBlob, validImageId, type ImageScope } from "./chatImage";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
@@ -473,7 +474,25 @@ export function visualUrl(id: string): string {
     const hue = [...id].reduce((h, c) => h + c.charCodeAt(0), 0) % 360;
     return "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="hsl(${hue},35%,35%)"/><path d="M0 300 L160 180 L300 260 L460 120 L640 280 V400 H0Z" fill="hsl(${hue},40%,22%)"/><circle cx="520" cy="90" r="40" fill="hsl(${hue},60%,75%)"/></svg>`);
   }
-  return isRemote ? `/api/visual/${id}` : `council-visual://localhost/${id}`;
+  const segment = encodeURIComponent(id);
+  return isRemote ? `/api/visual/${segment}` : `council-visual://localhost/${segment}`;
+}
+
+async function chatImageRead(id: string, scope: ImageScope, signal: AbortSignal): Promise<Blob> {
+  if (!validImageId(id)) throw Error("Invalid image ID");
+  if (!isRemote) return imageBlob(await invoke<ArrayBuffer | number[]>("chat_image_read", { id, scope }));
+
+  const response = await fetch("/api/chat-image", {
+    method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", signal,
+    headers: { "content-type": "application/json", "x-council": "1" },
+    body: JSON.stringify({ id, scope }),
+  });
+  if (response.status === 401) {
+    remoteState.unpaired = true;
+    forgetHistory(null);
+  }
+  if (!response.ok) throw Error("Image unavailable");
+  return imageBlob(await response.arrayBuffer());
 }
 
 export interface ProjectChat {
@@ -835,7 +854,8 @@ export const api = {
   mcpImportCandidates: () => invoke<McpServer[]>("mcp_import_candidates"),
   projectChat: (projectId: string, limit?: number, known?: string) => invoke<ProjectChat>("project_chat", { projectId, limit, known }),
   projectChatSend: (projectId: string, text: string, images: string[] = [], expectedSeats?: [string, string | null, boolean], sendId?: string) => invoke<void>("project_chat_send", { projectId, text, images, expectedSeats, sendId }),
-  clipboardImage: inTauri ? () => invoke<string | null>("clipboard_image") : undefined,
+  clipboardImage: inTauri ? () => invoke<[string, string] | null>("clipboard_image") : undefined,
+  chatImageRead,
   /** Save a pasted image (a data URL) and return its ID. */
   chatImageAdd: (data: string) => invoke<string>("chat_image_add", { data }),
   decisionAnswer: (id: string, answer: string) => invoke<void>("decision_answer", { id, answer }),

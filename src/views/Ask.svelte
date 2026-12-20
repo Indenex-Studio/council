@@ -111,7 +111,13 @@
       {:else}
         {#each exchanges as ex (ex.user?.id ?? ex.replies[0]?.id)}
           {#if ex.user}
-            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><MessageImages ids={ex.user.images} /><Markdown text={ex.user.text} /></div>
+            <div class="prompt" data-item={ex.user.id}>
+              <span class="hov pc"><CopyButton text={ex.user.text} /></span>
+              {#if chat.contextReady}
+                <MessageImages ids={ex.user.images} scope={{ kind: "chat", chatId: v.chat.id, projectId: v.chat.project_id, generation: v.chat.association_generation, messageId: ex.user.id }} />
+              {/if}
+              <Markdown text={ex.user.text} />
+            </div>
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}

@@ -32,6 +32,17 @@ use state::{AppState, Shared};
 use tauri::Manager;
 use std::sync::Arc;
 
+// Binary IPC keeps image bytes out of JSON and avoids depending on WebKit's
+// custom scheme handler for chat. Paired clients use the same scoped reader.
+#[tauri::command]
+async fn chat_image_read(st: tauri::State<'_, Shared>, id: String, scope: visuals::ImageScope) -> Result<tauri::ipc::Response, String> {
+    let st = st.inner().clone();
+    tokio::task::spawn_blocking(move || visuals::read_chat_image(&st, &id, &scope))
+        .await.ok().flatten()
+        .map(|(bytes, _)| tauri::ipc::Response::new(bytes))
+        .ok_or_else(|| "Image unavailable".to_string())
+}
+
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
     paths.ensure().expect("creating Council's data folders");
@@ -188,6 +199,7 @@ pub fn run() {
             commands::project_chat,
             commands::project_chat_send,
             commands::chat_image_add,
+            chat_image_read,
             commands::clipboard_image,
             commands::decision_answer,
             commands::seat_stop,

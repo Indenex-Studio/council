@@ -1,6 +1,6 @@
-import { api, visualUrl } from "./api.svelte";
+import { api } from "./api.svelte";
 
-type Preview = { id: string; url: string };
+type Preview = { id: string; url: string; failed?: boolean };
 
 // FileList and DataTransferItemList often expose the same files through
 // different wrappers. Match one-for-one, preserving distinct equal-size files.
@@ -93,9 +93,9 @@ export class ImageDraft {
     this.imageError = "";
     try {
       if (files === "clipboard") {
-        const id = await api.clipboardImage!();
+        const image = await api.clipboardImage!();
         if (epoch !== this.epoch) return;
-        if (id) this.pending.push({ id, url: visualUrl(id) });
+        if (image) this.pending.push({ id: image[0], url: image[1] });
         else this.imageError = "No image found. Copy a screenshot or attach an image file.";
       } else {
         for (const file of files) {

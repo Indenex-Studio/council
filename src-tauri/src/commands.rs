@@ -898,7 +898,8 @@ pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: 
 /// Desktop only. Requested by a focused composer on explicit paste when WebKit
 /// doesn't expose a screenshot as a File. GTK negotiates image targets only.
 #[tauri::command]
-pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<String>> {
+pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<(String, String)>> {
+    use base64::Engine;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_image(move |_, image| {
@@ -908,7 +909,12 @@ pub async fn clipboard_image(st: State<'_, Shared>, app: AppHandle) -> R<Option<
     }).map_err(err)?;
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
         .map_err(|_| "Clipboard timed out. Paste again or attach a file.".to_string())?.map_err(err)??;
-    bytes.map(|bytes| crate::visuals::add_chat_image(&st, &bytes).map(|(id, _)| id).map_err(err)).transpose()
+    // A draft has no saved message to authorize a subsequent read. Return the
+    // preview from this explicit paste, just like FileReader for file pastes.
+    bytes.map(|bytes| {
+        let (id, _) = crate::visuals::add_chat_image(&st, &bytes).map_err(err)?;
+        Ok((id, format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
+    }).transpose()
 }
 
 /// Save an image pasted or dropped into a chat box (base64). Its id goes with the message.

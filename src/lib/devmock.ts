@@ -1,6 +1,7 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { ImageScope } from "./chatImage";
 
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -47,6 +48,7 @@ export function fire(name: string, payload: unknown) {
 let chats: Chat[] = [];
 let seats: Seat[] = [];
 let messages: Message[] = [];
+const chatImages = new Map<string, ArrayBuffer>();
 const timers = new Map<string, number>();
 const SAMPLE = [
   "Here's a short answer with some **Markdown**.\n\n",
@@ -371,7 +373,23 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         ]),
         decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
-      case "chat_image_add": return crypto.randomUUID();
+      case "chat_image_add": {
+        const id = crypto.randomUUID();
+        const bytes = Uint8Array.from(atob(String(args.data).split(",")[1]), c => c.charCodeAt(0));
+        chatImages.set(id, bytes.buffer);
+        return id;
+      }
+      case "chat_image_read": {
+        const scope = args.scope as ImageScope;
+        const id = String(args.id);
+        const bytes = chatImages.get(id);
+        if (bytes && scope.kind === "chat" &&
+            chats.some(c => c.id === scope.chatId && c.project_id === scope.projectId && c.association_generation === scope.generation) &&
+            messages.some(m => m.chat_id === scope.chatId && m.id === scope.messageId && m.speaker === "user" && m.images?.includes(id))) return bytes;
+        if (bytes && scope.kind === "item" && scope.projectId === "p1" &&
+            mockItems.some(i => i.thread_id === scope.threadId && i.id === scope.itemId && i.kind === "user" && i.data?.images?.includes(id))) return bytes;
+        throw Error("Image unavailable");
+      }
       case "project_chat_send":
       case "thread_send": {
         const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);

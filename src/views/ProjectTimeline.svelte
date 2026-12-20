@@ -3,6 +3,7 @@
   import AttachButton from "../lib/AttachButton.svelte";
   import DeliveryStatus from "../lib/DeliveryStatus.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
+  import SharedMedia from "../lib/SharedMedia.svelte";
   import { imageInput } from "../lib/images.svelte";
   import { Timeline } from "../lib/timeline.svelte";
   import { projectDraft } from "../lib/projectDrafts.svelte";
@@ -319,7 +320,16 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+        <div class="user" data-item={i.id}>
+          <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
+          <DeliveryStatus item={i} />
+          {#if timeline.canAct}
+            <MessageImages ids={i.data?.images} scope={{ kind: "item", projectId: project.id, threadId: i.thread_id, itemId: i.id }} />
+          {/if}
+          {#if i.text.trim()}<Markdown text={i.text} />{/if}
+        </div>
+      {:else if i.kind === "image" && timeline.canAct}
+        <SharedMedia item={i} projectId={project.id} />
       {:else if i.kind === "assistant"}
         <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
           {@render replyHeader(i.thread_id, i)}

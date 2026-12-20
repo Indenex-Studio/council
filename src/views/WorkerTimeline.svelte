@@ -21,7 +21,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
-  import VisualThumb from "../lib/VisualThumb.svelte";
+  import SharedMedia from "../lib/SharedMedia.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
   import WorkerModel from "../lib/WorkerModel.svelte";
   import { canAcknowledgeHistory, isCodexHistory, lastCodexTurn } from "../lib/codexHistory";
@@ -356,7 +356,9 @@
             <div class="user" data-item={i.id}>
               <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
               {#if !i.status?.startsWith("cloud_")}<DeliveryStatus item={i} />{/if}
-              <MessageImages ids={i.data?.images} />
+              {#if timeline.canAct}
+                <MessageImages ids={i.data?.images} scope={{ kind: "item", projectId: t.project_id, threadId: id, itemId: i.id }} />
+              {/if}
               <Markdown text={i.text} />
               {#if t.cloud && i.status && deliveryLabels[i.status]}
                 <div class="small muted">{deliveryLabels[i.status]}
@@ -406,12 +408,8 @@
                 {#if i.status === "denied"}<button class="small" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
               {/if}
             </div>
-          {:else if i.kind === "image"}
-            <div class="card imgitem">
-              <div class="small muted">{i.label} shared {i.data?.kind === "concept" ? "concept art" : i.data?.kind === "final" ? "the final result" : "a progress update"}</div>
-              <VisualThumb id={String(i.data?.visual)} mime={i.data?.mime ?? null} caption={i.text} size={320} />
-              {#if i.text}<div class="small">{i.text}</div>{/if}
-            </div>
+          {:else if i.kind === "image" && timeline.canAct}
+            <SharedMedia item={i} projectId={t.project_id} />
           {:else if i.kind === "signoff"}
             <div class="approval card review" class:passed={i.status === "approved"} class:failed={i.status === "changes"}>
               <div class="small muted">Visual sign-off · {i.status === "approved" ? "approved" : "changes requested"}</div>
@@ -504,7 +502,6 @@
   .approval { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
   .approval.open { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
   .chip.cloud { border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; padding: 0 8px; font-size: 12px; }
-  .imgitem { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; align-items: flex-start; }
   .review.passed { border-left: 3px solid var(--ok, #2a9d55); }
   .review.failed { border-left: 3px solid var(--danger, #c33); }
   .system { text-align: center; }
