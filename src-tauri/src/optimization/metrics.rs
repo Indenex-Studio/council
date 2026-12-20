@@ -3,6 +3,8 @@
 //! ```json
 //! {"baseline_window_ms":60000,"candidate_window_ms":60000,"rows":[
 //!   {"kind":"simulated","side":"candidate","id":"a","project":"p","cohort":"small",
+//!    "task":"fix","concurrency":2,"model_confirmed":true,"corrections":0,
+//!    "idle_ms":5,"review_caught":1,"review_escaped":0,
 //!    "provider":"vendor","model":"m","subscription":"plan","required":["unit"],
 //!    "checks":{"unit":"pass"},"outcome":"merged","attempt_ms":[40,20],
 //!    "latency_ms":100,"queue_ms":10,"interventions":0,"duplicates":0,
@@ -15,6 +17,15 @@
 //! fail, skipped or unknown. Missing and skipped required checks are omissions.
 //! Optional planned names describe a shadow selection. A required check absent
 //! from that selection is flagged even if it ran in the full verification run.
+//! task is a task class. concurrency is the positive worker count. Set
+//! model_confirmed only for an explicitly established provider/model pair in
+//! that evidence kind. Missing confirmation excludes the row from all totals.
+//! Optional compare_models:true on the request allows descriptive model-only
+//! differences. All rates use the whole side's window (day = 24 hours).
+//! idle_ms excludes queue time. corrections counts explicit correction rounds.
+//! review_caught and review_escaped count validated defects found during review
+//! and after it. Effectiveness is caught / (caught + escaped). Missing counters
+//! and empty denominators yield null. No token, pricing or usage estimates.
 //! Use unique JSON keys. Windows cover the whole batch, including failed work.
 
 use serde_json::{json, Value};
@@ -47,8 +58,34 @@ fn names(v: &Value) -> Result<BTreeSet<&str>> {
     Ok(set)
 }
 
+fn optional(v: &Value) -> Result<Option<u64>> {
+    if v.is_null() {
+        Ok(None)
+    } else {
+        number(v).map(Some)
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Cohort<'a> {
+    project: &'a str,
+    workload: &'a str,
+    task: &'a str,
+    concurrency: u64,
+    provider: &'a str,
+    subscription: &'a str,
+    baseline_model: &'a str,
+    candidate_model: &'a str,
+}
+
 struct Row<'a> {
     raw: &'a Value,
+    model: Option<&'a str>,
+    concurrency: u64,
+    idle: Option<u64>,
+    corrections: Option<u64>,
+    caught: Option<u64>,
+    escaped: Option<u64>,
     required: BTreeSet<&'a str>,
     omissions: Vec<&'a str>,
     failed: Vec<&'a str>,
@@ -67,7 +104,7 @@ struct Row<'a> {
     cost: Option<u64>,
 }
 
-const MATCH_FIELDS: [&str; 5] = ["project", "cohort", "provider", "model", "subscription"];
+const MATCH_FIELDS: [&str; 5] = ["project", "cohort", "provider", "task", "subscription"];
 
 impl<'a> Row<'a> {
     fn parse(v: &'a Value) -> Result<Self> {
@@ -75,6 +112,21 @@ impl<'a> Row<'a> {
             label(&v[field])?;
         }
         label(&v["bottleneck"])?;
+        let model = if v["model"].is_null() {
+            None
+        } else {
+            Some(label(&v["model"])?)
+        };
+        let model = model.filter(|m| {
+            v["model_confirmed"] == true
+                && !m.eq_ignore_ascii_case("unknown")
+                && v["provider"] != "unknown"
+        });
+        let concurrency = number(&v["concurrency"])?;
+        if concurrency == 0 {
+            return Err("zero concurrency");
+        }
+        let idle = optional(&v["idle_ms"])?;
         v["adopted"].as_bool().ok_or("expected adoption flag")?;
         let required = names(&v["required"])?;
         let planned = v.get("planned").map(names).transpose()?;
@@ -112,12 +164,18 @@ impl<'a> Row<'a> {
         let compute = attempts.iter().map(number).sum::<Result<u64>>()?;
         let latency = number(&v["latency_ms"])?;
         let queue = number(&v["queue_ms"])?;
-        if queue > latency {
-            return Err("queue exceeds latency");
+        if queue + idle.unwrap_or(0) > latency {
+            return Err("queue plus idle exceeds latency");
         }
         let outcome = v["outcome"].as_str();
         Ok(Self {
             raw: v,
+            model,
+            concurrency,
+            idle,
+            corrections: optional(&v["corrections"])?,
+            caught: optional(&v["review_caught"])?,
+            escaped: optional(&v["review_escaped"])?,
             required,
             omissions,
             failed,
@@ -133,11 +191,7 @@ impl<'a> Row<'a> {
             duplicates: number(&v["duplicates"])?,
             hits: number(&v["artifact_hits"])?,
             restore: number(&v["restore_ms"])?,
-            cost: if v["expenditure_usd_micros"].is_null() {
-                None
-            } else {
-                Some(number(&v["expenditure_usd_micros"])?)
-            },
+            cost: optional(&v["expenditure_usd_micros"])?,
         })
     }
 
@@ -149,7 +203,11 @@ impl<'a> Row<'a> {
     }
 
     fn first_pass(&self) -> bool {
-        self.accepted && self.retries == 0 && self.failed.is_empty() && !self.incomplete()
+        self.accepted
+            && self.corrections == Some(0)
+            && self.retries == 0
+            && self.failed.is_empty()
+            && !self.incomplete()
     }
 
     fn audit(&self) -> Value {
@@ -157,7 +215,8 @@ impl<'a> Row<'a> {
             "failed_checks":self.failed,"unknown_checks":self.unknown,"unknown_outcome":self.unknown_outcome,
             "insufficient_coverage":self.incomplete(),"outcome":self.raw["outcome"],"retries":self.retries,
             "compute_ms":self.compute,"project":self.raw["project"],"cohort":self.raw["cohort"],
-            "model":self.raw["model"],"provider":self.raw["provider"],"subscription":self.raw["subscription"]})
+            "task":self.raw["task"],"concurrency":self.concurrency,
+            "model":self.model,"model_confirmed":self.model.is_some(),"reported_model":self.raw["model"],"provider":self.raw["provider"],"subscription":self.raw["subscription"]})
     }
 }
 
@@ -190,6 +249,10 @@ struct Stats<'a> {
     duplicates: u64,
     hits: u64,
     restore: u64,
+    idle: Option<u64>,
+    corrections: Option<u64>,
+    caught: Option<u64>,
+    escaped: Option<u64>,
     latency: Vec<u64>,
     queue: Vec<u64>,
     cost: Option<u64>,
@@ -210,11 +273,18 @@ impl<'a> Stats<'a> {
         self.duplicates += r.duplicates;
         self.hits += r.hits;
         self.restore += r.restore;
-        self.cost = if self.latency.is_empty() {
-            r.cost
-        } else {
-            self.cost.zip(r.cost).map(|(a, b)| a + b)
+        let total = |previous: Option<u64>, next: Option<u64>| {
+            if self.latency.is_empty() {
+                next
+            } else {
+                previous.zip(next).map(|(a, b)| a + b)
+            }
         };
+        self.cost = total(self.cost, r.cost);
+        self.idle = total(self.idle, r.idle);
+        self.corrections = total(self.corrections, r.corrections);
+        self.caught = total(self.caught, r.caught);
+        self.escaped = total(self.escaped, r.escaped);
         self.latency.push(r.latency);
         self.queue.push(r.queue);
         let project = r.raw["project"].as_str().unwrap();
@@ -228,6 +298,12 @@ impl<'a> Stats<'a> {
             .or_default() += 1;
     }
 
+    fn effectiveness(&self) -> Option<f64> {
+        let caught = self.caught?;
+        let known = caught + self.escaped?;
+        (known > 0).then(|| caught as f64 / known as f64)
+    }
+
     fn report(&self, window: u64) -> Value {
         let n = self.latency.len();
         let latency = distribution(self.latency.clone());
@@ -238,7 +314,12 @@ impl<'a> Stats<'a> {
             "compute_ms_per_merge":ratio(self.compute,self.merges),"retries":self.retries,
             "latency_median_ms":latency.map(|p|p.0),"latency_p95_ms":latency.map(|p|p.1),
             "queue_median_ms":queue.map(|p|p.0),"queue_p95_ms":queue.map(|p|p.1),
-            "interventions":self.interventions,"first_pass_rate":ratio(self.first as u64,n),
+            "interventions":self.interventions,"first_pass_rate":self.corrections.and_then(|_|ratio(self.first as u64,n)),
+            "first_pass_count":self.corrections.map(|_|self.first),"corrections":self.corrections,
+            "review_caught":self.caught,"review_escaped":self.escaped,"review_effectiveness":self.effectiveness(),
+            "idle_ms":self.idle,"queue_ms":self.queue.iter().sum::<u64>(),
+            "accepted_per_day":(n>0).then(||self.accepted as f64*86400000./window as f64),
+            "merges_per_day":(n>0).then(||self.merges as f64*86400000./window as f64),
             "accepted_per_hour":(n>0).then(||self.accepted as f64*3600000./window as f64),
             "merges_per_hour":(n>0).then(||self.merges as f64*3600000./window as f64),
             "expenditure_usd_micros":self.cost,"projects":self.projects.len(),"adopted_projects":self.adopted,
@@ -290,13 +371,28 @@ pub fn aggregate(input: &str) -> Result<Value> {
     }
 
     let (mut b, mut c) = (Stats::default(), Stats::default());
+    let compare_models = request["compare_models"] == true;
+    let mut groups: BTreeMap<Cohort, (Stats, Stats)> = BTreeMap::new();
+    let mut unconfirmed = Vec::new();
     let mut audits = Vec::new();
     let mut insufficient = false;
     let mut regressions = BTreeSet::new();
     let mut matched_merges = 0;
     for (id, (base, candidate)) in pairs {
+        for row in base
+            .iter()
+            .chain(candidate.iter())
+            .filter(|r| r.model.is_none())
+        {
+            unconfirmed
+                .push(json!({"id":id,"side":row.raw["side"],"reported_model":row.raw["model"]}));
+        }
         let matched = base.as_ref().zip(candidate.as_ref()).filter(|(x, y)| {
-            x.required == y.required
+            x.model.is_some()
+                && y.model.is_some()
+                && (compare_models || x.model == y.model)
+                && x.concurrency == y.concurrency
+                && x.required == y.required
                 && MATCH_FIELDS
                     .iter()
                     .all(|&f| x.raw[f] != "unknown" && x.raw[f] == y.raw[f])
@@ -315,14 +411,28 @@ pub fn aggregate(input: &str) -> Result<Value> {
             insufficient = true;
             continue;
         };
-        insufficient |= x.incomplete() || y.incomplete();
+        let key = Cohort {
+            project: x.raw["project"].as_str().unwrap(),
+            workload: x.raw["cohort"].as_str().unwrap(),
+            provider: x.raw["provider"].as_str().unwrap(),
+            subscription: x.raw["subscription"].as_str().unwrap(),
+            task: x.raw["task"].as_str().unwrap(),
+            concurrency: x.concurrency,
+            baseline_model: x.model.unwrap(),
+            candidate_model: y.model.unwrap(),
+        };
+        let (left, right) = groups.entry(key).or_default();
+        left.add(x);
+        right.add(y);
+        insufficient |=
+            x.incomplete() || y.incomplete() || x.corrections.is_none() || y.corrections.is_none();
         if x.accepted && !y.accepted && !y.unknown_outcome {
             regressions.insert("lost_acceptance");
         }
         if x.merged && !y.merged && !y.unknown_outcome {
             regressions.insert("lost_merge");
         }
-        if x.first_pass() && !y.first_pass() && !y.incomplete() {
+        if x.first_pass() && y.corrections.is_some() && !y.first_pass() && !y.incomplete() {
             regressions.insert("first_pass");
         }
         matched_merges += (x.merged && y.merged) as usize;
@@ -330,43 +440,76 @@ pub fn aggregate(input: &str) -> Result<Value> {
         c.add(y);
     }
     insufficient |= matched_merges < 2 || b.compute == 0;
-    for (name, worse) in [
-        ("retries", c.retries > b.retries),
-        ("interventions", c.interventions > b.interventions),
-        ("duplicates", c.duplicates > b.duplicates),
-        (
-            "throughput",
-            c.merges as u64 * bw < b.merges as u64 * cw
-                || c.accepted as u64 * bw < b.accepted as u64 * cw,
-        ),
-        (
-            "expenditure",
-            c.cost.zip(b.cost).is_some_and(|(new, old)| new > old),
-        ),
-    ] {
-        if worse {
-            regressions.insert(name);
-        }
-    }
-    for (name, old, new) in [
-        ("latency", &b.latency, &c.latency),
-        ("queue", &b.queue, &c.queue),
-    ] {
-        if let (Some((m, p)), Some((nm, np))) =
-            (distribution(old.clone()), distribution(new.clone()))
-        {
-            if nm > m || np > p {
+    let mut check_regressions = |b: &Stats, c: &Stats| {
+        for (name, worse) in [
+            (
+                "corrections",
+                c.corrections
+                    .zip(b.corrections)
+                    .is_some_and(|(new, old)| new > old),
+            ),
+            (
+                "idle",
+                c.idle.zip(b.idle).is_some_and(|(new, old)| new > old),
+            ),
+            (
+                "review_escaped",
+                c.escaped.zip(b.escaped).is_some_and(|(new, old)| new > old),
+            ),
+            (
+                "review_effectiveness",
+                c.effectiveness()
+                    .zip(b.effectiveness())
+                    .is_some_and(|(new, old)| new < old),
+            ),
+            ("retries", c.retries > b.retries),
+            ("interventions", c.interventions > b.interventions),
+            ("duplicates", c.duplicates > b.duplicates),
+            (
+                "throughput",
+                c.merges as u64 * bw < b.merges as u64 * cw
+                    || c.accepted as u64 * bw < b.accepted as u64 * cw,
+            ),
+            (
+                "expenditure",
+                c.cost.zip(b.cost).is_some_and(|(new, old)| new > old),
+            ),
+        ] {
+            if worse {
                 regressions.insert(name);
             }
         }
-    }
+        for (name, old, new) in [
+            ("latency", &b.latency, &c.latency),
+            ("queue", &b.queue, &c.queue),
+        ] {
+            if let (Some((m, p)), Some((nm, np))) =
+                (distribution(old.clone()), distribution(new.clone()))
+            {
+                if nm > m || np > p {
+                    regressions.insert(name);
+                }
+            }
+        }
+    };
+    check_regressions(&b, &c);
+    let cohorts:Vec<_>=groups.into_iter().map(|(k,(left,right))|{
+        check_regressions(&left,&right);
+        json!({"project":k.project,"cohort":k.workload,"provider":k.provider,"subscription":k.subscription,
+            "task":k.task,"concurrency":k.concurrency,"baseline_model":k.baseline_model,
+            "candidate_model":k.candidate_model,"baseline":left.report(bw),"candidate":right.report(cw)})
+    }).collect();
     // Cross multiply for an exact inclusive 30% threshold.
     let old = b.compute as u128 * c.merges as u128;
     let new = c.compute as u128 * b.merges as u128;
     let saving = (!insufficient).then(|| 100. * (old as f64 - new as f64) / old as f64);
-    let met = kind == "observed" && !insufficient && regressions.is_empty() && 10 * new <= 7 * old;
+    let met = !compare_models
+        && kind == "observed"
+        && !insufficient
+        && regressions.is_empty()
+        && 10 * new <= 7 * old;
     Ok(
-        json!({"kind":kind,"pairs":audits,"matched_merges":matched_merges,
+        json!({"kind":kind,"pairs":audits,"cohorts":cohorts,"unconfirmed_models":unconfirmed,"compare_models":compare_models,"matched_merges":matched_merges,
         "baseline":b.report(bw),"candidate":c.report(cw),"insufficient_coverage":insufficient,
         "regressions":regressions,"compute_per_merge_savings_pct":saving,"target_30_pct_met":met}),
     )
@@ -382,6 +525,8 @@ mod tests {
             for (side, ms) in [("baseline", 100), ("candidate", 70)] {
                 rows.push(json!({"id":id.to_string(),"kind":"observed","side":side,
                     "project":"p","cohort":"small","provider":"vendor","model":"m",
+                    "task":"fix","concurrency":2,"model_confirmed":true,"idle_ms":5,
+                    "corrections":0,"review_caught":2,"review_escaped":0,
                     "subscription":"plan","required":["unit","lint"],
                     "checks":{"unit":"pass","lint":"pass"},"outcome":"merged",
                     "attempt_ms":[ms],"latency_ms":200,"queue_ms":10,
@@ -490,7 +635,7 @@ mod tests {
 
     #[test]
     fn unmatched_or_sparse_batches_cannot_claim_savings() {
-        for field in MATCH_FIELDS.into_iter().chain(["id", "required"]) {
+        for field in MATCH_FIELDS.into_iter().chain(["id", "required", "model"]) {
             let mut v = batch(3);
             v["rows"][1][field] = if field == "required" {
                 json!(["unit"])
@@ -522,6 +667,93 @@ mod tests {
             let r = report(&v);
             assert_eq!(r["kind"], kind);
             assert_eq!(r["target_30_pct_met"], false);
+        }
+    }
+
+    #[test]
+    fn simulated_sol_vs_sonnet() {
+        let mut v = batch(2);
+        for row in v["rows"].as_array_mut().unwrap() {
+            row["kind"] = json!("simulated");
+            row["model"] = if row["side"] == "baseline" {
+                json!("Sonnet")
+            } else {
+                json!("Sol")
+            };
+        }
+        assert_eq!(report(&v)["matched_merges"], 0);
+        v["compare_models"] = json!(true);
+        let r = report(&v);
+        assert_eq!(r["kind"], "simulated");
+        assert_eq!(r["matched_merges"], 2);
+        assert_eq!(r["target_30_pct_met"], false);
+        let group = &r["cohorts"][0];
+        assert_eq!(group["baseline_model"], "Sonnet");
+        assert_eq!(group["candidate_model"], "Sol");
+        assert_eq!(group["candidate"]["first_pass_count"], 2);
+        assert_eq!(group["candidate"]["accepted_per_day"], 2880.);
+        assert_eq!(group["candidate"]["merges_per_day"], 2880.);
+        assert_eq!(group["candidate"]["idle_ms"], 10);
+        assert_eq!(group["candidate"]["queue_ms"], 20);
+        v["rows"][1]["concurrency"] = json!(3);
+        assert_eq!(report(&v)["matched_merges"], 1);
+    }
+
+    #[test]
+    fn unconfirmed_labels_do_not_establish_usage() {
+        let mut v = batch(3);
+        v["rows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model_confirmed");
+        v["rows"][1]["model_confirmed"] = json!(false);
+        v["rows"][3]["model"] = Value::Null;
+        let r = report(&v);
+        assert_eq!(r["unconfirmed_models"].as_array().unwrap().len(), 3);
+        assert!(r["pairs"][0]["baseline"]["model"].is_null());
+        assert_eq!(r["candidate"]["tasks"], 1);
+        assert_eq!(r["target_30_pct_met"], false);
+    }
+
+    #[test]
+    fn cohort_review_and_correction_regressions() {
+        let mut v = batch(4);
+        for row in &mut v["rows"].as_array_mut().unwrap()[4..] {
+            row["task"] = json!("test");
+            row["concurrency"] = json!(3);
+        }
+        v["rows"][1]["corrections"] = json!(2);
+        v["rows"][1]["review_escaped"] = json!(1);
+        v["rows"][1]["idle_ms"] = json!(10);
+        v["rows"][5]["idle_ms"] = json!(0);
+        let r = report(&v);
+        assert_eq!(r["cohorts"].as_array().unwrap().len(), 2);
+        let fix = &r["cohorts"][0]["candidate"];
+        assert_eq!(fix["corrections"], 2);
+        assert_eq!(fix["first_pass_count"], 1);
+        assert_eq!(fix["review_effectiveness"], 0.8);
+        assert_eq!(r["target_30_pct_met"], false);
+        assert_eq!(
+            r["regressions"],
+            json!([
+                "corrections",
+                "first_pass",
+                "idle",
+                "review_effectiveness",
+                "review_escaped"
+            ])
+        );
+        for field in ["corrections", "review_caught", "idle_ms"] {
+            v["rows"][1][field] = Value::Null;
+        }
+        let r = report(&v);
+        for field in [
+            "corrections",
+            "first_pass_count",
+            "review_effectiveness",
+            "idle_ms",
+        ] {
+            assert!(r["candidate"][field].is_null());
         }
     }
 
