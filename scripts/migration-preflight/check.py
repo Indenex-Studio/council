@@ -11,6 +11,17 @@ import subprocess
 SCHEMA = "src-tauri/src/store/schema.rs"
 MAX_BYTES = 256 * 1024
 
+# SHA-256 of the entire schema.rs blob, including runner and tests. See README
+# for the source pins. Only these exact files may use different migration loops.
+RECONCILED = "T234_reconciled_v24"
+KNOWN_SCHEMAS = {
+    "b07abf4cd0d4cb7413d9bf8fb92149a2ea187de016864b5f9b5745d07527cfe1": "Studio_v22",
+    "149aa1f021e6d469ab174577de4d6eae02177e9b2b87065c3d65131eed7ba94d": "T191_launch_v23",
+    "e5c7810e74dd46734f54a0056f12562701751e93b05796f12f1b2f68b732ac83": "T186_monitor_v23",
+    "e581ea4547a666e7215b699c32bd2c5e9eb8d54078dc1b0e80c8cfac7fd702a7": "T198_consent_v23",
+    "051dfdd37219d24ddff24b7f35cf2f3673bc961aac59f72a40274b4540a39d9b": RECONCILED,
+}
+
 
 def git(*args, data=b""):
     try:
@@ -43,7 +54,17 @@ def read_schema(sha):
     blob = git("cat-file", "blob", match[1].decode())
     if len(blob) != size:
         raise ValueError("incomplete schema blob")
-    return blob.decode("utf-8").replace("\r\n", "\n")
+    return blob.decode("utf-8")
+
+
+def snapshot(record):
+    source = read_schema(record["commit"])
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    layout = KNOWN_SCHEMAS.get(digest)
+    record.update(schema_sha256=digest, known_layout=layout)
+    entries, runner = migrations(source.replace("\r\n", "\n"), known=layout is not None)
+    record["version"] = len(entries)
+    return entries, runner
 
 
 # Consume the complete array in order. Searching for literals could silently
@@ -55,7 +76,7 @@ LITERAL = re.compile(r'"([^"\\]*)"|r(#{0,255})"(.*?)"\2', re.DOTALL)
 END = re.compile(r"\]\s*;")
 
 
-def migrations(source):
+def migrations(source, *, known=False):
     pos = TRIVIA.match(source).end()
     while item := IMPORT.match(source, pos):
         pos = TRIVIA.match(source, item.end()).end()
@@ -84,9 +105,11 @@ def migrations(source):
         raise ValueError("empty or ambiguous MIGRATIONS array")
     # A different runner could assign different numbers to the same positions.
     runner = tail.partition("#[cfg(test)]")[0].strip()
-    if runner and not (runner.startswith("pub fn migrate(")
-                       and "MIGRATIONS.iter().enumerate().skip(current as usize)" in runner
-                       and '"user_version", (i + 1) as i64' in runner):
+    if runner and not known and not (
+        runner.startswith("pub fn migrate(")
+        and "MIGRATIONS.iter().enumerate().skip(current as usize)" in runner
+        and '"user_version", (i + 1) as i64' in runner
+    ):
         raise ValueError("unsupported migration runner")
     return entries, runner
 
@@ -101,24 +124,23 @@ def inspect(base, candidates):
     if len({sha for _, sha in candidates}) != len(candidates):
         raise ValueError("candidate commits must be distinct")
 
-    report = {"status": "unknown", "base": {"commit": base}, "shared_through": None,
+    report = {"status": "unknown", "upgrade_tested": False,
+              "base": {"commit": base}, "shared_through": None,
               "candidates": {owner: {"commit": sha} for owner, sha in candidates},
               "migrations": []}
     try:
-        prefix, base_runner = migrations(read_schema(base))
+        prefix, base_runner = snapshot(report["base"])
     except ValueError as exc:
         report["base"]["error"] = str(exc)
         return report
-    report["base"]["version"] = len(prefix)
 
     slots = {}
     unknown = False
     for owner, record in report["candidates"].items():
         try:
-            entries, runner = migrations(read_schema(record["commit"]))
-            if runner != base_runner:
+            entries, runner = snapshot(record)
+            if runner != base_runner and not (report["base"]["known_layout"] and record["known_layout"]):
                 raise ValueError("migration runner differs from base")
-            record["version"] = len(entries)
             for number, original in enumerate(prefix, 1):
                 if number > len(entries) or entries[number - 1] != original:
                     raise ValueError(f"base migration v{number} changed or missing")
@@ -136,11 +158,21 @@ def inspect(base, candidates):
             conflicts.append(version)
         else:
             kind = "identical" if len(next(iter(variants.values()))) > 1 else "unique"
-        report["migrations"].append({
+        slot = {
             "version": version, "kind": kind,
             "variants": [{"sha256": hashlib.sha256(sql.encode()).hexdigest(), "owners": owners}
                          for sql, owners in variants.items()],
-        })
+        }
+        if version == 23 and kind == "conflict":
+            layouts = {report["candidates"][owner]["known_layout"]
+                       for owners in variants.values() for owner in owners}
+            if unknown or None in layouts:
+                slot["assessment"] = "unknown_collision"
+            elif RECONCILED in layouts:
+                slot["assessment"] = "known_v24_reconciliation"
+            else:
+                slot["assessment"] = "known_v23_collision"
+        report["migrations"].append(slot)
     if not unknown:
         shortest = min(item["version"] for item in report["candidates"].values())
         report["shared_through"] = min(shortest, conflicts[0] - 1) if conflicts else shortest
