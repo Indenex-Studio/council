@@ -1,8 +1,9 @@
 //! In-memory harness for the unregistered module. To run in isolation, use
 //! a separate Rust 2021 test crate with `[lib]` path pointing to this folder's
-//! `mod.rs`, Council's serde (derive), serde_json and libc dependencies, and a
-//! copy of its lockfile. Run `cargo test --lib` on that manifest. The fixture
-//! is embedded at compile time. No test needs a Council instance or project.
+//! `mod.rs`, Council's serde (derive), serde_json, libc and sha2 dependencies,
+//! and a copy of its lockfile. Run `cargo test --lib -- --skip discovery::tests::`
+//! on that manifest. This excludes T200's filesystem suite. The bridge tests
+//! exercise refresh decisions with in-memory profiles only.
 
 use super::*;
 use serde_json::{json, Value};
@@ -664,4 +665,112 @@ fn local_device_counts_against_the_shared_device_bound() {
     assert_eq!(render(&input)["devices"].as_array().unwrap().len(), 32);
     input.devices = Some(&others);
     assert!(render(&input)["devices"].is_null());
+}
+
+fn discovery_profile(digit: &str) -> Value {
+    json!({
+        "version": 1, "fingerprint": digit.repeat(64), "complete": true,
+        "requirements": ["full", "check"], "impact": {"scope":"full_project"},
+        "suggestions": {"check":[{"cwd":"private-dir","argv":["npm", "run", "check"]}]}
+    })
+}
+
+#[test]
+fn discovery_deferrals_preserve_the_entire_last_good_state() {
+    let project = project(A, 1);
+    let saved = json!({
+        "profile":discovery_profile("a"), "previous":discovery_profile("b"),
+        "overrides":{"checks":["private-custom"]}, "caller_field":42
+    });
+    let mut replay = DiscoveryReplay::new(&project, &saved).unwrap();
+    for event in [Refresh::Inactive, Refresh::Offline, Refresh::Active(None)] {
+        assert!(!replay.observe(&project, event));
+        assert_eq!(replay.state(), &saved);
+    }
+    let mut partial = discovery_profile("c");
+    partial["complete"] = json!(false);
+    partial["gaps"] = json!(["root unavailable or unsafe"]);
+    let mut newer = discovery_profile("d");
+    newer["version"] = json!(2);
+    for candidate in [
+        Value::Null,
+        json!({}),
+        partial,
+        newer,
+        discovery_profile("x"),
+    ] {
+        assert!(!replay.observe(&project, Refresh::Active(Some(&candidate))));
+        assert_eq!(replay.state(), &saved);
+    }
+    let mut invalid_checkpoint = saved.clone();
+    invalid_checkpoint["previous"]["complete"] = json!(false);
+    let mut replay = DiscoveryReplay::new(&project, &invalid_checkpoint).unwrap();
+    assert!(!replay.observe(&project, Refresh::Rollback));
+    assert_eq!(replay.state(), &invalid_checkpoint);
+}
+
+#[test]
+fn discovery_replays_private_profiles_and_rollback_holds_per_project() {
+    let projects = [project(A, 1), project(B, 2)];
+    let [a, b] = &projects;
+    let mut input = host(&projects);
+    let local = json!({"sampled_at_ms":NOW,"interval_ms":1000,"cpu_percent":25});
+    input.local_resources = Some(&local);
+    let before = render(&input);
+
+    let first = discovery_profile("a");
+    let next = discovery_profile("b");
+    let saved = json!({"overrides":{"tool":"private-user"},"other":42});
+    let mut replay = DiscoveryReplay::new(a, &saved).unwrap();
+    assert!(replay.observe(a, Refresh::Active(Some(&first))));
+    assert!(!replay.observe(a, Refresh::Active(Some(&first))));
+    assert!(!replay.observe(b, Refresh::Active(Some(&next))));
+    assert_eq!(replay.state()["profile"], first);
+    assert!(replay.observe(a, Refresh::Active(Some(&next))));
+    assert_eq!(replay.state()["previous"], first);
+    assert_eq!(replay.state()["profile"], next);
+    assert_eq!(replay.state()["overrides"], saved["overrides"]);
+
+    // Resume with the host's latest overrides, independent of the profile.
+    let mut resumed = replay.state().clone();
+    resumed["overrides"]["tool"] = json!("private-edited");
+    let mut replay = DiscoveryReplay::new(a, &resumed).unwrap();
+    assert!(!replay.observe(b, Refresh::Rollback));
+    assert!(replay.observe(a, Refresh::Rollback));
+    assert!(!replay.observe(a, Refresh::Rollback));
+    assert!(!replay.observe(a, Refresh::Active(Some(&next))));
+    assert_eq!(replay.state()["profile"], first);
+    assert_eq!(replay.state()["overrides"], resumed["overrides"]);
+    assert_eq!(replay.state()["other"], 42);
+
+    let mut independent = DiscoveryReplay::new(b, &Value::Null).unwrap();
+    assert!(independent.observe(b, Refresh::Active(Some(&next))));
+    assert!(replay.observe(a, Refresh::Active(Some(&discovery_profile("c")))));
+    assert_eq!(independent.state()["profile"], next);
+    assert_eq!(render(&input), before);
+    assert!(!before.to_string().contains("private"));
+}
+
+#[test]
+fn discovery_rejects_excess_input_or_output_without_losing_the_checkpoint() {
+    let project = project(A, 1);
+    let profile = discovery_profile("a");
+    let saved = json!({"profile":profile,"overrides":{"note":"x".repeat(1_900_000)}});
+    let mut replay = DiscoveryReplay::new(&project, &saved).unwrap();
+    let mut candidate = discovery_profile("b");
+    // Fits the candidate budget alone but cannot fit with the saved overrides.
+    candidate["notes"] = json!("x".repeat(300_000));
+    assert!(!replay.observe(&project, Refresh::Active(Some(&candidate))));
+    assert_eq!(replay.state(), &saved);
+
+    let mut small = DiscoveryReplay::new(&project, &Value::Null).unwrap();
+    candidate["notes"] = json!("x".repeat(512 * 1024));
+    assert!(!small.observe(&project, Refresh::Active(Some(&candidate))));
+    let mut nested = Value::Null;
+    for _ in 0..33 {
+        nested = Value::Array(vec![nested]);
+    }
+    candidate["notes"] = nested;
+    assert!(!small.observe(&project, Refresh::Active(Some(&candidate))));
+    assert!(small.state().is_null());
 }

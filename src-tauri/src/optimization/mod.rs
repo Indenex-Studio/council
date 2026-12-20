@@ -1,5 +1,6 @@
 //! Observation-only integration. FIFO and all verification gates remain authoritative.
-//! The bridge uses no store, IPC, worker handles, callbacks or cross-snapshot state.
+//! Snapshot generation uses no store, IPC, worker handles or cross-snapshot state.
+//! `DiscoveryReplay` holds private, caller-owned refresh history separately.
 //!
 //! `snapshot(&host)` returns a serializable T206 snapshot, or None when the
 //! project list is ambiguous or exceeds 32 entries. See the synthetic two-project
@@ -9,20 +10,24 @@
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
 //!
 //! Studio pins for the unchanged modules and reference contracts
-//! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
+//! - T200 discovery.rs 06ed96e50d5763d26b21cfaeb2488337454a93aa
 //! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
 //! - T199 docs/verification/v1 34b3b5a9440ffba50761a0fc9e416a100e2837d1 (reference)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
 //! - T206 Dashboard.svelte and unchanged types.ts c2f093128ab7ce492992205745a4829f5f612183
+//! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 
 mod bridge;
+/// T200 host API. The observation bridge uses only its pure refresh decision.
+pub mod discovery;
 mod metrics;
 /// Standalone host sampler. Snapshot composition never calls these entry points.
 pub mod resources;
 mod scheduler;
 
-pub use bridge::{snapshot, OptimizationSnapshot};
+pub use bridge::{snapshot, DiscoveryReplay, OptimizationSnapshot};
+pub use discovery::Refresh;
 // Only the input vocabulary is shared. Decisions and raw audits stay private.
 pub use scheduler::{Device, Job, Lease, Request, Resources, Scope, State, Verification};
 use serde::Serialize;
@@ -51,7 +56,7 @@ pub struct Host<'a> {
 
 #[derive(Default)]
 pub struct Project<'a> {
-    /// Private canonical join key for T201 jobs and every row of this T203 batch.
+    /// Private canonical key for T200 refreshes, T201 jobs and this T203 batch.
     pub key: &'a str,
     pub alias: u32,
     pub running: Option<u32>,

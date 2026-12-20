@@ -12,6 +12,95 @@ const MAX_KEY: usize = 128;
 const MAX_PUBLIC_MODELS: usize = 128;
 const MAX_BATCH_BYTES: usize = 64 * 1024;
 
+/// A private, in-memory T200 replay for one host-identified project. It is
+/// separate from the serializable dashboard. No scan, recipe or write is
+/// triggered by a refresh decision, including an active project without data.
+/// The host supplies T200 profiles, never repository-authored state. Accounting
+/// charges each JSON value plus key and string bytes against a 512 KiB profile
+/// and 2 MiB state budget. Maximum nesting is 32 levels.
+pub struct DiscoveryReplay<'a> {
+    key: &'a str,
+    state: Value,
+}
+
+// T200 clones its arguments. Bound depth, strings, keys and the number of
+// values before calling it. Leave space for overrides and a rollback profile.
+const PROFILE_BUDGET: usize = 512 * 1024;
+const STATE_BUDGET: usize = 2 * 1024 * 1024;
+
+fn discovery_fits(value: &Value, budget: usize) -> bool {
+    fn remaining(value: &Value, budget: usize, depth: u8) -> Option<usize> {
+        let depth = depth.checked_sub(1)?;
+        let budget = budget.checked_sub(std::mem::size_of::<Value>())?;
+        match value {
+            Value::String(s) => budget.checked_sub(s.len()),
+            Value::Array(items) => items
+                .iter()
+                .try_fold(budget, |left, v| remaining(v, left, depth)),
+            Value::Object(fields) => fields.iter().try_fold(budget, |left, (k, v)| {
+                remaining(v, left.checked_sub(k.len())?, depth)
+            }),
+            _ => Some(budget),
+        }
+    }
+    remaining(value, budget, 32).is_some()
+}
+
+impl<'a> DiscoveryReplay<'a> {
+    /// Start with null or this project's private saved state. An unavailable
+    /// replay leaves the caller's original state untouched.
+    pub fn new(project: &Project<'a>, saved: &Value) -> Option<Self> {
+        if project.key.len() > MAX_KEY
+            || project.key.trim().is_empty()
+            || !(saved.is_null() || saved.is_object())
+            || !discovery_fits(saved, STATE_BUDGET)
+        {
+            return None;
+        }
+        Some(Self {
+            key: project.key,
+            state: saved.clone(),
+        })
+    }
+
+    /// The host can resume another in-memory replay from this snapshot.
+    /// It may contain private overrides, paths and suggestions. Never send it
+    /// to the dashboard or use it to authorize execution.
+    pub fn state(&self) -> &Value {
+        &self.state
+    }
+
+    /// Return true only if the private replay changed. The host binds each
+    /// supplied event to its canonical project, independently of fingerprints.
+    pub fn observe(&mut self, project: &Project<'_>, event: Refresh<'_>) -> bool {
+        if project.key != self.key {
+            return false;
+        }
+        match &event {
+            Refresh::Active(Some(profile)) if !discovery_fits(profile, PROFILE_BUDGET) => {
+                return false
+            }
+            Refresh::Rollback => {
+                let previous = &self.state["previous"];
+                if !previous.is_null() && previous["complete"] != true {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        let mut result = discovery::refresh_decision(&self.state, event);
+        if !matches!(
+            result["action"].as_str(),
+            Some("adopt" | "refresh" | "rollback")
+        ) || !discovery_fits(&result["state"], STATE_BUDGET)
+        {
+            return false;
+        }
+        self.state = result["state"].take();
+        true
+    }
+}
+
 /// Serialize directly for T206. The only strings derived from private inputs
 /// are numeric aliases, measurements and host-confirmed public model IDs.
 #[derive(Serialize)]
