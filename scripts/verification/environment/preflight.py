@@ -17,6 +17,7 @@ from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parents[3]
 FILES = {"rust": ("Cargo.toml", "Cargo.lock"), "npm": ("package.json", "package-lock.json")}
+OUTPUTS = {"rust": "target", "npm": "node_modules"}
 TOOLS = {"rust": {"cargo", "rustc", "cc"}, "npm": {"node", "npm"}}
 REQUIRED = {"rust": {"--frozen"}, "npm": {"--offline", "--ignore-scripts"}}
 OPTIONAL = {
@@ -28,8 +29,10 @@ MIB = 1 << 20
 MAX_OBJECT = 32 * MIB
 MAX_TOTAL = 256 * MIB
 MAX_PACKAGES = 2048
+MAX_REQUESTS = 16
 HEX = r"[0-9a-f]{64}"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?"
+LABEL = r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}"
 
 
 class Blocked(Exception):
@@ -233,22 +236,47 @@ def normalized_flags(kind, flags):
     return result
 
 
-def environment(kind, workspace, pins, profile_path):
+def fingerprint(domain, fields):
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(domain + b"\0" + encoded).hexdigest()
+
+
+def scratch_scope(root, workspace, kind):
+    """The host reserves private siblings. Never infer permission from a path prefix."""
+    require(root != Path("/") and workspace.parent == root, "unapproved_workspace")
+    try:
+        for path in (root, workspace):
+            info = path.stat(follow_symlinks=False)
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077, "unsafe_scratch")
+        try:
+            (workspace / OUTPUTS[kind]).lstat()
+        except FileNotFoundError:
+            return info.st_dev, info.st_ino
+    except OSError:
+        raise Blocked("unsafe_scratch") from None
+    raise Blocked("existing_output")
+
+
+def environment(kind, workspace, pins, profile_path, scratch_root):
     require(profile_path is not None, "missing_profile")
-    require(not absolute(profile_path).is_relative_to(workspace), "unsafe_profile")
+    boundary = scratch_root or workspace
+    require(not absolute(profile_path).is_relative_to(boundary), "unsafe_profile")
     profile = parse_json(read_small(profile_path, "profile", 64 * 1024))
     fields = {"kind", "workspace", "archives", "runner", "project", "trust_domain", "target",
               "policy_sha256", "runner_image_sha256", "tools", "flags", *pins}
+    if scratch_root:
+        fields.update({"original_lock_sha256", "source_sha256", "run_id"})
     require(isinstance(profile, dict) and profile.keys() == fields, "invalid_profile")
     require(profile["kind"] == kind and profile["workspace"] == str(workspace), "workspace_mismatch")
     for label in ("project", "runner", "trust_domain", "target"):
-        require(matches(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", profile[label]), "invalid_scope")
+        require(matches(LABEL, profile[label]), "invalid_scope")
     for label in ("policy_sha256", "runner_image_sha256"):
         require(matches(HEX, profile[label]), "invalid_profile")
     for field, value in pins.items():
         require(profile[field] == value, field.removesuffix("_sha256") + "_mismatch")
     archives = absolute(profile["archives"])
-    require(not archives.is_relative_to(workspace) and not workspace.is_relative_to(archives),
+    require(not archives.is_relative_to(boundary) and not boundary.is_relative_to(archives),
             "unsafe_archives")
     profile["flags"] = normalized_flags(kind, profile["flags"])
     tools = profile["tools"]
@@ -256,21 +284,40 @@ def environment(kind, workspace, pins, profile_path):
     for name in sorted(TOOLS[kind]):
         try:
             require(name in tools, "missing_tool")
-            verify_tool(tools[name], workspace, archives)
+            verify_tool(tools[name], boundary, archives)
         except Blocked as error:
             raise Blocked(str(error), tool=name) from None
-    encoded = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(b"council/offline-archives/v1\0" + encoded).hexdigest(), archives
+
+    output = workspace / OUTPUTS[kind]
+    execution = {"workspace": str(workspace), "output": str(output)}
+    if scratch_root:
+        require(matches(HEX, profile["original_lock_sha256"])
+                and matches(HEX, profile["source_sha256"])
+                and matches(LABEL, profile["run_id"]), "invalid_profile")
+        # Keep all other measured fields in the dependency key, including
+        # BOTH locks. Only the host can opt into this path substitution.
+        del profile["workspace"]
+        profile["scratch_root"] = str(scratch_root)
+        execution["run_id"] = profile.pop("run_id")
+        execution["source_sha256"] = profile.pop("source_sha256")
+    dependency_key = fingerprint(b"council/offline-archives/v2", profile)
+    execution["dependency_key"] = dependency_key
+    execution_key = fingerprint(b"council/offline-execution/v1", execution)
+    return dependency_key, execution_key, archives, execution.get("run_id")
 
 
 class Batch:
     """One in-process pool. Only the last complete scope can supply bytes."""
 
-    def __init__(self):
+    def __init__(self, *, scratch_root=None):
+        self._scratch_root = absolute(scratch_root) if scratch_root is not None else None
+        self._workspaces = set()
+        self._directories = set()
+        self._runs = set()
         self._clear()
 
     def _clear(self):
-        self._fingerprint = None
+        self._dependency_key = None
         self._identities = {}
         self._inputs = MappingProxyType({})
 
@@ -279,19 +326,31 @@ class Batch:
         return self._inputs
 
     def prepare(self, kind, workspace, profile_path=None, *, details=False):
-        previous_key, previous, identities = self._fingerprint, self.inputs, self._identities
+        previous_key, previous, identities = self._dependency_key, self.inputs, self._identities
         self._clear()
         report = {"eligible": False, "kind": kind, "scope": "registry_archives",
                   "verified_bytes": 0, "reused_bytes": 0}
         try:
+            require(kind in FILES, "invalid_kind")
             workspace = absolute(workspace)
+            if self._scratch_root:
+                require(len(self._runs) < MAX_REQUESTS, "batch_limit")
+                directory = scratch_scope(self._scratch_root, workspace, kind)
+                require(workspace not in self._workspaces and directory not in self._directories,
+                        "repeated_workspace")
             pins, refs = inventory(kind, workspace)
             report.update(**pins, references=refs.total(), unique=len(refs))
             if details:
                 report["objects"] = {a.key: {"references": n, "status": "unchecked"}
                                      for a, n in refs.items()}
-            key, archives = environment(kind, workspace, pins, profile_path)
-            report["fingerprint"] = key
+            key, execution, archives, run_id = environment(
+                kind, workspace, pins, profile_path, self._scratch_root)
+            if self._scratch_root:
+                require(run_id not in self._runs, "repeated_run")
+                self._runs.add(run_id)
+                self._workspaces.add(workspace)
+                self._directories.add(directory)
+            report.update(dependency_key=key, execution_key=execution, fingerprint=execution)
             inputs = {}
             statuses = Counter()
             total = 0
@@ -324,7 +383,7 @@ class Batch:
             report["counts"] = dict(statuses)
             if "reason" not in report:
                 self._inputs = MappingProxyType(inputs)
-                self._fingerprint = key
+                self._dependency_key = key
                 report["eligible"] = True
         except Blocked as error:
             report["reason"] = str(error)
@@ -338,18 +397,31 @@ class Batch:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=FILES)
-    parser.add_argument("--workspace", type=Path, help="directory containing the manifest and lock")
+    parser.add_argument("--workspace", type=Path, action="append",
+                        help="manifest directory, one per profile in scratch mode")
+    parser.add_argument("--scratch-root", type=Path, help="trusted private root for fresh siblings")
     parser.add_argument("--profile", type=Path, action="append",
                         help="trusted host profile, repeat for adjacent worker requests")
     parser.add_argument("--details", action="store_true", help="include digest-level status")
     args = parser.parse_args()
-    workspace = args.workspace or (ROOT / "src-tauri" if args.kind == "rust" else ROOT)
-    profiles = args.profile or []
-    if len(profiles) > 16:
-        parser.error("at most 16 requests")
-    batch = Batch()
+    profiles = args.profile or [None]
+    if len(profiles) > MAX_REQUESTS:
+        parser.error(f"at most {MAX_REQUESTS} requests")
+    if args.scratch_root:
+        if not args.profile or len(args.workspace or []) != len(profiles):
+            parser.error("scratch mode requires one workspace per profile")
+        workspaces = args.workspace
+    else:
+        if len(args.workspace or []) > 1:
+            parser.error("multiple workspaces require an approved scratch root")
+        default = ROOT / "src-tauri" if args.kind == "rust" else ROOT
+        workspaces = (args.workspace or [default]) * len(profiles)
+    try:
+        batch = Batch(scratch_root=args.scratch_root.absolute() if args.scratch_root else None)
+    except Blocked:
+        parser.error("unsafe scratch root")
     reports = [batch.prepare(args.kind, workspace.absolute(), path.absolute() if path else None,
-                             details=args.details) for path in profiles or [None]]
+                             details=args.details) for workspace, path in zip(workspaces, profiles)]
     print(json.dumps({"requests": reports}, sort_keys=True))
     return 0 if all(report["eligible"] for report in reports) else 1
 
