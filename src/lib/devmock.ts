@@ -3,9 +3,10 @@
 import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
-const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
+const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, cloud_monitor: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
+  { ...baseThread, id: "cloud", number: 3, title: "Cloud build", task: "Check the build", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "cloud_pending", cloud: true, session_id: "session_mock1234", worktree_path: null, branch: "claude/hw-t3-cloud-build", started_at: Date.now(), last_activity: "Check the web session", plan: null },
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
   { ...baseThread, id: "t2", number: 2, title: "Write save-system docs", task: "Document the save system", backend: "codex", account_id: "a3", profile: "read_only", status: "working", worktree_path: "/w/2", branch: "codex/hw-t2-write-save-system-docs", started_at: Date.now() - 90000, last_activity: "rg -n SaveGame src/", plan: null },
 ];
@@ -363,7 +364,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "github_issue": { const c = mockBoard.cards.find((x) => x.number === args.number)!; return { number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: "Make the grip follow the haft for every race.\n\n- [ ] Dwarf\n- [ ] Elf", comments: [{ author: "Indenex", body: "Starting with dwarves.", created_at: new Date().toISOString() }], updated_at: null }; }
       case "github_issues": return mockBoard.cards.map((c) => ({ number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: null, comments: [], updated_at: null }));
-      case "github_issue_update": case "from_issue": case "open_github": case "thread_release": return null;
+      case "github_issue_update": case "from_issue": case "open_claude_cloud": case "open_github": case "thread_release": return null;
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
@@ -373,9 +374,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;
         return {
           decisions: mockDecisions.filter(d => !d.answer && d.thread_id === thread.id),
-          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), ...(ids ? { items: mockItems.filter(i => i.thread_id === thread.id && i.kind === "assistant" && ids.includes(i.id)) } : {}), running: true,
-          dirty: args.limit ? null : true, git_error: null,
-          delivery: args.limit ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },
+          thread, ...timeline(mockItems.filter(i => i.thread_id === thread.id)), ...(ids ? { items: mockItems.filter(i => i.thread_id === thread.id && i.kind === "assistant" && ids.includes(i.id)) } : {}), running: !thread.cloud,
+          dirty: args.limit ? null : !thread.cloud, git_error: null,
+          delivery: args.limit || thread.cloud ? null : { uncommitted: true, unpushed: 2, pushed: false, commits: 2 },
         };
       }
       case "thread_changes": return [{ path: "src/login.rs", status: "modified", added: 3, removed: 1, patch: "@@ -1,3 +1,5 @@\n fn login() {\n-    todo!()\n+    check_password()?;\n+    start_session()\n }" }, { path: "notes.md", status: "untracked", added: 1, removed: 0, patch: "new file notes.md\n+hi" }];

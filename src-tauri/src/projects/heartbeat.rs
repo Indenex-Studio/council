@@ -102,6 +102,18 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                     (t, d, last)
                 })
                 .collect();
+            // A web session has no reply stream. Report newly verified pushes without inferring completion.
+            for (t, _, _) in &workers {
+                if s.github_enabled && t.status == "cloud_pending" && super::claude_cloud::applies(t) {
+                    if let Ok(Some(head)) = super::claude_cloud::delivery(st, &p, t).await {
+                        if first_time(&t.id, &head) {
+                            let text = format!("[Council] Claude web thread {} pushed {} at {head}. This may be a checkpoint. Confirm completion on Claude before review.", t.number, t.branch.as_deref().unwrap_or_default());
+                            super::note(st, sink, &t.id, &text);
+                            notes.push(text);
+                        }
+                    }
+                }
+            }
             for (thread, key, text) in findings(&workers, now, s.stall_minutes) {
                 if first_time(&thread, &key) {
                     notes.push(text);

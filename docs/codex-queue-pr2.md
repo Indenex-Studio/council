@@ -1,9 +1,9 @@
 # Codex queue integration with Studio PR #2
 
-Tested in a disposable copy of PR #2 at `fea4a0bff676c0bb14a10e5948336dfd77bbdfa4`
-with the Codex queue from `38ca15751c154bd9cd6f3ba0b6bb1eddd9575b96`.
-The common Studio base was `6e9e121435fa98126f341ca1e4dcf2f07d52d0b8`.
-The standalone branch still ends at migration 20. These changes apply to the combined tree.
+Integrated Studio main `7c9a3479147d88c45d78f40d99be3422bbfe44b5` (PR #2)
+with the standalone monitor and persistent queue. Passive Codex restore does
+not require a launcher clone. The first explicit follow-up prepares the new
+repository/base-specific path if missing. Each dispatch verifies its origin.
 
 ## Upgrade paths
 

@@ -143,7 +143,9 @@ async fn coordinator_runs_workers_through_mcp() {
 
     // The coordinator's tools, through the real helper binary and socket.
     let spec = projects::worker_spec(&st, &st.store.thread(&coord.id).unwrap()).await.unwrap();
-    let launch = spec.mcp.clone().expect("coordinator has Council's tools");
+    // Main defers grants until registration. A preview must not mint one.
+    assert!(spec.mcp.is_none());
+    let launch = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Coordinator, &project.id, &coord.id).unwrap();
     assert_eq!(launch.args, ["mcp"]);
     let mut h = Helper::start(&launch.env);
     let init = h.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
@@ -220,11 +222,12 @@ async fn coordinator_runs_workers_through_mcp() {
     let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &coord.id).unwrap();
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": false, "summary": "Missing tests for the login path."}));
+    let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Looks good; tests pass."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -237,9 +240,12 @@ async fn coordinator_runs_workers_through_mcp() {
     projects::git::git(&wt, &["add", "."]).unwrap();
     projects::git::git(&wt, &["commit", "-qm", "more"]).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
-    assert!(err && out.contains("new commits since the review"), "{out}");
+    assert!(err && out.contains("Review it again"), "{out}");
     // Graphical work also needs the user's visual sign-off of the current commit.
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "passed": true, "summary": "Re-reviewed."}));
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Stale"}));
+    assert!(err && out.contains("branch moved"), "{out}");
+    let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": current, "passed": true, "summary": "Re-reviewed."}));
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
@@ -255,12 +261,12 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(err && out.contains("home folder"), "{out}");
     // The user asks for changes, then approves.
     let coord_thread = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
-    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id).unwrap();
+    let d = st.store.request_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id, &current).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "More cracks on the arches").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "changes");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("asked for changes") && out.contains("More cracks"), "{out}");
-    let d = st.store.add_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", &[vid.clone()], &w1id).unwrap();
+    let d = st.store.request_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge now?", &[vid.clone()], &w1id, &current).unwrap();
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Approve").await.unwrap();
     assert_eq!(st.store.visual(&vid).unwrap().status, "approved");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
@@ -268,7 +274,9 @@ async fn coordinator_runs_workers_through_mcp() {
     st.store.set_thread_visual(&w1id, false).unwrap();
     // A worker may only open its own PR; it can't review itself.
     let w2spec = projects::worker_spec(&st, &st.store.thread(&w2id).unwrap()).await.unwrap();
-    let mut wk = Helper::start(&w2spec.mcp.unwrap().env);
+    assert!(w2spec.mcp.is_none());
+    let tools = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Worker, &project.id, &w2id).unwrap();
+    let mut wk = Helper::start(&tools.env);
     wk.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let (err, out) = wk.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("only open their own"), "{out}");
@@ -360,7 +368,9 @@ async fn coordinator_runs_workers_through_mcp() {
     let r = bad.call("tools/list", json!({}));
     assert_eq!(r["error"]["code"], -32001);
     let wspec = projects::worker_spec(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
-    let mut wh = Helper::start(&wspec.mcp.unwrap().env);
+    assert!(wspec.mcp.is_none());
+    let tools = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Worker, &project.id, &w1id).unwrap();
+    let mut wh = Helper::start(&tools.env);
     let (err, out) = wh.tool("spawn_worker", json!({"title": "x", "task": "y"}));
     assert!(err && out.contains("isn't available"), "{out}");
     let (err, _) = wh.tool("create_artifact", json!({"title": "W", "kind": "md", "content": "w"}));

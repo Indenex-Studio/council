@@ -6,6 +6,16 @@ esac
 echo "$*" >> calls
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
+case "$msg" in
+  conflict-new|conflict-resume)
+    if [ "$msg" = conflict-resume ]; then
+      [ "$2" = resume ] && [ "$id" = cloud-thread-1 ] || exit 2
+    else
+      printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}'
+    fi
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-2"}' '{"type":"turn.completed","usage":{}}'
+    exit 0;;
+esac
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 case "$msg" in
   busy-once*) if [ ! -f accepted ]; then touch accepted; echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;

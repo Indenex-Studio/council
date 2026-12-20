@@ -103,6 +103,7 @@
   const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
   const observed = (time: number | null) => time ? new Date(time).toLocaleString() : "none";
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
+  const claudeWeb = $derived(t?.cloud && t.backend === "claude");
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
 
   async function loadChanges() {
@@ -126,7 +127,7 @@
   });
 
   async function send() {
-    if (!timeline.canAct || draft.posting || !draft.text.trim() || !t || t.status === "done") return;
+    if (!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || !draft.text.trim() || !t || t.status === "done") return;
     const m = draft.text;
     const revision = draft.revision;
     draft.posting = true;
@@ -203,7 +204,7 @@
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
-        {#if t.cloud}<span class="chip cloud" title="A Codex cloud task: runs on OpenAI's machines, not this computer">☁ Cloud</span>{/if}
+        {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
         <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>
@@ -244,26 +245,33 @@
         </div>
       {/if}
       <div class="row actions">
-        {#if busy}
+        {#if claudeWeb}
+          {#if t.session_id}
+            <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.openClaudeCloud(t.session_id!))}>Read replies or stop on Claude ↗</button>
+            <button disabled={!timeline.canAct || busy} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Check GitHub delivery</button>
+          {:else}
+            <span class="small muted">No verified session. Check claude.ai/code before starting another worker.</span>
+          {/if}
+        {:else if busy}
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if timeline.runningKnown && !v.running && t.status !== "done"}
           <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>{t.cloud && t.backend === "codex" ? "Restore monitor" : "Resume"}</button>
         {/if}
-        <button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>
+        {#if !t.cloud}<button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
-        {#if t.status !== "done"}<button class="ghost" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadMarkDone(id))}>Mark done</button>{/if}
-        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" disabled={!timeline.canAct} onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>Push and open PR</button>{/if}
+        {#if t.status !== "done"}<button class="ghost" disabled={!timeline.canAct || (claudeWeb && busy)} onclick={() => timeline.mutate(() => api.threadMarkDone(id))}>Mark done</button>{/if}
+        {#if app.settings?.github_enabled && t.branch && project?.github_repo && !t.pr_url}<button class="ghost" disabled={!timeline.canAct} onclick={() => { prOpen = !prOpen; prTitle = t.title; }}>{t.cloud ? "Open reviewed draft" : "Push and open draft"}</button>{/if}
         {#if app.settings?.github_enabled && t.issue && project?.github_repo}<button class="ghost" disabled={!timeline.canAct} onclick={release} title="Remove the claimed labels and comment RELEASE">Release issue</button>{/if}
         <span class="grow"></span>
-        <button class="ghost danger" onclick={remove} disabled={!timeline.canAct || !timeline.gitReady}>Remove</button>
+        <button class="ghost danger" onclick={remove} disabled={!timeline.canAct || !timeline.gitReady || (claudeWeb && busy)}>Remove</button>
       </div>
       {#if prOpen && timeline.canAct}
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
-          <button class="primary" disabled={!timeline.canAct} onclick={openPr}>Push and open PR</button>
-          <span class="small muted grow">Pushes {t.branch}, opens a PR into {t.base} with “Built by {t.backend === "codex" ? "Codex" : "Claude"}”, the lane label and the worker's last summary. Council never merges.</span>
+          <button class="primary" disabled={!timeline.canAct} onclick={openPr}>{t.cloud ? "Open reviewed draft" : "Push and open draft"}</button>
+          <span class="small muted grow">{#if t.cloud}Council verifies the reviewed commit and leaves the PR in draft.{:else}Pushes the reviewed commit to {t.branch} and opens a draft into {t.base}.{/if} Check the current SHA on GitHub before marking it ready.</span>
         </div>
       {/if}
       {#if shown}
@@ -373,7 +381,7 @@
             </div>
           {:else if i.kind === "review"}
             <div class="approval card review" class:passed={i.status === "passed"} class:failed={i.status === "failed"}>
-              <div class="small muted">Review by {i.label} · {i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
+              <div class="small muted">Review by {i.label} · {i.status === "stale" ? "stale" : i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
               <Markdown text={i.text} />
             </div>
           {:else if i.kind === "note"}
@@ -414,8 +422,8 @@
 
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card">
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
+      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || (claudeWeb && !t.session_id) || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
 {/if}

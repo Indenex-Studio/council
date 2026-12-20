@@ -15,6 +15,7 @@ export function progressPatch(e: ThreadEvent): Progress | undefined {
   if (e.kind === "plan") return { plan: e.plan };
   if (e.kind === "status") {
     const patch: Progress = { status: e.status, error: e.error ?? null };
+    if (e.status === "cloud_pending" && e.session_id) patch.session_id = e.session_id;
     if (e.status !== "working" && e.status !== "waiting_for_you") patch.last_activity = null;
     return patch;
   }

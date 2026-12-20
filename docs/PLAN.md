@@ -443,9 +443,9 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   When a turn ends, Council notes the branch's commit on GitHub. Reviews,
   sign-offs and `open_pr` use that remote commit (`current_head`); the PR is created for the pushed
   branch. Cloud workers don't count toward the local worker limit, can't use Council's tools or local
-  apps, and graphical work can't run in the cloud. Claude Code cloud sessions can be started (only
-  interactively, through a pseudo-terminal) and messaged, but their replies can't be read from the CLI,
-  so they aren't wired in yet. Verified for real (`real_cloud`): ~6 minutes, branch pushed.
+  apps, and graphical work can't run in the cloud. Verified for Codex (`real_cloud`) in about six minutes.
+- **Claude Code on the web** uses the same cloud choice and a separate opt-in project default.
+  See [CLI notes](cli-notes.md#claude-cloud-workers) for launch, recovery and delivery checks.
 - **P0 coordination** (from the user's gap analysis):
   - House rules (Settings → Workers): for every worker, plus reviewer and graphical-work rules, placed
     before the project's instructions in local and cloud briefs. "Instructions" on a worker shows

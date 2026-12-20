@@ -201,6 +201,7 @@ pub fn run() {
             commands::thread_pr_state,
             commands::from_issue,
             commands::open_github,
+            commands::open_claude_cloud,
             commands::update_status,
             commands::update_check,
             commands::update_install,
