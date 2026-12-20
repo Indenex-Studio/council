@@ -239,3 +239,38 @@ mod tests {
         assert_eq!(s.accounts().unwrap().len(), 2, "seeding runs only on first start");
     }
 }
+
+#[cfg(test)]
+mod migrate_real_copy {
+    /// Real: migrate a raw copy of an installed Council database (COUNCIL_MIGRATE_DB), then read it.
+    #[test]
+    #[ignore]
+    fn migrates_a_copy_of_an_installed_database() {
+        let path = std::path::PathBuf::from(std::env::var("COUNCIL_MIGRATE_DB").expect("COUNCIL_MIGRATE_DB"));
+        let s = super::Store::open(&path).unwrap();
+        let v: i64 = s.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let projects = s.projects().unwrap();
+        let threads = s.threads(None).unwrap();
+        let ok: String = s.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        println!("MIGRATED user_version={v} projects={} threads={} integrity={ok}", projects.len(), threads.len());
+        assert_eq!(ok, "ok");
+        // Opening again is a no-op.
+        drop(s);
+        let s = super::Store::open(&path).unwrap();
+        assert_eq!(s.threads(None).unwrap().len(), threads.len());
+    }
+}
+
+#[cfg(test)]
+mod settings_real_copy {
+    /// Real: load a copy of an installed settings.toml (COUNCIL_MIGRATE_SETTINGS) unchanged.
+    #[test]
+    #[ignore]
+    fn loads_a_copy_of_installed_settings() {
+        let path = std::path::PathBuf::from(std::env::var("COUNCIL_MIGRATE_SETTINGS").expect("COUNCIL_MIGRATE_SETTINGS"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let s = crate::settings::Settings::load(&path).unwrap();
+        println!("SETTINGS auto_approve={} delegates={} resume={}", s.auto_approve, s.coordinator_delegates, s.resume_after_restart);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "loading never rewrites the file");
+    }
+}
