@@ -1,5 +1,8 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
+pub mod autopilot;
+#[cfg(test)]
+mod autopilot_tests;
 pub mod cloud;
 mod cloud_failure;
 pub mod claude_cloud;
@@ -586,6 +589,7 @@ async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<St
     (features, mcp)
 }
 
+#[derive(Clone)]
 pub struct NewThread {
     pub project_id: String,
     pub title: String,

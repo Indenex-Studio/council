@@ -511,6 +511,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
+            if was_running && ch.new == "idle" {
+                super::autopilot::advance(st, sink, &t.id).await;
+            }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
                 "stopped" if codex_cloud && was_running => Some("stopped local monitoring. The Codex task may continue remotely.".into()),
