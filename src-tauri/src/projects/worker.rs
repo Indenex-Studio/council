@@ -253,6 +253,8 @@ struct Ctx {
     generation: i64,
     kind: BackendKind,
     account_id: String,
+    cloud: bool,
+    cloud_env: Option<String>,
     label: String,
     status: String,
     // Local to the event stream. CLI session IDs span multiple turns.
@@ -287,6 +289,8 @@ impl Ctx {
             generation: thread.generation,
             kind: account.kind,
             account_id: account.id.clone(),
+            cloud: false,
+            cloud_env: None,
             label: account.name.clone(),
             status: "starting".into(),
             stream_turn: uuid::Uuid::new_v4().to_string(),
@@ -319,7 +323,14 @@ impl Ctx {
             self.stream_message = None;
         }
         super::status_changed(&self.st, &self.thread_id, &old, s);
-        emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error, "turn_id": self.stream_turn}));
+        let mut event = json!({"status": s, "error": error, "turn_id": self.stream_turn});
+        if self.cloud {
+            let Ok(t) = self.st.store.thread(&self.thread_id) else { return };
+            if t.generation != self.generation { return; }
+            event["local_status"] = json!(s);
+            event["cloud_status"] = json!(t.cloud_status);
+        }
+        emit(&self.sink, &self.thread_id, "status", event);
     }
 
     fn add(&self, kind: &str, label: &str, text: &str, data: Option<Value>, status: Option<&str>, ref_: Option<&str>) -> Option<Item> {
@@ -329,6 +340,7 @@ impl Ctx {
     }
 
     fn activity(&self, text: &str) {
+        if self.cloud { return; } // CloudMonitor owns provider activity and its age.
         let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if !line.is_empty() {
             let text: String = line.chars().take(200).collect();
@@ -910,8 +922,7 @@ impl CloudLaunch {
     }
 }
 
-/// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
-/// follow-up when resuming.
+/// Create a task once, restore a local observer, or queue an explicit follow-up.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
     super::cloud::check_profile(&thread.profile)?;
@@ -957,6 +968,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         generation: thread.generation,
         kind: BackendKind::Codex,
         account_id: launch.account.id.clone(),
+        cloud: true,
+        cloud_env: launch.env.clone(),
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         stream_turn: uuid::Uuid::new_v4().to_string(),
@@ -984,15 +997,15 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         }
     }
     let mut monitor = thread.cloud_monitor.unwrap_or_default();
+    monitor.restore_clock(thread.started_at, now_ms());
     let mut retries = 0;
     if initial.is_none() && !drain {
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
-        monitor.passive = true;
+        // The registration transaction already detached the old generation.
+        publish(&ctx, &monitor)?;
         if monitor.state == "completed" {
-            publish(&ctx, &monitor)?;
             ctx.set_status("idle", None);
         } else {
-            detached(&ctx, &mut monitor, false)?;
             ctx.set_status("working", None);
         }
     }
@@ -1046,7 +1059,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             }
             if monitor.passive {
                 monitor.passive = false;
-                st.store.save_cloud_monitor(&thread_id, ctx.generation, &monitor)?;
+                publish(&ctx, &monitor)?;
             }
             ctx.set_status("working", None);
         } else {
@@ -1064,10 +1077,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             }
             events::begin(&st.store, &thread_id, Some(&thread.project_id), &launch.account, Some(thread.generation), launch.model.as_deref(), None)?;
         }
-        if retries == 0 && !monitor.disconnected {
-            monitor.since = now_ms();
-            monitor.warned = false;
-        }
+        // A local attempt, help check or retry provides no provider evidence.
+        monitor.stream_generation = None;
+        monitor.disconnected = true;
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
         let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
@@ -1095,6 +1107,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             CloudTurn::Busy => {
                 // Only this explicit rejection establishes that the prompt was not accepted.
                 monitor.last_busy = Some(now_ms());
+                monitor.stream_generation = None;
                 monitor.state = "busy".into();
                 publish(&ctx, &monitor)?;
                 if item.is_some() && retries < 3 {
@@ -1124,7 +1137,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
     }
     if ctx.status != "failed" {
         if ctx.status == "working" {
-            monitor.state = "unknown".into();
+            monitor.detach(now_ms());
             publish(&ctx, &monitor)?;
         }
         ctx.set_status("stopped", None);
@@ -1134,22 +1147,21 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
 }
 
 fn publish(ctx: &Ctx, monitor: &CloudMonitor) -> Result<()> {
-    ctx.st.store.save_cloud_monitor(&ctx.thread_id, ctx.generation, monitor)?;
-    emit(&ctx.sink, &ctx.thread_id, "cloud_monitor", json!({"monitor": monitor, "session_id": ctx.codex_thread}));
+    ctx.st.store.save_codex_observation(&ctx.thread_id, ctx.generation, &ctx.account_id,
+        ctx.codex_thread.as_deref(), ctx.cloud_env.as_deref(), monitor)?;
+    let status = monitor.status(ctx.generation, now_ms());
+    emit(&ctx.sink, &ctx.thread_id, "cloud_monitor", json!({"monitor": monitor,
+        "cloud_status": status, "session_id": ctx.codex_thread}));
     Ok(())
 }
 
 fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
     let now = now_ms();
-    if monitor.since == 0 {
-        monitor.since = monitor.last_activity.filter(|&at| at > 0 && at <= now).unwrap_or(now);
-    }
     if transport {
         monitor.transport_error = Some(now);
     }
     let notify = !monitor.disconnected;
-    monitor.disconnected = true;
-    monitor.state = if monitor.warned { "stale" } else { "unknown" }.into();
+    monitor.detach(now);
     publish(ctx, monitor)?;
     if notify {
         ctx.add("system", "Council", "No live cloud stream. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.", None, None, None);
@@ -1158,11 +1170,13 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()
 }
 
 fn quiet_timer(monitor: &CloudMonitor) -> tokio::time::Sleep {
-    let age = now_ms().saturating_sub(monitor.since).max(0) as u64;
-    tokio::time::sleep(std::time::Duration::from_millis((45 * 60_000u64).saturating_sub(age)))
+    let age = monitor.inactivity_ms(now_ms()).unwrap_or_default();
+    let remaining = (CloudMonitor::QUIET_MS - age).max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(remaining))
 }
 
 async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
+    if monitor.warned || !monitor.quiet(now_ms()) { return Ok(()); }
     monitor.warned = true;
     monitor.state = "stale".into();
     publish(ctx, monitor)?;
@@ -1220,6 +1234,63 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(5), output).await else { return false };
     let help = String::from_utf8_lossy(&out.stdout);
     out.status.success() && ["--cloud", "--json"].iter().all(|flag| help.split_whitespace().any(|word| word == *flag))
+}
+
+/// One signed-in exec invocation. The CLI can reuse item IDs on a new
+/// explicit turn. Within a stream a duplicate phase never renews evidence.
+#[derive(Default)]
+struct CloudStream {
+    matched: bool,
+    started: bool,
+    seen: std::collections::HashSet<(String, bool)>,
+}
+
+impl CloudStream {
+    // The caller verifies every receipt against the pinned session first.
+    fn observe(&mut self, m: &mut CloudMonitor, v: &Value, generation: i64, now: i64) -> bool {
+        let kind = v["type"].as_str().unwrap_or_default();
+        match kind {
+            "thread.started" if !self.matched => {
+                self.matched = true;
+                m.stream_generation = Some(generation);
+            }
+            _ if !self.matched => return false,
+            "turn.started" if !self.started => {
+                self.started = true;
+                m.disconnected = false;
+                m.state = if m.quiet(now) { "stale" } else { "live" }.into();
+            }
+            "item.started" | "item.completed" => {
+                let Some(id) = v["item"]["id"].as_str().filter(|s| !s.trim().is_empty()) else { return false };
+                let Some(ty) = v["item"]["type"].as_str().filter(|s| !s.trim().is_empty()) else { return false };
+                let completed = kind == "item.completed";
+                if self.seen.contains(&(id.to_owned(), true)) || !self.seen.insert((id.to_owned(), completed)) {
+                    return false;
+                }
+                self.started = true;
+                m.disconnected = false;
+                m.state = "live".into();
+                m.since = now;
+                m.last_activity = Some(now);
+                m.warned = false;
+                m.activity = Some(match ty {
+                    "agent_message" => "Assistant message",
+                    "command_execution" => "Command",
+                    "file_change" => "File change",
+                    "todo_list" => "Plan",
+                    _ => "Task activity",
+                }.into());
+            }
+            "turn.completed" => {
+                m.state = "completed".into();
+                m.disconnected = true;
+                m.stream_generation = None;
+            }
+            _ => return false,
+        }
+        m.last_event = Some(now);
+        true
+    }
 }
 
 /// None means Stop won before spawn. Only a spawned prompt can have
@@ -1343,24 +1414,21 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut done = false;
     let mut failed = false;
     let mut busy = false;
-    let mut started = false;
-    let mut seen = std::collections::HashSet::new();
+    let mut ambiguous = false;
+    let mut stream = CloudStream::default();
     loop {
         tokio::select! {
             _ = quiet_timer(monitor), if !monitor.warned && !done && !failed => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                    let kind = v["type"].as_str().unwrap_or("");
-                    if kind == "error" || kind == "turn.failed" {
-                        let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
-                        busy |= rejected_busy(message);
-                        if kind == "turn.failed" && !busy && !stream_error(message) {
-                            failed = true;
-                        }
+                    let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                        ambiguous = true;
                         continue;
-                    }
-                    if kind == "thread.started" {
+                    };
+                    let kind = v["type"].as_str().unwrap_or("");
+                    // Even a late conflicting ID quarantines the session.
+                    // A saved argv ID cannot authenticate a new stream.
+                    if kind == "thread.started" || (v.get("thread_id").is_some() && ctx.codex_thread.is_some()) {
                         let id = v["thread_id"].as_str().unwrap_or_default();
                         if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, ctx.generation, id) {
                             terminate(pid);
@@ -1371,47 +1439,26 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.codex_thread.get_or_insert_with(|| id.to_owned());
                     }
                     if done || failed { continue; }
-                    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
-                    let now = now_ms();
-                    match kind {
-                        "thread.started" => {}
-                        "turn.started" => {
-                            if started { continue; }
-                            started = true;
-                            monitor.state = "live".into();
-                            monitor.disconnected = false;
-                            monitor.since = now;
-                            monitor.warned = false;
+                    if kind == "error" || kind == "turn.failed" {
+                        let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
+                        if rejected_busy(message) && !stream_error(message) {
+                            busy = true;
+                        } else if stream.matched && kind == "turn.failed" && !stream_error(message) && !busy {
+                            failed = true;
+                        } else {
+                            ambiguous = true;
                         }
-                        "item.started" | "item.completed" => {
-                            // Exec item IDs can repeat in a subsequent turn.
-                            if let Some(id) = v["item"]["id"].as_str().filter(|s| !s.is_empty()) {
-                                if !seen.insert((kind.to_owned(), id.to_owned())) { continue; }
-                            }
-                            started = true;
-                            monitor.disconnected = false;
-                            monitor.state = "live".into();
-                            monitor.since = now;
-                            monitor.warned = false;
-                            monitor.last_activity = Some(now);
-                            monitor.activity = Some(match v["item"]["type"].as_str() {
-                                Some("agent_message") => "Assistant message",
-                                Some("command_execution") => "Command",
-                                Some("file_change") => "File change",
-                                Some("todo_list") => "Plan",
-                                _ => "Task activity",
-                            }.into());
-                        }
-                        "turn.completed" if ctx.codex_thread.is_some() => {
-                            done = true;
-                            monitor.state = "completed".into();
-                            monitor.disconnected = false;
-                            monitor.warned = false;
-                        }
-                        _ => continue,
+                        continue;
                     }
-                    monitor.last_event = Some(now);
+                    if !stream.observe(monitor, &v, ctx.generation, now_ms()) {
+                        // Unbound or malformed output could indicate acceptance.
+                        // Never let a subsequent diagnostic cause a replay.
+                        ambiguous |= kind != "thread.started";
+                        continue;
+                    }
+                    done = kind == "turn.completed";
                     publish(ctx, monitor)?;
+                    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
                     for e in codex::parse_exec_line(&l) {
                         ctx.apply(e);
                     }
@@ -1445,12 +1492,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if done {
         return Ok(Some(CloudTurn::Done));
     }
-    if resume && !started && !failed && (busy || rejected_busy(&err)) {
+    if resume && !stream.started && !failed && !ambiguous && !stream_error(&err)
+        && (busy || rejected_busy(&err)) {
         return Ok(Some(CloudTurn::Busy));
     }
-    if failed && !stream_error(&err) {
+    if failed && !ambiguous && !stream_error(&err) {
         monitor.last_event = Some(now_ms());
         monitor.state = "failed".into();
+        monitor.disconnected = true;
+        monitor.stream_generation = None;
         publish(ctx, monitor)?;
         return Ok(Some(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into())));
     }
@@ -1462,6 +1512,39 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn cloud_stream_requires_receipt_and_only_new_items_end_silence() {
+        let at = 1_000_000;
+        let late = at + 65 * 60_000;
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let turn = json!({"type":"turn.started"});
+        let item = json!({"type":"item.completed","item":{"id":"i1","type":"agent_message"}});
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor { since: at, last_activity: Some(at), warned: true, ..Default::default() };
+        m.detach(late);
+        for unbound in [&turn, &item, &json!({"type":"turn.completed"})] {
+            assert!(!stream.observe(&mut m, unbound, 3, late));
+        }
+        assert_eq!(m.last_event, None);
+        assert!(stream.observe(&mut m, &receipt, 3, late));
+        assert!(stream.observe(&mut m, &turn, 3, late));
+        assert!(!stream.observe(&mut m, &receipt, 3, late + 1));
+        assert!(!stream.observe(&mut m, &turn, 3, late + 1));
+        assert!(!stream.observe(&mut m, &json!({"type":"item.completed","item":{}}), 3, late + 1));
+        assert_eq!(m.last_event, Some(late));
+        assert_eq!(m.status(3, late).provider_status, "stale");
+        assert_eq!(m.progress_age_minutes(late), Some(65));
+        assert!(m.warned);
+        assert!(stream.observe(&mut m, &item, 3, late + 2));
+        assert_eq!(m.status(3, late + 2).connectivity, "confirmed");
+        assert!(!m.warned);
+        assert!(!stream.observe(&mut m, &item, 3, late + 3));
+        let reordered = json!({"type":"item.started","item":{"id":"i1","type":"agent_message"}});
+        assert!(!stream.observe(&mut m, &reordered, 3, late + 4));
+        assert_eq!((m.since, m.last_event, m.last_activity), (late + 2, Some(late + 2), Some(late + 2)));
+        assert_eq!(m.status(3, late + 2 + 65 * 60_000).provider_progress_age_minutes, Some(65));
+    }
 
     #[test]
     fn stream_turn_changes_after_completion_but_not_on_approval_or_steering() {

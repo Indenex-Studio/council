@@ -1042,12 +1042,22 @@ impl Store {
         )? == 1)
     }
 
-    // A local observation must not advance the worker's progress timestamp.
+    #[cfg(test)]
     pub fn save_cloud_monitor(&self, id: &str, generation: i64, monitor: &CloudMonitor) -> Result<()> {
+        let t = self.thread(id)?;
+        self.save_codex_observation(id, generation, t.account_id.as_deref().unwrap_or_default(),
+            t.session_id.as_deref(), t.cloud_env.as_deref(), monitor)
+    }
+
+    // A local observation must not advance updated_at. Bind every write,
+    // including a late provider event, to the actual launch destination.
+    pub(crate) fn save_codex_observation(&self, id: &str, generation: i64, account: &str,
+        session: Option<&str>, env: Option<&str>, monitor: &CloudMonitor) -> Result<()> {
         if self.conn().execute(
             "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1
-                AND backend='codex' AND cloud_phase='sent'",
-            params![id, generation, serde_json::to_string(monitor)?],
+                AND backend='codex' AND cloud_phase='sent' AND account_id=?4
+                AND session_id IS ?5 AND cloud_env IS ?6 AND profile IN ('edit_in_worktree','edit_and_push')",
+            params![id, generation, serde_json::to_string(monitor)?, account, session, env],
         )? != 1 {
             bail!("Cloud worker changed during monitoring");
         }
