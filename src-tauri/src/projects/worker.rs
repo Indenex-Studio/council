@@ -331,16 +331,8 @@ impl Ctx {
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
-                    let mode = self.st.settings().auto_approve;
-                    let auto = if coordinator {
-                        None
-                    } else if mode == "reads" || mode == "routine" {
-                        super::routine::read_only(&tool, &input).map(|c| ("a read-only command", c)).or_else(|| super::routine::stdin_routine(&input).map(|c| ("input to a terminal it already started", c))).or_else(|| {
-                            (mode == "routine").then(|| super::routine::routine(&tool, &input)).flatten().map(|c| ("a routine command", c))
-                        })
-                    } else {
-                        None
-                    };
+                    let s = self.st.settings();
+                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input);
                     if let Some((what, cmd)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {

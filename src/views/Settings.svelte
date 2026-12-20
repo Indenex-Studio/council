@@ -369,12 +369,16 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Coordinator</span>
       <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
-      <label for="aa">Approve by itself<span class="small muted block">Worker requests Council answers without asking you. Never: pushing, deleting, the network, sudo, or reading sign-ins and other secrets.</span></label>
-      <select id="aa" bind:value={draft.auto_approve}>
-        <option value="reads">Read-only commands (find, ls, grep, cat, git log…)</option>
-        <option value="routine">Also routine work (builds, tests, commits, moving files in the repo)</option>
-        <option value="off">Nothing: ask me every time</option>
-      </select>
+      <label for="aa">Approve by itself<span class="small muted block">Worker requests Council answers without asking you. "Read-only" and "routine" never cover pushing, deleting, the network, sudo, or reading sign-ins and other secrets. "Everything" covers all of it; visual sign-offs and the coordinator's questions still come to you.</span></label>
+      <div class="col">
+        <select id="aa" bind:value={draft.auto_approve}>
+          <option value="reads">Read-only commands (find, ls, grep, cat, git log…)</option>
+          <option value="routine">Also routine work (builds, tests, commits, moving files in the repo)</option>
+          <option value="all">Everything: never ask me about worker requests</option>
+          <option value="off">Nothing: ask me every time</option>
+        </select>
+        {#if draft.auto_approve === "all"}<span class="small warn-text">Workers can push, delete, use the network and run anything without asking. Only visual sign-offs and questions reach you.</span>{/if}
+      </div>
       <span>Web research</span>
       <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files still reach only Allowed websites)</label>
       <span>Index</span>
@@ -559,4 +563,6 @@
   .cands { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px; }
   .ok-text { color: var(--ok); }
   .error-box { margin-top: 8px; }
+  .warn-text { color: var(--bad); }
+  .col { display: flex; flex-direction: column; gap: 4px; }
 </style>

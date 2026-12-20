@@ -880,6 +880,19 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
     }
 }
 
+/// Approve every request still waiting from a running session, as "Approve by itself: Everything"
+/// would have (a delegating coordinator's own requests excepted).
+pub async fn approve_waiting(st: &Arc<AppState>) {
+    let delegates = st.settings().coordinator_delegates;
+    for (tid, iid) in st.store.open_approvals().unwrap_or_default() {
+        let Ok(t) = st.store.thread(&tid) else { continue };
+        if (t.kind == "coordinator" && delegates) || !is_running(st, &tid).await {
+            continue;
+        }
+        let _ = answer(st, &tid, &iid, true, false).await;
+    }
+}
+
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
     if is_running(&st, thread_id).await {
