@@ -49,8 +49,8 @@ pub(crate) enum Verdict {
 
 #[derive(Clone, Copy)]
 struct View<'a> {
-    current: gate::Current<'a>,
-    policy: gate::Policy<'a>,
+    current: Option<gate::Current<'a>>,
+    policy: Option<gate::Policy<'a>>,
     receipts: &'a [gate::Receipt<'a>],
     evidence: gate::Evidence<'a>,
     reviews: gate::Reviews<'a>,
@@ -58,8 +58,8 @@ struct View<'a> {
 }
 
 impl gate::Host for View<'_> {
-    fn current(&self) -> Option<gate::Current<'_>> { Some(self.current) }
-    fn policy(&self) -> Option<gate::Policy<'_>> { Some(self.policy) }
+    fn current(&self) -> Option<gate::Current<'_>> { self.current }
+    fn policy(&self) -> Option<gate::Policy<'_>> { self.policy }
     fn receipts(&self) -> Option<&[gate::Receipt<'_>]> { Some(self.receipts) }
     fn evidence(&self) -> gate::Evidence<'_> { self.evidence }
     fn reviews(&self) -> gate::Reviews<'_> { self.reviews }
@@ -209,7 +209,7 @@ pub(crate) fn evaluate(
         project: target.scope.project, trust_domain: target.scope.trust_domain,
     };
     let fallback = View {
-        current, policy, reviews, approval,
+        current: Some(current), policy: Some(policy), reviews, approval,
         receipts: &[], evidence: gate::Evidence::RequiresVerification,
     };
     // T214 has ten recipes. These bounds apply to the trusted plan and
@@ -253,8 +253,40 @@ pub(crate) fn evaluate(
         let complete = batch.len() == count && approval.is_some()
             && matches_batch(&candidate, plan, &originals);
         View {
-            current, policy, reviews, approval, receipts: &receipts,
+            current: Some(current), policy: Some(policy), reviews, approval, receipts: &receipts,
             evidence: project(&result, target, &attestations, complete),
         }.decide(journal)
     })
+}
+
+/// Diagnostic-only path for the disconnected CLI. Submitted documents must
+/// never populate the host snapshot or enter the authenticated handoff.
+pub(crate) fn disconnected(
+    candidate: Candidate<'_>,
+    cache: &mut ev::BlobCache<impl ev::BlobStore>,
+    journal: &mut impl gate::Storage,
+) -> (Verdict, &'static str) {
+    let trust = ev::Trust {
+        scope: ev::Scope { project: "offline", trust_domain: "unverified" },
+        now: UNIX_EPOCH, current_plan: None, head_generation: 0,
+        inputs: BTreeMap::new(), runs: BTreeMap::new(), costs: BTreeMap::new(),
+        approval: None,
+    };
+    let (evidence, diagnostic) = if candidate.plan.is_empty() {
+        (gate::Evidence::RequiresVerification, "missing_plan")
+    } else {
+        match ev::evaluate(candidate.plan, candidate.results, &trust, cache) {
+            Ok(e) if e.decision["status"] == "requires_verification"
+                && e.aggregate.is_none() && e.components.is_empty() =>
+                (gate::Evidence::RequiresVerification, "missing_evidence"),
+            Ok(_) => (gate::Evidence::Blocked, "blocked"),
+            Err(_) => (gate::Evidence::Blocked, "invalid_plan"),
+        }
+    };
+    // An unauthenticated negative cannot become a durable ConfirmedFailure.
+    let view = View {
+        current: None, policy: None, receipts: &[], evidence,
+        reviews: gate::Reviews::Unknown, approval: None,
+    };
+    (view.decide(journal), diagnostic)
 }

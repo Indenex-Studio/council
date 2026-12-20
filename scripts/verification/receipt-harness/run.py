@@ -129,8 +129,8 @@ def check_lock(original, reduced, extra_pins=frozenset()):
         raise Stop("invalid_input", "dependency set differs from the pinned lock")
 
 
-def tool_environment(work):
-    required = ["git", "rustc", "cargo", "cc", "/usr/bin/printf"]
+def tool_environment(work, *, fixtures=True):
+    required = ["git", "rustc", "cargo", "cc"] + (["/usr/bin/printf"] if fixtures else [])
     missing = [name for name in required if not shutil.which(name)]
     if missing:
         raise Stop("missing_tool", ", ".join(missing))
@@ -141,7 +141,9 @@ def tool_environment(work):
     env.update(TMPDIR=str(work), CARGO_TARGET_DIR=str(work / "target"), LC_ALL="C",
                CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0", CARGO_PROFILE_TEST_DEBUG="0",
                RUSTUP_AUTO_INSTALL="0")
-    for name in ["git", "cargo", "rustc", "/usr/bin/printf"]:
+    for name in required:
+        if name == "cc":
+            continue
         flags = ["--no-lazy-fetch", "--no-replace-objects"] if name == "git" else []
         probe = command([name, *flags, "--version"], work, env, 5)
         if probe.returncode or (name == "/usr/bin/printf" and b"GNU coreutils" not in probe.stdout):
