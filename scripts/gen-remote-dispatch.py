@@ -14,7 +14,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src-tauri
 DESKTOP_ONLY = {
     "optimization_snapshot",
     "orchestration_subscription", "orchestration_get", "orchestration_set", "orchestration_preview",
-    "orchestration_holds", "orchestration_hold_acknowledge",
+    "orchestration_holds", "orchestration_hold_acknowledge", "orchestration_dashboard",
     "orchestration_migration_preview",
     "clipboard_image", "account_add", "account_remove", "artifact_export", "artifact_open_external", "pane_popout",
     "selftest_mode", "selftest_artifact", "selftest_probe", "selftest_report", "file_open_external",

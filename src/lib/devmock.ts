@@ -1,6 +1,7 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import { mockDashboard } from "./dashboardMock";
 
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -383,6 +384,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return null;
       }
       case "seat_stop": case "seat_interrupt": return null;
+      case "orchestration_dashboard": return mockDashboard(Date.now());
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };

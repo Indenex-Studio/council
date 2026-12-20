@@ -818,6 +818,30 @@ export interface MigrationPreview {
   routes: MigrationRoute[];
 }
 
+export type DashStage =
+  | "blocked" | "ready" | "running" | "reviewing" | "needs_you" | "awaiting_review" | "in_review"
+  | "correcting" | "verified" | "reviewed" | "done" | "failed" | "stopped" | "limited";
+export interface DashVerdict { passed: boolean; commit: string | null; summary: string; by_thread: string | null; at: number }
+export interface DashTask {
+  id: string; number: number; title: string; status: string; stage: DashStage;
+  backend: BackendKind; model: string | null; cloud: boolean; task_kind: string | null; priority: number | null;
+  review_of: string | null; dependencies: string[]; blocked_by: string[]; reviewers: string[];
+  queue_phase: string | null; attempts: number; started_at: number | null; updated_at: number | null;
+  last_activity: string | null; error: string | null; branch: string | null; pr_url: string | null;
+  latest_review: DashVerdict | null; reviews_passed: number; reviews_failed: number; ready_since: number | null;
+}
+export interface DashSummary {
+  total: number; stages: Partial<Record<DashStage, number>>; running: number; local_running_all: number;
+  max_workers: number; free_slots: number; idle_ready: number; oldest_ready_ms: number | null;
+  reviews_passed: number; reviews_failed: number; awaiting_correction: number; retries: number;
+}
+export interface OrchestrationDashboard {
+  project_id: string; generated_at: number; auto_approve: string; summary: DashSummary; tasks: DashTask[];
+  edges: { from: string; to: string; kind: "dependency" | "review" }[];
+  seats: { kind: string; status: string; backend: BackendKind; updated_at: number | null }[];
+  actions: { thread_id: string; action: string; sha: string; detail: string | null; at: number }[];
+}
+
 export const api = {
   orchestrationHolds: (after: number | null) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<{ total: number; holds: DispatchHold[]; next: number | null }>("orchestration_holds", { after }),
@@ -831,6 +855,8 @@ export const api = {
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
+  orchestrationDashboard: (projectId: string) =>
+    isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<OrchestrationDashboard>("orchestration_dashboard", { projectId }),
   orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
   orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),
   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
