@@ -1,0 +1,365 @@
+//! A second supervisor can see the same FIFO page. Only the host that
+//! consumes the durable send right may enter Council's ordinary launch path.
+use super::work_queue as queue;
+use crate::{
+    orchestration::{self, dispatch, planner},
+    state::AppState,
+    store::{Store, Thread},
+};
+use anyhow::{ensure, Context, Result};
+use queue::{Attempt, Eligibility, Entry, Observation, Task};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+fn init(store: &Store) -> Result<()> {
+    let c = store.conn();
+    queue::init(&c)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS optimization_dispatch (
+            id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+            project TEXT NOT NULL, revision TEXT NOT NULL,
+            attempt INTEGER NOT NULL, generation INTEGER NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+// The input is the immutable assignment, not a claim about the output
+// revision or a moving git ref. Include even dependencies outside this queue.
+fn revision(t: &Thread, facts: &Value) -> String {
+    let input = json!([
+        t.project_id,
+        t.id,
+        t.account_id,
+        t.backend,
+        t.model,
+        t.profile,
+        t.created_by,
+        t.title,
+        t.task,
+        t.visual,
+        t.cloud,
+        t.worktree_path,
+        t.branch,
+        t.base,
+        t.cloud_env,
+        t.issue,
+        facts
+    ]);
+    format!("{:x}", Sha256::digest(input.to_string().as_bytes()))
+}
+
+fn enrolled(store: &Store, project: &str, id: &str) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=?)",
+        params![project, id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Direct launches and pre-upgrade parents stay external. Their edges
+/// remain mandatory in dispatch::planner_input. Never invent a parent run.
+pub(crate) fn stage(st: &AppState, t: &Thread) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    let store = &st.store;
+    init(store)?;
+    if enrolled(store, &t.project_id, &t.id)? {
+        return Ok(());
+    }
+    let mut facts = dispatch::facts(store, &t.id)?;
+    let input_revision = revision(t, &facts);
+    let mut dependencies = vec![];
+    for dep in facts["dependencies"].as_array().into_iter().flatten() {
+        let id = dep.as_str().context("Invalid prerequisite")?;
+        if enrolled(store, &t.project_id, id)? {
+            dependencies.push(id.to_owned());
+        }
+    }
+    facts
+        .as_object_mut()
+        .context("Invalid assignment")?
+        .remove("dependencies");
+    facts["provider"] = json!(t.backend);
+    facts["visual"] = json!(t.visual);
+    let account = store.account(t.account_id.as_deref().context("Missing owner")?)?;
+    ensure!(account.kind.as_str() == t.backend, "Worker account changed");
+    let task = Task {
+        project: t.project_id.clone(),
+        id: t.id.clone(),
+        owner: account.id.clone(),
+        next_action: format!("Start authorized thread {}", t.number),
+        input_revision,
+        facts,
+        dependencies,
+    };
+    let host = Host {
+        worker: t.clone(),
+        revision: task.input_revision.clone(),
+        input: None,
+        free_slots: 0,
+        unregistered: Default::default(),
+    };
+    queue::enqueue(&mut store.conn(), &[task], &host)?;
+    Ok(())
+}
+
+/// The FIFO pass selects *one* candidate. Supply only that worker's live
+/// authority and the same reservation snapshot used at registration. No I/O
+/// or store re-entry is permitted inside the queue's SQLite callbacks.
+struct Host {
+    worker: Thread,
+    revision: String,
+    input: Option<Value>,
+    free_slots: usize,
+    unregistered: std::collections::HashSet<String>,
+}
+
+impl queue::Host for Host {
+    fn known_owner(&self, project: &str, owner: &str) -> bool {
+        project == self.worker.project_id && self.worker.account_id.as_deref() == Some(owner)
+    }
+
+    fn eligibility(&self, e: &Entry, all: &[Entry]) -> Option<Eligibility> {
+        let t = &self.worker;
+        self.input.as_ref()?;
+        if e.task.project != t.project_id
+            || e.task.id != t.id
+            || e.task.facts["provider"] != t.backend
+        {
+            return None;
+        }
+        // Never spend capacity a second time while another sender is between
+        // consuming a right and registering its worker.
+        let reserved = all
+            .iter()
+            .filter(|other| {
+                other.task.id != t.id
+                    && matches!(
+                        other.phase,
+                        queue::Phase::Unsent
+                            | queue::Phase::Uncertain
+                            | queue::Phase::LaunchUnknown
+                    )
+                    && self.unregistered.contains(&other.task.id)
+            })
+            .count();
+        Some(Eligibility {
+            owner: t.account_id.clone()?,
+            input_revision: self.revision.clone(),
+            capable: true,
+            approved: true,
+            resources: reserved < self.free_slots,
+        })
+    }
+
+    fn plan(&self, project: &str, tasks: Vec<Value>) -> Value {
+        if project != self.worker.project_id {
+            return Value::Null;
+        }
+        let Some(mut input) = self.input.clone() else {
+            return planner::plan(&json!({"tasks":tasks}));
+        };
+        let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
+            return Value::Null;
+        };
+        if input.is_null() {
+            input = json!({"tasks":[row]});
+        }
+        // Before registration an uncertain launch has no active thread row
+        // yet. Include its project reservation exactly once.
+        if let Some(rows) = input["tasks"].as_array_mut() {
+            for task in tasks.into_iter().filter(|row| {
+                row["id"]
+                    .as_str()
+                    .is_some_and(|id| self.unregistered.contains(id))
+                    && matches!(
+                        row["status"].as_str(),
+                        Some("active" | "uncertain" | "stalled")
+                    )
+            }) {
+                if !rows.iter().any(|v| v["id"] == task["id"]) {
+                    rows.push(task);
+                }
+            }
+        }
+        // Planned workers already have all active peers, full dependency
+        // closure (including non-queue parents) and retry counts in input.
+        planner::plan(&input)
+    }
+}
+
+fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
+    let t = st.store.thread(&selected.id)?;
+    ensure!(
+        t == *selected
+            && t.kind == "worker"
+            && t.status == "queued"
+            && t.generation == 0
+            && t.session_id.is_none(),
+        "Selection changed"
+    );
+    let a = st
+        .store
+        .account(t.account_id.as_deref().context("Missing worker account")?)?;
+    ensure!(a.kind.as_str() == t.backend, "Provider changed");
+    let settings = st.settings();
+    ensure!(
+        settings.heartbeat_minutes > 0 && crate::projects::queue::eligible(st, &t),
+        "Worker held"
+    );
+    orchestration::launch(
+        &st.store,
+        &settings,
+        &a,
+        Some(&t.project_id),
+        Some(&t.id),
+        t.model.as_deref(),
+        None,
+    )?;
+    let input = dispatch::planner_input(st, &t)?.unwrap_or_default();
+    let revision = revision(&t, &dispatch::facts(&st.store, &t.id)?);
+    let free_slots = if t.cloud {
+        usize::MAX
+    } else {
+        (settings.max_workers as usize)
+            .saturating_sub(crate::projects::coordinator::running_workers(st, None))
+    };
+    let unregistered = st.store.conn().prepare(
+        "SELECT q.id FROM optimization_work_queue q JOIN threads t ON t.id=q.id
+         WHERE t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown') AND t.cloud=0"
+    )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(Host {
+        worker: t,
+        revision,
+        input: Some(input),
+        free_slots,
+        unregistered,
+    })
+}
+
+/// Called under queue_lock. A disabled host may still run ordinary T208
+/// launches, but must never bypass an outstanding durable reservation.
+pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
+    let store = &st.store;
+    if st.settings().heartbeat_minutes == 0 {
+        let c = store.conn();
+        let installed: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='optimization_work_queue')",
+            [],
+            |r| r.get(0),
+        )?;
+        return Ok(!installed
+            || !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=?)",
+                params![t.project_id, t.id],
+                |r| r.get::<_, bool>(0),
+            )?);
+    }
+    stage(st, t)?;
+    for dep in dispatch::facts(store, &t.id)?["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let parent = store.thread(dep.as_str().context("Invalid prerequisite")?)?;
+        ensure!(
+            parent.project_id == t.project_id && parent.kind == "worker" && parent.status == "done",
+            "Prerequisite held"
+        );
+        observe(st, &parent)?;
+    }
+    let host = evidence(st, t)?;
+    let Some(entry) = queue::claim_next(&mut store.conn(), &host)? else {
+        return Ok(false);
+    };
+    let attempt = entry.attempt();
+    // Claude web has a receipt but no local worker registration.
+    let generation = t.generation + i64::from(!t.cloud || t.backend != "claude");
+    let prepared = (|| -> Result<bool> {
+        let n = store.conn().execute(
+            "INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
+             SELECT id,project_id,?3,?4,?5 FROM threads WHERE id=?1 AND project_id=?2 AND status='queued' AND generation=0
+             ON CONFLICT(id) DO UPDATE SET attempt=excluded.attempt WHERE attempt < excluded.attempt AND revision=excluded.revision",
+            params![t.id,t.project_id,attempt.input_revision,attempt.generation,generation],
+        )?;
+        ensure!(n == 1, "Queue claim changed");
+        let fresh = evidence(st, t)?;
+        queue::begin_launch(&mut store.conn(), &attempt, &fresh)
+    })();
+    if !matches!(prepared, Ok(true)) {
+        // Only an unsent reservation can be released by this observation.
+        queue::reconcile(&mut store.conn(), &attempt, Observation::AbandonedUnsent)?;
+    }
+    prepared
+}
+
+/// Before any supervisor can send, recover only rights that provably have
+/// not been consumed. A crash after begin_launch always leaves a hold.
+pub(crate) fn recover(st: &AppState) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    init(&st.store)?;
+    let mut c = st.store.conn();
+    let pending = c.prepare(
+        "SELECT q.project,q.id,json_extract(q.definition,'$.input_revision'),q.generation,q.phase
+         FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE t.status='queued' AND q.phase IN ('unsent','uncertain') ORDER BY q.seq LIMIT 32"
+    )?.query_map([], |r| Ok((Attempt {project:r.get(0)?,id:r.get(1)?,input_revision:r.get(2)?,generation:r.get(3)?},r.get::<_,String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (attempt, phase) in pending {
+        let observation = if phase == "unsent" {
+            Observation::AbandonedUnsent
+        } else {
+            Observation::Missing
+        };
+        queue::reconcile(&mut c, &attempt, observation)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn observe(st: &AppState, t: &Thread) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    init(&st.store)?;
+    let attempt = st.store.conn().query_row(
+        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?",
+        params![t.project_id,t.id,t.generation],
+        |r| Ok(Attempt { project: t.project_id.clone(), id:t.id.clone(), input_revision:r.get(0)?, generation:r.get(1)? }),
+    ).optional()?;
+    let Some(attempt) = attempt else {
+        return Ok(());
+    };
+    let current = revision(t, &dispatch::facts(&st.store, &t.id)?);
+    if current != attempt.input_revision {
+        return Ok(());
+    }
+    let mut c = st.store.conn();
+    match t.status.as_str() {
+        "done" => {
+            queue::record_completion(&mut c, &attempt, &current)?;
+        }
+        "failed" => {
+            let observation = if t.cloud
+                && !t
+                    .cloud_monitor
+                    .as_ref()
+                    .is_some_and(|m| m.state == "failed")
+            {
+                Observation::Missing
+            } else {
+                Observation::WorkerDied
+            };
+            queue::reconcile(&mut c, &attempt, observation)?;
+        }
+        "working" | "idle" | "cloud_pending" => {
+            queue::reconcile(&mut c, &attempt, Observation::Running)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}

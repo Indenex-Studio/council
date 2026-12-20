@@ -4,6 +4,7 @@
 pub mod artifacts;
 pub mod backends;
 pub mod orchestration;
+pub mod optimization;
 pub mod chats;
 mod commands;
 pub mod github;
@@ -93,6 +94,9 @@ pub fn run() {
             voice::setup_webview(app.handle());
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
+                if optimization::admission::recover(&st).is_err() {
+                    eprintln!("council: could not reconcile pending launch rights");
+                }
                 if let Err(e) = mcp::serve(st.clone()) {
                     eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
                 }

@@ -328,6 +328,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
+            if matches!(ch.new.as_str(), "done" | "failed" | "idle" | "working" | "cloud_pending") {
+                let _ = crate::optimization::admission::observe(st, &t);
+            }
             let released = (was_running || ch.old == "cloud_pending")
                 && !is_running && ch.new != "cloud_pending";
             if released || matches!(ch.new.as_str(), "done" | "failed") {

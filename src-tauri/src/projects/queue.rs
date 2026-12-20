@@ -1,6 +1,7 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
 use super::{coordinator, dispatch, worker, AppState, Sink, Thread};
+use crate::optimization::admission;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -16,7 +17,15 @@ pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) {
     drain(st, sink, true).await;
 }
 
-fn eligible(st: &AppState, t: &Thread) -> bool {
+pub(super) fn stage(st: &AppState, t: &Thread) {
+    // The authorized thread is already durable. A failed mirror is retried
+    // at admission, never reported to MCP as a reason to create another job.
+    if admission::stage(st, t).is_err() {
+        eprintln!("council: could not stage queued worker, holding for reconciliation");
+    }
+}
+
+pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
     if !t.cloud && coordinator::running_workers(st, None) >= st.settings().max_workers as usize {
         return false;
     }
@@ -26,9 +35,9 @@ fn eligible(st: &AppState, t: &Thread) -> bool {
     if crate::chats::limits(st)
         .iter()
         .any(|l| l.account_id == account && l.limited)
-        || matches!(
+        || !matches!(
             crate::orchestration::has_exhausted_window(&st.store, account),
-            Ok(true)
+            Ok(false)
         )
     {
         return false;
@@ -51,25 +60,51 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
     };
     let mut remaining = STARTS;
     *cursor = None;
-    let count = page.len();
-    for (index, (row, t)) in page.into_iter().enumerate() {
+    let has_more = page.len() == PAGE as usize;
+    for (row, t) in page {
+        if enabled && has_more {
+            *cursor = Some((t.updated_at.unwrap_or_default(), row));
+        }
         // Replan after every reservation, including those made by another
         // project. The launch paths revalidate placement, billing and generation.
         if eligible(st, &t) {
+            // Preserve T208's definitive local preflight failure path. No
+            // external launch is possible on a rejected route.
+            if !t.cloud && enabled {
+                let Some(a) = t
+                    .account_id
+                    .as_deref()
+                    .and_then(|id| st.store.account(id).ok())
+                else {
+                    continue;
+                };
+                if let Err(e) = crate::orchestration::launch(
+                    &st.store,
+                    &st.settings(),
+                    &a,
+                    Some(&t.project_id),
+                    Some(&t.id),
+                    t.model.as_deref(),
+                    None,
+                ) {
+                    failed(st, sink, &t, &e);
+                    continue;
+                }
+            }
+            if !matches!(admission::claim(st, &t), Ok(true)) {
+                continue;
+            }
             if t.cloud {
                 let _ = super::dispatch_cloud_queue(st, sink, &t).await;
             } else {
                 start_local(st, sink, &t).await;
             }
-            if enabled {
-                remaining -= 1;
+            remaining = remaining.saturating_sub(1);
+            if enabled && remaining == 0 {
+                // New capacity could make an older skipped row eligible.
+                *cursor = None;
+                break;
             }
-        }
-        if remaining == 0 || (index + 1 == PAGE as usize && enabled) {
-            if index + 1 < count || count == PAGE as usize {
-                *cursor = Some((t.updated_at.unwrap_or_default(), row));
-            }
-            break;
         }
     }
 }
@@ -81,15 +116,19 @@ async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread) {
     }
     .await;
     if let Err(e) = started {
-        let msg = format!("Couldn't start from the queue: {e:#}");
-        if st.store.fail_local_start(t, &msg).unwrap_or(false) {
-            super::status_changed(st, &t.id, "queued", "failed");
-            worker::emit(
-                sink,
-                &t.id,
-                "status",
-                json!({"status":"failed","error":msg,"generation":t.generation,"project_id":t.project_id}),
-            );
-        }
+        failed(st, sink, t, &e);
+    }
+}
+
+fn failed(st: &AppState, sink: &Sink, t: &Thread, e: &anyhow::Error) {
+    let msg = format!("Couldn't start from the queue: {e:#}");
+    if st.store.fail_local_start(t, &msg).unwrap_or(false) {
+        super::status_changed(st, &t.id, "queued", "failed");
+        worker::emit(
+            sink,
+            &t.id,
+            "status",
+            json!({"status":"failed","error":msg,"generation":t.generation,"project_id":t.project_id}),
+        );
     }
 }

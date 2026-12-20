@@ -1,6 +1,7 @@
 //! Real MCP admission and supervisor hooks, with the repository's fake stdio transport.
 use super::*;
 use crate::mcp::{Grant, Owner};
+use crate::optimization::admission;
 use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
@@ -108,6 +109,97 @@ async fn heartbeat_continues_past_held_page() {
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.queued_threads().unwrap().len(), 32);
     projects::stop(&st, &id).await.unwrap();
+}
+
+#[tokio::test]
+async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    st.sink_cell
+        .set(Arc::new(move |_, event| {
+            if event["kind"] == "process" && event["running"] == true {
+                tx.send((event["thread_id"].clone(), Instant::now()))
+                    .unwrap();
+            }
+        }))
+        .ok()
+        .unwrap();
+    let first = worker_row(&st, &projects[0], &account);
+    let id = dependent(&st, &first).await;
+    let next = dependent(&st, &st.store.thread(&id).unwrap()).await;
+    projects::start_supervisor(st.clone());
+    let start = Instant::now();
+    projects::mark_done(&st, &st.sink(), &first.id)
+        .await
+        .unwrap();
+    let (who, when) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(who, id);
+    eprintln!("done to registration {:?}", when.duration_since(start));
+    wait_session(&st, &id, "claude-session").await;
+    assert_eq!(st.store.thread(&next).unwrap().status, "queued");
+    projects::mark_done(&st, &st.sink(), &id).await.unwrap();
+    let (who, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(who, next);
+    wait_session(&st, &next, "claude-session").await;
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert!(rx.try_recv().is_err());
+    let phase: String = st
+        .store
+        .conn()
+        .query_row(
+            "SELECT phase FROM optimization_work_queue WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "done");
+    projects::stop(&st, &next).await.unwrap();
+}
+
+#[tokio::test]
+async fn crash_after_send_right_is_never_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    let id = dependent(&st, &parent).await;
+    st.store
+        .mark_worker_done(&parent.id, parent.generation)
+        .unwrap();
+    let t = st.store.thread(&id).unwrap();
+    assert!(admission::claim(&st, &t).unwrap());
+    let path = root.path().join("restart.sqlite");
+    st.store.snapshot_to(&path).unwrap();
+    let restarted = Arc::new(AppState::new(
+        st.paths.clone(),
+        Store::open(&path).unwrap(),
+        st.settings(),
+    ));
+    drop(st);
+    restarted.store.mark_threads_interrupted().unwrap();
+    admission::recover(&restarted).unwrap();
+    coordinator::start_queued(&restarted, &restarted.sink()).await;
+    heartbeat::tick(&restarted, &restarted.sink(), crate::store::now_ms(), true).await;
+    restarted.settings.write().unwrap().heartbeat_minutes = 0;
+    coordinator::start_queued(&restarted, &restarted.sink()).await;
+    assert_eq!(restarted.store.thread(&id).unwrap().generation, 0);
+    assert!(!projects::is_running(&restarted, &id).await);
+    let phase: String = restarted
+        .store
+        .conn()
+        .query_row(
+            "SELECT phase FROM optimization_work_queue WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "launch_unknown");
 }
 
 #[tokio::test]

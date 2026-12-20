@@ -658,6 +658,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
     let hold = dispatch::hold(&st, &thread)?;
     if hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
+        queue::stage(&st, &thread);
         note(&st, &sink, &thread.id, &format!("Queued: {}", hold.as_deref().unwrap_or("worker limit reached")));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
@@ -702,6 +703,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     emit_item(&sink, &item);
     let thread = st.store.thread(&thread.id)?;
     if let Some(reason) = dispatch::hold(&st, &thread)? {
+        queue::stage(&st, &thread);
         note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
         return Ok(thread);
