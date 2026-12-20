@@ -3,7 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import StringIO
 import json
 import unittest
@@ -63,6 +63,46 @@ class Wire(unittest.TestCase):
             del incomplete["actual_inputs"][field]
             with self.assertRaises(Invalid):
                 validate("result", incomplete)
+
+    def test_schema_alone_rejects_contradictions(self):
+        result = example("result")
+        decision = dict(example("decision"), status="ready", reused=["core.test"], missing=[],
+                        reasons=[])
+        self.assertTrue(VALIDATORS["decision"].is_valid(decision))
+        self.assertTrue(VALIDATORS["result"].is_valid(dict(result, outcome="failed", failure="x")))
+        for kind, doc in (
+            ("decision", dict(decision, reused=[])),
+            ("decision", dict(decision, missing=["other"])),
+            ("decision", dict(decision, invalidated=["other"])),
+            ("result", dict(result, failure="redacted")),
+        ):
+            with self.subTest(doc=doc):
+                self.assertFalse(VALIDATORS[kind].is_valid(doc))
+                with self.assertRaises(Invalid):
+                    validate(kind, doc)
+
+    def test_utc_fraction_width_and_parser_portability(self):
+        result = example("result")
+        for suffix in ("Z", "+00:00"):
+            for width in range(7):
+                digits = "123456"[:width]
+                fraction = "." + digits if digits else ""
+                stamps = [f"2026-12-19T{hour}:00:00" for hour in (10, 11)]
+                start, end = [s + fraction + suffix for s in stamps]
+                doc = dict(result, completed_at=start, valid_until=end)
+                with self.subTest(start=start), patch("verify.datetime", wraps=datetime) as parser:
+                    validate("result", doc)
+                    # Verify exactly what reaches fromisoformat, even on more permissive Python.
+                    self.assertEqual([c.args[0] for c in parser.fromisoformat.call_args_list],
+                                     [f"{s}.{digits.ljust(6, '0')}+00:00" for s in stamps])
+                    self.assertEqual(doc["completed_at"], start)
+            for fraction in (".", ".1234567"):
+                for field in ("completed_at", "valid_until"):
+                    value = result[field][:-1] + fraction + suffix
+                    doc = result | {field: value}
+                    self.assertFalse(VALIDATORS["result"].is_valid(doc))
+                    with self.assertRaises(Invalid):
+                        validate("result", doc)
 
     def test_plan_and_decision_shapes(self):
         plan, _, _ = simulate()

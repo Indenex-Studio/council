@@ -33,6 +33,14 @@
     "invalidated": { "$ref": "#/$defs/ids" },
     "missing": { "$ref": "#/$defs/ids" }
   },
+  "if": { "properties": { "status": { "const": "ready" } } },
+  "then": {
+    "properties": {
+      "reused": { "type": "array", "minItems": 1 },
+      "invalidated": { "type": "array", "maxItems": 0 },
+      "missing": { "type": "array", "maxItems": 0 }
+    }
+  },
   "$defs": {
     "token": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
     "gitId": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$", "not": { "pattern": "\\s" } },

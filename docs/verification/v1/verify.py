@@ -70,12 +70,11 @@ def _order(plan):
 
 
 def _utc(value):
-    # The schema restricts offsets to UTC. Don't silently truncate finer times.
-    value = value.replace("Z", "+00:00")
-    if "." in value and len(value.split(".")[1].split("+")[0]) > 6:
-        raise Invalid("Unsupported timestamp precision")
+    # The schema allows only UTC and 0–6 digits. Python 3.10 needs a fixed
+    # fraction width and an explicit offset. Keep the attested text unchanged.
+    seconds, _, fraction = value.removesuffix("Z").removesuffix("+00:00").partition(".")
     try:
-        return datetime.fromisoformat(value)
+        return datetime.fromisoformat(f"{seconds}.{fraction.ljust(6, '0')}+00:00")
     except ValueError:
         raise Invalid("Invalid UTC timestamp") from None
 
@@ -94,8 +93,6 @@ def validate(kind: str, doc: dict) -> None:
         ids = [cid for bucket in BUCKETS for cid in doc[bucket]]
         if len(ids) != len(set(ids)):
             raise Invalid("Overlapping decision lists")
-        if doc["status"] == "ready" and (doc["invalidated"] or doc["missing"] or not ids):
-            raise Invalid("Incomplete ready decision")
 
 
 # Only verified required artifact bytes are exposed to the input recipe.
@@ -143,7 +140,7 @@ def _assess(plan, check, result, now, evidence, outputs):
         return "invalidated", "Result outside validity interval"
     if result["outcome"] == "failed":
         return "blocked", "Authenticated required check failed"
-    if result["outcome"] != "passed" or result["failure"] is not None:
+    if result["outcome"] != "passed":
         return "invalidated", "No conclusive pass"
     if not _artifacts_match(check, result, evidence):
         return "invalidated", "Required artifact missing or corrupt"
