@@ -287,6 +287,8 @@ fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
         row["connectivity"] = json!(status.connectivity);
         row["provider_status"] = json!(status.provider_status);
         row["passive_reconciliation"] = json!(status.passive_reconciliation);
+        row["recovery"] = json!(status.recovery);
+        row["recovery_deadline_ms"] = json!(status.recovery_deadline_ms);
         row["inactivity_age_minutes"] = json!(status.inactivity_age_minutes);
         row["busy_age_minutes"] = json!(status.busy_age_minutes);
         row["cloud_task"] = json!(t.session_id);

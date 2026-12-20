@@ -1,7 +1,9 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
 pub mod cloud;
+mod cloud_failure;
 pub mod claude_cloud;
+mod codex_progress;
 pub mod coordinator;
 pub(crate) mod delivery_notices;
 pub mod files;
@@ -10,6 +12,7 @@ mod launch;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub(crate) mod queue;
+mod recovery;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::publish_reviewed;
@@ -53,19 +56,36 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     }
 }
 
-/// After a restart: when the user asked for it (Settings → Workers), resume the workers Council cut
-/// off, and tell their coordinators.
+/// Resume only interrupted workers when enabled (Settings → Workers). Codex gets a local,
+/// deadline-bound observer and a project timeline notice, never a prompt.
 pub async fn resume_interrupted(st: &Arc<AppState>) {
     let ids = std::mem::take(&mut *st.interrupted.lock().unwrap_or_else(|p| p.into_inner()));
     if !st.settings().resume_after_restart {
         return;
     }
+    let mut seen = std::collections::HashSet::new();
+    let pending = st.store.pending_codex_restores().unwrap_or_default();
+    let ids: Vec<String> = ids.into_iter().chain(pending).filter(|id| seen.insert(id.clone())).collect();
     let sink = st.sink();
+    let (report, results) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(recovery::notify(st.clone(), sink.clone(), results));
     for id in ids {
         let Ok(t) = st.store.thread(&id) else { continue };
         // Historical reviews are observed on local reads only. Even a
         // coordinator note can wake a model, so skip the resume loop entirely.
         if t.kind != "worker" || t.codex_history_only() || crate::orchestration::review_host::assigned(&t) {
+            continue;
+        }
+        if t.cloud && t.backend == "codex" {
+            if !t.codex_interrupted() || t.cloud_status.as_ref().is_some_and(|s| s.recovery == "timed_out") {
+                continue;
+            }
+            if start_codex_cloud(st.clone(), sink.clone(), &t, None, worker::CloudStart::Recovery(report.clone())).await.is_err() {
+                // Do not describe a concurrent manual replacement as stopped.
+                if st.store.thread(&id).is_ok_and(|current| current.generation == t.generation && current.status == "stopped") {
+                    let _ = report.send(t);
+                }
+            }
             continue;
         }
         if claude_cloud::applies(&t) {
@@ -77,16 +97,6 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
-            Ok(()) if t.cloud && t.backend == "codex" => {
-                let age = match t.cloud_status.as_ref().and_then(|s| s.provider_progress_age_minutes) {
-                    Some(minutes) => format!("Last recorded Codex progress was {minutes} minutes ago."),
-                    None => "Last Codex progress time unknown.".into(),
-                };
-                format!("restored local monitoring only. No cloud message sent. Provider connectivity and current task status unknown. {age} Passive status checks are unavailable. Do not send a check-in or relaunch.")
-            }
-            Err(_) if t.cloud && t.backend == "codex" => {
-                "could not restore local monitoring. Codex task status unknown. No cloud message sent. Check chatgpt.com/codex before taking action.".to_string()
-            }
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -788,7 +798,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         let id = result?;
         note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
     } else {
-        start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), true).await?;
+        start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), worker::CloudStart::Create).await?;
     }
     if !claim_issue { return Ok(()); }
     if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
@@ -819,10 +829,11 @@ async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Opti
             None => claude_cloud::refresh(&st, &sink, thread).await,
         };
     }
-    start_codex_cloud(st, sink, thread, first, false).await
+    start_codex_cloud(st, sink, thread, first, worker::CloudStart::Monitor).await
 }
 
-async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, create: bool) -> Result<()> {
+async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, start: worker::CloudStart) -> Result<()> {
+    let create = matches!(start, worker::CloudStart::Create);
     let project = st.store.project(&thread.project_id)?;
     st.store.check_branch_owner(&project, &thread.id, thread.branch.as_deref().context("Missing cloud branch")?)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
@@ -845,7 +856,7 @@ async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first
     } else {
         cloud::launcher_dir(&st, &project.id, project.github_repo.as_deref().context("Missing repository")?, thread.base.as_deref().context("Missing cloud base")?)
     };
-    worker::spawn_cloud(st.clone(), sink, thread.id.clone(), thread.generation, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, create).await
+    worker::spawn_bound_cloud(st.clone(), sink, thread, worker::CloudLaunch { program, account, cwd, env: thread.cloud_env.clone().filter(|e| !e.is_empty()), model }, first, start).await
 }
 
 /// The commit a review or sign-off covers: the worktree's HEAD, or for a cloud worker its branch's

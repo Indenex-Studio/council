@@ -91,7 +91,7 @@ pub struct ProjectInput {
     pub board: Option<String>,
 }
 
-/// Only timestamps and Council-defined labels. Never store CLI diagnostics here.
+/// Timestamps, task bindings and Council-defined labels. Never store CLI diagnostics here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CloudMonitor {
@@ -99,9 +99,17 @@ pub struct CloudMonitor {
     /// Only a matching receipt from the current exec stream sets this.
     /// A saved session ID or a new registration cannot renew the binding.
     pub stream_generation: Option<i64>,
-    /// A restored observer has no turn reservation. Older monitor snapshots
-    /// default to false so an interrupted live turn is never assumed passive.
+    /// Correlate one validated exec receipt with its terminal write. This
+    /// local turn ID is never evidence of progress or a provider turn ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_item: Option<String>,
+    /// Passive describes the local observer only. An interrupted remote
+    /// turn can still hold a reservation even after its observer stops.
     pub passive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<CloudRecovery>,
     pub since: i64,
     pub last_event: Option<i64>,
     pub last_activity: Option<i64>,
@@ -113,12 +121,27 @@ pub struct CloudMonitor {
     pub disconnected: bool,
 }
 
+/// One interrupted turn. Carry its original wall deadline across process
+/// loss, but never transfer that deadline to a different task or account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudRecovery {
+    pub deadline_ms: i64,
+    pub timed_out: bool,
+    manual: bool,
+    generation: i64,
+    session: String,
+    account: String,
+    env: Option<String>,
+}
+
 /// Derived on read. Never persist a relative age or a connectivity verdict.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct CloudStatus {
     pub connectivity: &'static str,
     pub provider_status: &'static str,
     pub passive_reconciliation: &'static str,
+    pub recovery: &'static str,
+    pub recovery_deadline_ms: Option<i64>,
     pub provider_progress_age_minutes: Option<i64>,
     pub inactivity_age_minutes: Option<i64>,
     pub busy_age_minutes: Option<i64>,
@@ -126,6 +149,26 @@ pub struct CloudStatus {
 
 impl CloudMonitor {
     pub(crate) const QUIET_MS: i64 = 45 * 60_000;
+    pub(crate) const RECOVERY_MS: i64 = 30_000;
+
+    pub(crate) fn deadline(&self) -> Option<i64> {
+        self.recovery.as_ref().filter(|r| !r.timed_out && !r.manual).map(|r| r.deadline_ms)
+    }
+
+    pub(crate) fn stop_recovery(&mut self) {
+        if let Some(r) = &mut self.recovery { r.manual = true; }
+    }
+
+    // Called only for a new, receipt-bound turn/item or authoritative
+    // terminal event. Registration, receipt, busy and EOF never call this.
+    pub(crate) fn provider_evidence(&mut self, generation: i64, now: i64, terminal: bool) {
+        if self.recovery.as_ref().is_some_and(|r| r.generation == generation
+            && now >= r.deadline_ms.saturating_sub(Self::RECOVERY_MS)
+            && (terminal || r.manual || now < r.deadline_ms))
+        {
+            self.recovery = None;
+        }
+    }
 
     fn age_ms(at: Option<i64>, now: i64) -> Option<i64> {
         at.filter(|&at| at > 0 && at <= now).map(|at| now - at)
@@ -157,12 +200,15 @@ impl CloudMonitor {
     }
 
     pub(crate) fn status(&self, generation: i64, now: i64) -> CloudStatus {
-        let connected = !self.passive && !self.disconnected
+        let connected = self.recovery.is_none() && !self.passive && !self.disconnected
             && self.stream_generation == Some(generation)
             && matches!(self.state.as_str(), "live" | "stale")
             && Self::age_ms(self.last_event, now).is_some_and(|ms| ms < Self::QUIET_MS);
         let busy = Self::age_ms(self.last_busy, now);
-        let provider_status = if self.quiet(now) && !matches!(self.state.as_str(), "completed" | "failed") {
+        let timed_out = self.recovery.as_ref().is_some_and(|r| r.timed_out);
+        let provider_status = if timed_out {
+            "unknown"
+        } else if self.quiet(now) && !matches!(self.state.as_str(), "completed" | "failed") {
             "stale"
         } else if connected {
             "live"
@@ -175,6 +221,9 @@ impl CloudMonitor {
             connectivity: if connected { "confirmed" } else { "unknown" },
             provider_status,
             passive_reconciliation: "unsupported",
+            recovery: if timed_out { "timed_out" } else if self.deadline().is_some() { "pending" }
+                else if self.recovery.is_some() { "unconfirmed" } else { "none" },
+            recovery_deadline_ms: self.deadline(),
             provider_progress_age_minutes: self.progress_age_minutes(now),
             inactivity_age_minutes: self.inactivity_ms(now).map(|ms| ms / 60_000),
             busy_age_minutes: busy.map(|ms| ms / 60_000),
@@ -228,7 +277,21 @@ pub struct Thread {
     pub cloud_env: Option<String>,
 }
 
+const CODEX_INTERRUPTED: &str = "Local monitoring stopped. Codex task status unknown. Resume restores only the local monitor.";
+
 impl Thread {
+    pub(crate) fn codex_interrupted(&self) -> bool {
+        self.status == "stopped" && self.error.as_deref() == Some(CODEX_INTERRUPTED)
+            && self.cloud && self.backend == "codex" && self.kind == "worker" && !self.codex_history_only()
+    }
+
+    /// The remote turn may still be running, whatever the local status says.
+    pub(crate) fn codex_recovery_held(&self) -> bool {
+        self.cloud && self.backend == "codex" && self.kind == "worker" && self.status != "done"
+            && !self.codex_history_only() && (self.codex_interrupted()
+                || self.cloud_monitor.as_ref().is_some_and(|m| m.recovery.is_some()))
+    }
+
     pub(crate) fn codex_history_only(&self) -> bool {
         self.kind == "worker" && self.cloud && self.backend == "codex" && self.profile == "read_only"
     }
@@ -308,7 +371,11 @@ impl Store {
     // Compare and swap the oldest unresolved item only. Bind recovery to
     // the original remote task even when the local generation has changed.
     pub(crate) fn cloud_transition(&self, thread: &str, generation: i64, id: &str, from: &str, to: &str) -> Result<Item> {
-        let c = self.conn();
+        Self::cloud_transition_in(&self.conn(), thread, generation, id, from, to)
+    }
+
+    fn cloud_transition_in(c: &rusqlite::Connection, thread: &str, generation: i64,
+        id: &str, from: &str, to: &str) -> Result<Item> {
         c.query_row(&format!(
             "UPDATE thread_items SET status=?1 WHERE id=?2 AND thread_id=?3 AND status=?4
              AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
@@ -977,6 +1044,16 @@ impl Store {
     }
     /// Publish a new generation only if the single-use dispatch claim succeeds.
     pub(crate) fn begin_codex_run(&self, id: &str, account: &str, generation: i64, create: bool) -> Result<Thread> {
+        self.claim_codex(id, account, generation, create, None, now_ms())
+    }
+
+    pub(crate) fn begin_codex_recovery(&self, expected: &Thread, now: i64) -> Result<Thread> {
+        self.claim_codex(&expected.id, expected.account_id.as_deref().context("Missing Codex account")?,
+            expected.generation, false, Some(expected), now)
+    }
+
+    fn claim_codex(&self, id: &str, account: &str, generation: i64, create: bool,
+        recovery: Option<&Thread>, now: i64) -> Result<Thread> {
         if generation < 0 || generation == i64::MAX { bail!("Invalid Codex cloud generation"); }
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -1022,12 +1099,38 @@ impl Store {
             Self::pause_cloud_rows(&tx, Some((id, t.generation)))?;
             // Invalidate the old stream and save the baseline in the same
             // transaction as the generation change, before publishing a sender.
-            let now = now_ms();
             let saved = t.cloud_monitor.take();
             let mut monitor = retained_monitor(&tx, &t, saved, now)?.context("Conflicting Codex history")?;
             monitor.restore_clock(t.started_at, now);
+            monitor.receipt_turn = None;
+            monitor.receipt_item = None;
             monitor.passive = true;
-            if monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
+            if let Some(r) = &mut monitor.recovery {
+                if r.generation != generation || r.account != account || Some(&r.session) != t.session_id.as_ref()
+                    || r.env != t.cloud_env {
+                    bail!("Codex recovery identity changed");
+                }
+                r.generation = t.generation;
+                r.manual = recovery.is_none();
+            }
+            if let Some(expected) = recovery {
+                if !t.codex_interrupted() || !expected.codex_interrupted()
+                    || monitor.recovery.as_ref().is_some_and(|r| r.timed_out)
+                    || t.session_id != expected.session_id || t.cloud_env != expected.cloud_env
+                    || t.project_id != expected.project_id || t.profile != expected.profile {
+                    bail!("Interrupted Codex task changed before recovery");
+                }
+                // An existing deadline is kept. Reopening never extends it.
+                monitor.recovery.get_or_insert(CloudRecovery {
+                    deadline_ms: now.saturating_add(CloudMonitor::RECOVERY_MS),
+                    generation: t.generation, account: account.into(), env: t.cloud_env.clone(),
+                    session: t.session_id.clone().context("Missing Codex session")?, timed_out: false, manual: false,
+                });
+                // Arm before publishing the sender. A crash here must leave
+                // an interrupted worker for the next startup scan.
+                tx.execute("UPDATE threads SET status='working',error=NULL WHERE id=?1", [id])?;
+            }
+            if monitor.recovery.is_none() && monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
                 monitor.stream_generation = None;
                 monitor.disconnected = true;
             } else {
@@ -1040,6 +1143,103 @@ impl Store {
         }
         tx.commit()?;
         Ok(t)
+    }
+
+    /// Linearize expiry against provider writes and generation replacement.
+    /// Do not use the ordinary Stop path (cleanup, queue release, model wake),
+    /// and never write a notice or queue outcome: the remote result is unknown.
+    pub(crate) fn expire_codex_recovery(&self, t: &Thread, now: i64) -> Result<Option<(Thread, Vec<Item>)>> {
+        let Some(deadline) = t.cloud_monitor.as_ref().and_then(CloudMonitor::deadline) else { return Ok(None) };
+        if now < deadline { return Ok(None); }
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE threads SET status='stopped',updated_at=?7,
+                error='Local monitor stopped after 30 seconds. Remote Codex state unknown. The task may still be running. Check chatgpt.com/codex.',
+                cloud_monitor=json_set(cloud_monitor,'$.recovery.timed_out',json('true'),'$.recovery.notice_pending',json('true'),
+                    '$.passive',json('true'),'$.disconnected',json('true'),'$.stream_generation',NULL,'$.state','unknown')
+             WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id=?4 AND cloud_env IS ?5
+               AND kind='worker' AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+               AND profile IN ('edit_in_worktree','edit_and_push') AND status='working'
+               AND json_extract(cloud_monitor,'$.recovery.generation')=?2
+               AND json_extract(cloud_monitor,'$.recovery.account')=?3
+               AND json_extract(cloud_monitor,'$.recovery.session')=?4
+               AND json_extract(cloud_monitor,'$.recovery.env') IS ?5
+               AND json_extract(cloud_monitor,'$.recovery.deadline_ms')=?6 AND ?7>=?6
+               AND json_extract(cloud_monitor,'$.recovery.timed_out')=0
+               AND json_extract(cloud_monitor,'$.recovery.manual')=0
+               AND json_extract(cloud_monitor,'$.state') NOT IN ('completed','failed')",
+            params![t.id, t.generation, t.account_id, t.session_id, t.cloud_env, deadline, now],
+        )?;
+        if changed == 0 { return Ok(None); }
+        let paused = Self::pause_cloud_rows(&tx, Some((&t.id, t.generation)))?;
+        let stopped = tx.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id=?1"),
+            [&t.id], |row| thread_with_history(&tx, row))?;
+        tx.commit()?;
+        Ok(Some((stopped, paused)))
+    }
+
+    /// Claim just the still-current timeouts and insert one local note per
+    /// project in the same transaction. A crash before this point leaves the
+    /// marker for the next startup. A new manual claim supersedes it.
+    pub(crate) fn record_codex_notices(&self, unavailable: &[Thread]) -> Result<Vec<Item>> {
+        use std::collections::BTreeMap;
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut groups = BTreeMap::<String, BTreeMap<i64, (String, bool)>>::new();
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE threads SET cloud_monitor=json_remove(cloud_monitor,'$.recovery.notice_pending')
+                 WHERE status='stopped' AND cloud=1 AND backend='codex' AND kind='worker' AND cloud_phase='sent'
+                   AND profile IN ('edit_in_worktree','edit_and_push')
+                   AND CASE WHEN json_valid(cloud_monitor) THEN
+                       json_extract(cloud_monitor,'$.recovery.notice_pending')=1
+                       AND json_extract(cloud_monitor,'$.recovery.timed_out')=1
+                       AND json_extract(cloud_monitor,'$.recovery.generation')=generation
+                       AND json_extract(cloud_monitor,'$.recovery.account')=account_id
+                       AND json_extract(cloud_monitor,'$.recovery.session')=session_id
+                       AND json_extract(cloud_monitor,'$.recovery.env') IS cloud_env END
+                 RETURNING project_id,number,id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                groups.entry(row.get(0)?).or_default().insert(row.get(1)?, (row.get(2)?, true));
+            }
+        }
+        for t in unavailable {
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND generation=?2 AND account_id=?3
+                    AND session_id=?4 AND cloud_env IS ?5 AND project_id=?6 AND status='stopped' AND error=?7
+                    AND kind='worker' AND cloud=1 AND backend='codex' AND profile!='read_only')",
+                params![t.id, t.generation, t.account_id, t.session_id, t.cloud_env, t.project_id, CODEX_INTERRUPTED],
+                |row| row.get(0))?;
+            if current {
+                groups.entry(t.project_id.clone()).or_default().insert(t.number, (t.id.clone(), false));
+            }
+        }
+        let mut items = Vec::new();
+        for (project, workers) in groups {
+            let Some((fallback, _)) = workers.values().next() else { continue };
+            let target: Option<String> = tx.query_row(
+                "SELECT id FROM threads WHERE project_id=?1 AND kind='coordinator' ORDER BY rowid DESC LIMIT 1",
+                [&project], |row| row.get(0)).optional()?;
+            let mut message = String::new();
+            for (expired, prefix, suffix) in [
+                (true, "Council stopped local monitoring for Codex workers", " after 30 seconds without confirmation"),
+                (false, "Council could not restore local monitoring for Codex workers", ""),
+            ] {
+                let numbers: Vec<_> = workers.iter().filter_map(|(n, (_, timeout))| (*timeout == expired).then(|| n.to_string())).collect();
+                if !numbers.is_empty() {
+                    message.push_str(&format!("{prefix} {}{suffix}. ", numbers.join(", ")));
+                }
+            }
+            message.push_str("Remote state unknown. Tasks may still be running. No cancellation or check-in was sent. Check chatgpt.com/codex before taking action.");
+            items.push(tx.query_row(&format!(
+                "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at)
+                 VALUES(?1,?2,'note','Council',?3,?4) RETURNING {ITEM_COLS}"),
+                params![uuid::Uuid::new_v4().to_string(), target.as_ref().unwrap_or(fallback), message, now_ms()], item_row)?);
+        }
+        tx.commit()?;
+        Ok(items)
     }
 
     #[cfg(test)]
@@ -1201,15 +1401,79 @@ impl Store {
     // including a late provider event, to the actual launch destination.
     pub(crate) fn save_codex_observation(&self, id: &str, generation: i64, account: &str,
         session: Option<&str>, env: Option<&str>, monitor: &CloudMonitor) -> Result<()> {
+        if !monitor.passive && matches!(monitor.state.as_str(), "completed" | "failed") {
+            bail!("A provider outcome requires the original stream turn");
+        }
         if self.conn().execute(
             "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1
                 AND backend='codex' AND cloud_phase='sent' AND account_id=?4
-                AND session_id IS ?5 AND cloud_env IS ?6 AND profile IN ('edit_in_worktree','edit_and_push')",
+                AND session_id IS ?5 AND cloud_env IS ?6 AND profile IN ('edit_in_worktree','edit_and_push')
+                AND (CASE WHEN json_valid(cloud_monitor) THEN json_extract(cloud_monitor,'$.recovery.timed_out') END IS NOT 1
+                     OR json_extract(?3,'$.recovery.timed_out')=1
+                     OR (status='working' AND json_extract(?3,'$.stream_generation')=?2))",
             params![id, generation, serde_json::to_string(monitor)?, account, session, env],
         )? != 1 {
             bail!("Cloud worker changed during monitoring");
         }
         Ok(())
+    }
+
+    /// Only the matched CLI reader can settle its current turn. The hook has
+    /// the `notices::capture` signature. It runs under the same writer lock
+    /// as the monitor, worker and FIFO changes, so it must use the given
+    /// transaction and never the store. No wake or dispatch in here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_codex_terminal(
+        &self, id: &str, generation: i64, account: &str, session: &str, env: Option<&str>,
+        turn: &str, monitor: &CloudMonitor, item: Option<&Item>, error: Option<&str>,
+        capture: impl FnOnce(&rusqlite::Transaction<'_>, &Thread, Option<&str>) -> Result<()>,
+    ) -> Result<Option<Item>> {
+        let (status, delivery) = match monitor.state.as_str() {
+            "completed" if error.is_none() => ("idle", "cloud_sent"),
+            "failed" if error.is_some() => ("failed", "cloud_failed"),
+            _ => bail!("Missing authoritative Codex outcome"),
+        };
+        let now = now_ms();
+        if turn.is_empty() || !valid_codex_id(session) || monitor.passive || !monitor.disconnected
+            || monitor.recovery.is_some() || monitor.stream_generation.is_some()
+            || monitor.receipt_turn.as_deref() != Some(turn)
+            || !monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
+            bail!("Unbound Codex terminal event");
+        }
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut settled = monitor.clone();
+        settled.receipt_turn = None;
+        settled.receipt_item = None;
+        let t = tx.query_row(&format!(
+            "UPDATE threads SET status=?7,error=?8,updated_at=?9,last_activity=NULL,cloud_monitor=?10
+             WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id=?4 AND cloud_env IS ?5
+               AND kind='worker' AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND json_extract(cloud_monitor,'$.receipt_turn')=?6
+               AND json_extract(cloud_monitor,'$.receipt_item') IS ?12
+               AND json_extract(cloud_monitor,'$.last_event')<=?11
+               AND (status='working' OR (status='stopped' AND json_extract(cloud_monitor,'$.recovery.timed_out')=1))
+             RETURNING {THREAD_COLS}"),
+            params![id, generation, account, session, env, turn, status, error, now,
+                serde_json::to_string(&settled)?, monitor.last_event, item.map(|it| it.id.as_str())], thread_row,
+        ).context("Codex terminal no longer matches this turn")?;
+
+        // A cutoff already moved its in-flight send to uncertain. A late
+        // result is observable but must not acknowledge that send or replay it.
+        let updated = if let Some(row) = item {
+            let uncertain: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_items WHERE id=?1 AND thread_id=?2 AND kind='user'
+                    AND status='cloud_uncertain' AND json_extract(data,'$.session')=?3
+                    AND json_extract(data,'$.account')=?4 AND json_extract(data,'$.env') IS ?5)",
+                params![row.id, id, session, account, env], |r| r.get(0))?;
+            if uncertain { None } else {
+                Some(Self::cloud_transition_in(&tx, id, generation, &row.id, "cloud_sending", delivery)?)
+            }
+        } else { None };
+        capture(&tx, &t, Some(turn))?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
@@ -1459,12 +1723,24 @@ impl Store {
         c.execute(
             "UPDATE threads SET status = 'stopped', error = CASE
                WHEN cloud=1 AND backend='codex' AND profile='read_only' THEN NULL
-               WHEN cloud=1 AND backend='codex' THEN 'Local monitoring stopped. Codex task status unknown. Resume restores only the local monitor.'
+               WHEN cloud=1 AND backend='codex' THEN ?1
                ELSE 'Council was closed while this worker was running. Resume to continue.' END
              WHERE status IN ('starting', 'working', 'waiting_for_you')",
-            [],
+            [CODEX_INTERRUPTED],
         )?;
         Ok(ids)
+    }
+
+    // Recovery may crash after the interruption scan, before registration.
+    // Do not change the scan's return value or revive explicit local Stops.
+    pub(crate) fn pending_codex_restores(&self) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut stmt = c.prepare("SELECT id FROM threads WHERE status='stopped' AND kind='worker'
+            AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND error=?1
+            AND profile IN ('edit_in_worktree','edit_and_push')
+            AND CASE WHEN json_valid(cloud_monitor) THEN json_extract(cloud_monitor,'$.recovery.timed_out') IS NOT 1 ELSE 1 END")?;
+        let rows = stmt.query_map([CODEX_INTERRUPTED], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- timeline ----

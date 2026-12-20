@@ -516,6 +516,7 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
         return Ok(());
     }
     repair(st)?;
+    let resume = st.settings().resume_after_restart;
     let mut after = st.recovery_after.lock().unwrap_or_else(|p| p.into_inner());
     let mut c = st.store.conn();
     let page = queue::entries_page(&c, *after)?;
@@ -547,7 +548,13 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
         } else {
             // The interruption sweep runs before AppState exists. Save the
             // judgment request before advancing out of the recoverable phase.
-            super::notices::interrupted(&mut c, &attempt)?;
+            // Codex recovery records its own timeline notice and never
+            // prompts the coordinator. Its reservation is still kept here.
+            let cutoff = t.codex_recovery_held()
+                && (resume || t.cloud_monitor.as_ref().is_some_and(|m| m.recovery.is_some()));
+            if !cutoff {
+                super::notices::interrupted(&mut c, &attempt)?;
+            }
             Observation::Missing
         };
         queue::reconcile(&mut c, &attempt, observation)?;
@@ -585,6 +592,13 @@ pub(crate) fn observe(st: &AppState, t: &Thread) -> Result<()> {
         {
             queue::reconcile(&mut c, &attempt, Observation::Missing)?;
         }
+        // A restored Codex monitor is local only. It cannot prove that the
+        // remote attempt is running, so keep the uncertain reservation.
+        "working"
+            if t.codex_recovery_held()
+                || t.cloud
+                    && t.backend == "codex"
+                    && t.cloud_monitor.as_ref().is_some_and(|m| m.passive) => {}
         "working" | "idle" | "cloud_pending" => {
             queue::reconcile(&mut c, &attempt, Observation::Running)?;
         }

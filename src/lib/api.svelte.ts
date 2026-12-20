@@ -399,6 +399,9 @@ export interface CloudStatus {
   connectivity: "confirmed" | "unknown";
   provider_status: "live" | "stale" | "busy_at_last_attempt" | "unknown";
   passive_reconciliation: "unsupported";
+  // Local monitor recovery after a restart. Never a remote cancellation.
+  recovery?: "none" | "pending" | "unconfirmed" | "timed_out";
+  recovery_deadline_ms?: number | null;
   provider_progress_age_minutes: number | null;
   inactivity_age_minutes: number | null;
   busy_age_minutes: number | null;

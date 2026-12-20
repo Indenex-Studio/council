@@ -109,7 +109,7 @@ pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
 
 // A detached observer still uses "working" for silence warnings. Keep
 // counting actual launches, including live turns with a dropped stream.
-fn holds_slot(t: &Thread) -> bool {
+fn turn_active(t: &Thread) -> bool {
     if t.codex_history_only() { return false; }
     if t.cloud && t.backend == "codex" && t.status == "working"
         && t.cloud_monitor.as_ref().is_some_and(|m| m.passive)
@@ -117,6 +117,13 @@ fn holds_slot(t: &Thread) -> bool {
         return false;
     }
     RUNNING.contains(&t.status.as_str()) || t.status == "cloud_pending"
+}
+
+// An unconfirmed remote turn may still be writing, so it blocks new work.
+// An existing session already holds its branch. If recovery alone blocked
+// its follow-up too, interrupted peers would wait on each other forever.
+fn holds_slot(peer: &Thread, candidate: &Thread) -> bool {
+    turn_active(peer) || (candidate.session_id.is_none() && peer.codex_recovery_held())
 }
 
 /// Use Council's persisted thread state as the authority. Only the candidate
@@ -145,9 +152,12 @@ pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> 
                 r.id != t.id
                     && r.project_id == t.project_id
                     && r.kind == "worker"
-                    && holds_slot(r)
+                    && holds_slot(r, t)
             }) {
-                if store.conn().query_row(
+                // A stopped monitor cannot certify that a remote writer
+                // released its files, even on a pre-planner project.
+                let held = t.session_id.is_none() && peer.codex_recovery_held();
+                if held || store.conn().query_row(
                     "SELECT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?)",
                     [&peer.id],
                     |r| r.get::<_, bool>(0),
@@ -186,7 +196,7 @@ pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> 
         }
     }
     for peer in all.iter().filter(|r| r.kind == "worker" && r.id != t.id) {
-        let active = holds_slot(peer);
+        let active = holds_slot(peer, t);
         if active && !peer.cloud {
             other_local += 1
         }
