@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "repository": "example/message",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "required_checks": [
+    {
+      "check_id": "message.build",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "input_fingerprint": "sha256:da704acd5b60a6694ebfa69618ee2f12b2ee0c0593fa73c2b554f98ab4597aa0",
+      "dependencies": [],
+      "required_artifacts": [
+        "message.upper"
+      ],
+      "selection_reason": "Message source changed"
+    },
+    {
+      "check_id": "message.test",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "input_fingerprint": "sha256:3bc7a799e08d068065eb62687be66b34bf74c24395009735b9ebc1c5db7901c9",
+      "dependencies": [
+        "message.build"
+      ],
+      "required_artifacts": [],
+      "selection_reason": "Check the generated message"
+    }
+  ],
+  "exclusions": [
+    {
+      "check_id": "docs.lint",
+      "reason": "No documentation in this mock project"
+    }
+  ]
+}

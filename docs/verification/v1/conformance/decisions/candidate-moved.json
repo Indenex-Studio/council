@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "repository": "example/message",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "status": "requires_verification",
+  "reasons": [
+    "Revision moved, recompute the plan"
+  ],
+  "reused": [],
+  "invalidated": [
+    "message.build",
+    "message.test"
+  ],
+  "missing": []
+}

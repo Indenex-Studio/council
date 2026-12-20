@@ -1,0 +1,297 @@
+{
+  "contract_commit": "8190d326fa1348724210f754a79a8094839ee63b",
+  "result_validation": {
+    "build": "valid",
+    "test": "valid",
+    "build-fail": "valid",
+    "test-fail": "valid",
+    "window": "valid",
+    "second-build": "valid",
+    "seven-digits": "invalid",
+    "no-provenance": "invalid",
+    "no-run-id": "invalid",
+    "replay": "valid",
+    "truncated": "decode_error"
+  },
+  "raw_utf8": {
+    "truncated": "{\"schema_version\":1,"
+  },
+  "simulated_receipts": {
+    "build": "sha256:91bfe7a735f973ae3e6f32393d86951ae5966130e266a4b15386d2a842cba8bb",
+    "test": "sha256:511ee6f89cf492bd744dfa1ae370fdcb74f8269191c9ab90bc6e71e4081bf390",
+    "build-fail": "sha256:b48275fd8b6bc9d02ac4041cec81674d7aa563abbb2a61245de58e28799e1ad7",
+    "test-fail": "sha256:33b787b5f1b7cd5e23d6f191860508d5f72ed5f3bf07429393a2e0194d9adcbc",
+    "window": "sha256:0966cdeb312df5c1897a7c705f3ce31f1bb68c75cc8c5ce9d3eda10fa71e8595",
+    "second-build": "sha256:f0533ee76d2e5ed39c3833fb017bbc1c8f02a23f7d2872bdc5ed7fb521437ffb"
+  },
+  "expected_inputs": {
+    "message.build": {
+      "source_tree": "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+      "dependencies": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "environment": "sha256:ec864fe99b539704b8872ac591067ef22d836a8d942087f2dba274b301ebe6e5",
+      "toolchain": "sha256:adffb888d68d6a706e99d9e52561b84284e9b329d8ded1da407b353045ef8d4a",
+      "flags": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "recipe": "sha256:d2cf63c704ae8eecefd057af1d1d335fdc575f80963ff80af9d3d487a9d89719"
+    },
+    "message.test": {
+      "source_tree": "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+      "dependencies": "sha256:3b09aeb6f5f5336beb205d7f720371bc927cd46c21922e334d47ba264acb5ba4",
+      "environment": "sha256:ec864fe99b539704b8872ac591067ef22d836a8d942087f2dba274b301ebe6e5",
+      "toolchain": "sha256:adffb888d68d6a706e99d9e52561b84284e9b329d8ded1da407b353045ef8d4a",
+      "flags": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "recipe": "sha256:1241626eb8ca542931d74f9ac0f6b294e791ff041ab106789b514331e74c9830"
+    }
+  },
+  "cases": [
+    {
+      "id": "verified-passes",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "ready"
+    },
+    {
+      "id": "no-independent-receipts",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": [],
+      "artifact_utf8": "HELLO\n",
+      "expected": "unattested"
+    },
+    {
+      "id": "truncated-alone-with-pass",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["truncated", "build"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "bad-batch"
+    },
+    {
+      "id": "truncated-before-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["truncated", "build-fail"],
+      "receipts": ["build-fail"],
+      "artifact_utf8": null,
+      "expected": "blocked-batch"
+    },
+    {
+      "id": "truncated-after-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build-fail", "truncated"],
+      "receipts": ["build-fail"],
+      "artifact_utf8": null,
+      "expected": "blocked-batch"
+    },
+    {
+      "id": "malformed-with-dependent-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["no-provenance", "test-fail", "build"],
+      "receipts": ["test-fail", "build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "blocked-batch"
+    },
+    {
+      "id": "truncated-with-unattested-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["truncated", "build-fail"],
+      "receipts": [],
+      "artifact_utf8": null,
+      "expected": "bad-batch"
+    },
+    {
+      "id": "truncated-with-expired-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T11:00:00.000000Z",
+      "results": ["build-fail", "truncated"],
+      "receipts": ["build-fail"],
+      "artifact_utf8": null,
+      "expected": "bad-batch"
+    },
+    {
+      "id": "identical-pass-duplicate",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test", "build"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "bad-batch"
+    },
+    {
+      "id": "conflicting-duplicate",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test", "test-fail"],
+      "receipts": ["build", "test", "test-fail"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "blocked-batch"
+    },
+    {
+      "id": "duplicate-producer-with-dependent-failure",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["test-fail", "build", "build"],
+      "receipts": ["test-fail", "build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "blocked-batch"
+    },
+    {
+      "id": "candidate-drift",
+      "plan": "original",
+      "current_plan": "moved",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "candidate-moved"
+    },
+    {
+      "id": "replanned-with-old-results",
+      "plan": "moved",
+      "current_plan": "moved",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "old-results"
+    },
+    {
+      "id": "before-completion",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:15:00.123455Z",
+      "results": ["build", "window"],
+      "receipts": ["build", "window"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "outside-window"
+    },
+    {
+      "id": "at-completion",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:15:00.123456Z",
+      "results": ["build", "window"],
+      "receipts": ["build", "window"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "ready"
+    },
+    {
+      "id": "before-expiry",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:45:00.654320Z",
+      "results": ["build", "window"],
+      "receipts": ["build", "window"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "ready"
+    },
+    {
+      "id": "at-expiry",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:45:00.654321Z",
+      "results": ["build", "window"],
+      "receipts": ["build", "window"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "outside-window"
+    },
+    {
+      "id": "seven-digit-precision",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "seven-digits"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "bad-batch"
+    },
+    {
+      "id": "substituted-same-size-bytes",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "OTHER\n",
+      "expected": "bad-artifact"
+    },
+    {
+      "id": "new-build-with-old-consumer",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["second-build", "test"],
+      "receipts": ["second-build", "test"],
+      "artifact_utf8": "OTHER\n",
+      "expected": "old-dependency"
+    },
+    {
+      "id": "missing-provenance",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "no-provenance"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "bad-batch"
+    },
+    {
+      "id": "missing-run-id",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "no-run-id"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "bad-batch"
+    },
+    {
+      "id": "test-without-attestation",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "test"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "test-unattested"
+    },
+    {
+      "id": "replayed-provenance",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build", "replay"],
+      "receipts": ["build", "test"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "test-unattested"
+    },
+    {
+      "id": "omitted-result",
+      "plan": "original",
+      "current_plan": "original",
+      "now": "2026-12-19T10:30:00.000000Z",
+      "results": ["build"],
+      "receipts": ["build"],
+      "artifact_utf8": "HELLO\n",
+      "expected": "test-absent"
+    }
+  ]
+}

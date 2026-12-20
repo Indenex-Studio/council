@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "repository": "example/message",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "check_id": "message.test",
+  "recipe_version": "1",
+  "platform": "linux-x86_64",
+  "input_fingerprint": "sha256:3bc7a799e08d068065eb62687be66b34bf74c24395009735b9ebc1c5db7901c9",
+  "actual_inputs": {
+    "source_tree": "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    "dependencies": "sha256:3b09aeb6f5f5336beb205d7f720371bc927cd46c21922e334d47ba264acb5ba4",
+    "environment": "sha256:ec864fe99b539704b8872ac591067ef22d836a8d942087f2dba274b301ebe6e5",
+    "toolchain": "sha256:adffb888d68d6a706e99d9e52561b84284e9b329d8ded1da407b353045ef8d4a",
+    "flags": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "recipe": "sha256:1241626eb8ca542931d74f9ac0f6b294e791ff041ab106789b514331e74c9830"
+  },
+  "artifacts": [],
+  "provenance": {
+    "executor": "mock",
+    "run_id": "run-message.test"
+  },
+  "outcome": "passed",
+  "duration_ms": 2,
+  "completed_at": "2026-12-19T10:00:00Z",
+  "valid_until": "2026-12-19T11:00:00Z",
+  "failure": null
+}
