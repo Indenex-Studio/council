@@ -44,12 +44,25 @@ if __name__ == "__main__":
         raise SystemExit("Requires writable, executable tmpfs at /dev/shm")
     print(f"T198 working tree, negative control {T198}\nT208 {T208}\nSQLite fixtures on {ram}", flush=True)
     src = assemble()
-    if sys.argv[1:] == ["--wal"]:
-        # Only WAL tests. Keep production rename semantics, exiting the child
+    if sys.argv[1:] in (["--wal"], ["--recovery"]):
+        # Only the selected failure windows. Keep production rename semantics, exiting the child
         # immediately after a selected successful syscall.
         src = src.replace("#[test]", "")
         src = src.replace("fs::rename(", "crate::wal::rename(")
-        src += "\nmod wal {" + (HERE / "wal.rs").read_text() + "}"
+        worker = (HERE / "wal.rs").read_text()
+        if sys.argv[1:] == ["--recovery"]:
+            worker = before(worker, "#[test]\nfn uncheckpointed")
+            startup = (ROOT / "src-tauri/src/lib.rs").read_text()
+            gate = "    if let Err(e) = backup::check_startup(&paths.data)"
+            first = startup.index(gate)
+            second = startup.index(gate, first + 1)
+            assert first < startup.index("settings::Settings::load") < startup.index("backup::apply_pending")
+            assert startup.index("backup::sync_on_start") < second < startup.index("store::Store::open")
+            worker += expand((HERE / "recovery.rs").read_text(), {
+                "before_settings": before(startup[first:], "    paths.ensure()"),
+                "before_store": before(startup[second:], "    // A restore or sync"),
+            })
+        src += "\nmod wal {" + worker + "}"
     elif sys.argv[1:]:
-        raise SystemExit("usage: restore.py [--wal]")
+        raise SystemExit("usage: restore.py [--wal|--recovery]")
     build_and_run(src, ram, ("tempfile", "libc"))

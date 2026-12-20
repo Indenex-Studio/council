@@ -8,6 +8,7 @@ fn install(root: &Path) -> Result<()> {
         &root.join("before-sync"),
         &root.join("settings.toml"),
         true,
+        (&root.join("state.json"), b"new"),
         |file| {
             fs::write(file, "new")?;
             Ok(())
@@ -54,13 +55,17 @@ fn latest(path: &Path) -> Result<bool> {
 
 // The harness redirects just the installer's rename calls here.
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    let stop = std::env::var("EXIT_AFTER").ok();
+    if stop.as_deref() == Some("fail-state") && from.as_ref().ends_with("incoming-state.json") {
+        return Err(io::Error::other("interrupted state publication"));
+    }
     fs::rename(&from, &to)?;
     let point = if from.as_ref().ends_with("data/artifacts") {
         Some("incoming-media")
     } else {
         from.as_ref().file_name().and_then(|s| s.to_str())
     };
-    if std::env::var("EXIT_AFTER").ok().as_deref() == point {
+    if stop.as_deref() == point {
         std::process::exit(73);
     }
     Ok(())
@@ -88,6 +93,11 @@ fn worker() -> Result<()> {
         let db = open(Path::new("council.db"))?;
         commit(&db)?;
         std::process::exit(73);
+    }
+    if std::env::var("EXIT_AFTER")? == "fail-state" {
+        let err = install(Path::new(".")).unwrap_err();
+        ensure!(err.to_string().contains("interrupted state publication"));
+        return Ok(());
     }
     match install(Path::new(".")) {
         Err(e) if e.to_string().starts_with("Restore refused:") => std::process::exit(74),

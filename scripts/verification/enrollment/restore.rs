@@ -437,7 +437,7 @@ fn interrupted_install_preserves_originals_then_retries() -> Result<()> {
             let original = fs::read(&backup)?;
             let prior = fs::read(&destination)?;
             let install = |fault: bool| {
-                restore::install(data, &pending, &keep, &settings, sync, |file| {
+                restore::install(data, &pending, &keep, &settings, sync, (&data.join("state.json"), b"new"), |file| {
                     if fault && stop == "settings" {
                         anyhow::bail!("interrupt settings");
                     }

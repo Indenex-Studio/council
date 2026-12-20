@@ -32,6 +32,10 @@ use std::sync::Arc;
 
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
+    if let Err(e) = backup::check_startup(&paths.data) {
+        eprintln!("council: {e:#}");
+        return;
+    }
     paths.ensure().expect("creating Council's data folders");
     let mut settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
         eprintln!("council: settings unreadable ({e}); using defaults");
@@ -45,7 +49,12 @@ pub fn run() {
                 eprintln!("council: sync at start-up skipped ({e:#})");
             }
         }
-        Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
+        Err(e) => eprintln!("council: could not apply the pending restore ({e:#})"),
+    }
+    // A failed rollback or sync-state write also requires recovery on this launch.
+    if let Err(e) = backup::check_startup(&paths.data) {
+        eprintln!("council: {e:#}");
+        return;
     }
     // A restore or sync may have brought in settings.
     if let Ok(s) = settings::Settings::load(&paths.settings_file()) {

@@ -1,4 +1,4 @@
-//! Startup only, before opening SQLite. Publish the main file last.
+//! Startup only, before opening SQLite. Publish the main file before finalizing sync state.
 use super::PROJECT_PARTS;
 use crate::store::auto_merge::prepare_restore;
 use anyhow::{ensure, Context, Result};
@@ -8,6 +8,21 @@ use std::os::unix::{
     io::AsRawFd,
 };
 use std::path::{Path, PathBuf};
+
+const RECOVERY: &str = "restore-incomplete";
+
+/// Even an unreadable or dangling marker must block startup and sync.
+pub(crate) fn check_startup(data: &Path) -> Result<()> {
+    let marker = data.join(RECOVERY);
+    match marker.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Cannot check {}", marker.display())),
+        Ok(_) => anyhow::bail!(
+            "Restore interrupted. Manual recovery required before starting Council. Inspect {} for recovery paths. Keep all copies until the database, settings, media and sync state agree.",
+            marker.display()
+        ),
+    }
+}
 
 // Never detach SQLite from a journal, even a seemingly empty one. Only
 // SQLite can decide whether recovery is needed. Leave the entire set intact.
@@ -119,8 +134,10 @@ pub(super) fn install(
     keep: &Path,
     settings: &Path,
     sync: bool,
+    state: (&Path, &[u8]),
     write_settings: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    check_startup(data)?;
     let stage = tempfile::tempdir_in(data)?;
     let config = tempfile::tempdir_in(settings.parent().context("Missing config directory")?)?;
     let source = pending.join("council.db");
@@ -147,6 +164,23 @@ pub(super) fn install(
     if settings.try_exists()? {
         fs::copy(settings, old.join("settings.toml"))?;
     }
+    let (state_file, bytes) = state;
+    let new_state = stage.path().join("incoming-state.json");
+    fs::write(&new_state, bytes)?;
+    if state_file.try_exists()? {
+        fs::copy(state_file, old.join("state.json"))?;
+    }
+    fs::create_dir_all(state_file.parent().context("Missing state directory")?)?;
+
+    // Publish a complete, exclusive marker before the first rename. The
+    // paths are for human inspection only. Never replay a partial install.
+    let marker = data.join(RECOVERY);
+    let manifest = stage.path().join("recovery.txt");
+    fs::write(&manifest, format!(
+        "Interrupted restore. Preserve all copies and reconcile manually.\nPrevious data = {}\nData stage = {}\nSettings stage = {}\nPending checkout = {}\n",
+        keep.display(), stage.path().display(), config.path().display(), pending.display()
+    ))?;
+    fs::hard_link(&manifest, &marker)?;
     let mut moves = Moves::default();
     let result: Result<()> = (|| {
         if sync {
@@ -174,18 +208,31 @@ pub(super) fn install(
         }
         Ok(())
     })();
-    if let Err(error) = result {
-        if let Err(undo) = moves.rollback() {
-            // Never let tempdir cleanup destroy the only remaining originals.
-            let files = stage.keep();
-            let settings = config.keep();
-            anyhow::bail!(
-                "{error:#}. Rollback failed ({undo}). Inspect {} and {}",
-                files.display(),
-                settings.display()
-            );
-        }
-        return Err(error);
+    // Once the database is published, rolling back just media/settings
+    // would itself mix generations. Keep the marker through sync bookkeeping.
+    let clear = || fs::rename(&marker, stage.path().join("finished"));
+    let outcome = match result {
+        Err(error) => match moves.rollback() {
+            Ok(()) => match clear() {
+                Ok(()) => return Err(error),
+                Err(e) => Err(anyhow::anyhow!(
+                    "{error:#}. Cannot retire restore marker: {e}"
+                )),
+            },
+            Err(undo) => Err(anyhow::anyhow!("{error:#}. Rollback failed: {undo}")),
+        },
+        Ok(()) => fs::rename(new_state, state_file)
+            .and_then(|_| clear())
+            .context("Cannot finalize restore"),
+    };
+    if let Err(error) = outcome {
+        let files = stage.keep();
+        let settings = config.keep();
+        anyhow::bail!(
+            "{error:#}. Inspect {} and {}",
+            files.display(),
+            settings.display()
+        );
     }
     Ok(())
 }

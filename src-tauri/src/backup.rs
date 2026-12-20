@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 mod restore;
+pub(crate) use restore::check_startup;
 
 const MAX_FILE: u64 = 95 * 1024 * 1024;
 /// Project sub-folders that are the user's data (worktrees, scratch and launchers are not).
@@ -424,6 +425,7 @@ pub async fn prepare_restore(st: &AppState, commit: &str) -> Result<()> {
 
 /// At start-up, before the database opens: swap a pending restore in. The data it replaces is kept.
 pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
+    check_startup(&paths.data)?;
     let pending = pending_dir(paths);
     if !pending.join("council.db").exists() {
         return Ok(None);
@@ -436,7 +438,21 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let from = fs::read_to_string(pending.join(".from")).unwrap_or_default();
     let from = from.trim().to_string();
     let pending_msg = fs::read_to_string(pending.join(".msg")).ok();
-    restore::install(&paths.data, &pending, &keep, &paths.settings_file(), is_sync, |file| {
+    let mut s = load_state(paths);
+    if is_sync {
+        let msg = pending_msg;
+        s.pulled = Some(msg.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| from.chars().take(10).collect()));
+    } else {
+        s.restored_from = Some(format!("{} (your previous data is in {})", from.chars().take(10).collect::<String>(), keep.display()));
+    }
+    // Whatever was restored is now what this computer's data is based on.
+    if from.len() >= 7 && from.chars().all(|c| c.is_ascii_hexdigit()) {
+        s.base = Some(from);
+    }
+    s.dirty = false;
+    s.conflict = None;
+    restore::install(&paths.data, &pending, &keep, &paths.settings_file(), is_sync,
+        (&state_file(paths), &serde_json::to_vec_pretty(&s)?), |file| {
         let old_settings = Settings::load(&paths.settings_file())?;
         let mut s = Settings::load(&pending.join("settings.toml"))?;
         // Fill blanked environment values back in from this computer's settings.
@@ -454,20 +470,6 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
         keep_local(&mut s, &old_settings);
         s.save(file)
     })?;
-    let mut s = load_state(paths);
-    if is_sync {
-        let msg = pending_msg;
-        s.pulled = Some(msg.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| from.chars().take(10).collect()));
-    } else {
-        s.restored_from = Some(format!("{} (your previous data is in {})", from.chars().take(10).collect::<String>(), keep.display()));
-    }
-    // Whatever was restored is now what this computer's data is based on.
-    if from.len() >= 7 && from.chars().all(|c| c.is_ascii_hexdigit()) {
-        s.base = Some(from);
-    }
-    s.dirty = false;
-    s.conflict = None;
-    save_state(paths, &s);
     Ok(Some(keep))
 }
 
@@ -528,6 +530,7 @@ fn git_blocking(d: &Path, helper: Option<&str>, args: &[&str], secs: u64) -> Res
 /// changes of its own since, bring that data in. With changes on both sides, note a conflict for the
 /// user to settle. Offline or slow: start with the data here (a few seconds at most).
 pub fn sync_on_start(paths: &Paths, settings: &Settings) -> Result<()> {
+    check_startup(&paths.data)?;
     if !settings.sync || settings.backup_repo.trim().is_empty() {
         return Ok(());
     }

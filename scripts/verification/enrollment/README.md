@@ -27,7 +27,7 @@ in a private RAM directory. It runs no Git transports, app or provider.
 * Both imports use `restore::install`. It copies the pending database, runs
   sanitation and host migration on the private copy, stages settings and
   records reversible file moves. It retains an independent prior DB copy and
-  replaces the main file last. A failed rollback retains staging directories
+  replaces the main file before finalizing sync state. A failed rollback retains staging directories
   for manual recovery. This assumes a closed database and local filesystems
   supporting hard links and same-filesystem renames within each root.
 
@@ -63,11 +63,33 @@ is invoked explicitly in child processes. The harness inserts exit points
 in memory. The prior database must remain independently readable, and any
 published database must have no consent, tickets or queued cloud launches.
 
-Process exit can leave staging directories and partially moved media or
-settings. The in-memory rollback handles returned errors only. Checkouts
-are claimed before moving their contents so a partial tree cannot be
-automatically retried. No device power loss, Git checkout, settings
-serialization, app startup or double filesystem failure is simulated. The
+### Interrupted media and settings recovery
+
+Run only these windows with
+`python3 -B scripts/verification/enrollment/restore.py --recovery`.
+At `cdaa061f`, exit after the settings rename could expose new settings
+and media with the old database. The harness compiles both startup checks
+from lib.rs and the production installer. It exercises child exits during
+project files, artifacts, settings, database and sync-state publication,
+failed state publication, clean rollback and marker retirement.
+
+The installer publishes `restore-incomplete` under the Council data root
+before moving files. Desktop startup checks it before loading settings and
+again before opening the store. A remaining marker blocks startup, pending
+restore and sync. No recovery path is executed from the marker contents.
+An interruption just after publishing all files can still require inspection.
+
+**Manual recovery** — Keep Council closed. Preserve the current data and
+config roots, the previous data folder, pending checkout and both staging
+folders listed in the marker. Some files may still be in their original
+locations. Inspect the staged `previous`, `previous-sync` and `consumed`
+folders as applicable. Reconcile one consistent database, settings, media
+and backup state, including the sync base. Set aside any pending checkout
+to prevent replay. Only then archive the marker outside the data root.
+An older interruption predating this marker cannot be detected reliably.
+
+No device power loss, Git checkout, settings serialization, full app
+startup or double filesystem failure is simulated. The
 combined host must retain T208 recovery and append enrollment after v24.
 No new migration number is assigned here.
 
