@@ -18,10 +18,10 @@ pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) {
 }
 
 pub(super) fn stage(st: &AppState, t: &Thread) {
-    // The authorized thread is already durable. A failed mirror is retried
-    // at admission, never reported to MCP as a reason to create another job.
+    // The authorized thread is already durable. Never report failure to
+    // mirror it to MCP as a reason to create a second job.
     if admission::stage(st, t).is_err() {
-        eprintln!("council: could not stage queued worker, holding for reconciliation");
+        eprintln!("council: could not stage queued worker, retaining original queue entry");
     }
 }
 

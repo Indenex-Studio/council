@@ -268,6 +268,20 @@ pub(crate) fn take(st: &AppState, sink: &Sink, c: &Thread) -> Option<String> {
         return None;
     }
     let owner = c.account_id.as_deref()?;
+    let account = st.store.account(owner).ok()?;
+    if account.kind.as_str() != c.backend {
+        return None;
+    }
+    crate::orchestration::launch(
+        &st.store,
+        &st.settings(),
+        &account,
+        Some(&c.project_id),
+        Some(&c.id),
+        c.model.as_deref(),
+        None,
+    )
+    .ok()?;
     if crate::chats::limits(st)
         .iter()
         .any(|l| l.account_id == owner && l.limited)

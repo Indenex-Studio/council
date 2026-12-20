@@ -248,10 +248,13 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
             .saturating_sub(crate::projects::coordinator::running_workers(st, None))
     };
     let unregistered = st.store.conn().prepare(
-        "SELECT q.id,t.cloud FROM optimization_work_queue q JOIN threads t ON t.id=q.id
-         WHERE (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-          OR (t.cloud=1 AND q.phase IN ('launch_unknown','worker_missing') AND t.status IN ('failed','stopped'))"
-    )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        "SELECT q.id,t.cloud FROM optimization_work_queue q INDEXED BY optimization_work_reserved
+         JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE q.phase NOT IN ('queued','done') AND
+           ((t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
+            OR (t.cloud=1 AND q.phase IN ('launch_unknown','worker_missing') AND t.status IN ('failed','stopped')))
+         LIMIT ?"
+    )?.query_map([queue::MAX_CONTEXT + 1], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Host {
         worker: t,
         revision,
@@ -279,12 +282,25 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
                 |r| r.get::<_, bool>(0),
             )?);
     }
-    stage(st, t)?;
-    for dep in dispatch::facts(store, &t.id)?["dependencies"]
+    // Enqueue validates the whole project graph. Do that only on initial
+    // submission. Pre-upgrade rows retain their native T208 generation and
+    // unsent-launch fences, without manufacturing a historical attempt.
+    let Some(selected) = queue::lookup(&store.conn(), &t.project_id, &t.id)? else {
+        return Ok(true);
+    };
+    if selected.phase != queue::Phase::Queued {
+        return Ok(false);
+    }
+    let facts = dispatch::facts(store, &t.id)?;
+    let parents = facts["dependencies"]
         .as_array()
-        .into_iter()
-        .flatten()
-    {
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    ensure!(
+        parents.len() < queue::MAX_CONTEXT,
+        "Queue context too large"
+    );
+    for dep in parents {
         let parent = store.thread(dep.as_str().context("Invalid prerequisite")?)?;
         ensure!(
             parent.project_id == t.project_id && parent.kind == "worker" && parent.status == "done",
@@ -298,7 +314,7 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     let attempt = {
         let mut c = store.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(entry) = queue::claim_next_in(&tx, &host)? else {
+        let Some(entry) = queue::claim_candidate_in(&tx, &selected, &host)? else {
             return Ok(false);
         };
         let attempt = entry.attempt();
@@ -314,7 +330,7 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     };
     let prepared = (|| -> Result<bool> {
         let fresh = evidence(st, t)?;
-        queue::begin_launch(&mut store.conn(), &attempt, &fresh)
+        queue::begin_launch_candidate(&mut store.conn(), &attempt, &fresh)
     })();
     if !matches!(prepared, Ok(true)) {
         // Only an unsent reservation can be released by this observation.
