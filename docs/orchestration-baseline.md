@@ -74,12 +74,16 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    review, independence, critical and visual sign-off evidence for the current head, a worker
    branch and a clean worktree, without the publication destination checks. Projects with a
    GitHub repository, and cloud work, still need the full publication gate.
-2. **A spawn into a busy pool can fail outright.** In about 1 of 6 runs where tasks were spawned
-   while others were finishing, `spawn_worker` returned `Planner held worker … parallel_limit`
-   instead of queueing the task, and in an earlier run a task ended `failed` the same way and was
-   never retried. The hold check and the start race with autopilot steps (reviewer starts and
-   corrections) that run outside the queue lock. The baseline submits the graph before opening
-   slots to stay deterministic.
+2. **Fixed: a spawn into a busy pool could fail outright.** In about 1 of 6 runs where tasks
+   were spawned while others were finishing, `spawn_worker` returned `Planner held worker …
+   parallel_limit` instead of queueing the task, and a task the queue picked could end `failed`
+   the same way, never retried. Corrections, reminders and reviewer starts run outside the queue
+   lock and could take the slot between the hold check and registration. A capacity hold at
+   registration is now a typed `dispatch::Held` error: a new worker is queued (with a `Queued:`
+   note) instead of failed, and a worker the queue picked keeps its place (its reservation goes
+   back as `NeverLaunched`). Both start exactly once when the slot frees. See
+   `a_spawn_that_loses_its_slot_…` and `a_queued_worker_that_loses_its_slot_…` in
+   `projects/autopilot_failure_tests.rs`.
 3. **Fixed: a crashed worker was not resumed by itself.** With autonomous handoffs on, a
    crashed local edit worker is resumed by itself after a backoff (15 s, then 30 s), within the
    planner's retry budget (`max_retries`: 1 for balanced/performance, 2 for quality, 0 for
