@@ -40,7 +40,7 @@ Council requires explicit `done` for every prerequisite. A T222 parent also need
 
 ## Explaining blocked work
 
-`optimization/queue_explain.rs` is a read-only view of the prerequisites holding one queued task. It is not registered in `optimization/mod.rs` and has no caller yet. It follows enrolled edges within one project and examines at most 256 tasks, setting `truncated` when more exist.
+`optimization/queue_explain.rs` is a read-only view of the prerequisites holding one queued task. Its host caller is `optimization/prerequisites.rs`, which adds `prerequisites` to the existing `read_worker` result for a queued worker. Thread state, generation, input revision, dispatched attempt and the saved result are all read in one SQLite transaction, without calling back into the store. A queued worker that has no queue entry, or a failed read, is reported as `unknown`. The explainer follows enrolled edges within one project and examines at most 256 tasks, setting `truncated` when more exist.
 
 A queue row marked `done` does not satisfy a prerequisite by itself. The host supplies the current input revision, whether the worker thread is still done, its owner, generation and dispatched attempt, and the saved result row. The explainer applies the same match as `completion::satisfied`. A mismatch, a resumed worker or an absent result is `Unverified`. Evidence the host could not read, including an unknown input revision, is `Unconfirmed`. Both appear as blockers.
 

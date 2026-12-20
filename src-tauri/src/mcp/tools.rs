@@ -68,7 +68,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("list_workers", "List project workers and recorded progress. For Codex cloud, local_status describes Council. Check connectivity and provider_progress_age_minutes separately.", json!({}), &[]));
         t.push(tool(
             "read_worker",
-            "Read a worker's recent messages, a short summary of its tool calls, and the files it changed.",
+            "Read a worker's recent messages, a short summary of its tool calls, and the files it changed. A queued worker also lists the queued prerequisites holding it. No blockers there does not mean it is ready.",
             json!({"id": id, "since": {"type": "integer", "description": "Only items after this time (ms since epoch)"}}),
             &["id"],
         ));
@@ -389,7 +389,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent})))?)
+            let mut row = with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent}));
+            if let Some(held) = crate::optimization::prerequisites::report(&st.store, &t) {
+                row["prerequisites"] = held;
+            }
+            Ok(serde_json::to_string_pretty(&row)?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
