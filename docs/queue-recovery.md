@@ -38,6 +38,14 @@ Council requires explicit `done` for every prerequisite. A T222 parent also need
 * **Repair** handles reservations left by versions that deleted only the thread. `repair_orphans` runs before every enabled admission pass, both on the heartbeat and on a slot release. Each pass retires at most 256 orphans in queue order. It writes nothing when none remain. An orphan that was only `queued` stays in the table. It holds no reservation and cannot launch.
 * **Held rows** are sends that might have reached a provider. On deletion, this means a row in `uncertain` or `launch_unknown` whose cloud launch is in conflict, or was sent without a confirmed session. An orphan in either phase is also held, because its launch evidence is gone. The tombstone has `held = 1` and the queue row stays. It keeps reserving its files in its own project and counts toward the 256-entry limit, but uses no local worker slot. Repair records it once and then skips it. Council currently has no action to clear a held row.
 
+## Explaining blocked work
+
+`optimization/queue_explain.rs` is a read-only view of the prerequisites holding one queued task. It is not registered in `optimization/mod.rs` and has no caller yet. It follows enrolled edges within one project and examines at most 256 tasks, setting `truncated` when more exist.
+
+A queue row marked `done` does not satisfy a prerequisite by itself. The host supplies the current input revision, whether the worker thread is still done, its owner, generation and dispatched attempt, and the saved result row. The explainer applies the same match as `completion::satisfied`. A mismatch, a resumed worker or an absent result is `Unverified`. Evidence the host could not read, including an unknown input revision, is `Unconfirmed`. Both appear as blockers.
+
+An empty, untruncated result covers enrolled prerequisites only. Admission also checks parents outside the queue, along with owner, approval and capacity, so never show an empty result as "unblocked" or ready.
+
 ## Read limits
 
 Orphan repair reads at most 256 reservations per pass. Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and all other outstanding reservations across projects. Exactly 256 entries fit. An overflow probe detects a 257th entry and holds the job with a diagnostic. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
