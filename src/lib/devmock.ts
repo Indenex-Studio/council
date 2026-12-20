@@ -32,6 +32,9 @@ function artView(a: Artifact & { contents: string[] }): Artifact {
   const { contents, ...rest } = a;
   return { ...rest, latest: contents.length };
 }
+function artifactChanged({ id, project_id, chat_id }: Artifact) {
+  fire("artifact-changed", { id, project_id, chat_id });
+}
 
 // ---- fake event bus and chat engine --------------------------------------------------------------
 const listeners = new Map<string, Set<(p: unknown) => void>>();
@@ -316,13 +319,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
       case "chat_rename": return null;
       case "account_limits": return [];
-      case "artifacts_list": return arts.map(artView).sort((a, b) => b.updated_at - a.updated_at);
+      case "artifacts_list": return arts.filter(a => a.project_id === (args.projectId ?? null)).map(artView).sort((a, b) => b.updated_at - a.updated_at);
       case "artifact_create": {
         const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null };
         const m = messages.find((x) => x.id === r.message_id);
         const seat = seats.find((s) => s.id === m?.seat_id);
         const a = { id: crypto.randomUUID(), project_id: null, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
         arts.push(a);
+        artifactChanged(a);
         return artView(a);
       }
       case "artifact_get": {
@@ -330,10 +334,22 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return { artifact: artView(a), versions: a.contents.map((_, i) => ({ n: i + 1, note: i ? "Edited by hand" : "Created", author: "You", created_at: Date.now() })) };
       }
       case "artifact_read": return arts.find((x) => x.id === args.id)!.contents[Number(args.n) - 1];
-      case "artifact_save": { const a = arts.find((x) => x.id === args.id)!; a.contents.push(String(args.content)); a.updated_at = Date.now(); return a.contents.length; }
+      case "artifact_save": {
+        const a = arts.find((x) => x.id === args.id)!;
+        a.contents.push(String(args.content));
+        a.updated_at = Date.now();
+        artifactChanged(a);
+        return a.contents.length;
+      }
+      case "artifact_rename": {
+        const a = arts.find((x) => x.id === args.id)!;
+        a.title = String(args.title).trim();
+        artifactChanged(a);
+        return null;
+      }
       case "artifact_diff": { const a = arts.find((x) => x.id === args.id)!; const x = a.contents[Number(args.a) - 1].split("\n"), y = a.contents[Number(args.b) - 1].split("\n"); return [`--- v${args.a}`, `+++ v${args.b}`, "@@ mock @@", ...x.filter((l) => !y.includes(l)).map((l) => "-" + l), ...y.filter((l) => !x.includes(l)).map((l) => "+" + l)].join("\n"); }
       case "artifact_preview_url": { const a = arts.find((x) => x.id === args.id)!; const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
-      case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
+      case "artifact_export": case "artifact_open_external": case "pane_popout": return null;
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
       case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
