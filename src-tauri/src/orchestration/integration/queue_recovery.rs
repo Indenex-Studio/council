@@ -87,6 +87,10 @@ async fn missed_wakeup_without_a_coordinator() {
         eprintln!("heartbeat to registration {:?}", at.duration_since(start));
     }
     assert!(starts.try_recv().is_err(), "duplicate registration");
+    eprintln!(
+        "{} expected registrations, 0 duplicates over three ticks",
+        children.len()
+    );
     for id in children {
         wait_session(&st, &id, "claude-session").await;
         assert_eq!(st.store.thread(&id).unwrap().generation, 1);
@@ -124,8 +128,14 @@ async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done, mut commits) = tokio::sync::mpsc::unbounded_channel();
     st.sink_cell
         .set(Arc::new(move |_, event| {
+            // mark_done emits this after commit and before status_changed.
+            if event["kind"] == "status" && event["status"] == "done" {
+                done.send((event["thread_id"].clone(), Instant::now()))
+                    .unwrap();
+            }
             if event["kind"] == "process" && event["running"] == true {
                 tx.send((event["thread_id"].clone(), Instant::now()))
                     .unwrap();
@@ -137,24 +147,34 @@ async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
     let id = dependent(&st, &first).await;
     let next = dependent(&st, &st.store.thread(&id).unwrap()).await;
     projects::start_supervisor(st.clone());
-    let start = Instant::now();
     projects::mark_done(&st, &st.sink(), &first.id)
         .await
         .unwrap();
+    let (parent, start) = commits.try_recv().unwrap();
+    assert_eq!(parent, first.id);
     let (who, when) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(who, id);
-    eprintln!("done to registration {:?}", when.duration_since(start));
+    eprintln!(
+        "committed done to registration {:?}",
+        when.duration_since(start)
+    );
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.thread(&next).unwrap().status, "queued");
     projects::mark_done(&st, &st.sink(), &id).await.unwrap();
-    let (who, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let (parent, start) = commits.try_recv().unwrap();
+    assert_eq!(parent, id);
+    let (who, when) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(who, next);
+    eprintln!(
+        "committed done to registration {:?}",
+        when.duration_since(start)
+    );
     wait_session(&st, &next, "claude-session").await;
     coordinator::start_queued(&st, &st.sink()).await;
     assert!(rx.try_recv().is_err());
