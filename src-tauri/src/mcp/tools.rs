@@ -243,6 +243,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     t.push(tool("github_releases_list", "The project's GitHub releases, newest first.", json!({"limit": {"type": "integer", "description": "Default 20"}}), &[]));
     t.push(tool("list_files", "List the project's shared files.", json!({}), &[]));
     t.push(tool("read_file", "Read one of the project's shared files (text).", json!({"name": {"type": "string"}}), &["name"]));
+    t.extend(crate::verify::tool::list(owner));
     t
 }
 
@@ -830,6 +831,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 Err(_) => bail!("That file isn't text"),
             }
         }
+        n if crate::verify::tool::NAMES.contains(&n) => crate::verify::tool::call(st, g, n, args).await,
         _ => bail!("unknown tool {name:?}"),
     }
 }

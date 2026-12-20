@@ -27,6 +27,7 @@ pub mod node;
 pub mod parking;
 pub mod voice;
 pub mod updater;
+pub mod verify;
 pub mod visuals;
 
 use state::{AppState, Shared};
