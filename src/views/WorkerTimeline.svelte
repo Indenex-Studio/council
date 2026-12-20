@@ -16,7 +16,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, workerStatus, cloudProgressAge, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { projects, workerStatus, cloudProgressAge, cloudTime, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -111,7 +111,8 @@
   }
   const t = $derived(v?.thread);
   const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
-  const observed = (time: number | null) => time ? new Date(time).toLocaleString() : "none";
+  const lastProgress = $derived(cloudTime(cloud?.last_activity, chat.now));
+  const lastEvent = $derived(cloudTime(cloud?.last_event, chat.now));
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const claudeWeb = $derived(t?.cloud && t.backend === "claude");
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
@@ -220,14 +221,15 @@
   <div class="page"><p class="muted">{timeline.error || "Loading…"}</p>
     {#if timeline.error && timeline.active}<button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button>{/if}</div>
 {:else}
+  {@const status = workerStatus(t, chat.now)}
   <div class="thread">
     <header>
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
         {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
-        <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
-        {#if !historyOnly}<span class="small muted">{elapsed(t.started_at, chat.now)}</span>{/if}
+        <span class="status row small"><span class="dot {status?.dot}"></span>{status?.label ?? t.status}</span>
+        {#if !historyOnly && !cloud?.passive}<span class="small muted">{elapsed(t.started_at, chat.now)}</span>{/if}
       </div>
       <div class="row small muted meta">
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
@@ -240,13 +242,15 @@
       {#if historyOnly}
         <div class="small history">
           <div>{#if t.session_id}Codex task <span class="mono">{t.session_id}</span>{:else}Task ID unavailable{/if}</div>
-          <div>{lastCodexTurn(t)}{#if cloud?.last_event && (cloud.state === "completed" || cloud.state === "failed")} · {observed(cloud.last_event)}{/if}</div>
-          <div class="muted">{cloudProgressAge(t, chat.now)}{#if cloud?.last_activity} · {observed(cloud.last_activity)}{/if}</div>
+          <div>{lastCodexTurn(t)}{#if lastEvent && (cloud?.state === "completed" || cloud?.state === "failed")} · {lastEvent}{/if}</div>
+          <div class="muted">{cloudProgressAge(t, chat.now)}{#if lastProgress} · {lastProgress}{/if}</div>
           <div class="muted">Current status unknown. This read-only history stays local. Sending and retries are disabled.</div>
         </div>
       {:else if t.cloud && t.backend === "codex" && !cloud}
         <div class="small muted">{cloudProgressAge(t, chat.now)}</div>
       {:else if cloud}
+        {@const lastBusy = cloudTime(cloud.last_busy, chat.now)}
+        {@const streamLoss = cloudTime(cloud.transport_error, chat.now)}
         <div class="small muted">
           {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
           {#if outbox.length}
@@ -256,12 +260,12 @@
               {/if}
             </div>
           {/if}
-          {cloudProgressAge(t, chat.now)}{#if cloud.last_activity} · {observed(cloud.last_activity)}{/if}
-          {#if cloud.activity} ({cloud.activity}){/if}
-          · Last Codex event {observed(cloud.last_event)}
-          {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
-          {#if cloud.transport_error} · Last stream loss {observed(cloud.transport_error)}{/if}
-          · Local CLI help checked {observed(cloud.last_check)}
+          {cloudProgressAge(t, chat.now)}{#if lastProgress} · {lastProgress}{/if}
+          {#if lastProgress && cloud.activity} ({cloud.activity}){/if}
+          · Last Codex event {lastEvent ?? "unknown"}
+          {#if lastBusy} · Busy confirmed {lastBusy}{/if}
+          {#if streamLoss} · Last stream loss {streamLoss}{/if}
+          · Local CLI help checked {cloudTime(cloud.last_check, chat.now) ?? "unknown"}
           {#if cloud.disconnected || cloud.state === "stale" || (t.status === "stopped" && cloud.state !== "completed")}
             <div class="warn-text">
               Status unknown. No passive reconnect or replay. Check this task at chatgpt.com/codex.
@@ -283,8 +287,10 @@
             <span class="small muted">No verified session. Check claude.ai/code before starting another worker.</span>
           {/if}
         {:else if busy}
-          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
-          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
+          {#if !cloud?.passive}
+            <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
+          {/if}
+          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title={cloud?.passive ? "Stop local monitoring only" : "Stop the process"}>{cloud?.passive ? "Stop monitor" : "Stop"}</button>
         {:else if timeline.runningKnown && !v.running && t.status !== "done"}
           <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>{t.cloud && t.backend === "codex" ? "Restore monitor" : "Resume"}</button>
         {/if}
@@ -349,7 +355,7 @@
         {/if}
         {#each blocks as b, bi (b.id)}
           {#if b.tools}
-            <ToolRun tools={b.tools} active={v.running && bi === blocks.length - 1} />
+            <ToolRun tools={b.tools} active={v.running && !cloud?.passive && bi === blocks.length - 1} />
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}

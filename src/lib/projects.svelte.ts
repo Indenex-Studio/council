@@ -621,24 +621,51 @@ export const statusInfo: Record<string, { label: string; dot: string }> = {
   usage_limit: { label: "Usage limit", dot: "warn" },
 };
 
+// A local restart, CLI probe or busy rejection cannot advance provider progress.
+function observed(at: number | null | undefined, now: number): at is number {
+  return at != null && Number.isSafeInteger(at) && at > 0 && at <= now;
+}
+
+export function cloudTime(at: number | null | undefined, now: number): string | null {
+  return observed(at, now) ? new Date(at).toLocaleString() : null;
+}
+
 export function cloudProgressAge(t: Thread, now: number): string {
   const at = t.cloud_monitor?.last_activity;
-  if (!at || at < 0 || at > now) return "Last Codex progress unknown";
+  if (!observed(at, now)) return "Last Codex progress unknown";
   const minutes = Math.floor((now - at) / 60_000);
   return minutes ? `Last Codex progress ${minutes} min ago` : "Codex progress less than a minute ago";
 }
 
-export function workerStatus(t: Thread) {
+export function cloudListDetail(t: Thread, now: number): string {
+  const age = cloudProgressAge(t, now);
+  const busy = !isCodexHistory(t) && cloudTime(t.cloud_monitor?.last_busy, now);
+  return busy ? `${age} · Busy confirmed ${busy}` : age;
+}
+
+export function workerStatus(t: Thread, now = Date.now()) {
   if (isCodexHistory(t)) return { label: "Saved history", dot: "unknown" };
-  if (!t.cloud || t.backend !== "codex" || t.status !== "working") return statusInfo[t.status];
-  switch (t.cloud_monitor?.state) {
-    case "live": return { label: "Live stream", dot: "work" };
+  if (!t.cloud || t.backend !== "codex") return statusInfo[t.status];
+  const monitor = t.cloud_monitor;
+  // Restoring an observer registers a local process, even for a completed turn.
+  if (monitor?.passive && ["starting", "working", "idle"].includes(t.status)) {
+    return monitor.state === "stale"
+      ? { label: "Local monitor only · Stale · status unknown", dot: "warn" }
+      : { label: "Local monitor only · Cloud status unknown", dot: "unknown" };
+  }
+  if (t.status !== "working") return statusInfo[t.status];
+  switch (monitor?.state) {
+    case "live":
+      if (!monitor.disconnected && observed(monitor.last_event, now)) return { label: "Live stream", dot: "work" };
+      break;
     case "connecting": return { label: "Connecting", dot: "unknown" };
-    case "busy": return { label: "Busy at last attempt", dot: "warn" };
+    case "busy":
+      if (observed(monitor.last_busy, now)) return { label: "Busy at last attempt", dot: "warn" };
+      break;
     case "stale": return { label: "Stale · status unknown", dot: "warn" };
     case "completed": return statusInfo.idle;
-    default: return { label: "Cloud status unknown", dot: "unknown" };
   }
+  return { label: "Cloud status unknown", dot: "unknown" };
 }
 
 export const profileLabel: Record<string, string> = {
