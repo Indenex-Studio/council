@@ -1,9 +1,10 @@
-//! Shadow-only coordinator handoff. No registration, transport, grant, store or
-//! publication side effects. Dropping the slot discards all state on restart.
+//! Shadow-only coordinator handoff. No registration, transport, grant, approval
+//! or publication writes. ReviewHost uses only an isolated host-supplied journal.
 //!
 //! Adapter seam (Studio 6100034d, T191 a4448d45, Verification v1 8190d326)
 //!
-//! * Keep one slot per (project, target worker) under the coordinator's lock.
+//! * Keep one ReviewHost per (project, trust domain, repository, target worker)
+//!   under the coordinator's lock. Reopen it with recover after a restart.
 //!   Build Assignment from fresh Council state. Check Store::check_worker_target,
 //!   branch ownership, require_cloud_session for a cloud target, both accounts,
 //!   canonical principals and live runs. Apply T191 dispatch::facts and
@@ -30,11 +31,12 @@
 //!   and CI. A proposal counts as zero formal reviews.
 //!
 //! Limits are 256 bytes per identity token, 256 artifact records, 4 KiB per
-//! summary and one in-memory review per slot. No retry, persistence or fallback
-//! authority. Roll back by dropping the slot and leaving this module unlinked.
-//! Standalone tests need only Council's sha2 0.10 and uuid 1 (v4) in a Rust
-//! 2021 test target. They do not need Tauri, GitHub or a running provider.
+//! summary and one pending review per slot. Keep the journal on rollback. Disable
+//! the shadow adapter and leave the local review and CI paths in force.
+//! Offline fixtures use Council's sha2 0.10, uuid 1 (v4) and rusqlite 0.37.
+//! They need no Tauri, on-disk database, GitHub or running provider.
 
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use uuid::Uuid;
@@ -117,6 +119,11 @@ pub struct Assignment {
     pub reviewer_profile: String,
     pub require_cross_provider: bool,
     pub repository: String,
+    /// T225 Scope and Target pins. Advance on every change including rewinds.
+    pub trust_domain: String,
+    pub head_generation: u64,
+    /// T202 Scope::binding of the independently selected plan bytes.
+    pub plan_binding: String,
     pub branch: String,
     pub base_branch: String,
     pub source_revision: String,
@@ -142,6 +149,15 @@ fn valid_digest(s: &str) -> bool {
 
 fn component(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn repository(s: &str) -> bool {
+    s.len() <= 140
+        && !s.ends_with(".git")
+        && s.split('/').count() == 2
+        && s.split('/').all(|part| {
+            component(part) && !part.starts_with('-') && !matches!(part, "." | "..")
+        })
 }
 
 fn branch(s: &str) -> bool {
@@ -177,12 +193,10 @@ impl Assignment {
         }
         // T183 branch reads and record_review require SHA-1 even though v1
         // also represents SHA-256 Git IDs. Never truncate a longer head.
-        if self.repository.len() > 140
-            || self.repository.ends_with(".git")
-            || self.repository.split('/').count() != 2
-            || !self.repository.split('/').all(|part| {
-                component(part) && !part.starts_with('-') && !matches!(part, "." | "..")
-            })
+        if !repository(&self.repository)
+            || !token(&self.trust_domain)
+            || !(1..=i64::MAX as u64).contains(&self.head_generation)
+            || !valid_digest(&self.plan_binding)
             || !branch(&self.branch)
             || !branch(&self.base_branch)
             || self.branch == self.base_branch
@@ -245,6 +259,7 @@ pub struct Proposal<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reject {
+    Storage,
     FormalReviewRequired,
     Ineligible,
     InvalidTarget,
@@ -280,7 +295,7 @@ enum State {
 
 /// Serialize all transitions with the host's worker registry.
 #[derive(Default)]
-pub struct ReviewSlot {
+struct ReviewSlot {
     state: State,
 }
 
@@ -349,7 +364,7 @@ impl ReviewSlot {
     }
 
     /// Ignore late notifications for a different run of this thread.
-    pub fn stop(&mut self, thread_id: Uuid, generation: i64) {
+    fn stop(&mut self, stopped: &Run) {
         let runs = match &self.state {
             State::Idle => return,
             State::Preparing(p) => [&p.worker, &p.reviewer],
@@ -358,7 +373,7 @@ impl ReviewSlot {
                 [&a.worker, &a.reviewer]
             }
         };
-        if runs.iter().any(|r| r.thread_id == thread_id && r.generation == generation) {
+        if runs.contains(&stopped) {
             self.revoke();
         }
     }
@@ -420,28 +435,431 @@ impl ReviewSlot {
         Ok(())
     }
 
-    /// Final synchronous recheck. Consume before the callback, so even a failed
-    /// delivery cannot be retried with this nonce. Do not queue the borrowed
-    /// proposal, attribute it to a local reviewer or execute a tool here.
-    pub fn with_proposal(
-        &mut self,
-        live: Option<&Assignment>,
-        handoff: &Handoff,
-        inspect: impl FnOnce(Proposal<'_>),
-    ) -> Result<(), Reject> {
+    fn take(&mut self, live: Option<&Assignment>, handoff: &Handoff) -> Result<Verdict, Reject> {
         let active = self.current(live, handoff.nonce)?;
         if &active.handoff != handoff {
             return Err(Reject::WrongHandoff);
         }
         let verdict = active.verdict.take().ok_or(Reject::Pending)?;
         self.revoke();
-        let a = &handoff.assignment;
-        inspect(Proposal {
-            id: a.worker.thread_id.to_string(),
-            expected_sha: &a.source_revision,
-            passed: verdict.passed,
-            summary: &verdict.summary,
+        Ok(verdict)
+    }
+
+    #[cfg(test)]
+    fn with_proposal(
+        &mut self,
+        live: Option<&Assignment>,
+        handoff: &Handoff,
+        inspect: impl FnOnce(Proposal<'_>),
+    ) -> Result<(), Reject> {
+        let verdict = self.take(live, handoff)?;
+        inspect(verdict.proposal(handoff));
+        Ok(())
+    }
+}
+
+impl Verdict {
+    fn proposal<'a>(&'a self, handoff: &'a Handoff) -> Proposal<'a> {
+        Proposal {
+            id: handoff.assignment.worker.thread_id.to_string(),
+            expected_sha: &handoff.assignment.source_revision,
+            passed: self.passed,
+            summary: &self.summary,
+        }
+    }
+}
+
+/// Provision once on a NEW, private shadow database. Never auto-create missing
+/// tables at recovery. Keep terminal rows and generation fences across restart,
+/// rollback and capacity pressure. No session strings, nonce values, verdicts,
+/// summaries, artifacts, credentials or resumable capabilities are stored.
+pub const JOURNAL_V1: &str = r#"
+CREATE TABLE shadow_review_nonce_v1 (
+    nonce TEXT PRIMARY KEY NOT NULL,
+    slot TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('preparing','issued','received','consumed','revoked'))
+) STRICT;
+CREATE UNIQUE INDEX shadow_review_one_open_v1 ON shadow_review_nonce_v1(slot)
+    WHERE phase IN ('preparing','issued','received');
+CREATE TABLE shadow_review_epoch_v1 (
+    slot TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation > 0),
+    binding TEXT NOT NULL,
+    stopped INTEGER NOT NULL CHECK(stopped IN (0,1)),
+    PRIMARY KEY(slot,subject)
+) STRICT;
+"#;
+
+const RECOVER: &str = r#"
+UPDATE shadow_review_nonce_v1 SET phase='revoked'
+WHERE slot=?1 AND phase IN ('preparing','issued','received')
+"#;
+
+const INSERT_NONCE: &str = r#"
+INSERT INTO shadow_review_nonce_v1(slot,nonce,binding,phase) VALUES(?1,?2,?3,?4)
+"#;
+
+const TRANSITION: &str = r#"
+UPDATE shadow_review_nonce_v1 SET phase=?5
+WHERE slot=?1 AND nonce=?2 AND binding=?3 AND phase=?4
+"#;
+
+// Same generation requires the exact same identity and session. Only a newer
+// generation may replace a stopped run. A late Stop cannot retire a newer one.
+const ADVANCE: &str = r#"
+INSERT INTO shadow_review_epoch_v1 AS old(slot,subject,generation,binding,stopped)
+VALUES(?1,?2,?3,?4,?5)
+ON CONFLICT(slot,subject) DO UPDATE SET
+    generation=excluded.generation, binding=excluded.binding, stopped=excluded.stopped
+WHERE excluded.generation > old.generation OR
+    (excluded.generation = old.generation AND excluded.binding = old.binding
+     AND (old.stopped=0 OR excluded.stopped=1))
+"#;
+
+const RETIRE_HEAD: &str = r#"
+INSERT INTO shadow_review_epoch_v1 AS old(slot,subject,generation,binding,stopped)
+VALUES(?1,'refs',?2,'',1)
+ON CONFLICT(slot,subject) DO UPDATE SET generation=excluded.generation, stopped=1
+WHERE excluded.generation > old.generation OR
+    (excluded.generation = old.generation AND old.stopped=0)
+"#;
+
+const CONFIRM: &str = r#"
+SELECT EXISTS(SELECT 1 FROM shadow_review_epoch_v1
+WHERE slot=?1 AND subject=?2 AND generation=?3 AND binding=?4 AND stopped=0)
+"#;
+
+// Private journal keys, separate from T202 plan bindings. Length framing
+// preserves field boundaries even when an identifier contains punctuation.
+fn fingerprint(tag: &str, fields: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"council/cloud-review/v1");
+    for s in std::iter::once(tag).chain(fields.iter().copied()) {
+        hash.update((s.len() as u64).to_be_bytes());
+        hash.update(s.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+impl Run {
+    fn binding(&self) -> String {
+        let provider = match self.provider {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        };
+        fingerprint("run", &[
+            &self.project_id.to_string(), &self.thread_id.to_string(), &self.account_id,
+            &self.principal, provider, &self.generation.to_string(), &self.session_id,
+        ])
+    }
+}
+
+impl Assignment {
+    fn refs(&self) -> String {
+        fingerprint("refs", &[
+            &self.branch, &self.base_branch, &self.source_revision, &self.base_revision,
+            &self.integration_candidate,
+        ])
+    }
+
+    fn binding(&self) -> String {
+        let mut hash = Sha256::new();
+        for artifact in &self.artifacts {
+            hash.update(fingerprint("artifact", &[
+                &artifact.check_id, &artifact.id, &artifact.digest, &artifact.size_bytes.to_string(),
+            ]).as_bytes());
+        }
+        fingerprint("assignment", &[
+            &self.worker.binding(), &self.reviewer.binding(), &self.review_of.to_string(),
+            &self.reviewer_profile, &self.require_cross_provider.to_string(),
+            &self.trust_domain, &self.repository, &self.refs(), &self.head_generation.to_string(),
+            &self.policy_revision, &self.plan_binding, &format!("{:x}", hash.finalize()),
+        ])
+    }
+}
+
+struct Mark {
+    nonce: String,
+    binding: String,
+    phase: &'static str,
+}
+
+impl State {
+    fn mark(&self) -> Option<Mark> {
+        let (id, binding, phase) = match self {
+            State::Idle => return None,
+            State::Preparing(p) => (
+                p.request,
+                fingerprint("pair", &[&p.worker.binding(), &p.reviewer.binding()]),
+                "preparing",
+            ),
+            State::Active(a) => (
+                a.handoff.nonce,
+                a.handoff.assignment.binding(),
+                if a.verdict.is_some() { "received" } else { "issued" },
+            ),
+        };
+        Some(Mark {
+            nonce: fingerprint("nonce", &[&id.to_string()]),
+            binding,
+            phase,
+        })
+    }
+}
+
+impl From<rusqlite::Error> for Reject {
+    fn from(_: rusqlite::Error) -> Self {
+        Reject::Storage
+    }
+}
+
+fn run_epoch(tx: &Transaction<'_>, key: &str, run: &Run, stop: bool) -> Result<bool, Reject> {
+    Ok(tx.execute(
+        ADVANCE,
+        params![key, run.thread_id.to_string(), run.generation, run.binding(), stop],
+    )? == 1)
+}
+
+// Confirm the pre-transition state, including before consumption moves it to
+// Idle. Never repair a lost fence from an in-memory copy of an old challenge.
+fn confirm(tx: &Transaction<'_>, key: &str, state: &State) -> Result<(), Reject> {
+    let check = |subject: &str, generation: i64, binding: &str| -> Result<(), Reject> {
+        let matches: bool = tx.query_row(
+            CONFIRM,
+            params![key, subject, generation, binding],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Err(Reject::Storage);
+        }
+        Ok(())
+    };
+    let runs = match state {
+        State::Idle => return Ok(()),
+        State::Preparing(p) => [&p.worker, &p.reviewer],
+        State::Active(a) => {
+            let target = &a.handoff.assignment;
+            check("refs", target.head_generation as i64, &target.refs())?;
+            [&target.worker, &target.reviewer]
+        }
+    };
+    for run in runs {
+        check(&run.thread_id.to_string(), run.generation, &run.binding())?;
+    }
+    Ok(())
+}
+
+fn admit(tx: &Transaction<'_>, key: &str, state: &State) -> Result<bool, Reject> {
+    let (worker, reviewer) = match state {
+        State::Idle => return Ok(true),
+        State::Preparing(p) => (&p.worker, &p.reviewer),
+        State::Active(a) => {
+            let target = &a.handoff.assignment;
+            if tx.execute(
+                ADVANCE,
+                params![key, "refs", target.head_generation as i64, target.refs(), false],
+            )? != 1 {
+                return Ok(false);
+            }
+            (&target.worker, &target.reviewer)
+        }
+    };
+    Ok(run_epoch(tx, key, worker, false)? && run_epoch(tx, key, reviewer, false)?)
+}
+
+/// Scope the journal like T225 Target.scope plus the target worker. The host
+/// owns durable, monotonically increasing head generations, including rewinds.
+/// Fan out Stops and ref changes to all affected slots under the registry lock.
+pub struct Scope {
+    pub project: Uuid,
+    pub trust_domain: String,
+    pub repository: String,
+    pub worker: Uuid,
+}
+
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    Update,
+    Stop(&'a Run),
+    RetireHead(i64),
+    Consume,
+}
+
+/// Synchronous adapter for a trusted, exclusive SQLite writer. Enable durable
+/// commits on a host-owned shadow DB. Never use Council's production store.
+/// A storage error quarantines this handle. The host must also quarantine the
+/// scope across crashes, reconcile uncertain commits and redeliver unacknowledged
+/// invalidations before recovery. Missing/rolled-back storage or unreliable
+/// generation tracking requires the existing formal path. SQLite alone cannot
+/// detect replacement of the whole database with an older snapshot.
+pub struct ReviewHost<'db> {
+    db: &'db mut Connection,
+    scope: Scope,
+    key: String,
+    slot: ReviewSlot,
+    quarantined: bool,
+}
+
+impl<'db> ReviewHost<'db> {
+    /// Never deserialize an authenticated event or resume a pre-crash deadline.
+    /// Retire even received but undelivered work. Require a fresh assignment.
+    pub fn recover(db: &'db mut Connection, scope: Scope) -> Result<Self, Reject> {
+        if scope.project.is_nil() || scope.worker.is_nil()
+            || !token(&scope.trust_domain) || !repository(&scope.repository)
+        {
+            return Err(Reject::InvalidTarget);
+        }
+        let key = fingerprint("slot", &[
+            &scope.project.to_string(), &scope.trust_domain, &scope.repository,
+            &scope.worker.to_string(),
+        ]);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare(
+            "SELECT slot, subject, generation, binding, stopped FROM shadow_review_epoch_v1",
+        )?;
+        tx.execute(RECOVER, [&key])?;
+        tx.commit()?;
+        Ok(Self {
+            db,
+            scope,
+            key,
+            slot: ReviewSlot::default(),
+            quarantined: false,
+        })
+    }
+
+    /// All successful transitions and all invalidations commit before returning.
+    /// Compare the previous nonce, assignment and phase even on the consume path.
+    fn update<T>(
+        &mut self,
+        change: Change<'_>,
+        edit: impl FnOnce(&mut ReviewSlot) -> Result<T, Reject>,
+    ) -> Result<T, Reject> {
+        if self.quarantined {
+            return Err(Reject::Storage);
+        }
+        self.quarantined = true;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = self.slot.state.mark();
+        let key = self.key.as_str();
+        confirm(&tx, key, &self.slot.state)?;
+        let mut result = match change {
+            Change::Stop(run) if !run_epoch(&tx, key, run, true)? => Err(Reject::Revoked),
+            Change::RetireHead(n) if tx.execute(RETIRE_HEAD, params![key, n])? == 0 => {
+                Err(Reject::Revoked)
+            }
+            _ => edit(&mut self.slot),
+        };
+        let mut after = self.slot.state.mark();
+        let same = matches!((&before, &after), (Some(b), Some(a)) if b.nonce == a.nonce);
+        if (!same || matches!(change, Change::Stop(_))) && !admit(&tx, key, &self.slot.state)? {
+            self.slot.revoke();
+            result = Err(Reject::Revoked);
+            after = None;
+        }
+        if let Some(old) = before {
+            let phase = match &after {
+                Some(next) if same && old.binding != next.binding => return Err(Reject::Storage),
+                Some(next) if same => next.phase,
+                None if matches!(change, Change::Consume) && result.is_ok() => "consumed",
+                _ => "revoked",
+            };
+            let changed = tx.execute(
+                TRANSITION,
+                params![key, old.nonce, old.binding, old.phase, phase],
+            )?;
+            if changed != 1 {
+                return Err(Reject::Storage);
+            }
+        }
+        if let Some(next) = after.filter(|_| !same) {
+            let inserted = tx.execute(
+                INSERT_NONCE,
+                params![key, next.nonce, next.binding, next.phase],
+            )?;
+            if inserted != 1 {
+                return Err(Reject::Storage);
+            }
+        }
+        tx.commit()?;
+        self.quarantined = false;
+        result
+    }
+
+    pub fn reserve(
+        &mut self,
+        worker: &Run,
+        reviewer: &Run,
+        expires_at: Instant,
+    ) -> Result<Uuid, Reject> {
+        let scoped = worker.project_id == self.scope.project && worker.thread_id == self.scope.worker;
+        self.update(Change::Update, |slot| {
+            if !scoped {
+                slot.revoke();
+                return Err(Reject::Ineligible);
+            }
+            slot.reserve(worker, reviewer, expires_at)
+        })
+    }
+
+    pub fn issue(&mut self, request: Uuid, live: Option<Assignment>) -> Result<Handoff, Reject> {
+        let live = live.filter(|a| {
+            a.trust_domain == self.scope.trust_domain && a.repository == self.scope.repository
         });
+        self.update(Change::Update, |slot| slot.issue(request, live))
+    }
+
+    pub fn stop(&mut self, run: &Run) -> Result<(), Reject> {
+        if !run.valid() || run.project_id != self.scope.project {
+            return Err(Reject::Ineligible);
+        }
+        self.update(Change::Stop(run), |slot| {
+            slot.stop(run);
+            Ok(())
+        })
+    }
+
+    /// Invalidate through the last superseded generation, even during lookup.
+    pub fn retire_head(&mut self, through: u64) -> Result<(), Reject> {
+        if !(1..=i64::MAX as u64).contains(&through) {
+            return Err(Reject::InvalidTarget);
+        }
+        self.update(Change::RetireHead(through as i64), |slot| {
+            slot.revoke();
+            Ok(())
+        })
+    }
+
+    pub fn revoke(&mut self) -> Result<(), Reject> {
+        self.update(Change::Update, |slot| {
+            slot.revoke();
+            Ok(())
+        })
+    }
+
+    pub fn observe(&mut self, live: Option<&Assignment>) -> Result<(), Reject> {
+        self.update(Change::Update, |slot| slot.observe(live))
+    }
+
+    pub fn receive(&mut self, live: Option<&Assignment>, event: Event<'_>) -> Result<(), Reject> {
+        self.update(Change::Update, |slot| slot.receive(live, event))
+    }
+
+    /// T225 eligibility.rs 469a6f05: inside this callback only, project the
+    /// assignment into Target (project UUID as canonical text), and pass id,
+    /// expected_sha and passed to eligibility::Proposal. Omit summary. Never
+    /// map a proposal or storage error to a formal review, approval or confirmed
+    /// failure. Keep T225's separate prediction/failure journal authoritative.
+    pub fn with_proposal(
+        &mut self,
+        live: Option<&Assignment>,
+        handoff: &Handoff,
+        inspect: impl FnOnce(&Assignment, Proposal<'_>),
+    ) -> Result<(), Reject> {
+        let verdict = self.update(Change::Consume, |slot| slot.take(live, handoff))?;
+        inspect(&handoff.assignment, verdict.proposal(handoff));
         Ok(())
     }
 }
@@ -473,6 +891,9 @@ mod tests {
             reviewer_profile: "read_only".into(),
             require_cross_provider: true,
             repository: "example/message".into(),
+            trust_domain: "fixture".into(),
+            head_generation: 4,
+            plan_binding: format!("sha256:{}", "2".repeat(64)),
             branch: "codex/topic".into(),
             base_branch: "main".into(),
             source_revision: "a".repeat(40),
@@ -610,6 +1031,9 @@ mod tests {
             |a| a.reviewer.session_id.push('x'),
             |a| a.require_cross_provider = false,
             |a| a.repository.push('x'),
+            |a| a.trust_domain.push('x'),
+            |a| a.head_generation += 1,
+            |a| a.plan_binding = format!("sha256:{}", "3".repeat(64)),
             |a| a.branch.push('x'),
             |a| a.base_branch.push('x'),
             |a| a.source_revision = "d".repeat(40),
@@ -736,7 +1160,7 @@ mod tests {
             s.reserve(&live.worker, &live.reviewer, deadline()).unwrap()
         };
         let stopped = reserve(&mut slot);
-        slot.stop(live.reviewer.thread_id, live.reviewer.generation);
+        slot.stop(&live.reviewer);
         assert_eq!(slot.issue(stopped, Some(live.clone())).err(), Some(Reject::Revoked));
 
         let moved = reserve(&mut slot);
@@ -761,12 +1185,14 @@ mod tests {
         for received in [false, true] {
             let (mut slot, live, event) = fixture();
             let run = if received { &live.reviewer } else { &live.worker };
-            slot.stop(run.thread_id, run.generation - 1);
+            let mut old = run.clone();
+            old.generation -= 1;
+            slot.stop(&old);
             slot.observe(Some(&live)).unwrap();
             if received {
                 slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
             }
-            slot.stop(run.thread_id, run.generation);
+            slot.stop(run);
             assert_eq!(
                 slot.receive(Some(&live), Event::Authenticated(&event)),
                 Err(Reject::Revoked)
