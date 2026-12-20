@@ -130,7 +130,7 @@ export interface Snapshot {
 export interface Decision {
   effort_source?: "provider_managed" | "requested";
   account_id?: string | null;
-  status: "selected" | "blocked";
+  status: "selected" | "blocked" | "unverified";
   provider: Provider | null;
   model: string | null;
   effort: string | null;
@@ -213,8 +213,13 @@ export async function setRouting(scope: Scope, policy: Policy, cloud?: boolean) 
 export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string, context: { cloud?: boolean; preview_kind?: "policy"; task?: { visual: boolean } } = {}): Promise<Decision> {
   const input = { ...scope, ...context, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
   const result = await invoke<Decision>("orchestration_preview", { input });
-  if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
-      (result.status === "selected" && (result.provider !== backend ||
+  if (result?.status === "unverified" && (scope.scope !== "project" || context.preview_kind === "policy" ||
+      !accountId || result.account_id !== accountId || result.provider !== backend || policy?.model || policy?.effort ||
+      result.model !== null || result.effort !== null || result.speed !== "standard")) {
+    throw new Error("Invalid CLI default for this destination.");
+  }
+  if (!result || !["selected", "blocked", "unverified"].includes(result.status) || typeof result.reason !== "string" ||
+      (result.status === "selected" && (!result.model || result.provider !== backend ||
         (accountId && result.account_id !== undefined && result.account_id !== accountId) ||
         [result.model, result.effort, result.speed].some(v => v !== null && (typeof v !== "string" || !v.trim()))))) {
     throw new Error("Invalid routing preview. Check the selected provider.");

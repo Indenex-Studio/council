@@ -59,7 +59,15 @@ function deferred<T>() {
 
 beforeEach(() => {
   document.body.append(target);
-  ipc.mockReset().mockResolvedValue(data);
+  ipc.mockReset().mockImplementation(async (cmd, args) => {
+    if (cmd !== "orchestration_preview") return data;
+    const input = (args as { input: { account_id: string; provider: string; cloud?: boolean;
+      policy?: { model?: string; effort?: string }; task?: { visual?: boolean } } }).input;
+    const id = input.policy?.model ?? (input.task?.visual ? fallback.id : undefined);
+    const destination = { account_id: input.account_id, provider: input.provider };
+    return id ? { ...selected, ...destination, model: id, effort: input.cloud ? null : input.policy?.effort ?? "high" }
+      : { ...unverified, ...destination };
+  });
   app.accounts = ["first", "second"].map(id => ({ id, name: id, kind: "codex", folder: null }));
 });
 afterEach(async () => {
@@ -84,6 +92,7 @@ it("isolates late same-provider account reads and previews and clears the prior 
   expect(select("Model").textContent).not.toContain("fixture-a");
   change("Model", "fixture-b");
   change("Effort", "low");
+  await settle();
   const preview = deferred<unknown>();
   ipc.mockReturnValueOnce(preview.promise);
   button("Preview route").click();
@@ -133,10 +142,13 @@ it("preserves the old default launch and submits only explicit local overrides",
   expect(create.mock.calls[0][0]).not.toHaveProperty("effort");
   change("Model", model.id);
   change("Effort", "medium");
+  await settle();
   button("Start worker").click();
   await settle();
   expect(create.mock.calls[1][0]).toMatchObject({ account_id: "first", model: model.id, effort: "medium", cloud: false });
-  expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(["orchestration_get"]);
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({
+    account_id: "first", policy: { model: model.id, effort: "medium" },
+  }) });
 });
 
 it("keeps project reads and in-flight saves scoped to their original project", async () => {
@@ -377,6 +389,7 @@ it.each(["model", "visual"])("blocks explicit text-only visual work without prev
   await settle();
   const visual = target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   if (first === "model") change("Model", model.id);
+  await settle();
   expect(button("Start worker").disabled).toBe(false);
   visual.click();
   await settle();
@@ -394,10 +407,12 @@ it.each(["model", "visual"])("blocks explicit text-only visual work without prev
   visual.click();
   await settle();
   change("Model", fallback.id);
+  await settle();
   expect(button("Start worker").disabled).toBe(false);
   change("Model", "");
+  await settle();
   expect(button("Start worker").disabled).toBe(false);
-  expect(ipc.mock.calls.some(([cmd]) => cmd === "orchestration_preview")).toBe(false);
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ task: { visual: true } }) });
 });
 
 it("invalidates a text preview on visual work and passes the same capability to create", async () => {
@@ -476,6 +491,7 @@ it("holds create for destination constraints and preview, including inherited ef
   expect([...select("Model").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", model.id]);
   change("Model", model.id);
   expect([...select("Effort").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", "high"]);
+  await settle();
   const preview = deferred<unknown>();
   ipc.mockReturnValueOnce(preview.promise);
   button("Preview route").click();
@@ -536,15 +552,16 @@ it("uses the project cloud default for catalog, preview and create and ignores s
   const cloud = { ...project, worker_tools: { ...project.worker_tools, cloud_default: true } };
   openWorker(cloud);
   await settle();
-  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ account_id: "first", cloud: true }) });
+  expect(ipc).toHaveBeenCalledWith("orchestration_get", { input: expect.objectContaining({ account_id: "first", cloud: true }) });
   change("Model", model.id);
+  await settle();
   const late = deferred<unknown>();
   ipc.mockReturnValueOnce(late.promise);
   button("Preview route").click();
   const where = () => target.querySelectorAll<HTMLInputElement>('[name="where"]');
   where()[1].click();
   await settle();
-  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
+  expect(ipc).toHaveBeenCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
   expect(select("Model").value).toBe(model.id);
   late.resolve({ status: "blocked", reason: "old cloud decision" });
   await settle();
@@ -585,10 +602,11 @@ it("uses local routing for visual work and Claude despite cloud default, and blo
   await settle();
   expect(button("Start worker").disabled).toBe(true);
   expect(target.textContent).toContain("cannot apply inherited effort");
+  ipc.mockResolvedValueOnce(data).mockResolvedValueOnce(unverified);
   const visual = target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   visual.click();
   await settle();
-  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
+  expect(ipc).toHaveBeenCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
   expect(button("Start worker").disabled).toBe(false);
   ipc.mockResolvedValueOnce({ ...data, constraints: { pinned: true, effort: "medium", model: model.id } });
   visual.click();
@@ -597,7 +615,7 @@ it("uses local routing for visual work and Claude despite cloud default, and blo
   expect(target.textContent).toContain("pinned effort");
   account(1);
   await settle();
-  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false, provider: "claude", account_id: "second" }) });
+  expect(ipc).toHaveBeenCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false, provider: "claude", account_id: "second" }) });
 });
 
 it("previews the project default and retains draft settings when switching preview transport", async () => {
@@ -623,4 +641,80 @@ it("previews the project default and retains draft settings when switching previ
   button("Preview route").click();
   await settle();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ cloud: false, account_id: "first" }) });
+});
+
+const unverified = { status: "unverified", account_id: "first", provider: "codex", model: null,
+  effort: null, speed: "standard", reason: "CLI default, model unverified" };
+
+it("keeps the unverified CLI default usable before and after Preview but respects real refusals", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  ipc.mockResolvedValueOnce(data).mockResolvedValue(unverified);
+  openWorker();
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  expect(target.textContent).toContain(unverified.reason);
+  button("Preview route").click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  expect(target.textContent).toContain(unverified.reason);
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[0][0].model).toBeNull();
+  ipc.mockResolvedValueOnce({ status: "blocked", reason: "outside subscription" });
+  button("Preview route").click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  expect(target.textContent).toContain("outside subscription");
+});
+
+it.each(["model", "visual"])("checks backend visual quality without clicking Preview (%s first)", async first => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  const weak = { ...model, capabilities: ["vision"] };
+  const delayed = deferred<unknown>();
+  ipc.mockImplementation(async (cmd, args) => {
+    if (cmd === "orchestration_get") return { ...data, models: [weak, fallback], policy: { model: weak.id } };
+    const input = (args as { input: { task?: { visual?: boolean }; policy?: { model?: string } } }).input;
+    if (!input.task?.visual) return { ...selected, model: weak.id };
+    return input.policy?.model === weak.id ? delayed.promise : selected;
+  });
+  openWorker();
+  await settle();
+  const visual = target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  if (first === "model") change("Model", weak.id);
+  else visual.click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  if (first === "model") visual.click();
+  else change("Model", weak.id);
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  button("Start worker").click();
+  delayed.resolve({ status: "blocked", reason: "below quality floor" });
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  expect(target.textContent).toContain("below quality floor");
+  expect(create).not.toHaveBeenCalled();
+  change("Model", "");
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  expect(target.textContent).toContain(selected.reason);
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[0][0]).toMatchObject({ visual: true, model: null });
+});
+
+it("ignores a late success after the visual requirement changes", async () => {
+  const old = deferred<unknown>();
+  ipc.mockResolvedValueOnce({ ...data, models: [fallback] }).mockResolvedValue(unverified);
+  openWorker();
+  await settle();
+  ipc.mockReturnValueOnce(old.promise);
+  change("Model", fallback.id);
+  ipc.mockResolvedValueOnce({ status: "blocked", reason: "below quality floor" });
+  target.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  await settle();
+  old.resolve(selected);
+  await settle();
+  expect(target.textContent).toContain("below quality floor");
+  expect(button("Start worker").disabled).toBe(true);
 });

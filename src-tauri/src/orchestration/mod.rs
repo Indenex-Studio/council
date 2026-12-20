@@ -432,6 +432,18 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         Ok(c) if c.model.is_some() => Ok(
             json!({"status":"selected","account_id":account,"provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","effort_source":if input["cloud"]==true || t.as_ref().is_some_and(|v|v.cloud) {"provider_managed"} else {"requested"},"reason":c.reason}),
         ),
+        Ok(c)
+            if launch_preview
+                && input["scope"] == "project"
+                && id.is_none()
+                && explicit.is_none()
+                && c.effort.is_none()
+                && !c.scoped_model =>
+        {
+            Ok(
+                json!({"status":"unverified","account_id":account,"provider":kind.as_str(),"model":null,"effort":null,"speed":"standard","reason":"CLI default, model unverified"}),
+            )
+        }
         Ok(_) => Ok(
             json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),
         ),

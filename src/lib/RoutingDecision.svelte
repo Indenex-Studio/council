@@ -5,7 +5,7 @@
 </script>
 
 <div class="result small" class:blocked={!!problem} role="status">
-  <strong>{problem ? "Blocked" : "Preview"}{decision.provider ? " · " + decision.provider : ""}</strong>
+  <strong>{problem ? "Blocked" : decision.status === "unverified" ? "Unverified" : "Preview"}{decision.provider ? " · " + decision.provider : ""}</strong>
   {#if !problem && decision.status === "selected"}
     <div>{decision.model || "CLI default"} · effort {decision.effort_source === "provider_managed" ? "managed by provider" : decision.effort || "unknown"} · speed {decision.speed || "unknown"}</div>
   {/if}

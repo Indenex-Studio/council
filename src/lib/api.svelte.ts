@@ -726,7 +726,7 @@ export interface OrchestrationState {
 export interface OrchestrationPreview {
   effort_source?: "provider_managed" | "requested";
   account_id?: string | null;
-  status: "selected" | "blocked";
+  status: "selected" | "blocked" | "unverified";
   provider: Provider | null;
   model: string | null;
   effort: string | null;

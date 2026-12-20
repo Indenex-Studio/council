@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { app } from "./state.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
   import {
@@ -44,11 +45,10 @@
   }
   const selected = $derived(models.find(m => m.id === model && eligible(m)));
   const options = $derived<Policy>({ ...(model && { model }), ...(effort && { effort }) });
-  const problem = $derived.by(() => {
+  const localProblem = $derived.by(() => {
     if (!usable) return "Choose an available account.";
     if (legacy) return /fable/i.test(model) ? "This model is disabled." : "";
     if (!data) return "";
-    if (error) return "Preview failed. Retry or clear the selection.";
     if (visual && (model || fixedModel) && !models.some(m => m.id === (model || fixedModel) && eligible(m))) {
       return "Choose an eligible model with visual input support or turn off visual work.";
     }
@@ -59,10 +59,15 @@
     if (fixedEffort && effort && effort !== fixedEffort) return "This destination pins a different effort.";
     if (effort && cloud) return "Cloud workers cannot override effort. Select inherited effort to continue.";
     if (effort && !selected?.efforts.includes(effort)) return "Choose a supported effort or inherit.";
+    return "";
+  });
+  const problem = $derived.by(() => {
+    if (localProblem || legacy || !data) return localProblem;
+    if (error) return "Preview failed. Retry or clear the selection.";
     if (decision && cloud && decision.effort) return "Cloud launches cannot apply the previewed effort.";
     return decision ? decisionProblem(decision, { model: model || fixedModel, effort: effort || fixedEffort }, models.filter(eligible)) : "";
   });
-  $effect(() => { blocked = (!legacy && !data) || !!problem || previewing; });
+  $effect(() => { blocked = (!legacy && (!data || (!threadId && !decision))) || !!problem || previewing; });
 
   $effect(() => onCoverageExpiry(models, () => reload++));
 
@@ -88,10 +93,14 @@
   });
   $effect(() => {
     void model; void effort; void cloud; void visual;
+    void accountId; void projectId; void provider;
     request++;
     if (data) error = "";
     decision = undefined;
     previewing = false;
+    // Only Rust knows the effective risk and quality floor. A locally
+    // compatible model still needs a current launch decision.
+    if (!threadId && data && !localProblem) untrack(() => void preview());
   });
 
   async function preview() {
@@ -149,10 +158,14 @@
     {:else}
       <span class="small muted">{!models.some(eligible) ? "No verified model choices for this account. " : ""}Standard speed · {threadId ? "effort follows routing" : cloud ? "no cloud effort override" : "effort is independent of speed"}</span>
     {/if}
-    {#if decision}
+    {#if previewing}
+      <span class="small muted" role="status">Checking route…</span>
+    {:else if decision}
       <RoutingDecision {decision} {problem} />
       {#if threadId}<span class="small muted">Agent previews can reflect the current account and explicit thread model. The switch checks the destination account.</span>{/if}
-      <button type="button" class="ghost small" onclick={() => { model = effort = ""; decision = undefined; }}>Clear preview and use defaults</button>
+      {#if threadId || model || effort}
+        <button type="button" class="ghost small" onclick={() => { model = effort = ""; decision = undefined; }}>Clear preview and use defaults</button>
+      {/if}
     {:else if usable && problem}
       <div class="error-box small" role="alert">{problem}</div>
     {/if}

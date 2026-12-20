@@ -360,3 +360,82 @@ async fn capability_sources() {
         assert_eq!(preview(&q)["status"], "blocked");
     }
 }
+
+#[tokio::test]
+async fn picker_defaults_and_visual_quality_match_preparation() {
+    let st = open(Path::new(":memory:"));
+    let p = st
+        .store
+        .create_project(&ProjectInput {
+            name: "Offline".into(),
+            short: "of".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let a = st.store.add_account(BackendKind::Codex, "A", None).unwrap();
+    let mut input = json!({"scope":"project","project_id":p.id,"account_id":a.id,"provider":"codex","cloud":false});
+    let preview = |q: &serde_json::Value| orchestration_preview(State(&st), q.clone()).unwrap();
+    let mut n = projects::NewThread {
+        project_id: p.id.clone(),
+        title: "Picker".into(),
+        task: "probe".into(),
+        account_id: a.id.clone(),
+        profile: "read_only".into(),
+        model: None,
+        created_by: "user".into(),
+        issue: None,
+        visual: false,
+        cloud: false,
+        device: None,
+        start_from: None,
+    };
+    let prepare = |n: &projects::NewThread| projects::prepare_thread(&st, n, json!({}));
+    let legacy = preview(&input);
+    assert!(prepare(&n).unwrap().model.is_none());
+    assert_eq!(legacy["status"], "unverified", "{legacy}");
+    assert!(legacy["model"].is_null());
+    let mut scope = input.clone();
+    scope["policy"] = json!({"profile":"balanced","model":"weak"});
+    orchestration_set(State(&st), scope.clone()).unwrap();
+    assert_eq!(preview(&input)["status"], "blocked");
+    assert!(prepare(&n).is_err());
+    let row = |id: &str| json!({"id":id,"model":id,"hidden":false,"inputModalities":["image","text"],"supportedReasoningEfforts":[{"reasoningEffort":"high"}]});
+    events::catalog(
+        &st.store,
+        &a.id,
+        &json!({"data":[row("weak"),row("strong")],"nextCursor":null}),
+    )
+    .unwrap();
+    for model in ["weak", "strong"] {
+        let mut proof = json!({"action":"confirm","account_id":a.id,"provider":"codex","model":model,"transport":"local","subscription_only":true,"current_generation":true,"expires_at_ms":crate::store::now_ms()+60000});
+        if model == "strong" {
+            proof["capabilities"] = json!(["complex_engineering"]);
+            proof["evidence_ref"] = json!("fixture report");
+        }
+        orchestration_subscription(State(&st), proof).unwrap();
+    }
+    input["policy"] = json!({"model":"weak"});
+    n.model = Some("weak".into());
+    assert_eq!(preview(&input)["model"], "weak");
+    prepare(&n).unwrap();
+    n.visual = true;
+    input["task"] = json!({"visual":true});
+    let rejected = preview(&input);
+    assert_eq!(rejected["status"], "blocked");
+    assert!(
+        rejected["reason"]
+            .as_str()
+            .unwrap()
+            .contains("quality floor"),
+        "{rejected}"
+    );
+    assert!(prepare(&n).is_err());
+    n.model = None;
+    input.as_object_mut().unwrap().remove("policy");
+    assert_eq!(preview(&input)["model"], "strong");
+    assert!(prepare(&n).unwrap().model.is_none());
+    scope["policy"] = json!({"model":"weak","pinned":true});
+    orchestration_set(State(&st), scope).unwrap();
+    assert_eq!(preview(&input)["status"], "blocked");
+    assert!(prepare(&n).is_err());
+}
