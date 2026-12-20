@@ -88,3 +88,50 @@ Literal labels in the table have no trailing newline. The mock fingerprint
 hashes the UTF-8 JSON encoding of that six-field object with sorted keys and
 no whitespace. Git IDs and policy digest are placeholders. Hearthwood defines
 its own complete input model and deterministic fingerprint recipe.
+
+## Offline reference
+
+Run from `docs/verification/v1/` with Python 3.10+ and an existing
+`jsonschema` 4.18+ installation. No network, app build, model or CI job is
+needed. Use a reviewed copy of the observer and schemas outside any untrusted
+checkout. Pass only individual local data files to the CLI.
+
+```sh
+python3 -B verify.py validate plan examples/plan.json
+python3 -B verify.py validate result examples/result.json
+python3 -B verify.py validate decision examples/decision.json
+python3 -B verify.py decide examples/plan.json examples/result.json
+python3 -B verify.py decide mock/plan.json
+timeout 15s python3 -B -m unittest -v
+```
+
+`validate` checks one document, including graph, calendar or decision-list
+constraints where applicable. Write integers as plain decimal integers. The
+decoder rejects fractions and exponents to avoid silently rounding values.
+`decide PLAN [RESULT ...]` prints one decision.
+Exit 0 means the command completed, including for `blocked`. Exit 2 means a
+validation or read error prevented completion. An unreadable or malformed
+result, conflicting duplicates or an unexpected check prevent reuse of the
+batch. A structurally invalid plan cannot yield a reliable decision. A
+well-formed plan with contradictory selection or dependencies yields `blocked`.
+
+The CLI has no trust provider and cannot produce `ready`. In Python,
+`evaluate(plan, results, now=..., evidence=...)` accepts an aware clock and
+independent, in-memory `Evidence`. The caller must supply a fresh, exact plan
+(including order and reasons), a function that authenticates each whole
+result, and required artifact bytes keyed by `(check_id, artifact_id)`.
+Return false for unavailable authentication. The adapter's
+`expected_inputs(check_id, prerequisites)` receives the verified required
+artifact bytes of each direct prerequisite, keyed by check ID then artifact
+ID. Derive the complete input map against those exact outputs and the
+trusted recipe. Return `None` if any input or binding cannot be verified.
+There is no file or flag to set trust. The simulation in `test_mock.py` builds
+its own expectations, runs the two toy operations in memory and records the
+executions separately. It compares the files with the simulation only in a test.
+
+The reference blocks conflicts with the current repository or policy and
+authenticated, current failures of required checks. Stale revisions, absent
+evidence, interrupted or unknown outcomes, empty selections and missing
+inputs require verification. Time comparisons support up to microseconds.
+These are candidate observation semantics. No production attestation provider,
+cache, scheduling, bypass or integration with Council or Hearthwood is included.
