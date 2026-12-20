@@ -78,6 +78,93 @@ timeout 30s python3 -B scripts/verification/receipt-harness/test_run.py -v
 These tests create a tiny local Git tree and simulate Cargo and libtest.
 They check cleanup, failure and zero-test handling without compiling Rust.
 
+## T214 runtime evidence bridge
+
+The offline host calls one Rust entrypoint in the staged crate. Only the two
+fields of `Candidate` cross the untrusted boundary. Pass the original UTF-8
+bytes of the bare T214 plan and a slice of separate T199 v1 result documents.
+Preserve whitespace. A deferred plan, advisory comparison, check summary, log
+or worker-supplied authority field cannot supply a receipt.
+
+```rust
+let verdict = bridge::evaluate(
+    bridge::Candidate { plan: submitted_plan, results: submitted_results },
+    observations,       // Option<bridge::Observations<'_>> from the trusted host
+    &mut scoped_cache,  // T202 BlobCache
+    &mut journal,       // T225 Storage
+);
+```
+
+Keep the staged Rust crate inside the trusted process. T214 is an external
+byte producer. Do not load candidate code into the crate, accept a serialized
+host snapshot or expose a flag for trust. The pinned T217 backend has no live
+transport. Only the Linux test fixture produces pending capabilities here.
+
+1. Independently resolve the current plan, exact target, generation, clock,
+   worker, policy, CI availability, reviews and external approval. Hold the
+   registry lock through evaluation and acknowledgement. Unknown authority
+   supplies `None`. With a known target, preserve independent CI and review
+   failures even if there are zero runs. Supply only current authenticated
+   approval and review records. Never approve a returned aggregate.
+2. Supply at most one independently authorized latest grant per check, with
+   its T217 `Pending`, expected executor and run ID, canonical principal,
+   expiry, six independent input measurements and optional reuse cost.
+   Resolve conflicting grants before constructing the map. Queue failures
+   separately under T225's storage contract. Never rely on map overwrite
+   order or infer identity from wire provenance. Use ten checks at most
+   and limit each document to 1 MiB before allocating it.
+3. The bridge consumes the pending capabilities in nested handoffs. T202
+   parses the authenticated time window and evaluates the original batch
+   under the current plan even when the submission omits a failed check.
+   Only a byte-exact plan and matching multiset of results can project a
+   complete T202 ready decision to T225. T225 checks the reviews, approval,
+   receipts and durable checkpoint. After a wait, restart or ref change,
+   reacquire the entire observation and reconcile outstanding failures.
+4. Serialize only `Verdict`. Unknown trust, missing results and unverified
+   submissions require `existing_ci_required`. Applicable authenticated
+   failures remain `blocked`. Even `shadow_ready` leaves existing CI, the
+   separate head-only CodeQL requirement and owner decisions in force.
+   Never cache a verdict or use it to publish, merge or authorize a check.
+
+### Offline staging and shared verification
+
+`bridge.prepare(repo, work)` stages the private sibling modules in an empty,
+disposable directory. It verifies the T217 and T202 pins above and the
+T225 `1ef457e5` checkpoint pin below. It adds one accessor to T202 in scratch
+to read the strict result parser's time window. The new selectors reuse
+T217's synthetic process only. They do not launch any recipe in the plan.
+
+| Source | Commit | Inputs checked by `bridge.py` |
+| --- | --- | --- |
+| T214 | `048711c1281f30b01fe1bac2909250ddf8cd9a41` | Adapter, bare plan and deferral examples |
+| T199 | `8190d326fa1348724210f754a79a8094839ee63b` | Plan and result schemas, bare result example |
+
+The script pins each blob and the original application locks. Run only the
+new selectors with the existing offline cache and an executable RAM directory.
+
+```sh
+python3 -B scripts/verification/receipt-harness/bridge.py --repo /path/to/local/council.git --scratch /dev/shm
+```
+
+Append `--check-only` for local pin, envelope and selector checks without
+Rust. Status `prepared` leaves `execution_seconds` null. The verification
+command reports preparation and execution separately and suppresses raw
+diagnostics. A test pass requires all eight exact selectors below with
+the prefix `execution::tests::bridge_tests::` and 58 earlier tests filtered.
+
+- `altered_incomplete_or_duplicate_submission`
+- `authenticated_failure_survives_omission`
+- `bare_envelopes_without_capabilities`
+- `complete_authenticated_batch`
+- `independent_failure_survives_missing_results`
+- `lost_ack_never_predicts`
+- `missing_or_nonindependent_approval`
+- `revoked_or_wrong_grant`
+
+The fixed mock approval covers T217's controlled GOOD result and generation 7
+only. The synthetic transaction checks the acknowledgement boundary. Storage
+recovery and real authentication remain separate host responsibilities.
+
 ## SQLite reopen and crash regression
 
 Use the following command for the **five new Rust tests only**. The launcher supplies
