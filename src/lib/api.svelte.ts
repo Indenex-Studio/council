@@ -158,6 +158,7 @@ export interface Settings {
   heartbeat_minutes: number;
   stall_minutes: number;
   resume_after_restart: boolean;
+  autonomous_handoffs: boolean;
   parking_auto: boolean;
   index_auto: boolean;
   font: string;
