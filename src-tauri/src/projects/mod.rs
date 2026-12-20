@@ -1752,6 +1752,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod cloud_autopilot_tests;
     mod dispatch_tests;
     use super::*;
     use crate::paths::Paths;
