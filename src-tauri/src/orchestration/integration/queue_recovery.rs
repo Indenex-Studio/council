@@ -99,6 +99,85 @@ async fn missed_wakeup_without_a_coordinator() {
 }
 
 #[tokio::test]
+async fn two_projects_replay_committed_done_once_across_two_restarts() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let mut expected = Vec::new();
+    for project in &projects {
+        let first = worker_row(&st, project, &account);
+        let parent = dependent(&st, &first).await;
+        let child = dependent(&st, &st.store.thread(&parent).unwrap()).await;
+        st.store.mark_worker_done(&first.id, 0).unwrap();
+        let selected = st.store.thread(&parent).unwrap();
+        assert!(admission::claim(&st, &selected).unwrap());
+        st.store
+            .begin_prepared_run(&parent, &account.id, 0, None, true)
+            .unwrap();
+        assert!(
+            !admission::claim(&st, &selected).unwrap(),
+            "stale selection"
+        );
+        // Crash after the source write, before status_changed or record_completion.
+        st.store.mark_worker_done(&parent, 1).unwrap();
+        expected.push((parent, child));
+    }
+    let paths = st.paths.clone();
+    let settings = st.settings();
+    let first = root.path().join("committed.sqlite");
+    let second = root.path().join("registered.sqlite");
+    st.store.snapshot_to(&first).unwrap();
+    drop(st);
+    let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    for (index, path) in [&first, &second].into_iter().enumerate() {
+        let store = Store::open(path).unwrap();
+        store.mark_threads_interrupted().unwrap();
+        let st = Arc::new(AppState::new(paths.clone(), store, settings.clone()));
+        let tx = tx.clone();
+        st.sink_cell
+            .set(Arc::new(move |_, event| {
+                if event["kind"] == "process" && event["running"] == true {
+                    tx.send(event["thread_id"].clone()).unwrap();
+                }
+            }))
+            .ok()
+            .unwrap();
+        admission::recover(&st).unwrap();
+        for (parent, _) in &expected {
+            let phase: String = st
+                .store
+                .conn()
+                .query_row(
+                    "SELECT phase FROM optimization_work_queue WHERE id=?",
+                    [parent],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(phase, "done");
+        }
+        coordinator::start_queued(&st, &st.sink()).await;
+        notices::startup(&st).unwrap();
+        for _ in 0..3 {
+            heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+        }
+        for (_, child) in &expected {
+            if index == 0 {
+                assert_eq!(starts.try_recv().unwrap(), *child);
+                wait_session(&st, child, "claude-session").await;
+            }
+            assert_eq!(st.store.thread(child).unwrap().generation, 1);
+        }
+        assert!(starts.try_recv().is_err(), "duplicate after restart");
+        if index == 0 {
+            st.store.snapshot_to(&second).unwrap();
+            for (_, child) in &expected {
+                projects::stop(&st, child).await.unwrap();
+            }
+        }
+    }
+    eprintln!("two projects, two restarts, one registration per project, 0 duplicates");
+}
+
+#[tokio::test]
 async fn heartbeat_continues_past_held_page() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
@@ -481,6 +560,57 @@ async fn failed_stage_cannot_dispatch_as_legacy_work() {
     let current = st.store.thread(t["id"].as_str().unwrap()).unwrap();
     assert_eq!(current.status, "failed");
     assert_eq!(current.generation, 0);
+}
+
+#[tokio::test]
+async fn journal_ack_is_bounded_and_rolls_back_with_the_coordinator_note() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    let other = st.store.account(c.account_id.as_deref().unwrap()).unwrap();
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+    for i in 0..33 {
+        let t = worker_row(
+            &st,
+            &projects[0],
+            if i % 2 == 0 { &account } else { &other },
+        );
+        st.store
+            .set_turn_status(&t.id, 0, "failed", None, Some("fixture-turn"))
+            .unwrap();
+    }
+    let consumed = || {
+        st.store
+            .conn()
+            .query_row(
+                "SELECT SUM(consumed) FROM optimization_cursor WHERE project=?",
+                [&projects[0]],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    st.store
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_batch BEFORE INSERT ON thread_items WHEN NEW.kind='note'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    assert!(notices::take(&st, &st.sink(), &c).is_none());
+    assert_eq!(consumed(), 0);
+    assert!(notices::pending(&st, &projects[0]));
+    st.store
+        .conn()
+        .execute_batch("DROP TRIGGER temp.reject_batch")
+        .unwrap();
+    for (size, through) in [(32, 32), (1, 33)] {
+        let note = notices::take(&st, &st.sink(), &c).unwrap();
+        assert_eq!(note.matches("failed").count(), size);
+        assert_eq!(consumed(), through);
+    }
+    assert!(notices::take(&st, &st.sink(), &c).is_none());
+    assert!(!notices::pending(&st, &projects[0]));
+    assert_eq!(st.store.items(&c.id, None).unwrap().len(), 2);
 }
 
 #[tokio::test]
