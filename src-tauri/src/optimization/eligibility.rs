@@ -235,8 +235,10 @@ pub trait Host {
     fn policy(&self) -> Option<Policy<'_>>;
 
     /// T217 9c767368 Pending::handoff only. Authenticate each latest grant and
-    /// its whole original result, including expiry. Resolve executor_principal
-    /// independently of the result. Revalidate before evaluation.
+    /// its whole original result. Resolve executor_principal from the independent
+    /// runner identity. Convert authenticated valid_until to Unix milliseconds
+    /// without extending it and check the grant's expiry. After a wait or restart
+    /// reauthenticate the entire batch or return None. Never replay a wire result.
     fn receipts(&self) -> Option<&[Receipt<'_>]>;
 
     /// T202 9860ec13 evaluate with those bytes, measured inputs, scoped artifacts,
@@ -282,11 +284,12 @@ pub enum Decision {
     Blocked(Reason),
 }
 
-/// Empty, Predicted and Failed are per exact Target. Disabled is a monotonic
+/// Unseen, Predicted and Failed are per exact Target. Disabled is a monotonic
 /// latch on its entire Scope, across workers, branches, policies and restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum History {
-    Empty,
+    /// Proven absence of this target in an initialized, intact scope.
+    Unseen,
     Predicted,
     Failed,
     Disabled,
@@ -295,18 +298,87 @@ pub enum History {
 #[derive(Debug)]
 pub struct Unavailable;
 
-/// Serialize by Scope. Read the latch first, otherwise read the exact Target
-/// history. Apply the transition once and durably commit before returning its
-/// result. No stale reads, eviction of unresolved predictions or automatic reset.
-/// Missing/corrupt storage, rollback, capacity limits and uncertain commits must
-/// return Err, never Empty. Retain failed deliveries for retry and quarantine
-/// that scope until reconciled. Rollback of the pilot cannot erase the latch.
+/// The protected host registry enrolls a canonical scope exactly once, with
+/// a nonzero, non-reusable epoch and revision 1. Enrollment requires independent
+/// proof of first use. Neither evaluation nor recovery may initialize a scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint<'a> {
+    pub scope: Scope<'a>,
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Predict,
+    ConfirmFailure,
+}
+
+pub struct Snapshot<'a> {
+    pub host: Checkpoint<'a>,
+    pub journal: Checkpoint<'a>,
+    pub history: History,
+}
+
+/// Serialize by scope. Supply the current, independently authenticated host
+/// checkpoint and the verified journal checkpoint. The registry must survive
+/// loss or rollback of the journal. Verify integrity and complete coverage
+/// (including the disable latch) before reporting even one absent row.
+/// A missing, reset, expired or unverifiable source is Err. Never infer either
+/// checkpoint from the other, from worker data or from a cached decision.
+///
+/// Durably queue ConfirmFailure against the original target before attempting
+/// delivery. Block predictions for that scope while any failure is outstanding
+/// or a write is uncertain, including across restart. Reconcile both sources
+/// and redeliver pending failures before resuming. Never clear a disable latch.
+///
+/// Under the same lock read Disabled first, else the exact target history.
+/// Abort on callback error. Commit the transition and host checkpoint together,
+/// advancing the revision once per transaction, even for a repeat prediction.
+/// Return the durable checkpoint only after acknowledgement. Ambiguous
+/// outcomes always return Err.
 pub trait Storage {
-    fn update(
-        &mut self,
-        target: &Target<'_>,
-        transition: impl FnOnce(History) -> History,
-    ) -> Result<History, Unavailable>;
+    fn update<'a>(
+        &'a mut self,
+        target: &Target<'a>,
+        change: Change,
+        transition: impl FnOnce(Snapshot<'a>) -> Result<History, Unavailable>,
+    ) -> Result<Checkpoint<'a>, Unavailable>;
+}
+
+fn update_history(
+    store: &mut impl Storage,
+    target: &Target<'_>,
+    change: Change,
+) -> Result<History, Unavailable> {
+    let mut expected = None;
+    let committed = store.update(target, change, |snapshot| {
+        let host = snapshot.host;
+        if host.scope != target.scope
+            || host.epoch == 0
+            || host.revision == 0
+            || host != snapshot.journal
+        {
+            return Err(Unavailable);
+        }
+        let state = match (change, snapshot.history) {
+            (Change::Predict, History::Unseen) => History::Predicted,
+            (Change::ConfirmFailure, History::Predicted) => History::Disabled,
+            (Change::ConfirmFailure, History::Unseen) => History::Failed,
+            _ => snapshot.history,
+        };
+        let revision = host.revision.checked_add(1).ok_or(Unavailable)?;
+        expected = Some((host.epoch, revision, state));
+        Ok(state)
+    })?;
+    let (epoch, revision, state) = expected.ok_or(Unavailable)?;
+    if committed.scope != target.scope
+        || committed.epoch != epoch
+        || committed.revision != revision
+    {
+        return Err(Unavailable);
+    }
+    Ok(state)
 }
 
 /// Call even after Stop, rollback or ref movement for an independently
@@ -320,10 +392,7 @@ pub fn record_failure(
     if !target.valid() {
         return Err(Unavailable);
     }
-    store.update(&target, |state| match state {
-        History::Predicted | History::Disabled => History::Disabled,
-        History::Empty | History::Failed => History::Failed,
-    })
+    update_history(store, &target, Change::ConfirmFailure)
 }
 
 fn coverage<'a>(
@@ -463,9 +532,7 @@ pub fn evaluate(
     proposal: Option<Proposal<'_>>,
 ) -> Decision {
     use Decision::*;
-    let Some(live) = host.current().filter(|c| c.target.valid()) else {
-        return Blocked(Reason::UnknownTarget);
-    };
+    let current = host.current();
     let evidence = host.evidence();
     let reviews = host.reviews();
     // Process every negative before any fallback. A delayed failure must
@@ -475,11 +542,11 @@ pub fn evaluate(
         failure = Some(match record_failure(store, event) {
             Err(_) => Reason::Storage,
             Ok(_) if failure == Some(Reason::Storage) => Reason::Storage,
-            Ok(_) if event.0 == live.target => Reason::Failed,
+            Ok(_) if current.is_some_and(|c| event.0 == c.target) => Reason::Failed,
             Ok(_) => failure.unwrap_or(Reason::UnknownTarget),
         });
     };
-    if let Ci::Failed(event) = live.ci {
+    if let Some(Ci::Failed(event)) = current.map(|c| c.ci) {
         observe(event);
     }
     if let Evidence::Failed(event) = evidence {
@@ -491,6 +558,9 @@ pub fn evaluate(
     if let Some(reason) = failure {
         return Blocked(reason);
     }
+    let Some(live) = current.filter(|c| c.target.valid()) else {
+        return Blocked(Reason::UnknownTarget);
+    };
     if live.ci != Ci::Existing {
         return Blocked(Reason::NoCi);
     }
@@ -508,10 +578,7 @@ pub fn evaluate(
         Err(reason) => return RequireExistingCi(reason),
         Ok(()) => {}
     }
-    match store.update(&live.target, |state| match state {
-        History::Empty => History::Predicted,
-        other => other,
-    }) {
+    match update_history(store, &live.target, Change::Predict) {
         Ok(History::Predicted) => ShadowReady,
         Ok(History::Failed) => Blocked(Reason::Failed),
         Ok(History::Disabled) => RequireExistingCi(Reason::Disabled),
@@ -572,26 +639,97 @@ mod tests {
     };
     static DEPS: BTreeMap<String, String> = BTreeMap::new();
 
-    // Simulated durable rows. Reopen with the same rows and a new host.
+    // Simulated trusted registry and independently restorable journal pages.
     type Namespace = [String; 3];
+    type Row = ([String; 7], u64);
+
+    fn namespace(scope: Scope<'_>) -> Namespace {
+        [scope.project, scope.trust_domain, scope.repository].map(str::to_owned)
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Page {
+        checkpoint: Checkpoint<'static>,
+        rows: BTreeMap<Row, History>,
+        disabled: bool,
+    }
+
     #[derive(Default, Clone)]
+    struct Durable {
+        // A separate full copy models the registry's authenticated seal over
+        // the complete scope, including the absence of a particular target.
+        registry: BTreeMap<Namespace, Page>,
+        pages: BTreeMap<Namespace, Page>,
+        pending: BTreeSet<(Namespace, Row)>,
+        uncertain: BTreeSet<Namespace>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        LostAck,
+        StaleAck,
+    }
+
+    #[derive(Default)]
     struct Journal {
-        rows: BTreeMap<(Namespace, [String; 7], u64), History>,
-        disabled: BTreeSet<Namespace>,
+        disk: Durable,
         unavailable: bool,
+        fault: Option<Fault>,
+    }
+
+    impl Journal {
+        fn initialized() -> Self {
+            let mut journal = Self::default();
+            journal.enroll(TARGET.scope);
+            journal
+        }
+
+        // Explicit fixture-only first use. Never called by open or update.
+        fn enroll(&mut self, scope: Scope<'static>) {
+            let key = namespace(scope);
+            let checkpoint = Checkpoint {
+                scope,
+                epoch: 17,
+                revision: 1,
+            };
+            let page = Page {
+                checkpoint,
+                rows: BTreeMap::new(),
+                disabled: false,
+            };
+            assert!(self.disk.registry.insert(key.clone(), page.clone()).is_none());
+            assert!(self.disk.pages.insert(key, page).is_none());
+        }
+
+        fn reopen(&self) -> Self {
+            Self {
+                disk: self.disk.clone(),
+                ..Self::default()
+            }
+        }
+
+        fn primary(&self) -> &Page {
+            &self.disk.pages[&namespace(TARGET.scope)]
+        }
+
+        // Simulate trusted recovery after independently verifying the exact
+        // committed snapshot. Pending failures still require redelivery.
+        fn reconcile(&mut self, scope: Scope<'_>) {
+            let key = namespace(scope);
+            let anchor = &self.disk.registry[&key];
+            assert!(anchor.checkpoint.scope == scope && anchor == &self.disk.pages[&key]);
+            assert!(self.disk.uncertain.remove(&key));
+        }
     }
 
     impl Storage for Journal {
-        fn update(
-            &mut self,
-            t: &Target<'_>,
-            transition: impl FnOnce(History) -> History,
-        ) -> Result<History, Unavailable> {
-            if self.unavailable {
-                return Err(Unavailable);
-            }
-            let scope =
-                [t.scope.project, t.scope.trust_domain, t.scope.repository].map(str::to_owned);
+        fn update<'a>(
+            &'a mut self,
+            t: &Target<'a>,
+            change: Change,
+            transition: impl FnOnce(Snapshot<'a>) -> Result<History, Unavailable>,
+        ) -> Result<Checkpoint<'a>, Unavailable> {
+            let scope = namespace(t.scope);
             let pins = [
                 t.branch,
                 t.base_branch,
@@ -602,23 +740,55 @@ mod tests {
                 t.plan_binding,
             ]
             .map(str::to_owned);
-            let key = (scope.clone(), pins, t.head_generation);
-            let prior = if self.disabled.contains(&scope) {
+            let row = (pins, t.head_generation);
+            let event = (scope.clone(), row.clone());
+            if change == Change::ConfirmFailure {
+                self.disk.pending.insert(event.clone());
+            } else if self.disk.pending.iter().any(|(key, _)| key == &scope) {
+                return Err(Unavailable);
+            }
+            if self.unavailable || self.disk.uncertain.contains(&scope) {
+                return Err(Unavailable);
+            }
+            let anchor = self.disk.registry.get_mut(&scope).ok_or(Unavailable)?;
+            let page = self.disk.pages.get_mut(&scope).ok_or(Unavailable)?;
+            if anchor.rows != page.rows || anchor.disabled != page.disabled {
+                return Err(Unavailable);
+            }
+            let prior = if page.disabled {
                 History::Disabled
             } else {
-                self.rows.get(&key).copied().unwrap_or(History::Empty)
+                page.rows.get(&row).copied().unwrap_or(History::Unseen)
             };
-            let state = transition(prior);
-            if state == History::Disabled {
-                self.disabled.insert(scope);
-            } else {
-                self.rows.insert(key, state);
+            let before = anchor.checkpoint;
+            let state = transition(Snapshot {
+                host: before,
+                journal: page.checkpoint,
+                history: prior,
+            })?;
+            page.checkpoint.revision = before.revision.checked_add(1).ok_or(Unavailable)?;
+            if state != prior {
+                if state == History::Disabled {
+                    page.disabled = true;
+                } else {
+                    page.rows.insert(row, state);
+                }
             }
-            Ok(state)
+            *anchor = page.clone();
+            if let Some(fault) = self.fault {
+                self.disk.uncertain.insert(scope);
+                return match fault {
+                    Fault::LostAck => Err(Unavailable),
+                    Fault::StaleAck => Ok(before),
+                };
+            }
+            self.disk.pending.remove(&event);
+            Ok(anchor.checkpoint)
         }
     }
 
     struct Fixture {
+        tracked: bool,
         live: Current<'static>,
         policy: Policy<'static>,
         binding: Binding<'static>,
@@ -632,7 +802,7 @@ mod tests {
 
     impl Host for Fixture {
         fn current(&self) -> Option<Current<'_>> {
-            Some(self.live)
+            self.tracked.then_some(self.live)
         }
         fn policy(&self) -> Option<Policy<'_>> {
             Some(self.policy)
@@ -696,6 +866,7 @@ mod tests {
             })
             .collect();
         Fixture {
+            tracked: true,
             live: Current {
                 target,
                 worker: WORKER,
@@ -728,14 +899,14 @@ mod tests {
 
     impl Fixture {
         fn decide(&self) -> Decision {
-            evaluate(self, &mut Journal::default(), Some(PROPOSAL))
+            evaluate(self, &mut Journal::initialized(), Some(PROPOSAL))
         }
     }
 
     #[test]
     fn a_proposal_grants_neither_formal_review_nor_aggregate_approval() {
         let mut host = fixture(TARGET);
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
         assert_eq!(host.decide(), ShadowReady);
         for proposal in [
@@ -1045,7 +1216,7 @@ mod tests {
     #[test]
     fn revocation_and_lease_boundaries_cannot_reuse_an_old_prediction() {
         let mut host = fixture(TARGET);
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
         let original = host.approval.take().unwrap();
         assert_eq!(
@@ -1086,7 +1257,7 @@ mod tests {
             policy_revision: OTHER,
             ..TARGET
         };
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
         let mut host = fixture(next);
         host.live.ci = Ci::Failed(ConfirmedFailure(TARGET));
@@ -1095,7 +1266,7 @@ mod tests {
             evaluate(&host, &mut journal, None),
             Blocked(Reason::UnknownTarget)
         );
-        let mut reopened = journal.clone();
+        let mut reopened = journal.reopen();
         assert_eq!(
             evaluate(&fixture(next), &mut reopened, None),
             RequireExistingCi(Reason::Disabled)
@@ -1124,6 +1295,7 @@ mod tests {
                 ..TARGET.scope
             },
         ] {
+            reopened.enroll(scope);
             assert_eq!(
                 evaluate(&fixture(Target { scope, ..TARGET }), &mut reopened, None),
                 ShadowReady
@@ -1133,7 +1305,7 @@ mod tests {
 
     #[test]
     fn no_false_green_for_an_unpredicted_target_or_an_advisory_conflict() {
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         let old = Target {
             base_revision: OLD,
             ..TARGET
@@ -1154,19 +1326,19 @@ mod tests {
             RequireExistingCi(Reason::Proposal)
         );
         assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
-        assert!(journal.disabled.is_empty());
+        assert!(!journal.primary().disabled);
     }
 
     #[test]
     fn rollback_preserves_ci_and_cannot_clear_a_contradiction() {
         let mut host = fixture(TARGET);
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         host.live.shadow_enabled = false;
         assert_eq!(
             evaluate(&host, &mut journal, None),
             RequireExistingCi(Reason::Rollback)
         );
-        assert!(journal.rows.is_empty());
+        assert!(journal.primary().rows.is_empty());
         host.live.ci = Ci::Unavailable;
         assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::NoCi));
         assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
@@ -1179,11 +1351,164 @@ mod tests {
     }
 
     #[test]
+    fn first_use_requires_explicit_scope_initialization() {
+        let host = fixture(TARGET);
+        let mut journal = Journal::default();
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Storage));
+        assert!(journal.disk.registry.is_empty() && journal.disk.pages.is_empty());
+        journal.enroll(TARGET.scope);
+        for (epoch, revision) in [(0, 1), (17, 0), (17, u64::MAX)] {
+            let mut invalid = journal.reopen();
+            let key = namespace(TARGET.scope);
+            let mut page = invalid.primary().clone();
+            page.checkpoint.epoch = epoch;
+            page.checkpoint.revision = revision;
+            invalid.disk.registry.insert(key.clone(), page.clone());
+            invalid.disk.pages.insert(key, page);
+            assert_eq!(evaluate(&host, &mut invalid, None), Blocked(Reason::Storage));
+        }
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        assert_eq!(journal.primary().checkpoint.revision, 2);
+        let mut restart = journal.reopen();
+        restart.disk.registry.clear();
+        assert_eq!(evaluate(&host, &mut restart, None), Blocked(Reason::Storage));
+    }
+
+    #[test]
+    fn restart_rejects_missing_reset_and_rolled_back_history() {
+        let host = fixture(TARGET);
+        let key = namespace(TARGET.scope);
+        let mut journal = Journal::initialized();
+        let empty = journal.primary().clone();
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        let predicted = journal.primary().clone();
+        assert_eq!(
+            record_failure(&mut journal, ConfirmedFailure(TARGET)).unwrap(),
+            History::Disabled
+        );
+        // Preserve the independent registry while losing or reverting the journal.
+        let mut restart = journal.reopen();
+        restart.disk.pages.clear();
+        assert_eq!(evaluate(&host, &mut restart, None), Blocked(Reason::Storage));
+        let mut reset = journal.primary().clone();
+        reset.checkpoint.epoch += 1;
+        let mut stale = journal.primary().clone();
+        stale.checkpoint.revision -= 1;
+        let mut lost_latch = journal.primary().clone();
+        lost_latch.disabled = false;
+        let mut lost_rows = journal.primary().clone();
+        lost_rows.rows.clear();
+        for page in [empty, predicted, reset, stale, lost_latch, lost_rows] {
+            restart.disk.pages.insert(key.clone(), page);
+            assert_eq!(evaluate(&host, &mut restart, None), Blocked(Reason::Storage));
+        }
+        restart.disk.pages.insert(key, journal.primary().clone());
+        assert_eq!(
+            evaluate(&host, &mut restart, None),
+            RequireExistingCi(Reason::Disabled)
+        );
+    }
+
+    #[test]
+    fn uncertain_failure_write_quarantines_only_the_original_scope() {
+        let next = Target {
+            head_generation: 8,
+            integration_candidate: OLD,
+            ..TARGET
+        };
+        let other = Scope {
+            project: "two",
+            ..TARGET.scope
+        };
+        let mut journal = Journal::initialized();
+        journal.enroll(other);
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+        journal.fault = Some(Fault::LostAck);
+        let failure = ConfirmedFailure(TARGET);
+        assert!(record_failure(&mut journal, failure).is_err());
+        let mut restart = journal.reopen();
+        for target in [TARGET, next] {
+            assert_eq!(
+                evaluate(&fixture(target), &mut restart, None),
+                Blocked(Reason::Storage)
+            );
+        }
+        assert_eq!(
+            evaluate(&fixture(Target { scope: other, ..TARGET }), &mut restart, None),
+            ShadowReady
+        );
+        restart.reconcile(TARGET.scope);
+        assert_eq!(
+            evaluate(&fixture(next), &mut restart, None),
+            Blocked(Reason::Storage)
+        );
+        assert_eq!(record_failure(&mut restart, failure).unwrap(), History::Disabled);
+        assert_eq!(
+            evaluate(&fixture(next), &mut restart.reopen(), None),
+            RequireExistingCi(Reason::Disabled)
+        );
+    }
+
+    #[test]
+    fn prediction_recovery_requires_matching_durable_acknowledgement() {
+        let host = fixture(TARGET);
+        for fault in [Fault::LostAck, Fault::StaleAck] {
+            let mut journal = Journal::initialized();
+            journal.fault = Some(fault);
+            assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Storage));
+            let mut restart = journal.reopen();
+            assert_eq!(evaluate(&host, &mut restart, None), Blocked(Reason::Storage));
+            restart.reconcile(TARGET.scope);
+            assert_eq!(evaluate(&host, &mut restart, None), ShadowReady);
+            assert_eq!(restart.primary().rows.len(), 1);
+            // An unchanged prediction must not accept an earlier acknowledgement.
+            restart.fault = Some(fault);
+            assert_eq!(evaluate(&host, &mut restart, None), Blocked(Reason::Storage));
+        }
+    }
+
+    #[test]
+    fn cross_scope_checkpoint_replay_cannot_initialize_or_predict() {
+        let other = Scope {
+            trust_domain: "foreign",
+            ..TARGET.scope
+        };
+        let mut journal = Journal::initialized();
+        journal.enroll(other);
+        let key = namespace(other);
+        let host = fixture(Target { scope: other, ..TARGET });
+        // Epoch and revision match. Transplant first the page, then both proofs.
+        let foreign = journal.primary().clone();
+        journal.disk.pages.insert(key.clone(), foreign.clone());
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Storage));
+        journal.disk.registry.insert(key, foreign);
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Storage));
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+    }
+
+    #[test]
+    fn confirmed_failure_survives_loss_of_live_tracking() {
+        let mut host = fixture(TARGET);
+        let mut journal = Journal::initialized();
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        host.tracked = false;
+        host.evidence = Some(Evidence::Failed(ConfirmedFailure(TARGET)));
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            Blocked(Reason::UnknownTarget)
+        );
+        assert_eq!(
+            evaluate(&fixture(TARGET), &mut journal.reopen(), None),
+            RequireExistingCi(Reason::Disabled)
+        );
+    }
+
+    #[test]
     fn unavailable_storage_blocks_predictions_and_requires_failure_redelivery() {
         let mut host = fixture(TARGET);
         let mut journal = Journal {
             unavailable: true,
-            ..Journal::default()
+            ..Journal::initialized()
         };
         assert_eq!(
             evaluate(&host, &mut journal, None),
@@ -1198,7 +1523,11 @@ mod tests {
             evaluate(&host, &mut journal, None),
             Blocked(Reason::Storage)
         );
-        journal.unavailable = false;
+        let mut journal = journal.reopen();
+        assert_eq!(
+            evaluate(&fixture(TARGET), &mut journal, None),
+            Blocked(Reason::Storage)
+        );
         assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Failed));
         assert_eq!(
             evaluate(&fixture(TARGET), &mut journal, None),
@@ -1209,7 +1538,7 @@ mod tests {
     #[test]
     fn repeated_observations_keep_one_prediction_and_never_reopen_after_failure() {
         let host = fixture(TARGET);
-        let mut journal = Journal::default();
+        let mut journal = Journal::initialized();
         for expected in [ShadowReady, RequireExistingCi(Reason::Disabled)] {
             let mut samples = [0u128; 256];
             for ns in &mut samples {
@@ -1224,7 +1553,7 @@ mod tests {
                 (samples[127] + samples[128]) / 2,
                 samples[243]
             );
-            assert_eq!(journal.rows.len(), 1);
+            assert_eq!(journal.primary().rows.len(), 1);
             assert_eq!(
                 record_failure(&mut journal, ConfirmedFailure(TARGET)).unwrap(),
                 History::Disabled
