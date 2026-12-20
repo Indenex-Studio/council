@@ -2,7 +2,7 @@
   import { autoClear } from "../lib/flash.svelte";
   import { app, applyTheme } from "../lib/state.svelte";
   import { THEMES, GROUPS, resolveTheme, type Theme } from "../lib/themes";
-  import { api, backendLabel, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
+  import { api, backendLabel, inTauri, isRemote, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
   import RemoteSettings from "../lib/RemoteSettings.svelte";
@@ -12,7 +12,7 @@
   import RoutingPanel from "../lib/RoutingPanel.svelte";
   import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
-  import { isRemote } from "../lib/api.svelte";
+  import OptimizationSettings from "../lib/optimization/SettingsPanel.svelte";
 
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
@@ -53,6 +53,7 @@
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
     { id: "routing", label: "Model routing", icon: "⇄" },
+    ...(inTauri ? [{ id: "optimization", label: "Optimization", icon: "▥" }] as const : []),
     { id: "rules", label: "Rules", icon: "§" },
     { id: "tools", label: "Shared tools", icon: "⛭" },
     { id: "github", label: "Git and GitHub", icon: "⑂" },
@@ -219,7 +220,9 @@
       {/each}
     </nav>
     <section class="body">
-      <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
+      {#if tab !== "optimization"}
+        <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
+      {/if}
       {#if tab === "accounts"}
   <p class="small muted">
     Each account is one CLI config folder. Leave the folder empty for the CLI’s default
@@ -274,6 +277,8 @@
     <RemoteSettings />
   {/if}
 
+      {:else if tab === "optimization" && inTauri}
+        <OptimizationSettings />
       {:else if tab === "routing"}
         <RoutingPanel settings={!isRemote} />
       {:else if tab === "voice"}

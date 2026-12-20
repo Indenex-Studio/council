@@ -5,7 +5,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
 // In `npm run dev` outside Tauri, use a mock so the UI can be worked on in a browser.
-const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 /** Council Remote: this page is served by Council to a paired phone or laptop (see remote/mod.rs). */
 export const isRemote = !inTauri && !import.meta.env.DEV;
 
@@ -738,6 +738,9 @@ export interface OrchestrationPreview {
 }
 
 export const api = {
+  optimizationSnapshot: () => inTauri
+    ? tauriInvoke<import("./optimization/types").OptimizationSnapshot | null>("optimization_snapshot")
+    : Promise.reject(DESKTOP_ONLY),
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
