@@ -7,6 +7,31 @@ echo "$*" >> calls
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
 case "$msg" in
+  t228-unbound)
+    printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-outage)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"error","message":"transport error"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-unreadable)
+    printf '\377\n'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-late)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' '{"type":"error","message":"connection reset"}'
+    for n in 1 2; do
+      printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Late answer"}}'
+    done
+    echo '{"type":"turn.completed"}'
+    exit 0;;
+  t228-duplicate)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' '{"type":"turn.started"}' '{"type":"turn.failed","error":{"message":"failed"}}'
+    exit 1;;
+  t228-conflict)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed","thread_id":"wrong-task"}'
+    exit 0;;
   conflict-new|conflict-resume)
     if [ "$msg" = conflict-resume ]; then
       [ "$2" = resume ] && [ "$id" = cloud-thread-1 ] || exit 2

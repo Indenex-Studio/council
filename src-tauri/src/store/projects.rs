@@ -420,12 +420,13 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
     let sent = r.get::<_, String>("cloud_phase")? == "sent";
     let pinned = sent && t.session_id.as_deref().is_some_and(valid_codex_id) && t.generation >= 0;
     let saved = t.cloud_monitor.take();
-    t.cloud_monitor = if !sent || (history && !pinned) {
-        None
-    } else if pinned && (history || saved.is_none()) {
+    t.cloud_monitor = if pinned {
         retained_monitor(c, &t, saved, now)?
+    } else if sent && !history && t.session_id.is_none() {
+        // A creation attempt may have local diagnostics before its receipt.
+        saved.filter(|m| m.last_event.is_none() && m.last_activity.is_none() && m.last_busy.is_none())
     } else {
-        saved
+        None
     };
     if let Some(m) = &mut t.cloud_monitor {
         m.restore_clock(t.started_at, now);
@@ -454,20 +455,24 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
 // recover historical items only with a matching provider receipt.
 fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMonitor>, now: i64) -> rusqlite::Result<Option<CloudMonitor>> {
     use crate::backends::codex::{rejected_busy, stream_error};
-    let receipt: Option<Option<String>> = c.query_row(
-        "SELECT CASE WHEN json_type(raw,'$.thread_id')='text' THEN json_extract(raw,'$.thread_id') END
+    let (receipts, conflicts): (i64, i64) = c.query_row(
+        "SELECT count(*) FILTER (WHERE json_extract(raw,'$.type')='thread.started'),
+             count(*) FILTER (WHERE json_type(raw,'$.thread_id') IS NOT 'text'
+             OR json_extract(raw,'$.thread_id') IS NOT ?2)
          FROM events WHERE owner_kind='thread' AND owner_id=?1
-           AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started' END
-         ORDER BY seq DESC, id DESC LIMIT 1",
-        [&t.id], |row| row.get(0),
-    ).optional()?;
-    if receipt.as_ref().is_some_and(|id| id != &t.session_id) {
+           AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started'
+                    OR json_type(raw,'$.thread_id') IS NOT NULL END",
+        params![t.id, t.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if conflicts > 0 {
         // Preserve the timeline, but do not attribute it to a conflicting
         // session or enable acknowledgement for that session.
         return Ok(None);
     }
+    // Never replace a writable T186 snapshot with older timeline events.
+    if saved.is_some() && !t.codex_history_only() { return Ok(saved); }
     let mut monitor = saved.unwrap_or_default();
-    if receipt.is_some() {
+    if receipts > 0 {
         // v0.1.47 stored exec events. Only a terminal record at the end
         // of this session's stream certifies a previous turn outcome.
         // Read typed fields only. A later start or malformed tail is unknown.
@@ -492,7 +497,7 @@ fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMon
         }
     }
     monitor.last_activity = monitor.last_activity.filter(|at| *at > 0 && *at <= now);
-    if monitor.last_activity.is_none() && (receipt.is_some() || t.codex_history_only()) {
+    if monitor.last_activity.is_none() && (receipts > 0 || t.codex_history_only()) {
         // Use the whole local timeline, independent of the visible page.
         // System notes, busy checks and user prompts are not progress.
         monitor.last_activity = c.query_row(
@@ -876,14 +881,21 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
+        let t = self.thread(id)?;
+        self.pin_codex_receipt(id, generation, t.account_id.as_deref().unwrap_or_default(), t.cloud_env.as_deref(), reported)
+    }
+
     /// A second identity invalidates the stream, including the first event after reconnect.
     /// Commit the quarantine before returning an error so restart cannot reuse either ID.
-    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
+    pub(crate) fn pin_codex_receipt(&self, id: &str, generation: i64, account: &str, env: Option<&str>, reported: &str) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved: Option<String> = tx.query_row(
-            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND generation=?2",
-            params![id, generation], |r| r.get(0),
+            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+               AND generation=?2 AND account_id=?3 AND cloud_env IS ?4 AND profile IN ('edit_in_worktree','edit_and_push')",
+            params![id, generation, account, env], |r| r.get(0),
         )?;
         let valid = valid_codex_id(reported);
         if !valid || saved.as_deref().is_some_and(|old| old != reported) {
@@ -958,10 +970,8 @@ impl Store {
             // Invalidate the old stream and save the baseline in the same
             // transaction as the generation change, before publishing a sender.
             let now = now_ms();
-            let mut monitor = match t.cloud_monitor.take() {
-                Some(saved) => saved,
-                None => retained_monitor(&tx, &t, None, now)?.context("Conflicting Codex history")?,
-            };
+            let saved = t.cloud_monitor.take();
+            let mut monitor = retained_monitor(&tx, &t, saved, now)?.context("Conflicting Codex history")?;
             monitor.restore_clock(t.started_at, now);
             monitor.passive = true;
             if monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {

@@ -1166,10 +1166,10 @@ fn publish(ctx: &Ctx, monitor: &CloudMonitor) -> Result<()> {
 
 fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
     let now = now_ms();
+    let notify = !monitor.disconnected || (transport && monitor.transport_error.is_none());
     if transport {
         monitor.transport_error = Some(now);
     }
-    let notify = !monitor.disconnected;
     monitor.detach(now);
     publish(ctx, monitor)?;
     if notify {
@@ -1264,7 +1264,6 @@ impl CloudStream {
         match kind {
             "thread.started" if !self.matched => {
                 self.matched = true;
-                m.stream_generation = Some(generation);
             }
             _ if !self.matched => return false,
             "turn.started" if !self.started => {
@@ -1300,6 +1299,7 @@ impl CloudStream {
             }
             _ => return false,
         }
+        if !m.disconnected { m.stream_generation = Some(generation); }
         m.last_event = Some(now);
         true
     }
@@ -1405,20 +1405,17 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
-    let err_buf = Arc::new(StdMutex::new(String::new()));
-    let eb = err_buf.clone();
-    let err_reader = tokio::spawn(async move {
+    let mut err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
-            s.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if s.len() > 32_000 {
-                let mut cut = s.len() - 16_000;
-                while !s.is_char_boundary(cut) { cut += 1; }
-                s.drain(..cut);
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        loop {
+            let n = stderr.read(&mut buf).await.ok()?;
+            if n == 0 { return if truncated { None } else { String::from_utf8(bytes).ok() }; }
+            if bytes.len() + n > 32_000 {
+                truncated = true;
+            } else if !truncated {
+                bytes.extend_from_slice(&buf[..n]);
             }
         }
     });
@@ -1442,7 +1439,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     // A saved argv ID cannot authenticate a new stream.
                     if kind == "thread.started" || (v.get("thread_id").is_some() && ctx.codex_thread.is_some()) {
                         let id = v["thread_id"].as_str().unwrap_or_default();
-                        if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, ctx.generation, id) {
+                        if let Err(error) = ctx.st.store.pin_codex_receipt(&ctx.thread_id, ctx.generation,
+                            &ctx.account_id, ctx.cloud_env.as_deref(), id) {
                             terminate(pid);
                             let _ = child.kill().await;
                             err_reader.abort();
@@ -1453,29 +1451,37 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     if done || failed { continue; }
                     if kind == "error" || kind == "turn.failed" {
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
-                        if rejected_busy(message) && !stream_error(message) {
+                        if stream_error(message) {
+                            ambiguous = true;
+                            detached(ctx, monitor, true)?;
+                        } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
-                        } else if stream.matched && kind == "turn.failed" && !stream_error(message) && !busy {
+                        } else if stream.matched && kind == "turn.failed" && !busy {
                             failed = true;
                         } else {
                             ambiguous = true;
                         }
                         continue;
                     }
+                    // Revalidate model evidence even on a repeated receipt.
+                    // No unbound event may reach orchestration or the timeline.
+                    if stream.matched || kind == "thread.started" {
+                        events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
+                    }
                     if !stream.observe(monitor, &v, ctx.generation, now_ms()) {
                         // Unbound or malformed output could indicate acceptance.
                         // Never let a subsequent diagnostic cause a replay.
-                        ambiguous |= kind != "thread.started";
+                        ambiguous |= !stream.matched || (!stream.started && kind != "thread.started");
                         continue;
                     }
                     done = kind == "turn.completed";
                     publish(ctx, monitor)?;
-                    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
                     for e in codex::parse_exec_line(&l) {
                         ctx.apply(e);
                     }
                 }
-                _ => break,
+                Ok(None) => break,
+                Err(_) => { ambiguous = true; break; }
             },
             c = rx.recv() => match c {
                 Some(Cmd::Send(_) | Cmd::CloudWake) => {},
@@ -1493,19 +1499,28 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     }
     // EOF may arrive before a stuck launcher exits. Bound local cleanup.
-    if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+        ambiguous = true;
         terminate(pid);
         let _ = child.start_kill();
     }
-    // All of stderr, not just what arrived before the exit.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+    // A partial diagnostic cannot establish that a busy retry is safe.
+    let err = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await {
+        Ok(Ok(Some(err))) => err,
+        _ => {
+            err_reader.abort();
+            ambiguous = true;
+            String::new()
+        }
+    };
     ctx.flush_raw();
-    let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done {
         return Ok(Some(CloudTurn::Done));
     }
-    if resume && !stream.started && !failed && !ambiguous && !stream_error(&err)
-        && (busy || rejected_busy(&err)) {
+    let explicit_rejection = if err.trim().is_empty() { busy } else {
+        err.trim().lines().count() == 1 && rejected_busy(&err)
+    };
+    if resume && !stream.started && !failed && !ambiguous && explicit_rejection {
         return Ok(Some(CloudTurn::Busy));
     }
     if failed && !ambiguous && !stream_error(&err) {
