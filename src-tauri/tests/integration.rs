@@ -259,6 +259,7 @@ async fn coordinator_runs_workers_through_mcp() {
     assert!(st.store.items(&w1id, None).unwrap().iter().any(|i| i.kind == "image" && i.data.as_ref().unwrap()["visual"] == vid.as_str()));
     let (err, out) = h.tool("share_media", json!({"path": "/etc/hostname", "kind": "final", "caption": "x"}));
     assert!(err && out.contains("home folder"), "{out}");
+    let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
     // The user asks for changes, then approves.
     let coord_thread = st.store.seat_thread(&project.id, "coordinator").unwrap().unwrap();
     let d = st.store.request_signoff(&project.id, &coord_thread.id, "Coordinator", "Approve the bridge?", &[vid.clone()], &w1id, &current).unwrap();

@@ -107,6 +107,10 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
                 a.extend(["--disable".into(), f.clone()]);
             }
             for n in &spec.disable_mcp {
+                // A discovered server named council must not disable our session override.
+                if n == "council" && spec.mcp.is_some() {
+                    continue;
+                }
                 if n.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
                     a.extend(["-c".into(), format!("mcp_servers.{n}.enabled=false")]);
                 }
