@@ -66,6 +66,10 @@ def build_and_run(src, parent, extra=()):
             args.extend(["-L", str(path)])
     for lib in ["anyhow", "serde", "serde_json", "rusqlite", "uuid", *extra]:
         rlib = debug / f"lib{lib}.rlib"
+        if lib == "libc" and not rlib.is_file():
+            cached = list(debug.glob("build/libc/*/out/liblibc-*.rlib"))
+            if len(cached) == 1:
+                rlib = cached[0]
         if not rlib.is_file():
             raise SystemExit(f"Missing cached {rlib}")
         args.extend(["--extern", f"{lib}={rlib}"])

@@ -43,4 +43,13 @@ if __name__ == "__main__":
     if fs != "tmpfs" or {"ro", "noexec"} & set(options.split(",")):
         raise SystemExit("Requires writable, executable tmpfs at /dev/shm")
     print(f"T198 working tree, negative control {T198}\nT208 {T208}\nSQLite fixtures on {ram}", flush=True)
-    build_and_run(assemble(), ram, ("tempfile",))
+    src = assemble()
+    if sys.argv[1:] == ["--wal"]:
+        # Only WAL tests. Keep production rename semantics, exiting the child
+        # immediately after a selected successful syscall.
+        src = src.replace("#[test]", "")
+        src = src.replace("fs::rename(", "crate::wal::rename(")
+        src += "\nmod wal {" + (HERE / "wal.rs").read_text() + "}"
+    elif sys.argv[1:]:
+        raise SystemExit("usage: restore.py [--wal]")
+    build_and_run(src, ram, ("tempfile", "libc"))

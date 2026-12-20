@@ -11,7 +11,7 @@ It uses these Studio Git objects from the local checkout.
 | T208 | `a9df37bc431aa19351099d81f505859add44f72c` |
 
 The runner also reads the current T198 checkout. It requires the cached Rust
-dependencies listed below plus tempfile, findmnt and executable, writable
+dependencies listed below plus tempfile, libc, findmnt and executable, writable
 tmpfs at /dev/shm. It compiles selected Rust sources and uses synthetic files
 in a private RAM directory. It runs no Git transports, app or provider.
 
@@ -26,7 +26,7 @@ in a private RAM directory. It runs no Git transports, app or provider.
   after staging a checkout with the sync marker.
 * Both imports use `restore::install`. It copies the pending database, runs
   sanitation and host migration on the private copy, stages settings and
-  records reversible file moves. It retains the prior DB by hard link and
+  records reversible file moves. It retains an independent prior DB copy and
   replaces the main file last. A failed rollback retains staging directories
   for manual recovery. This assumes a closed database and local filesystems
   supporting hard links and same-filesystem renames within each root.
@@ -44,9 +44,30 @@ installer. A successful queue claim only updates a synthetic SQLite row.
 | Layouts | Repeat preparation on v22–24 with legacy tickets, stripped or absent tables and monitor variants. Cover pre-cloud v8 and pre-phase v19. Standalone T198 rejects monitor-only v20 before installation. T208 repairs that layout. |
 | Interruption | Exercise ignored quarantine and both ignored deletes, aborted writes, failed T198 and T208 upgrades, settings and media errors and failed final rename. Manual and sync installation failures preserve original and pending database bytes. Retry succeeds after removing the fault. |
 
-The harness uses synthetic sidecar bytes. It does not run Git checkout,
-settings serialization, app startup, active WAL recovery, power loss,
-process termination or a second filesystem failure during rollback. The
+### WAL and abrupt exits
+
+Run only these checks with
+`python3 -B scripts/verification/enrollment/restore.py --wal`.
+At `96c53daa`, exiting after moving the WAL exposed a stale main file with
+an already spent ticket still pending. The old installer also accepted
+active readers and writers. The installer now rejects any journal, WAL or
+SHM on either side, and holds Linux OFD locks against SQLite's Unix VFS
+through publication. A failure to take either lock stops installation.
+Leave sidecars with their database for SQLite recovery.
+
+The focused runner uses real WAL commits and child processes in tmpfs.
+It tests export with an uncommitted writer, refusal with open transactions
+and orphan sidecars, normal SQLite recovery followed by retry, and exits
+after successful renames through database publication. The ignored worker
+is invoked explicitly in child processes. The harness inserts exit points
+in memory. The prior database must remain independently readable, and any
+published database must have no consent, tickets or queued cloud launches.
+
+Process exit can leave staging directories and partially moved media or
+settings. The in-memory rollback handles returned errors only. Checkouts
+are claimed before moving their contents so a partial tree cannot be
+automatically retried. No device power loss, Git checkout, settings
+serialization, app startup or double filesystem failure is simulated. The
 combined host must retain T208 recovery and append enrollment after v24.
 No new migration number is assigned here.
 

@@ -427,9 +427,6 @@ fn interrupted_install_preserves_originals_then_retries() -> Result<()> {
             }
             snapshot(&backup, 23)?;
             snapshot(&destination, 22)?;
-            for suffix in ["-wal", "-shm", "-journal"] {
-                fs::write(data.join(format!("council.db{suffix}")), suffix)?;
-            }
             match stop {
                 "quarantine" => open(&backup)?.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE OF status ON threads BEGIN SELECT RAISE(ABORT,'interrupt quarantine'); END;")?,
                 "sanitation" => open(&backup)?.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON auto_merge_consent BEGIN SELECT RAISE(ABORT,'interrupt sanitation'); END;")?,
@@ -480,12 +477,6 @@ fn interrupted_install_preserves_originals_then_retries() -> Result<()> {
             if sync {
                 assert_eq!(fs::read_to_string(keep.join("sentinel"))?, "previous");
             }
-            for suffix in ["-wal", "-shm", "-journal"] {
-                assert_eq!(
-                    fs::read_to_string(data.join(format!("council.db{suffix}")))?,
-                    suffix
-                );
-            }
             match stop {
                 "quarantine" | "sanitation" => {
                     open(&backup)?.execute_batch("DROP TRIGGER interrupt")?
@@ -507,12 +498,6 @@ fn interrupted_install_preserves_originals_then_retries() -> Result<()> {
                 "new"
             );
             assert!(data.join("projects/p/worktrees").is_dir());
-            for suffix in ["-wal", "-shm", "-journal"] {
-                assert_eq!(
-                    fs::read_to_string(keep.join(format!("council.db{suffix}")))?,
-                    suffix
-                );
-            }
             verify_restored(&destination)?;
         }
     }
