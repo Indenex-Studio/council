@@ -98,25 +98,32 @@ impl Actor<'_> {
     }
 }
 
+/// Authenticated by the host against the original target, independently of
+/// the current snapshot. Never construct from a proposal, exit code or error.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Ci {
+pub struct ConfirmedFailure<'a>(pub Target<'a>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ci<'a> {
     /// The unchanged, authoritative CI path is available for this target.
     Existing,
     Unavailable,
     /// Authenticated, applicable required failure.
-    Failed,
+    Failed(ConfirmedFailure<'a>),
 }
 
+#[derive(Clone, Copy)]
 pub struct Current<'a> {
     pub target: Target<'a>,
     pub worker: Actor<'a>,
     pub now_ms: u64,
-    pub ci: Ci,
+    pub ci: Ci<'a>,
     pub shadow_enabled: bool,
 }
 
 /// From the protected host policy and independent planner. Never adopt a
 /// candidate's changed policy, selection, exclusions or lower review threshold.
+#[derive(Clone, Copy)]
 pub struct Policy<'a> {
     pub revision: &'a str,
     pub plan_binding: &'a str,
@@ -136,6 +143,7 @@ pub struct Attestation<'a> {
     pub dependencies: &'a BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Receipt<'a> {
     pub project: &'a str,
     pub trust_domain: &'a str,
@@ -155,17 +163,18 @@ pub struct Binding<'a> {
     pub aggregate: &'a str,
 }
 
+#[derive(Clone, Copy)]
 pub enum Evidence<'a> {
     Ready(Binding<'a>, &'a [Attestation<'a>]),
     RequiresVerification,
     /// Graph, policy or other conflict. A block alone does not prove failure.
     Blocked,
     /// Authenticated applicable failure, even in an otherwise invalid batch.
-    Failed,
+    Failed(ConfirmedFailure<'a>),
 }
 
-/// T216 19132d61. Borrow only inside ReviewSlot::with_proposal. Project id,
-/// expected_sha and passed from Proposal alongside the rechecked handoff
+/// T216 19132d61. Borrow only inside ReviewSlot::with_proposal. Map the
+/// proposal's id, expected_sha and passed alongside the rechecked handoff
 /// assignment and its host pins. Never copy the summary or count this as a vote.
 #[derive(Clone, Copy)]
 pub struct Proposal<'a> {
@@ -186,26 +195,31 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
-    fn current(&self, live: &Current<'_>, binding: Binding<'_>) -> bool {
+    fn current(&self, live: &Current<'_>, binding: Binding<'_>, completed_ms: u64) -> bool {
         self.binding == binding
             && self.worker == live.worker
+            && completed_ms <= self.issued_ms
             && self.issued_ms <= live.now_ms
             && live.now_ms < self.valid_until_ms
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct FormalReview<'a> {
     pub record: Record<'a>,
     pub reviewer: Actor<'a>,
 }
 
+#[derive(Clone, Copy)]
 pub enum Reviews<'a> {
     Passes(&'a [FormalReview<'a>]),
-    OutstandingFailure,
+    OutstandingFailure(ConfirmedFailure<'a>),
     Unknown,
 }
 
-/// Separate external approval of precisely the T202 aggregate.
+/// Separate external approval of precisely the T202 aggregate. This pilot
+/// requires a principal independent of the worker, executors and reviewers.
+#[derive(Clone, Copy)]
 pub struct Approval<'a> {
     pub record: Record<'a>,
     pub principal: &'a str,
@@ -296,12 +310,12 @@ pub trait Storage {
 /// Unverified reports and stale failures for other targets cannot disable it.
 pub fn record_failure(
     store: &mut impl Storage,
-    target: &Target<'_>,
+    ConfirmedFailure(target): ConfirmedFailure<'_>,
 ) -> Result<History, Unavailable> {
     if !target.valid() {
         return Err(Unavailable);
     }
-    store.update(target, |state| match state {
+    store.update(&target, |state| match state {
         History::Predicted | History::Disabled => History::Disabled,
         History::Empty | History::Failed => History::Failed,
     })
@@ -333,7 +347,8 @@ fn coverage<'a>(
     }
     let mut expected = BTreeMap::new();
     for run in runs {
-        if !required.remove(run.check_id)
+        if !token(run.check_id)
+            || !required.remove(run.check_id)
             || !token(run.executor)
             || !token(run.run_id)
             || !digest(run.result_binding)
@@ -384,6 +399,11 @@ fn verify(
     }
     let receipts = host.receipts().ok_or(Reason::Receipts)?;
     let executors = coverage(live, &policy, runs, receipts)?;
+    let completed_ms = receipts
+        .iter()
+        .map(|r| r.completed_ms)
+        .max()
+        .ok_or(Reason::Receipts)?;
 
     // An advisory conflict warrants a fresh check. An advisory pass grants nothing.
     if let Some(p) = proposal {
@@ -404,7 +424,7 @@ fn verify(
     }
     for (i, pass) in passes.iter().enumerate() {
         let actor = &pass.reviewer;
-        if !pass.record.current(live, binding)
+        if !pass.record.current(live, binding, completed_ms)
             || !actor.valid()
             || !actor.independent(&live.worker)
             || executors.contains(actor.principal)
@@ -417,9 +437,12 @@ fn verify(
         }
     }
     let approval = host.approval().ok_or(Reason::Approval)?;
-    if !approval.record.current(live, binding)
+    if !approval.record.current(live, binding, completed_ms)
         || !token(approval.principal)
         || approval.principal == live.worker.principal
+        || passes
+            .iter()
+            .any(|p| p.reviewer.principal == approval.principal)
         || executors.contains(approval.principal)
     {
         return Err(Reason::Approval);
@@ -440,15 +463,28 @@ pub fn evaluate(
     };
     let evidence = host.evidence();
     let reviews = host.reviews();
-    if live.ci == Ci::Failed
-        || matches!(evidence, Evidence::Failed)
-        || matches!(reviews, Reviews::OutstandingFailure)
-    {
-        return match record_failure(store, &live.target) {
-            Ok(History::Disabled) => Blocked(Reason::Disabled),
-            Ok(History::Failed) => Blocked(Reason::Failed),
-            _ => Blocked(Reason::Storage),
-        };
+    // Process every negative before any fallback. A delayed failure must
+    // neither poison the new target nor be lost behind another failure.
+    let mut failure = None;
+    let mut observe = |event: ConfirmedFailure<'_>| {
+        failure = Some(match record_failure(store, event) {
+            Err(_) => Reason::Storage,
+            Ok(_) if failure == Some(Reason::Storage) => Reason::Storage,
+            Ok(_) if event.0 == live.target => Reason::Failed,
+            Ok(_) => failure.unwrap_or(Reason::UnknownTarget),
+        });
+    };
+    if let Ci::Failed(event) = live.ci {
+        observe(event);
+    }
+    if let Evidence::Failed(event) = evidence {
+        observe(event);
+    }
+    if let Reviews::OutstandingFailure(event) = reviews {
+        observe(event);
+    }
+    if let Some(reason) = failure {
+        return Blocked(reason);
     }
     if live.ci != Ci::Existing {
         return Blocked(Reason::NoCi);
