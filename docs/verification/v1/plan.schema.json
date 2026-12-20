@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:council:verification:v1:plan",
+  "title": "Council verification v1 plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "source_revision",
+    "base_revision",
+    "integration_candidate",
+    "policy_revision",
+    "required_checks",
+    "exclusions"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "repository": { "$ref": "#/$defs/token" },
+    "source_revision": { "$ref": "#/$defs/gitId" },
+    "base_revision": { "$ref": "#/$defs/gitId" },
+    "integration_candidate": { "$ref": "#/$defs/gitId" },
+    "policy_revision": { "$ref": "#/$defs/digest" },
+    "required_checks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/check" }
+    },
+    "exclusions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/exclusion" }
+    }
+  },
+  "$defs": {
+    "token": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
+    "gitId": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$", "not": { "pattern": "\\s" } },
+    "digest": { "type": "string", "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$" },
+    "ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/token" }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "check_id",
+        "input_fingerprint",
+        "recipe_version",
+        "platform",
+        "dependencies",
+        "required_artifacts",
+        "selection_reason"
+      ],
+      "properties": {
+        "check_id": { "$ref": "#/$defs/token" },
+        "input_fingerprint": { "$ref": "#/$defs/digest" },
+        "recipe_version": { "$ref": "#/$defs/token" },
+        "platform": { "$ref": "#/$defs/token" },
+        "dependencies": { "$ref": "#/$defs/ids" },
+        "required_artifacts": { "$ref": "#/$defs/ids" },
+        "selection_reason": { "type": "string", "pattern": "\\S" }
+      }
+    },
+    "exclusion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "check_id",
+        "reason"
+      ],
+      "properties": {
+        "check_id": { "$ref": "#/$defs/token" },
+        "reason": { "type": "string", "pattern": "\\S" }
+      }
+    }
+  }
+}

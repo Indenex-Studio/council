@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "required_checks": [
+    {
+      "check_id": "core.test",
+      "input_fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [],
+      "selection_reason": "Core source changed"
+    }
+  ],
+  "exclusions": []
+}

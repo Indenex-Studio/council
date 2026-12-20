@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:council:verification:v1:result",
+  "title": "Council verification v1 result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "source_revision",
+    "base_revision",
+    "integration_candidate",
+    "policy_revision",
+    "check_id",
+    "input_fingerprint",
+    "recipe_version",
+    "platform",
+    "actual_inputs",
+    "provenance",
+    "outcome",
+    "artifacts",
+    "duration_ms",
+    "completed_at",
+    "valid_until",
+    "failure"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "repository": { "$ref": "#/$defs/token" },
+    "source_revision": { "$ref": "#/$defs/gitId" },
+    "base_revision": { "$ref": "#/$defs/gitId" },
+    "integration_candidate": { "$ref": "#/$defs/gitId" },
+    "policy_revision": { "$ref": "#/$defs/digest" },
+    "check_id": { "$ref": "#/$defs/token" },
+    "input_fingerprint": { "$ref": "#/$defs/digest" },
+    "recipe_version": { "$ref": "#/$defs/token" },
+    "platform": { "$ref": "#/$defs/token" },
+    "actual_inputs": { "$ref": "#/$defs/inputs" },
+    "provenance": { "$ref": "#/$defs/provenance" },
+    "outcome": { "enum": ["passed", "failed", "interrupted", "unknown"] },
+    "artifacts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/artifact" }
+    },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "completed_at": { "$ref": "#/$defs/utc" },
+    "valid_until": { "$ref": "#/$defs/utc" },
+    "failure": {
+      "description": "Redact before serialization. Never include raw logs or secrets.",
+      "type": ["null", "string"],
+      "pattern": "\\S"
+    }
+  },
+  "$defs": {
+    "token": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
+    "gitId": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$", "not": { "pattern": "\\s" } },
+    "digest": { "type": "string", "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$" },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$",
+      "not": { "pattern": "\\s" }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_tree",
+        "dependencies",
+        "environment",
+        "toolchain",
+        "flags",
+        "recipe"
+      ],
+      "properties": {
+        "source_tree": { "$ref": "#/$defs/digest" },
+        "dependencies": { "$ref": "#/$defs/digest" },
+        "environment": { "$ref": "#/$defs/digest" },
+        "toolchain": { "$ref": "#/$defs/digest" },
+        "flags": { "$ref": "#/$defs/digest" },
+        "recipe": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executor",
+        "run_id"
+      ],
+      "properties": {
+        "executor": { "$ref": "#/$defs/token" },
+        "run_id": { "$ref": "#/$defs/token" }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "digest",
+        "size_bytes"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/token" },
+        "digest": { "$ref": "#/$defs/digest" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

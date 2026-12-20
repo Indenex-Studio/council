@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "check_id": "core.test",
+  "input_fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "recipe_version": "1",
+  "platform": "linux-x86_64",
+  "actual_inputs": {
+    "source_tree": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "dependencies": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "environment": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "toolchain": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "flags": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "recipe": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "provenance": {
+    "executor": "fixture",
+    "run_id": "run-1"
+  },
+  "outcome": "passed",
+  "artifacts": [],
+  "duration_ms": 120,
+  "completed_at": "2026-12-19T10:00:00Z",
+  "valid_until": "2026-12-19T11:00:00Z",
+  "failure": null
+}
