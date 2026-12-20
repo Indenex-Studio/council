@@ -355,7 +355,7 @@
         {/if}
         {#each blocks as b, bi (b.id)}
           {#if b.tools}
-            <ToolRun tools={b.tools} active={v.running && !cloud?.passive && bi === blocks.length - 1} />
+            <ToolRun tools={b.tools} active={v.running && bi === blocks.length - 1} />
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}

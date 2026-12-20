@@ -3,7 +3,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { chat } from "./chat.svelte";
 import ThreadView from "../views/ThreadView.svelte";
-import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
+import { api, type CloudMonitor, type CloudStatus, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
 
 beforeEach(() => {
@@ -151,6 +151,41 @@ it("ages provider progress across restart independently of local checks and busy
   expect(target.textContent).toContain("Local CLI help checked");
   expect(target.textContent).toContain("Busy confirmed");
   chat.now = previous;
+});
+
+it("requires a matching stream and honors provider verdicts during and after opening", async () => {
+  const { snapshot, deliver } = open(true);
+  const confirmed: CloudStatus = {
+    connectivity: "confirmed", provider_status: "live", passive_reconciliation: "unsupported",
+    provider_progress_age_minutes: null, inactivity_age_minutes: 1, busy_age_minutes: null,
+  };
+  const unknown: CloudStatus = { ...confirmed, connectivity: "unknown", provider_status: "unknown" };
+  const monitor: CloudMonitor = {
+    state: "live", passive: false, disconnected: false, stream_generation: identity.generation,
+    since: chat.now - 60_000, last_event: chat.now, last_activity: null, activity: null,
+    last_check: chat.now, last_busy: null, transport_error: null, warned: false,
+  };
+  Object.assign(snapshot.thread, { cloud: true, backend: "codex", profile: "edit_in_worktree",
+    cloud_monitor: monitor, cloud_status: unknown, session_id: "fixture" });
+  const event = { ...identity, kind: "cloud_monitor" as const, session_id: "fixture", monitor, cloud_status: confirmed };
+  emit(event);
+  deliver();
+  await settle();
+  // A stream can start without a provider item. The check and event are not progress.
+  expect(target.textContent).toContain("Live stream");
+  expect(target.textContent).toContain("Last Codex progress unknown");
+  emit({ ...identity, kind: "status", status: "working", cloud_status: unknown });
+  await settle();
+  expect(target.textContent).toContain("Cloud status unknown");
+  emit({ ...event, monitor: { ...monitor, stream_generation: identity.generation - 1 } });
+  await settle();
+  expect(target.textContent).not.toContain("Live stream");
+  emit({ ...event, monitor: { ...monitor, passive: true, last_activity: chat.now + 1,
+    activity: "File change", last_busy: -1, last_check: 0 } });
+  await settle();
+  expect(target.textContent).toContain("Local monitor only");
+  expect(target.textContent).toContain("Last Codex progress unknown");
+  expect(target.textContent).not.toMatch(/Live stream|Interrupt|Busy confirmed|File change|Invalid Date/);
 });
 
 it("shows lost Codex progress on open and only drafts a recovery prompt", async () => {

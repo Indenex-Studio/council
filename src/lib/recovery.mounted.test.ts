@@ -7,7 +7,7 @@ import WorkersPane from "./WorkersPane.svelte";
 import ThreadView from "../views/ThreadView.svelte";
 import { app } from "./state.svelte";
 import { chat } from "./chat.svelte";
-import { projects } from "./projects.svelte";
+import { cloudListDetail, projects, workerStatus } from "./projects.svelte";
 import { forgetHistory } from "./historyCache";
 import type { CloudMonitor, Project, ThreadEvent, ThreadView as Snapshot, WorkerRow } from "./api.svelte";
 
@@ -31,7 +31,7 @@ const restart = Date.parse("2026-01-01T12:00:00Z");
 const later = restart + 65 * minute;
 const progress = restart - 25_000;
 const fresh = later - 8_000;
-const stamp = (ms: number) => new Date(ms).toLocaleString();
+const stamp = (ms: number) => new Date(ms).toLocaleString().replace(/\s+/g, " ");
 const project = { id: "fixture", name: "Recovery" } as Project;
 
 function cohort(after: boolean): WorkerRow[] {
@@ -81,7 +81,7 @@ function visible(n: number) {
   const thread = root.querySelector(".thread")!;
   expect(text(thread.querySelector("h1")!)).toBe("Task " + n);
   return {
-    list: sidebar.title, accessible: sidebar.getAttribute("aria-label"),
+    list: sidebar.title.replace(/\s+/g, " "), accessible: sidebar.getAttribute("aria-label")?.replace(/\s+/g, " "),
     pane: text(pane), header: text(thread.querySelector("header")!),
     draft: thread.querySelector("textarea")?.value,
   };
@@ -240,4 +240,13 @@ it("keeps all three stopped reviews in saved history outside the active cohort",
 it("never invents a recovery draft or submits a turn, retry, resume or other write", () => {
   expect([initial, ...seen.slice(0, 8)].map(t => t.draft)).toEqual(Array(9).fill(""));
   expect(unexpected).toEqual([]);
+});
+
+it("never infers busy or progress times from a local clock, a CLI check or an invalid receipt", () => {
+  const { thread } = cohort(true)[1];
+  for (const at of [null, 0, -1, NaN, Infinity, later + 1]) {
+    thread.cloud_monitor = { ...thread.cloud_monitor!, state: "busy", passive: false, last_activity: at, last_busy: at };
+    expect(cloudListDetail(thread, later)).toBe("Last Codex progress unknown");
+    expect(workerStatus(thread, later).label).toBe("Cloud status unknown");
+  }
 });

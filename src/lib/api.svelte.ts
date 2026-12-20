@@ -381,6 +381,7 @@ export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 export interface CloudMonitor {
   state: "connecting" | "live" | "busy" | "unknown" | "stale" | "completed" | "failed" | "unsupported" | "unavailable";
   passive?: boolean;
+  stream_generation?: number | null;
   since: number;
   last_event: number | null;
   last_activity: number | null;
@@ -392,8 +393,20 @@ export interface CloudMonitor {
   disconnected: boolean;
 }
 
+// Newer backends include this verdict on snapshots and events. Relative ages
+// describe that read only. The UI clock uses the original monitor timestamps.
+export interface CloudStatus {
+  connectivity: "confirmed" | "unknown";
+  provider_status: "live" | "stale" | "busy_at_last_attempt" | "unknown";
+  passive_reconciliation: "unsupported";
+  provider_progress_age_minutes: number | null;
+  inactivity_age_minutes: number | null;
+  busy_age_minutes: number | null;
+}
+
 export interface Thread {
   cloud_monitor?: CloudMonitor | null;
+  cloud_status?: CloudStatus | null;
   id: string;
   project_id: string;
   number: number;
@@ -583,11 +596,11 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
-  | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; session_id: string | null }
+  | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; cloud_status?: CloudStatus | null; session_id: string | null }
   | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
-  | { thread_id: string; kind: "status"; status: ThreadStatus; session_id?: string | null; error?: string | null; turn_id?: string }
+  | { thread_id: string; kind: "status"; status: ThreadStatus; cloud_status?: CloudStatus | null; session_id?: string | null; error?: string | null; turn_id?: string }
   | { thread_id: string; kind: "delta" | "activity"; text: string; turn_id?: string; message_id?: string }
   | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] });
 
