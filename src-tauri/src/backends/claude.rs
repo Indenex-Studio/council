@@ -44,7 +44,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
 
     // Never pick up the user's own settings, hooks or plugins. MCP: only what Council passes, unless the
     // project lets workers use the account's own connectors too.
-    if spec.role == Role::ChatSeat || !spec.account_connectors {
+    // On another computer, its own MCP config is the user's tools there (Council's list points at this
+    // computer's programs).
+    if (spec.role == Role::ChatSeat || !spec.account_connectors) && spec.device_tools.is_none() {
         a.push("--strict-mcp-config".into());
     }
     // The repo's own CLAUDE.md, skills and .claude/settings.json only when the project asks for them
@@ -76,6 +78,12 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         }
         // The user's own tools the project allows: every tool of each server, without asking.
         allowed.extend(spec.mcp_servers.iter().map(|m| format!("mcp__{}", m.name)));
+        // The same tools set up on the other computer, under either spelling of their names.
+        for n in spec.device_tools.iter().flatten() {
+            for v in [n.clone(), n.replace('-', "_"), n.replace('_', "-")] {
+                allowed.push(format!("mcp__{v}"));
+            }
+        }
         allowed.extend(spec.extra_allow.iter().filter(|r| !r.contains(',')).cloned());
         denied.extend(ALWAYS_DENIED.iter().filter(|s| !(spec.web_research && **s == "WebSearch")).map(|s| s.to_string()));
         dedupe(&mut allowed);
@@ -526,6 +534,19 @@ mod tests {
         let missing = Prompt { text: "hi".into(), images: vec![d.path().join("missing")] };
         assert!(user_message_line(&missing).is_err());
         assert!(super::super::codex::turn_start_params("t", &missing).is_err());
+    }
+
+    #[test]
+    fn device_workers_use_that_computers_tools() {
+        let mut s = spec(BackendKind::Claude, None, Role::Worker, PermissionProfile::EditInWorktree);
+        assert!(args(&plan(&s)).contains(&"--strict-mcp-config".to_string()));
+        s.device_tools = Some(vec!["claude-in-firefox".into(), "blender".into()]);
+        let a = plan(&s).args_str();
+        assert!(!a.contains(&"--strict-mcp-config".to_string()), "the device's own MCP config loads");
+        let allowed = after(&a, "--allowedTools").unwrap();
+        for r in ["mcp__claude-in-firefox", "mcp__claude_in_firefox", "mcp__blender"] {
+            assert!(allowed.split(',').any(|x| x == r), "{r}");
+        }
     }
 
     #[test]

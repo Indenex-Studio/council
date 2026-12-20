@@ -436,9 +436,12 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
-        // This computer's folders and tools aren't there.
+        // This computer's folders and tool programs aren't there: the worker uses that computer's own
+        // MCP setup (its claude/codex config), with the tools named like this computer's allowed.
         spec.extra_dirs.clear();
+        spec.device_tools = Some(spec.mcp_servers.iter().map(|m| m.name.clone()).collect());
         spec.mcp_servers.clear();
+        spec.disable_mcp.clear();
         spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)

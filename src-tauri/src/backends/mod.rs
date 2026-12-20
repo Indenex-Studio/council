@@ -136,6 +136,9 @@ pub struct LaunchSpec {
     pub web_research: bool,
     /// Extra environment for the session (a worker's own temp folder).
     pub env_extra: Vec<(String, String)>,
+    /// Runs on another computer with that computer's own MCP servers (its claude/codex config), since
+    /// this computer's tool commands don't exist there. These names are allowed without asking.
+    pub device_tools: Option<Vec<String>>,
 }
 
 impl LaunchSpec {
@@ -168,6 +171,7 @@ impl LaunchSpec {
             remote: None,
             web_research: false,
             env_extra: vec![],
+            device_tools: None,
         }
     }
 }
