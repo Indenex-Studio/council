@@ -1332,6 +1332,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_tmp_never_follows_links_or_discards_tracked_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        use std::fs;
+        let (home, repo, wt) = workspace::tests::fixture()?;
+        let outside = home.path().join("other work");
+        fs::create_dir(&outside)?;
+        let keep = outside.join("keep");
+        fs::write(&keep, "user data")?;
+        let tmp = wt.join(WORKER_TMP);
+        symlink(&outside, &tmp)?;
+        let common = repo.join(".git");
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        empty_dir(&tmp);
+        fs::remove_file(&tmp)?;
+        let exclude = common.join("info/exclude");
+        if exclude.exists() { fs::remove_file(&exclude)?; }
+        symlink(&keep, &exclude)?;
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        assert_eq!(fs::read(&keep)?, b"user data");
+        fs::remove_file(exclude)?;
+        fs::create_dir(&tmp)?;
+        fs::write(tmp.join("tracked"), "retained")?;
+        workspace::git(&wt, &["add", "-f", ".council-tmp/tracked"])?;
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        assert_eq!(fs::read(tmp.join("tracked"))?, b"retained");
+        Ok(())
+    }
+
+    #[test]
     fn worker_tmp_is_ignored_and_emptied() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path();

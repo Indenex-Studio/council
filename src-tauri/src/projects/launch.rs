@@ -92,3 +92,121 @@ fn apply(spec: &mut LaunchSpec, checkout: Checkout) -> Result<()> {
     spec.checkout = Some(Box::new(checkout));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::{self, codex, Account, InputMode, RemoteTarget, Role};
+    use serde_json::Value;
+
+    fn worker(kind: BackendKind, profile: PermissionProfile, raw: &str) -> LaunchSpec {
+        let account = Account { id: "fixture".into(), kind, name: "Fixture".into(), folder: None };
+        let mut spec = LaunchSpec::chat_seat("fake".into(), account, raw.into());
+        spec.input = InputMode::Streaming;
+        spec.role = Role::Worker;
+        spec.profile = profile;
+        spec
+    }
+
+    #[test]
+    fn remote_start_and_resume_use_one_cwd_and_original_profile() -> Result<()> {
+        let home = Path::new("/home/Linux Laptop");
+        let branch = "codex/task";
+        let relative = workspace::device_dir("demo", branch)?;
+        let cwd = workspace::target_path(&relative, home)?;
+        let repo = home.join("Repo With Spaces");
+        let checkout = Checkout {
+            common: repo.join(".git"), own: repo.join(".git/worktrees/codex-task"),
+            repo: repo.clone(), cwd: cwd.clone(), branch: branch.into(), directories: [(1, 2); 3],
+        };
+        for path in [relative.as_str(), cwd.to_str().unwrap()] {
+            let raw = devices::remote_path("laptop", path);
+            // The old spec used this relative locator for both Codex RPCs.
+            assert_ne!(cwd.join(&raw), cwd);
+            assert_eq!(cwd.join(&raw).to_str().unwrap().matches("device-worktrees/demo/codex-task").count(), 2);
+            let device = DeviceConfig {
+                name: "laptop".into(), host: "laptop".into(),
+                repos: [("demo".into(), "~/Repo With Spaces/".into())].into(), ..Default::default()
+            };
+            let target = devices::worktree(&device, "demo", branch, path)?;
+            target.validate(home, &checkout)?;
+            let mut wrong = checkout.clone();
+            wrong.common = home.join("Repo With Spaces-extra/.git");
+            wrong.own = wrong.common.join("worktrees/codex-task");
+            assert!(target.validate(home, &wrong).is_err());
+            for kind in [BackendKind::Codex, BackendKind::Claude] {
+                for profile in [PermissionProfile::ReadOnly, PermissionProfile::EditInWorktree, PermissionProfile::EditAndPush] {
+                    let mut spec = worker(kind, profile, &raw);
+                    spec.branch = Some(branch.into());
+                    apply(&mut spec, serde_json::from_value(json!(checkout))?)?;
+                    spec.remote = Some(RemoteTarget { device: device.clone(), forwards: vec![] });
+                    assert_eq!(spec.profile, profile);
+                    for resume in [false, true] {
+                        spec.resume = resume.then(|| "saved".into());
+                        let req: Value = serde_json::from_str(&backends::plan(&spec).preamble.unwrap())?;
+                        assert_eq!(req["cwd"], json!(cwd));
+                        assert_eq!(req["checkout"], json!(checkout));
+                        assert_eq!(req["op"], "run_worker");
+                        assert!(req["env_remove"].as_array().unwrap().contains(&json!("GIT_DIR")));
+                        assert!(!req.to_string().contains("@laptop:"));
+                        assert!(!req.to_string().contains(".council-tmp"));
+                        if kind == BackendKind::Claude {
+                            let args: Vec<String> = serde_json::from_value(req["args"].clone())?;
+                            assert_eq!(args.windows(2).any(|w| w == ["--resume", "saved"]), resume);
+                            assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+                            assert!(args.windows(2).any(|w| w == ["--permission-prompts", "host"]));
+                            assert!(!args.iter().any(|a| a == "--add-dir"));
+                            assert!(spec.writable_roots.is_empty());
+                            continue;
+                        }
+                        let params = if resume {
+                            codex::thread_resume_params(&spec, "saved")
+                        } else {
+                            codex::thread_start_params(&spec)
+                        };
+                        assert_eq!(params["cwd"], req["cwd"]);
+                        assert_eq!(cwd.join(params["cwd"].as_str().unwrap()), cwd);
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                        let p = &params["config"]["permissions"]["council"];
+                        assert_eq!(p["network"]["enabled"], false);
+                        let mut fs = json!({":slash_tmp": "deny", ":tmpdir": "deny"});
+                        if profile == PermissionProfile::ReadOnly {
+                            assert_eq!(p["extends"], ":read-only");
+                        } else {
+                            assert_eq!(p["extends"], ":workspace");
+                            fs[checkout.common.to_str().unwrap()] = json!("write");
+                            fs[checkout.own.to_str().unwrap()] = json!("write");
+                        }
+                        assert_eq!(p["filesystem"], fs);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_paths_with_spaces_keep_local_git_and_scratch_roots() -> Result<()> {
+        let (_home, repo, cwd) = workspace::tests::fixture()?;
+        for kind in [BackendKind::Codex, BackendKind::Claude] {
+            let mut spec = worker(kind, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
+            spec.branch = Some("test/topic".into());
+            let checkout = workspace::inspect(&cwd, &repo, "test/topic")?;
+            apply(&mut spec, checkout.clone())?;
+            local_tmp(&mut spec)?;
+            let plan = backends::plan(&spec);
+            assert!(plan.preamble.is_none());
+            assert_eq!(plan.cwd, cwd);
+            let tmp = cwd.join(super::super::WORKER_TMP);
+            assert!(plan.env_set.contains(&("TMPDIR".into(), tmp.to_str().unwrap().into())));
+            if kind == BackendKind::Codex {
+                assert_eq!(spec.writable_roots, vec![checkout.common, checkout.own]);
+                for params in [codex::thread_start_params(&spec), codex::thread_resume_params(&spec, "saved")] {
+                    assert_eq!(params["cwd"], json!(cwd));
+                    assert_eq!(params["config"]["permissions"]["council"]["filesystem"][":slash_tmp"], "deny");
+                }
+            }
+        }
+        Ok(())
+    }
+}
