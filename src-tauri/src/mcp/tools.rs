@@ -365,10 +365,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(serde_json::to_string_pretty(&rows)?)
         }
         "read_worker" => {
-            let t = worker_of(st, g, s(args, "id")?)?;
+            let mut t = worker_of(st, g, s(args, "id")?)?;
             let delivery = if projects::claude_cloud::applies(&t) {
                 let p = st.store.project(&t.project_id)?;
-                match projects::cloud::remote_head(st, &p, &t).await {
+                let head = match crate::github::reservation::verify(st, &mut t).await {
+                    Ok(()) => projects::cloud::remote_head(st, &p, &t).await,
+                    Err(e) => Err(e),
+                };
+                match head {
                     Ok(sha) => json!({"verified_head":sha, "completion":"unknown; check claude.ai/code for replies, progress and stop"}),
                     Err(e) => json!({"unverified":e.to_string()}),
                 }
@@ -549,7 +553,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(json!({"visual": v.id, "kind": v.kind}).to_string())
         }
         "request_visual_signoff" => {
-            let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
+            let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
                 (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only ask about their own visuals"),
                 (Owner::Worker, _) => st.store.thread(&g.thread_id)?,
                 (_, Some(id)) => worker_of(st, g, id)?,
@@ -573,13 +577,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let workspace = dir.to_str().context("Invalid scratch workspace")?;
                 st.store.request_concept(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, workspace)?
             } else {
+                crate::github::reservation::verify(st, &mut t).await?;
                 let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
                 st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)?
             };
             wait_decision(st, g, d, &question).await
         }
         "record_review" => {
-            let t = worker_of(st, g, s(args, "id")?)?;
+            let mut t = worker_of(st, g, s(args, "id")?)?;
             if t.id == g.thread_id {
                 bail!("A worker can't review its own branch");
             }
@@ -601,6 +606,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
+            crate::github::reservation::verify(st, &mut t).await?;
             let head = projects::current_head(st, &t).await?;
             projects::verify_review_sha(Some(expected), &head)?;
             if crate::orchestration::dispatch::critical(&st.store,&t)? {
@@ -614,29 +620,32 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
         }
         "open_pr" => {
-            let t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
+            let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
                 (Owner::Worker, Some(id)) if worker_of(st, g, id).map(|w| w.id != g.thread_id).unwrap_or(true) => bail!("Workers may only open their own pull request"),
                 (Owner::Worker, _) => st.store.thread(&g.thread_id)?,
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
+            crate::github::reservation::verify(st, &mut t).await?;
             let approved = projects::review_gate(st, &t).await?;
             let sha = &approved.commit;
-            let repo = &approved.repo;
+            // Pin the repository before asking, show it, and publish only to that identity.
+            let destination = crate::github::publication::Destination::for_worker(st, &t, &approved.repo).await?;
+            let repo = destination.describe();
             let branch = t.branch.as_deref().context("Missing branch")?;
             let base = t.base.as_deref().context("Missing base")?;
-            if let Some(url) = t.pr_url.as_deref() {
-                crate::github::check_pr_url(repo, url)?;
-                let pr = crate::github::pr_state(st, url).await?;
+            if let Some(saved) = t.pr_url.as_deref() {
+                let url = destination.draft_url(saved)?;
+                let pr = crate::github::pr_state(st, &url).await?;
                 if pr.url != url || !matches!(pr.state.as_str(), "OPEN" | "CLOSED" | "MERGED") {
                     bail!("Unexpected pull request state or destination");
                 }
                 if pr.state == "OPEN" {
                     let action = if t.cloud { "Verify the cloud PR" } else { "Push the reviewed commit" };
-                    if !confirm(st, g, &format!("{action} {url} at {sha} ({branch} into {base})?")).await? {
+                    if !confirm_publication(st, g, &destination, &format!("{action} {url} in {repo} at {sha} ({branch} into {base})?")).await? {
                         bail!("The user declined");
                     }
-                    projects::publish_reviewed(st, &sink, &t, &approved, "", false, Some(url)).await?;
+                    let url = projects::publish_reviewed(st, &sink, &t, &approved, &destination, "", false, Some(saved)).await?;
                     return Ok(format!("Verified the reviewed commit {sha} on {url}; it's ready for review."));
                 }
             }
@@ -650,10 +659,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             };
             let action = if t.cloud { "Open a PR" } else { "Push the reviewed commit and open a PR (ready for review)" };
             let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue} Title: {subject}");
-            if !confirm(st, g, &question).await? {
+            if !confirm_publication(st, g, &destination, &question).await? {
                 bail!("The user declined");
             }
-            let url = projects::publish_reviewed(st, &sink, &t, &approved, title, closes, None).await?;
+            let url = projects::publish_reviewed(st, &sink, &t, &approved, &destination, title, closes, None).await?;
             Ok(format!("Opened {url}, verified at the reviewed commit and marked ready for review."))
         }
         "approve_worker_request" => {
@@ -841,6 +850,16 @@ async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     if !st.settings().github_confirm_writes {
         return Ok(true);
+    }
+    let (_, who) = author(st, g);
+    ask_allow(st, g, &format!("{who} wants to change GitHub. {what}")).await
+}
+
+/// Turning write confirmations off accepts the configured repository, not whatever GitHub
+/// redirects it to. After a move, or with a worker's transfer proof, always ask.
+async fn confirm_publication(st: &Arc<AppState>, g: &Grant, destination: &crate::github::publication::Destination, what: &str) -> Result<bool> {
+    if destination.former().is_none() {
+        return confirm(st, g, what).await;
     }
     let (_, who) = author(st, g);
     ask_allow(st, g, &format!("{who} wants to change GitHub. {what}")).await

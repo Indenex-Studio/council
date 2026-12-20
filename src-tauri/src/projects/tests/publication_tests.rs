@@ -1,7 +1,67 @@
 use super::*;
+use crate::github::publication::Destination;
 use std::fs;
 
 const URL: &str = "https://github.com/org/demo/pull/7";
+const MOVED_URL: &str = "https://github.com/new-org/demo/pull/7";
+
+/// Most tests here use a repository that never moves. Resolve it the way the entry points
+/// do, then publish. Tests with GitHub off fail on local state before its identity matters.
+async fn publish_reviewed(
+    st: &AppState,
+    sink: &Sink,
+    t: &Thread,
+    approved: &publication::Approval,
+    title: &str,
+    closes: bool,
+    existing: Option<&str>,
+) -> Result<String> {
+    let enabled = st.settings().github_enabled;
+    st.settings.write().unwrap().github_enabled = true;
+    let destination = Destination::resolve(st, &approved.repo).await;
+    st.settings.write().unwrap().github_enabled = enabled;
+    super::publish_reviewed(st, sink, t, approved, &destination?, title, closes, existing).await
+}
+
+async fn next_card(st: &AppState) -> crate::store::Decision {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(card) = st.store.open_decisions().unwrap().pop() {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no confirmation was requested")
+}
+
+/// A reviewed local worker whose repository moved from org/demo to new-org/demo.
+fn moved_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String, crate::mcp::Grant) {
+    let (d, st, sink, t, sha) = local_fixture();
+    {
+        let mut settings = st.settings.write().unwrap();
+        settings.github_enabled = true;
+        settings.notifications = false;
+    }
+    fs::write(d.path().join("transfer"), "org/demo new-org/demo").unwrap();
+    fs::write(d.path().join("race"), "stable").unwrap();
+    fs::write(d.path().join("head"), &sha).unwrap();
+    let grant = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Worker,
+        thread_id: t.id.clone(),
+        project_id: t.project_id.clone(),
+    };
+    (d, st, sink, t, sha, grant)
+}
+
+/// No push, label, issue or draft write reached GitHub.
+fn assert_nothing_written(st: &AppState, root: &Path) {
+    assert!(!st.paths.runtime.join("push.trace").exists());
+    for file in ["writes", "creates", "created"] {
+        assert!(!root.join(file).exists(), "wrote {file}");
+    }
+}
 
 fn verdict(st: &AppState, t: &Thread, sha: &str, passed: bool) -> Item {
     st.store
@@ -186,7 +246,7 @@ async fn local_creation_and_update_refuse_retarget_even_with_matching_new_origin
 async fn local_push_plan_is_pinned_to_one_destination_and_reviewed_commit() {
     let (d, st, _, t, sha) = local_fixture();
     let wt = d.path().join("worker");
-    let plan = crate::github::publication::prepare("org/demo", "codex/task", &sha, |args| {
+    let plan = crate::github::publication::prepare("org/demo", None, "codex/task", &sha, |args| {
         git::git(&wt, args)
     })
     .unwrap();
@@ -561,16 +621,464 @@ async fn legacy_rejection_without_decision_still_blocks_publication() {
 }
 
 #[tokio::test]
+async fn transferred_draft_uses_the_canonical_head_filter_without_retrying_create() {
+    let sha = "a".repeat(40);
+    for mode in ["stable", "existing", "duplicate", "lost"] {
+        let (d, st, _, _) = web_fixture();
+        let root = d.path();
+        fs::write(root.join("transfer"), "Indenex/council Indenex-Studio/council").unwrap();
+        fs::write(root.join("race"), mode).unwrap();
+        fs::write(root.join("head"), &sha).unwrap();
+        fs::write(root.join("no-labels"), "").unwrap();
+        if mode == "existing" {
+            fs::write(root.join("created"), "codex/task").unwrap();
+        }
+        if mode == "lost" {
+            fs::write(root.join("lose-create"), "").unwrap();
+        }
+        let destination = Destination::resolve(&st, "Indenex/council").await.unwrap();
+        let result = crate::github::open_pr_for_pushed(
+            &st, &destination, "codex/task", "main", "Work", "Body", "codex", &sha, || Ok(()),
+        )
+        .await;
+        // The missing label is created under the new name too.
+        let writes = fs::read_to_string(root.join("writes")).unwrap_or_default();
+        assert_eq!(writes, if mode == "existing" { "" } else { "label create Indenex-Studio/council\n" });
+        assert_eq!(
+            fs::read_to_string(root.join("queried")).unwrap(),
+            "head=Indenex-Studio:codex/task"
+        );
+        let creates = fs::read_to_string(root.join("creates")).unwrap_or_default();
+        assert_eq!(creates, if mode == "existing" { "" } else { "Indenex-Studio/council\n" });
+        if mode == "stable" {
+            assert_eq!(result.unwrap(), "https://github.com/Indenex-Studio/council/pull/7");
+        } else {
+            assert!(result.is_err(), "accepted {mode} draft");
+        }
+    }
+}
+
+#[tokio::test]
+async fn name_reassigned_after_preflight_stops_label_and_draft_creation() {
+    let sha = "a".repeat(40);
+    for missing_label in [false, true] {
+        let (d, st, _, _) = web_fixture();
+        let root = d.path();
+        fs::write(root.join("transfer"), "org/demo new-org/demo").unwrap();
+        fs::write(root.join("race"), "stable").unwrap();
+        fs::write(root.join("head"), &sha).unwrap();
+        fs::write(root.join("reassign-at-labels"), "").unwrap();
+        if missing_label {
+            fs::write(root.join("no-labels"), "").unwrap();
+        }
+        let destination = Destination::resolve(&st, "org/demo").await.unwrap();
+        let err = crate::github::open_pr_for_pushed(
+            &st, &destination, "codex/task", "main", "Work", "Body", "codex", &sha, || Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("changed after approval"), "{err:#}");
+        assert_nothing_written(&st, root);
+    }
+}
+
+#[tokio::test]
+async fn identity_or_name_drift_during_confirmation_stops_every_write() {
+    // Another repository takes the name, or the repository moves while the question is open.
+    for (file, content) in [("reassigned", ""), ("transfer", "org/demo new-org/demo")] {
+        for update in [false, true] {
+            let (d, st, sink, t, sha, grant) = moved_fixture();
+            let root = d.path();
+            fs::remove_file(root.join("transfer")).unwrap();
+            st.settings.write().unwrap().github_confirm_writes = true;
+            let t = if update { attach_pr(&st, &t) } else { t };
+            let args = json!({"title":"Proposed draft"});
+            let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+            let answer = async {
+                let card = next_card(&st).await;
+                for field in ["org/demo", "repository ID 123", &sha] {
+                    assert!(card.question.contains(field), "{}", card.question);
+                }
+                fs::write(root.join(file), content).unwrap();
+                coordinator::answer_decision(st.clone(), sink, &card.id, "Allow").await.unwrap();
+            };
+            if update {
+                // The fake needs an existing draft to describe. Remove it before checking writes.
+                fs::write(root.join("created"), "codex/task").unwrap();
+            }
+            let (reply, _) = tokio::join!(biased; request, answer);
+            let err = reply.unwrap_err();
+            assert!(err.to_string().contains("changed after approval"), "{file}: {err:#}");
+            if update {
+                fs::remove_file(root.join("created")).unwrap();
+            }
+            assert_nothing_written(&st, root);
+            assert_eq!(st.store.thread(&t.id).unwrap().pr_url, t.pr_url);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reused_name_and_unverified_transfer_are_refused_before_asking() {
+    for (file, saved, expected) in [
+        // The draft lives in the moved repository. The configured name is someone else's now.
+        ("reassigned", Some(MOVED_URL), "does not belong"),
+        ("mismatch", None, "Could not verify"),
+        ("mismatch", Some(MOVED_URL), "Could not verify"),
+    ] {
+        let (d, st, _, t, _, grant) = moved_fixture();
+        fs::write(d.path().join(file), "").unwrap();
+        st.store
+            .conn()
+            .execute("UPDATE threads SET pr_url=?1 WHERE id=?2", rusqlite::params![saved, t.id])
+            .unwrap();
+        let err = crate::mcp::tools::call(&st, &grant, "open_pr", &json!({})).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err:#}");
+        assert!(st.store.open_decisions().unwrap().is_empty());
+        assert_nothing_written(&st, d.path());
+        assert_eq!(st.store.thread(&t.id).unwrap().pr_url.as_deref(), saved);
+    }
+}
+
+#[tokio::test]
+async fn moved_repository_needs_an_answer_even_when_confirmations_are_off() {
+    let (d, st, sink, t, _, grant) = moved_fixture();
+    st.settings.write().unwrap().github_confirm_writes = false;
+    // The desktop button shows no destination, so it can't approve a new one.
+    let err = open_pr(&st, &sink, &t.id, "", false).await.unwrap_err();
+    assert!(err.to_string().contains("redirects org/demo to new-org/demo"), "{err:#}");
+    let args = json!({});
+    let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+    let answer = async {
+        let card = next_card(&st).await;
+        assert!(card.question.contains("new-org/demo (GitHub repository ID 123"), "{}", card.question);
+        coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Deny").await.unwrap();
+    };
+    let (reply, _) = tokio::join!(biased; request, answer);
+    assert!(reply.unwrap_err().to_string().contains("declined"));
+    assert_nothing_written(&st, d.path());
+}
+
+#[tokio::test]
+async fn moved_repository_draft_is_created_saved_and_updated_under_its_new_name() {
+    let (d, st, sink, t, first, grant) = moved_fixture();
+    st.settings.write().unwrap().github_confirm_writes = true;
+    let root = d.path();
+    let wt = root.join("worker");
+    let bare = st.paths.runtime.join("test-origin.git");
+    git::git(&wt, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+    for phase in ["create", "update", "old spelling"] {
+        let sha = if phase == "create" {
+            first.clone()
+        } else {
+            git::git(&wt, &["commit", "--allow-empty", "-qm", phase]).unwrap();
+            let sha = publication::local_head(&t).unwrap();
+            verdict(&st, &t, &sha, true);
+            fs::write(root.join("head"), &sha).unwrap();
+            sha
+        };
+        if phase == "old spelling" {
+            // A draft saved before the move gets its new name when it is next verified.
+            attach_pr(&st, &t);
+        }
+        let args = json!({"title":"Work"});
+        let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+        let answer = async {
+            let card = next_card(&st).await;
+            assert!(card.question.contains("new-org/demo (GitHub repository ID 123"), "{}", card.question);
+            assert!(card.question.contains(&sha), "{}", card.question);
+            assert_eq!(card.question.contains(MOVED_URL), phase != "create", "{}", card.question);
+            coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Allow").await.unwrap();
+        };
+        let (reply, _) = tokio::join!(biased; request, answer);
+        assert!(reply.unwrap().contains(MOVED_URL));
+        assert_eq!(st.store.thread(&t.id).unwrap().pr_url.as_deref(), Some(MOVED_URL));
+        assert_eq!(git::git(&bare, &["rev-parse", "refs/heads/codex/task"]).unwrap().trim(), sha);
+        assert_eq!(fs::read_to_string(root.join("creates")).unwrap(), "new-org/demo\n");
+    }
+}
+
+fn retarget(st: &AppState, t: &Thread, repo: &str) {
+    let mut input = project_input(&st.store.project(&t.project_id).unwrap());
+    input.github_repo = Some(repo.into());
+    st.store.update_project(&t.project_id, &input).unwrap();
+}
+
+/// Like `moved_fixture`, but the project already uses new-org/demo. The worker still has
+/// its org/demo reservation and checkout, so it needs a verified transfer. Confirmations
+/// are off to prove that a transfer asks anyway.
+fn transferred_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String, crate::mcp::Grant) {
+    let (d, st, sink, t, sha, grant) = moved_fixture();
+    st.settings.write().unwrap().github_confirm_writes = false;
+    st.store
+        .conn()
+        .execute("UPDATE threads SET session_id='saved' WHERE id=?1", [&t.id])
+        .unwrap();
+    retarget(&st, &t, "new-org/demo");
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t, sha, grant)
+}
+
+async fn record_review(st: &Arc<AppState>, t: &Thread, sha: &str) -> Result<String> {
+    let backend = if t.backend == "claude" { "codex" } else { "claude" };
+    let account = st.store.accounts()?.into_iter().find(|a| a.kind.as_str() == backend).unwrap();
+    let reviewer = st.store.create_thread(
+        &t.project_id, "Review", "Inspect", backend, &account.id, None, "read_only", "user",
+    )?;
+    let grant = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Worker,
+        thread_id: reviewer.id,
+        project_id: t.project_id.clone(),
+    };
+    let args = json!({"id":t.id, "passed":true, "summary":"Checked", "expected_sha":sha});
+    crate::mcp::tools::call(st, &grant, "record_review", &args).await
+}
+
+fn reviews(st: &AppState, t: &Thread) -> usize {
+    st.store.items(&t.id, None).unwrap().iter().filter(|i| i.kind == "review").count()
+}
+
+#[tokio::test]
+async fn verified_transfer_is_reviewed_confirmed_and_published_under_the_new_name() {
+    let (d, st, sink, t, first, grant) = transferred_fixture();
+    let root = d.path();
+    let wt = root.join("worker");
+    // The desktop button asks nothing, so a transfer can't be published from there.
+    let err = open_pr(&st, &sink, &t.id, "", false).await.unwrap_err();
+    assert!(err.to_string().contains("redirects org/demo to new-org/demo"), "{err:#}");
+    assert_nothing_written(&st, root);
+    let bare = st.paths.runtime.join("test-origin.git");
+    git::git(&wt, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+    for (phase, origin) in [("create", "org/demo"), ("old link", "org/demo"), ("new origin", "new-org/demo")] {
+        git::git(&wt, &["remote", "set-url", "origin", &format!("https://github.com/{origin}.git")]).unwrap();
+        let sha = if phase == "create" {
+            first.clone()
+        } else {
+            git::git(&wt, &["commit", "--allow-empty", "-qm", phase]).unwrap();
+            publication::local_head(&t).unwrap()
+        };
+        fs::write(root.join("head"), &sha).unwrap();
+        record_review(&st, &t, &sha).await.unwrap();
+        if phase == "old link" {
+            attach_pr(&st, &t);
+        }
+        let args = json!({"title":"Work"});
+        let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+        let answer = async {
+            let card = next_card(&st).await;
+            for field in ["new-org/demo (GitHub repository ID 123", "; org/demo now redirects", &sha] {
+                assert!(card.question.contains(field), "{phase}: {}", card.question);
+            }
+            coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Allow").await.unwrap();
+        };
+        let (reply, _) = tokio::join!(biased; request, answer);
+        assert!(reply.unwrap().contains(MOVED_URL), "{phase}");
+        assert_eq!(git::git(&bare, &["rev-parse", "refs/heads/codex/task"]).unwrap().trim(), sha);
+        assert_eq!(fs::read_to_string(root.join("creates")).unwrap(), "new-org/demo\n");
+        // The proof is never saved and the reservation keeps its original name.
+        let saved = st.store.thread(&t.id).unwrap();
+        assert!(saved.owner_rename.is_none());
+        assert_eq!(saved.pr_url.as_deref(), Some(MOVED_URL));
+        assert_eq!(
+            st.store.worker_owner_change(&saved).unwrap(),
+            Some(("org/demo".into(), "new-org/demo".into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn transferred_cloud_workers_can_be_reviewed_signed_off_and_published() {
+    for kind in [BackendKind::Claude, BackendKind::Codex] {
+        let (d, st, sink, t) = delivered_cloud_fixture(kind).await;
+        let root = d.path();
+        let sha = "a".repeat(40);
+        {
+            let mut settings = st.settings.write().unwrap();
+            settings.notifications = false;
+            settings.github_confirm_writes = false;
+        }
+        for (file, content) in [
+            ("transfer", "org/demo new-org/demo"), ("race", "stable"), ("head", &sha), ("comparison", "ahead"),
+        ] {
+            fs::write(root.join(file), content).unwrap();
+        }
+        retarget(&st, &t, "new-org/demo");
+        // Without the proof the saved reservation still refuses the new name.
+        assert!(current_head(&st, &t).await.is_err());
+        record_review(&st, &t, &sha).await.unwrap();
+        let image = "final-image";
+        st.store
+            .add_visual(crate::store::NewVisual {
+                id: image, project_id: &t.project_id, thread_id: Some(&t.id), kind: "final",
+                caption: "Final", file: image, mime: "image/png", by_label: "Worker", by_backend: "claude",
+            })
+            .unwrap();
+        let grant = crate::mcp::Grant {
+            owner: crate::mcp::Owner::Worker,
+            thread_id: t.id.clone(),
+            project_id: t.project_id.clone(),
+        };
+        for (tool, args, choice) in [
+            ("request_visual_signoff", json!({"question":"Approve?", "images":[image]}), "Approve"),
+            ("open_pr", json!({"title":"Work"}), "Allow"),
+        ] {
+            let request = crate::mcp::tools::call(&st, &grant, tool, &args);
+            let answer = async {
+                let card = next_card(&st).await;
+                coordinator::answer_decision(st.clone(), sink.clone(), &card.id, choice).await.unwrap();
+            };
+            let (reply, _) = tokio::join!(biased; request, answer);
+            let reply = reply.unwrap();
+            assert!(reply.contains(if tool == "open_pr" { MOVED_URL } else { "Approve" }), "{reply}");
+        }
+        assert_eq!(st.store.visual(image).unwrap().status, "approved");
+        assert_eq!(st.store.thread(&t.id).unwrap().pr_url.as_deref(), Some(MOVED_URL));
+    }
+}
+
+#[tokio::test]
+async fn unproven_transfer_is_refused_before_asking() {
+    for (file, expected) in [
+        // Someone else now owns the old name, so the reservation's identity is unknown.
+        ("reassigned", "Cannot verify"),
+        ("mismatch", "Cannot verify"),
+        // The transfer proof and the publication lookup disagree on the repository ID.
+        ("rest-mismatch", "does not lead to"),
+    ] {
+        let (d, st, _, t, sha, grant) = transferred_fixture();
+        fs::write(d.path().join(file), "").unwrap();
+        let before = reviews(&st, &t);
+        if expected == "Cannot verify" {
+            assert!(record_review(&st, &t, &sha).await.is_err());
+            assert_eq!(reviews(&st, &t), before);
+        }
+        let err = crate::mcp::tools::call(&st, &grant, "open_pr", &json!({})).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{file}: {err:#}");
+        assert!(st.store.open_decisions().unwrap().is_empty());
+        assert_nothing_written(&st, d.path());
+    }
+    // A proof accepts the old origin, not any origin.
+    let (d, st, _, _, _, grant) = transferred_fixture();
+    git::git(&d.path().join("worker"), &["remote", "set-url", "origin", "https://github.com/org/other.git"]).unwrap();
+    let err = crate::mcp::tools::call(&st, &grant, "open_pr", &json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("origin or push destination differs"), "{err:#}");
+    assert_nothing_written(&st, d.path());
+}
+
+#[tokio::test]
+async fn publication_needs_a_destination_that_carries_the_worker_proof() {
+    let (d, st, sink, t, _, _) = transferred_fixture();
+    let err = review_gate(&st, &t).await.err().unwrap();
+    assert!(err.to_string().contains("differs"), "{err:#}");
+    let mut proven = t.clone();
+    crate::github::reservation::verify(&st, &mut proven).await.unwrap();
+    let approved = review_gate(&st, &proven).await.unwrap();
+    // This destination never showed the old name, so no answer can cover the transfer.
+    let err = publish_reviewed(&st, &sink, &proven, &approved, "", false, None).await.unwrap_err();
+    assert!(err.to_string().contains("does not lead to"), "{err:#}");
+    assert_nothing_written(&st, d.path());
+}
+
+#[tokio::test]
+async fn another_claim_under_either_name_blocks_a_transferred_publication() {
+    for name in ["org/demo", "new-org/demo"] {
+        for during in [false, true] {
+            let (d, st, sink, t, _, grant) = transferred_fixture();
+            let claim = || {
+                let other = st
+                    .store
+                    .create_thread(&t.project_id, "Other", "task", "codex", "b", None, "edit_in_worktree", "user")
+                    .unwrap();
+                st.store
+                    .conn()
+                    .execute(
+                        "UPDATE threads SET branch=?1, reserved_repo=?2 WHERE id=?3",
+                        rusqlite::params![t.branch, name, other.id],
+                    )
+                    .unwrap();
+            };
+            let args = json!({});
+            let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+            let err = if during {
+                let answer = async {
+                    let card = next_card(&st).await;
+                    claim();
+                    coordinator::answer_decision(st.clone(), sink, &card.id, "Allow").await.unwrap();
+                };
+                tokio::join!(biased; request, answer).0.unwrap_err()
+            } else {
+                claim();
+                let err = request.await.unwrap_err();
+                assert!(st.store.open_decisions().unwrap().is_empty());
+                err
+            };
+            assert!(err.to_string().contains("reservation changed"), "{name} {during}: {err:#}");
+            assert_nothing_written(&st, d.path());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_transfer_approval_stops_every_write() {
+    for change in ["reused name", "project", "account", "session", "generation"] {
+        let (d, st, sink, t, _, grant) = transferred_fixture();
+        let args = json!({});
+        let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
+        let answer = async {
+            let card = next_card(&st).await;
+            let update = |sql: &str| {
+                st.store.conn().execute(&format!("UPDATE threads SET {sql} WHERE id=?1"), [&t.id]).unwrap();
+            };
+            match change {
+                "reused name" => fs::write(d.path().join("reassigned"), "").unwrap(),
+                "project" => retarget(&st, &t, "org/demo"),
+                "account" => update("account_id='other'"),
+                "session" => update("session_id='other'"),
+                _ => update("generation=generation+1"),
+            }
+            coordinator::answer_decision(st.clone(), sink, &card.id, "Allow").await.unwrap();
+        };
+        let (reply, _) = tokio::join!(biased; request, answer);
+        let err = reply.unwrap_err();
+        // A new generation drops the old run's question, so publication never starts.
+        let (expected, review_status) = match change {
+            "reused name" => ("Cannot verify", "stale"),
+            "generation" => ("declined", "passed"),
+            _ => ("changed", "stale"),
+        };
+        assert!(err.to_string().contains(expected), "{change}: {err:#}");
+        assert_nothing_written(&st, d.path());
+        let items = st.store.items(&t.id, None).unwrap();
+        let review = items.iter().rev().find(|i| i.kind == "review").unwrap();
+        assert_eq!(review.status.as_deref(), Some(review_status), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn moved_repository_push_is_addressed_to_the_verified_name() {
+    let (_d, st, sink, t, _, _) = moved_fixture();
+    let approved = review_gate(&st, &t).await.unwrap();
+    // Without the local fixture remote Git refuses the https URL, after tracing it.
+    let err = publish_reviewed(&st, &sink, &t, &approved, "", false, None).await.unwrap_err();
+    assert!(err.to_string().contains("Git refused"), "{err:#}");
+    let log = fs::read_to_string(st.paths.runtime.join("push.trace")).unwrap();
+    assert!(log.contains("https://github.com/new-org/demo.git"), "{log}");
+    assert!(!log.contains("https://github.com/org/demo.git"), "{log}");
+}
+
+#[tokio::test]
 async fn only_empty_creation_or_one_expected_draft_can_reach_git_push() {
     let draft = json!({"html_url":URL,"state":"open","draft":true,
-        "head":{"repo":{"full_name":"org/demo"},"ref":"codex/task"},
-        "base":{"repo":{"full_name":"org/demo"},"ref":"main"}});
+        "head":{"repo":{"id":123,"full_name":"org/demo"},"ref":"codex/task"},
+        "base":{"repo":{"id":123,"full_name":"org/demo"},"ref":"main"}});
     let mut ready = draft.clone();
     ready["draft"] = json!(false);
     let mut other = draft.clone();
     other["base"]["ref"] = json!("release");
     let mut fork = draft.clone();
     fork["head"]["repo"]["full_name"] = json!("fork/demo");
+    let mut reused = draft.clone();
+    reused["base"]["repo"]["id"] = json!(999);
     let mut unexpected = draft.clone();
     unexpected["html_url"] = json!("https://github.com/org/demo/pull/8");
     for (update, response, reaches_push) in [
@@ -583,6 +1091,7 @@ async fn only_empty_creation_or_one_expected_draft_can_reach_git_push() {
         (true, json!([draft, other]), false),
         (true, json!([other]), false),
         (true, json!([fork]), false),
+        (true, json!([reused]), false),
         (true, json!([unexpected]), false),
         (false, json!([]), true),
         (true, json!([draft]), true),
@@ -662,8 +1171,8 @@ async fn draft_confirmation_refuses_conditions_and_replaced_question() {
         let args = json!({"title":"Proposed draft"});
         let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
         let answer = async {
-            let card = st.store.open_decisions().unwrap().pop().unwrap();
-            for field in ["org/demo", "codex/task", "main", &sha, "Proposed draft"] {
+            let card = next_card(&st).await;
+            for field in ["org/demo", "repository ID 123", "codex/task", "main", &sha, "Proposed draft"] {
                 assert!(card.question.contains(field), "{}", card.question);
             }
             let response = if replace {

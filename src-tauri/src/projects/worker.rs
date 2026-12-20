@@ -626,8 +626,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         // Reservation and process creation run in different tasks. Recheck
         // policy and time-limited evidence for every attempt, including retries.
-        let current = st.store.thread(&thread_id)?;
+        let mut current = st.store.thread(&thread_id)?;
         if current.generation != generation { bail!("Stale launch"); }
+        crate::github::reservation::verify(&st, &mut current).await?;
         verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
         if attempt == 0 && !review_host::assigned(&thread) {
             events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
@@ -662,7 +663,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             if review_host::assigned(&t) {
                 review_host::receipt(&st, &t)?;
             }
-            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
+            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&current, None)?; }
             verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         drop(pin);
@@ -814,8 +815,13 @@ async fn local_events(
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt) -> Result<()> {
-    let t = ctx.st.store.thread(&ctx.thread_id)?;
+    let mut t = ctx.st.store.thread(&ctx.thread_id)?;
     if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
+    crate::github::reservation::verify(&ctx.st, &mut t).await?;
+    if t.owner_rename.is_some() && (t.account_id.as_ref() != Some(&ctx.account_id)
+        || t.backend != ctx.kind.as_str() || (ctx.codex_thread.is_some() && t.session_id != ctx.codex_thread)) {
+        bail!("Running worker changed during repository recovery");
+    }
     if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
         BackendKind::Claude => {
@@ -960,6 +966,12 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
                     if ctx.resuming {
+                        // A rename can continue the reserved session, never
+                        // authorize a fallback to a fresh local thread.
+                        let t = ctx.st.store.thread(&ctx.thread_id)?;
+                        if t.kind == "worker" && t.branch.is_some() {
+                            ctx.st.store.check_worker_target(&t, None)?;
+                        }
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
                         ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
@@ -1080,6 +1092,12 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expec
 pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, launch: CloudLaunch, first: Option<String>, start: CloudStart) -> Result<()> {
     let thread_id = thread.id.clone();
     let expected_generation = thread.generation;
+    // Repository transfers: a monitor of an existing task runs against the verified repository.
+    let mut verified = thread.clone();
+    if !matches!(start, CloudStart::Create) {
+        crate::github::reservation::verify(&st, &mut verified).await?;
+    }
+    let thread = &verified;
     super::cloud::check_profile(&thread.profile)?;
     if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
         || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
@@ -1472,8 +1490,9 @@ async fn wait_or_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
 
 /// After a finished turn: say whether the branch is on GitHub, and at which commit.
 async fn report_branch(ctx: &Ctx) {
-    let Ok(t) = ctx.st.store.thread(&ctx.thread_id) else { return };
+    let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) else { return };
     let Ok(p) = ctx.st.store.project(&t.project_id) else { return };
+    if crate::github::reservation::verify(&ctx.st, &mut t).await.is_err() { return; }
     match super::cloud::remote_head(&ctx.st, &p, &t).await {
         Ok(Some(sha)) => {
             let note = format!("Branch `{}` is on GitHub at {}.", t.branch.clone().unwrap_or_default(), &sha[..sha.len().min(8)]);
@@ -1594,9 +1613,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     };
     let stop_guard = || stopped.lock().unwrap_or_else(|e| e.into_inner());
     if *stop_guard() { return Ok(None); }
-    let current = ctx.st.store.thread(&ctx.thread_id)?;
+    let mut current = ctx.st.store.thread(&ctx.thread_id)?;
     if current.generation != ctx.generation { bail!("Stale cloud launch"); }
     let resume = ctx.codex_thread.is_some();
+    if resume {
+        crate::github::reservation::verify(&ctx.st, &mut current).await?;
+        if *stop_guard() { return Ok(None); }
+    }
     let spec = Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None };
     // Reject withdrawn coverage before even starting a capability probe.
     // Recheck after any awaits and on every OS spawn attempt below.
@@ -1612,6 +1635,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     publish(ctx, monitor)?;
     let project = ctx.st.store.project(&current.project_id)?;
     let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    // A monitor registered before the rename still owns its original clone.
+    // Require that exact directory AND origin. Never rewrite the live launcher.
+    let base = project.base_branch.as_deref().unwrap_or("main");
+    let launcher_repo = current.original_repo(repo).filter(|old|
+        launch.cwd == super::cloud::launcher_dir(&ctx.st, &project.id, old, base)
+    ).unwrap_or(repo);
     let check_target = || {
         // Recheck on every invocation, including queued messages, stream recovery,
         // busy retries and ETXTBSY retries. Bind to the actual argv session.
@@ -1626,13 +1655,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
         }
         verify_route(&ctx.st, &t, &spec, false)?;
-        ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
+        ctx.st.store.check_cloud_turn(&current, ctx.codex_thread.is_none())
     };
     // Older installations used a different clone path. Passive restore never
     // prepares a launcher. Only an explicit follow-up may need a new clone.
     if resume && !launch.cwd.join(".git").exists() {
         check_target()?;
-        let base = project.base_branch.as_deref().unwrap_or("main");
         if launch.cwd != super::cloud::launcher_dir(&ctx.st, &project.id, repo, base) {
             bail!("Cloud launcher destination changed before dispatch");
         }
@@ -1647,7 +1675,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let mut child = match plan.spawn_checked(|| {
         // Keep the database guard adjacent to spawn, after the local git process.
-        let origin = super::cloud::check_launcher(&launch.cwd, repo);
+        let origin = super::cloud::check_launcher(&launch.cwd, launcher_repo);
         check_target()?;
         if let Some(it) = item {
             let head = ctx.st.store.cloud_head(&ctx.thread_id)?.context("Missing cloud follow-up")?;

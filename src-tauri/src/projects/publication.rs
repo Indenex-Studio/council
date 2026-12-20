@@ -2,7 +2,7 @@
 use super::{current_head, emit, emit_item, git, note, verify_review_sha};
 use crate::{
     chats::Sink,
-    github,
+    github::{self, publication::Destination},
     state::AppState,
     store::{Item, Thread},
 };
@@ -161,7 +161,7 @@ impl Approval {
                 git::git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
                 "The worktree has uncommitted changes"
             );
-            github::publication::prepare(&self.repo, branch, &self.commit, |args| {
+            github::publication::prepare(&self.repo, t.proven_original(&self.repo)?, branch, &self.commit, |args| {
                 git::git(wt, args)
             })?;
         }
@@ -178,55 +178,82 @@ pub async fn open_pr(
     title: &str,
     closes: bool,
 ) -> Result<String> {
-    let t = st.store.thread(thread_id)?;
+    let mut t = st.store.thread(thread_id)?;
+    github::reservation::verify(st, &mut t).await?;
     let approved = capture(st, sink, &t).await?;
-    publish_reviewed(st, sink, &t, &approved, title, closes, None).await
+    let destination = Destination::for_worker(st, &t, &approved.repo).await?;
+    // This entry point asks nothing, so nobody has seen or approved a new name here.
+    if let Some(old) = destination.former() {
+        bail!(
+            "GitHub now redirects {old} to {}. Open this draft through the coordinator so you can confirm the new destination.",
+            destination.canonical()
+        );
+    }
+    publish_reviewed(st, sink, &t, &approved, &destination, title, closes, None).await
 }
 
+/// `destination` is the one resolved before, and shown in, the user's confirmation.
+/// It is never resolved afresh here, only rechecked.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_reviewed(
     st: &AppState,
     sink: &Sink,
     t: &Thread,
     approved: &Approval,
+    destination: &Destination,
     title: &str,
     closes: bool,
     existing: Option<&str>,
 ) -> Result<String> {
-    let repo = &approved.repo;
+    let repo = destination.canonical();
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
     let check = || approved.check(st, t, None).map(|_| ());
     let result: Result<String> = async {
         check()?;
-        if let Some(url) = existing {
+        ensure!(
+            destination.configured() == approved.repo,
+            "The confirmed destination belongs to another repository setting"
+        );
+        // Any transfer proof predates the user's answer. Repeat it, then tie it to the
+        // destination they saw.
+        github::reservation::reverify(st, t).await?;
+        destination.check_worker(t)?;
+        destination.recheck(st).await?;
+        check()?;
+        let existing = if let Some(url) = existing {
             ensure!(Some(url) == t.pr_url.as_deref(), "Unexpected pull request");
-            github::check_pr_url(repo, url)?;
+            Some(destination.draft_url(url)?)
         } else if let Some(url) = t.pr_url.as_deref() {
             // Desktop entry points must not turn an update into a new PR. Check again
             // after an MCP confirmation in case a closed PR was reopened.
-            github::check_pr_url(repo, url)?;
-            let pr = github::pr_state(st, url).await?;
+            let url = destination.draft_url(url)?;
+            let pr = github::pr_state(st, &url).await?;
             ensure!(
                 pr.url == url && matches!(pr.state.as_str(), "CLOSED" | "MERGED"),
                 "An existing pull request must be verified as an update"
             );
             check()?;
-        }
+            None
+        } else {
+            None
+        };
         let tracking = if !t.cloud {
             let wt = Path::new(t.worktree_path.as_deref().context("No worktree")?);
-            let tracking =
-                github::publication::push_branch(st, repo, wt, branch, base, existing, sha, &check)
-                    .await?;
+            let tracking = github::publication::push_branch(
+                st, destination, wt, branch, base, existing.as_deref(), sha, &check,
+            )
+            .await?;
             check()?;
             Some((wt, tracking))
         } else {
             None
         };
         let url = if let Some(url) = existing {
-            github::publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
-            github::verify_pr(st, repo, branch, base, url, sha).await?;
-            url.to_owned()
+            github::publication::check_open_prs(st, destination, branch, base, Some(&url)).await?;
+            github::verify_pr(st, repo, branch, base, &url, sha).await?;
+            url
         } else {
             let summary = st
                 .store
@@ -243,7 +270,7 @@ pub(crate) async fn publish_reviewed(
                 title.trim()
             };
             github::open_pr_for_pushed(
-                st, repo, branch, base, title, &body, &t.backend, sha, &check,
+                st, destination, branch, base, title, &body, &t.backend, sha, &check,
             )
             .await?
         };
