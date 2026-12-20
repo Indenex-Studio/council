@@ -105,6 +105,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     }
     // Instructions a restart, crash or exit left unread, and retries that are due.
     super::instructions::reconcile(st, sink).await;
+    // Picks up handoffs a restart or a lost status event left behind.
+    super::autopilot::reconcile(st, sink).await;
     let Ok(projects) = st.store.projects() else { return };
     // Before this tick's wakes, so a wake missed since the last one is visible.
     super::queue_health::sample(st, &projects, now, pass).await;

@@ -67,7 +67,13 @@ pub(crate) async fn verify(st: &AppState, t: &Thread) -> Option<Verified> {
         || dispatch::critical(&st.store, t).ok()?
         || dispatch::review_mode(&st.store, t).ok()? == "require"
     {
-        Some(projects::review_gate(st, t).await.ok()?.commit)
+        // A local-only project has no publication destination, so the publication gate can
+        // never pass there. Its work completes on the same review evidence without one.
+        if state.0.github_repo.is_none() && !t.cloud {
+            Some(projects::local_completion_gate(st, t).await.ok()?)
+        } else {
+            Some(projects::review_gate(st, t).await.ok()?.commit)
+        }
     } else {
         None
     };

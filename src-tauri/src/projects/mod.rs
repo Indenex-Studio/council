@@ -1,5 +1,10 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
+pub mod autopilot;
+#[cfg(test)]
+mod autopilot_tests;
+#[cfg(test)]
+mod autopilot_failure_tests;
 pub mod cloud;
 mod cloud_failure;
 pub mod claude_cloud;
@@ -9,6 +14,7 @@ pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
 mod launch;
+pub(crate) mod overflow;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod instructions;
@@ -17,9 +23,10 @@ mod recovery;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::publish_reviewed;
+pub(crate) use publication::{local_completion_gate, publish_reviewed};
 pub mod routine;
 pub mod status;
+pub(crate) mod throughput;
 pub mod worker;
 mod review;
 use review::GITHUB_REVIEW;
@@ -124,6 +131,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
 
 /// Start the supervisor task. Call once (app start, or in tests).
 pub fn start_supervisor(st: Arc<AppState>) {
+    autopilot::sync_enabled(&st);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
     *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     tokio::spawn(async move {
@@ -356,6 +364,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             "  For a GitHub review, use only Council's pinned GitHub reads above, even when running locally. Never fall back to shell commands or request network access for these reads.\n",
             "  For a local worktree review, inspect the diff from the merge base to the pinned head and read files at that exact commit.\n",
             "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending.\n",
+            "  To build or test the reviewed commit, call Council's `verify` tool with its full SHA as commit: it runs in Council's own clean checkout and reuses a passing result for exactly that tree.\n",
             "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
             "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false and a short summary. For a failure, state exactly what must change.\n",
         ));
@@ -392,6 +401,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
         }
     }
+    s.push_str("- Build, test and lint with Council's `verify` tool (e.g. command \"cargo test --lib\", dir \"src-tauri\") rather than running them in the shell: Council runs compilers one at a time on this computer, joins an identical run already in progress and reuses a passing result for the same files, so nobody waits behind duplicate builds.\n");
     s.push_str("- To read GitHub (pull requests, CI checks, Actions runs and their logs, releases, issues), use Council's github_* tools instead of `gh` or curl: they work without network access or approval.\n");
     s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
     // Only local launches prepare this folder; on a device there is none.
@@ -587,6 +597,7 @@ async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<St
     (features, mcp)
 }
 
+#[derive(Clone)]
 pub struct NewThread {
     pub project_id: String,
     pub title: String,
@@ -753,13 +764,34 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         } else { hold.as_deref().unwrap_or("worker limit reached") };
         note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
+        if st.settings().cloud_overflow {
+            // Offer it to cloud overflow now rather than at the next slot release or heartbeat.
+            // The pass waits for the queue lock this launch still holds.
+            let (st, sink) = (st.clone(), sink.clone());
+            tokio::spawn(async move { queue::start_queued(&st, &sink).await });
+        }
         return st.store.thread(&thread.id);
     }
+    #[cfg(test)]
+    test_hooks::admitted(&thread);
     let result = async {
         let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await
+        worker::spawn(st.clone(), sink.clone(), thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await
     }.await;
     if let Err(e)=result {
+        // A correction, reminder or reviewer started outside the queue lock can take the slot
+        // between the check above and registration. Nothing launched, so wait in the queue.
+        if dispatch::held(&e) && st.store.requeue_unlaunched(&thread)? {
+            if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
+            let reason = dispatch::hold(&st, &thread)?.unwrap_or_else(|| "worker limit reached".into());
+            note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+            emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
+            // The slot may have been released while this launch was preparing, before the entry
+            // existed. Check again once this start lets go of the queue lock.
+            let (st2, sink2) = (st.clone(), sink.clone());
+            tokio::spawn(async move { queue::start_queued(&st2, &sink2).await });
+            return st.store.thread(&thread.id);
+        }
         if st.store.fail_local_start(&thread, &e.to_string())? {
             status_changed(&st, &thread.id, &thread.status, "failed");
         }
@@ -812,6 +844,8 @@ async fn dispatch_cloud_queue(st: &Arc<AppState>, sink: &Sink, queued: &Thread) 
     // checking capacity. Never repeat that external write on upgrade.
     let claim_issue = queued.started_at.is_none();
     let Some(thread) = st.store.claim_cloud_queue(id)? else { return Ok(()) };
+    // The claim moves the row to starting without a status change report.
+    throughput::observe(st, &thread, "queued", "starting");
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
     if let Err(e) = &result {
         let msg = format!("Cloud launch failed: {e:#}");
@@ -1754,7 +1788,9 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod cloud_autopilot_tests;
     mod dispatch_tests;
+    mod overflow_tests;
     use super::*;
     use crate::paths::Paths;
     use crate::settings::Settings;
@@ -3854,5 +3890,29 @@ mod real {
             stop(&st, id).await.ok();
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Lets a test act in the window between a new worker's capacity check and its registration.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::Mutex;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static ADMITTED: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Run `f` once, after the next worker in `project` passes its capacity check (on spawn or
+    /// when the queue picks it).
+    pub fn on_admitted(project: &str, f: impl FnOnce() + Send + 'static) {
+        ADMITTED.lock().unwrap().push((project.to_owned(), Box::new(f)));
+    }
+
+    pub(crate) fn admitted(t: &crate::store::Thread) {
+        let hook = {
+            let mut hooks = ADMITTED.lock().unwrap();
+            hooks.iter().position(|(p, _)| p == &t.project_id).map(|i| hooks.remove(i).1)
+        };
+        if let Some(f) = hook {
+            f();
+        }
     }
 }

@@ -158,6 +158,10 @@ export interface Settings {
   heartbeat_minutes: number;
   stall_minutes: number;
   resume_after_restart: boolean;
+  autonomous_handoffs: boolean;
+  cloud_overflow: boolean;
+  cloud_overflow_limit: number;
+  adaptive_routing: boolean;
   parking_auto: boolean;
   index_auto: boolean;
   font: string;
@@ -751,6 +755,8 @@ interface Runner { provider: Provider; account_id: string }
 export interface OrchestrationState {
   cloud?: boolean;
   inherited_effort?: boolean;
+  /** Per model and effort in this project over 30 days: tasks accepted, mean first pass and corrections. */
+  track_record?: { provider: string; model: string; effort: string | null; task_kind: string; tasks: number; mean_first_pass_ms: number; mean_corrections: number }[];
   constraints?: OrchestrationPolicy | null;
   supported_policy_fields?: string[];
   benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
