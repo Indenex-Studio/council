@@ -271,3 +271,98 @@ pub fn require_ready(st: &AppState, t: &Thread) -> Result<()> {
     }
     Ok(())
 }
+
+/// Recompute from persisted facts, independent of queue state or availability.
+pub fn critical(store: &Store, t: &Thread) -> Result<bool> {
+    let task = facts(store, &t.id)?;
+    if task == json!({}) {
+        return Ok(false);
+    }
+    let plan = planner::plan(
+        &json!({"tasks":[{"id":"candidate","risk":task["risk"],"task_kind":task["task_kind"],"visual":t.visual}]}),
+    );
+    match plan["reviews"][0]["independent_reviews"].as_u64() {
+        Some(1) => Ok(false),
+        Some(2) => Ok(true),
+        _ => bail!("Missing review requirements"),
+    }
+}
+
+pub fn eligible_reviewer(store: &Store, t: &Thread, r: &Thread) -> Result<()> {
+    let account = r
+        .account_id
+        .as_deref()
+        .context("Missing reviewer account")?;
+    ensure!(
+        r.id != t.id
+            && t.account_id.is_some()
+            && r.account_id != t.account_id
+            && r.project_id == t.project_id
+            && !r.cloud
+            && r.profile == "read_only"
+            && matches!(r.kind.as_str(), "worker" | "reviewer")
+            && store.account(account)?.kind.as_str() == r.backend,
+        "Critical reviews require independent local read-only reviewers"
+    );
+    let assignment = facts(store, &r.id)?;
+    ensure!(
+        assignment["review_of"].as_str().is_none_or(|id| id == t.id),
+        "Different review assignment"
+    );
+    ensure!(
+        r.backend != t.backend
+            || (review_mode(store, t)? != "require" && review_mode(store, r)? != "require"),
+        "Independent provider required"
+    );
+    Ok(())
+}
+
+/// Count the latest verdict for each identity on this revision. A reviewer
+/// cannot erase a different reviewer's failure by submitting another pass.
+pub fn critical_verdicts(store: &Store, t: &Thread, head: &str) -> Result<()> {
+    let mut accounts = std::collections::HashSet::new();
+    let mut threads = std::collections::HashSet::new();
+    let mut passes = 0;
+    for item in store
+        .items(&t.id, None)?
+        .into_iter()
+        .rev()
+        .filter(|i| i.kind == "review")
+    {
+        let d = item.data.unwrap_or_default();
+        if d["commit"] != head || d["branch"].as_str() != t.branch.as_deref() {
+            // A reviewed revision in between also supersedes old passes after a rewind.
+            break;
+        }
+        let Some(id) = d["by_thread"].as_str() else {
+            continue;
+        };
+        let Some(account) = d["by_account"].as_str() else {
+            continue;
+        };
+        let latest_thread = threads.insert(id.to_owned());
+        let latest_account = accounts.insert(account.to_owned());
+        if !latest_account {
+            continue;
+        }
+        ensure!(
+            d["passed"] == true,
+            "Outstanding failed review on this commit"
+        );
+        if !latest_thread {
+            continue;
+        }
+        let Ok(r) = store.thread(id) else { continue };
+        if r.account_id.as_deref() == Some(account)
+            && d["by_backend"] == r.backend
+            && eligible_reviewer(store, t, &r).is_ok()
+        {
+            passes += 1;
+        }
+    }
+    ensure!(
+        passes >= 2,
+        "This commit requires two independent passing reviews"
+    );
+    Ok(())
+}

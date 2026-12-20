@@ -1137,3 +1137,129 @@ fn t197_complexity_or_context_alone_requires_routing() {
         assert!(routing::delegate(&st, &st.store.project(&p).unwrap(), &task, &input).is_err());
     }
 }
+
+#[tokio::test]
+async fn t197_critical_publication_requires_current_independent_verdicts() {
+    use crate::mcp::{tools, Grant, Owner};
+    let (st, _, p, a, b) = fixture();
+    let c = st
+        .store
+        .add_account(
+            BackendKind::Claude,
+            "independent",
+            Some(Path::new(
+                "/run/media/system/NVME2TB/WAR/council-test/independent",
+            )),
+        )
+        .unwrap();
+    let target = worker_row(&st, &p, &a);
+    st.store
+        .set_thread_worktree(
+            &target.id,
+            env!("CARGO_MANIFEST_DIR"),
+            Some("fixture"),
+            Some("main"),
+        )
+        .unwrap();
+    let t = st.store.thread(&target.id).unwrap();
+    let head = projects::current_head(&st, &t).await.unwrap();
+    assert!(!dispatch::critical(&st.store, &t).unwrap());
+    let set_task = |task: Value| {
+        st.store
+            .conn()
+            .execute(
+                "INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?,?)",
+                params![t.id, task.to_string()],
+            )
+            .unwrap();
+    };
+    set_task(json!({"risk":"routine","task_kind":"security"}));
+    assert!(dispatch::critical(&st.store, &t).unwrap());
+    set_task(json!({"risk":"critical"}));
+    let grant = |account: &Account| Grant {
+        owner: Owner::Worker,
+        project_id: p.clone(),
+        thread_id: worker_row(&st, &p, account).id,
+    };
+    let one = grant(&b);
+    let two = grant(&c);
+    let args =
+        |passed: bool| json!({"id":t.id,"passed":passed,"commit":head,"summary":"offline verdict"});
+    let pass = args(true);
+    let mut stale = pass.clone();
+    stale["commit"] = json!("old");
+    assert!(tools::call(&st, &one, "record_review", &stale)
+        .await
+        .is_err());
+    assert!(tools::call(&st, &grant(&a), "record_review", &pass)
+        .await
+        .is_err());
+    for g in [&one, &one, &grant(&b)] {
+        tools::call(&st, g, "record_review", &pass).await.unwrap();
+    }
+    assert!(projects::open_pr(&st, &st.sink(), &t.id, "blocked", false)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("two independent"));
+    assert!(projects::update_pr(&st, &st.sink(), &t.id, "blocked")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("two independent"));
+    tools::call(&st, &two, "record_review", &pass)
+        .await
+        .unwrap();
+    let check = || dispatch::critical_verdicts(&st.store, &t, &head);
+    check().unwrap();
+    assert!(dispatch::critical_verdicts(&st.store, &t, "different").is_err());
+    tools::call(&st, &one, "record_review", &args(false))
+        .await
+        .unwrap();
+    tools::call(&st, &two, "record_review", &pass)
+        .await
+        .unwrap();
+    assert!(projects::review_gate(&st, &t)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("failed review"));
+    tools::call(&st, &one, "record_review", &pass)
+        .await
+        .unwrap();
+    check().unwrap();
+    // Exercise the unchanged visual and clean-tree gates in a clean checkout.
+    if !projects::git::is_dirty(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap() {
+        assert_eq!(projects::review_gate(&st, &t).await.unwrap(), head);
+        let mut visual = t.clone();
+        visual.visual = true;
+        assert!(projects::review_gate(&st, &visual)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("visuals"));
+    }
+    st.store
+        .add_item(
+            &t.id,
+            "review",
+            "old",
+            "other revision",
+            Some(&json!({"commit":"other","branch":t.branch,"passed":true})),
+            None,
+            None,
+        )
+        .unwrap();
+    tools::call(&st, &one, "record_review", &pass)
+        .await
+        .unwrap();
+    assert!(check().is_err());
+    tools::call(&st, &two, "record_review", &pass)
+        .await
+        .unwrap();
+    check().unwrap();
+    st.store
+        .set_thread_runner(&two.thread_id, "claude", &b.id, None)
+        .unwrap();
+    assert!(check().is_err());
+}
