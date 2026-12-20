@@ -280,10 +280,19 @@ pub(super) fn select(
             "Cloud cannot enforce requested or inherited effort"
         );
     }
-    if cloud && provider=="claude" {
-        ensure!(!enabled && !review && facts["visual"] != true && explicit.is_none()
-            && s.claude_model.is_empty() && input["speed"]=="standard" && !policies.iter().any(|p|p["pinned"]==true),
-            "Claude web sessions cannot enforce model, effort, speed or routing policy");
+    if cloud && provider == "claude" {
+        // Layers and constraints already checked the destination. Only model,
+        // effort and speed pins need enforcement by the web session itself.
+        ensure!(
+            !enabled
+                && !review
+                && facts["visual"] != true
+                && explicit.is_none()
+                && s.claude_model.is_empty()
+                && input["speed"] == "standard"
+                && pin["pinned"] != true,
+            "Claude web sessions cannot enforce model, effort, speed or routing policy"
+        );
     }
     if !enabled {
         return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);

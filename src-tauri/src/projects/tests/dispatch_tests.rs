@@ -283,3 +283,114 @@ async fn held_cloud_queue_reopens_and_wakes_once_per_provider() {
         assert_eq!(launches().lines().count(), 1);
     }
 }
+
+#[tokio::test]
+async fn claude_cloud_destination_pin_keeps_managed_defaults() {
+    for by_account in [false, true] {
+        let (d, st, sink, p) = web_fixture();
+        let grant = crate::mcp::Grant {
+            owner: crate::mcp::Owner::Coordinator,
+            project_id: p.id.clone(),
+            thread_id: "fixture".into(),
+        };
+        let mut args = json!({"title":"web","task":"probe","pinned":true,"cloud":true});
+        let expected = if by_account {
+            let folder = d.path().join("other");
+            fs::create_dir(&folder).unwrap();
+            let a = st
+                .store
+                .add_account(BackendKind::Claude, "Other", Some(&folder))
+                .unwrap();
+            fs::write(d.path().join("expected-folder"), folder.to_str().unwrap()).unwrap();
+            args["account"] = json!(a.id);
+            json!({"account_id":a.id,"pinned":true})
+        } else {
+            args["provider"] = json!("claude");
+            json!({"provider":"claude","pinned":true})
+        };
+        let reply = crate::mcp::tools::call(&st, &grant, "spawn_worker", &args)
+            .await
+            .unwrap();
+        let row: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let t = st.store.thread(row["id"].as_str().unwrap()).unwrap();
+        assert_eq!(t.backend, "claude");
+        assert_eq!(t.status, "cloud_pending");
+        assert!(t.model.is_none());
+        if by_account {
+            assert_eq!(t.account_id.as_deref(), args["account"].as_str());
+        }
+        let input = json!({"scope":"agent","thread_id":t.id});
+        let view = crate::orchestration::ipc::get_state(&st, input).unwrap();
+        assert_eq!(view["policy"], expected);
+        let preview = crate::orchestration::ipc::preview_state(
+            &st,
+            json!({
+                "scope":"project","project_id":p.id,"provider":"claude",
+                "account_id":t.account_id,"cloud":true,"policy":expected
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["status"], "unverified", "{preview}");
+        assert!(preview["model"].is_null() && preview["effort"].is_null());
+        st.store.require_cloud_session(&t).unwrap();
+        send(st.clone(), sink, &t.id, "follow-up", "Coordinator")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(d.path().join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_cloud_destination_pin_cannot_override_restrictions() {
+    let (d, st, _, p) = web_fixture();
+    let grant = crate::mcp::Grant {
+        owner: crate::mcp::Owner::Coordinator,
+        project_id: p.id.clone(),
+        thread_id: "fixture".into(),
+    };
+    let args = json!({"title":"web","task":"probe","provider":"claude","pinned":true,"cloud":true});
+    for (key, value) in [
+        ("model", "fixture"),
+        ("effort", "high"),
+        ("speed", "standard"),
+    ] {
+        let mut explicit = args.clone();
+        explicit[key] = json!(value);
+        assert!(
+            crate::mcp::tools::call(&st, &grant, "spawn_worker", &explicit)
+                .await
+                .is_err(),
+            "{explicit}"
+        );
+    }
+    for policy in [
+        json!({"model":"fixture","pinned":true}),
+        json!({"effort":"high","pinned":true}),
+        json!({"speed":"standard","pinned":true}),
+        json!({"role_defaults":{"worker":{"effort":"high"}}}),
+        json!({"allowed":["fixture"]}),
+        json!({"denied":["fixture"]}),
+        json!({"provider":"codex","pinned":true}),
+        json!({"account_id":"different-account","pinned":true}),
+    ] {
+        crate::orchestration::ipc::set_state(
+            &st,
+            json!({"scope":"project","project_id":p.id,"policy":policy}),
+        )
+        .unwrap();
+        assert!(
+            crate::mcp::tools::call(&st, &grant, "spawn_worker", &args)
+                .await
+                .is_err(),
+            "{policy}"
+        );
+    }
+    assert!(st.store.threads(Some(&p.id)).unwrap().is_empty());
+    assert!(!d.path().join("launches").exists());
+}

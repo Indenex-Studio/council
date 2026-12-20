@@ -2,6 +2,10 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
+if '--cloud' in a and a[0]!='exec':
+    assert '--model' not in a and '--effort' not in a
+    if (root/'expected-folder').exists():
+        assert os.environ.get('CLAUDE_CONFIG_DIR')==(root/'expected-folder').read_text()
 if a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)
