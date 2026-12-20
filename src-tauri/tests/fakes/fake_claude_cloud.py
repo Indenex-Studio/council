@@ -30,6 +30,12 @@ if probe:
     print('--cloud --json')
     sys.exit(0)
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+transferred = (root/'transfer').exists()
+configured = 'Indenex/council' if transferred else 'org/demo'
+canonical = 'Indenex-Studio/council' if transferred else configured
+owner = canonical.split('/')[0]
+repo = dict(id=123, full_name=canonical, owner=dict(login=owner))
+url = f'https://github.com/{canonical}/pull/7'
 if a[:2]==['exec','resume']:
     assert a[-2]=='cloud-thread-1'
     assert '-m' not in a and '--model' not in a
@@ -58,34 +64,50 @@ elif a[:2]==['label','list']:
 elif a[:2]==['pr','create']:
     assert '--draft' in a
     assert a[a.index('--label')+1]=='lane: '+a[a.index('--head')+1].split('/')[0]
-    assert a[a.index('--repo')+1]=='org/demo'
+    assert a[a.index('--repo')+1]==configured
     assert a[a.index('--base')+1]=='main'
+    with (root/'creates').open('a') as log: print(configured,file=log)
     (root/'created').write_text(a[a.index('--head')+1])
     if (root/'race').read_text()=='during':
         (root/'head').write_text('b'*40)
-    print('https://github.com/org/demo/pull/7')
+    print(url)
 elif a[:2]==['pr','view']:
-    assert a[2]=='https://github.com/org/demo/pull/7'
+    assert a[2]==url
     print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready',
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))
     if (root/'race').read_text()=='after-view':
         (root/'head').write_text('b'*40)
-elif a[:2]==['api','repos/org/demo/pulls']:
+elif a[:2]==['api','repos/'+configured]:
+    assert a[2:]==['--method','GET']
+    print(json.dumps(repo))
+elif a[:2]==['api','user']:
+    assert a[2:]==['--method','GET','--jq','.id']
+    print(42)
+elif a[0]=='api' and a[1] in (f'repos/{configured}/pulls', f'repos/{canonical}/pulls'):
     assert a[2:7]==['--method','GET','-f','state=open','-f']
-    assert a[7].startswith('head=org:') and a[8:]==['-f','per_page=2']
+    assert a[8:]==['-f','per_page=2']
     (root/'queried').write_text(a[7])
-    if (root/'open-prs').exists():
+    if transferred and a[7].startswith('head=Indenex:'):
+        # GitHub redirects the route, but doesn't rewrite the head filter.
+        print('[]')
+    elif not a[7].startswith(f'head={owner}:'):
+        sys.exit('wrong head owner')
+    elif (root/'open-prs').exists():
         print((root/'open-prs').read_text())
     elif (root/'created').exists():
-        repo=dict(full_name='org/demo')
-        print(json.dumps([dict(html_url='https://github.com/org/demo/pull/7',state='open',
-            draft=(root/'race').read_text()!='ready',head=dict(repo=repo,ref=(root/'created').read_text()),
-            base=dict(repo=repo,ref='main'))]))
+        pr=dict(number=7,html_url=url,state='open',user=dict(id=42),
+            draft=(root/'race').read_text()!='ready',
+            head=dict(repo=repo,ref=(root/'created').read_text(),sha=(root/'head').read_text()),
+            base=dict(repo=repo,ref='main'))
+        if (root/'race').read_text()=='duplicate':
+            print(json.dumps([pr,dict(pr,number=8,base=dict(repo=repo,ref='release'))]))
+        else:
+            print(json.dumps([pr]))
     else:
         print('[]')
 elif a[0]=='api':
-    assert a[1].startswith('repos/org/demo/')
+    assert a[1].startswith(f'repos/{configured}/')
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
     elif (root/'head').exists(): print((root/'head').read_text())

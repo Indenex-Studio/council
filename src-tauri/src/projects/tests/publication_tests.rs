@@ -561,6 +561,36 @@ async fn legacy_rejection_without_decision_still_blocks_publication() {
 }
 
 #[tokio::test]
+async fn transferred_draft_uses_the_canonical_head_filter_without_retrying_create() {
+    let sha = "a".repeat(40);
+    for mode in ["stable", "existing", "duplicate"] {
+        let (d, st, _, _) = web_fixture();
+        let root = d.path();
+        fs::write(root.join("transfer"), "").unwrap();
+        fs::write(root.join("race"), mode).unwrap();
+        fs::write(root.join("head"), &sha).unwrap();
+        if mode == "existing" {
+            fs::write(root.join("created"), "codex/task").unwrap();
+        }
+        let result = crate::github::open_pr_for_pushed(
+            &st, "Indenex/council", "codex/task", "main", "Work", "Body", "codex", &sha, || Ok(()),
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(root.join("queried")).unwrap(),
+            "head=Indenex-Studio:codex/task"
+        );
+        let creates = fs::read_to_string(root.join("creates")).unwrap_or_default();
+        assert_eq!(creates, if mode == "existing" { "" } else { "Indenex/council\n" });
+        if mode == "stable" {
+            assert_eq!(result.unwrap(), "https://github.com/Indenex-Studio/council/pull/7");
+        } else {
+            assert!(result.is_err(), "accepted {mode} draft");
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_empty_creation_or_one_expected_draft_can_reach_git_push() {
     let draft = json!({"html_url":URL,"state":"open","draft":true,
         "head":{"repo":{"full_name":"org/demo"},"ref":"codex/task"},
