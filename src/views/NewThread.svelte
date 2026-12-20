@@ -121,7 +121,7 @@
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={blocked || starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

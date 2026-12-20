@@ -712,6 +712,7 @@ export interface OrchestrationInput {
 }
 interface Runner { provider: Provider; account_id: string }
 export interface OrchestrationState {
+  constraints?: OrchestrationPolicy | null;
   supported_policy_fields?: string[];
   benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
   policy: OrchestrationPolicy;

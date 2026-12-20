@@ -67,6 +67,7 @@ afterEach(async () => {
   target.remove();
   app.view = { kind: "ask" };
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   app.accounts = [];
   app.accountStatus = {};
 });
@@ -423,4 +424,78 @@ it("isolates unsaved agent changes when the same seat moves accounts", async () 
   await settle();
   expect(select("Profile").value).toBe("");
   expect(button("Save routing").disabled).toBe(true);
+});
+
+it("holds create for destination constraints and preview, including inherited effort and model pins", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  const load = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(load.promise);
+  openWorker();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: {
+    scope: "project", project_id: "project", provider: "codex", account_id: "first",
+  } });
+  expect(button("Start worker").disabled).toBe(true);
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
+  const inherited = { ...data, models: [model, fallback],
+    constraints: { pinned: true, model: model.id, effort: "high" } };
+  load.resolve(inherited);
+  await settle();
+  expect([...select("Model").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", model.id]);
+  change("Model", model.id);
+  expect([...select("Effort").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", "high"]);
+  const preview = deferred<unknown>();
+  ipc.mockReturnValueOnce(preview.promise);
+  button("Preview route").click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  preview.resolve({ ...selected, model: model.id });
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  change("Model", fallback.id);
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
+});
+
+it("holds switch for the latest account, ignores stale reads and refuses inherited pin conflicts", async () => {
+  const { default: WorkerTimeline } = await import("../views/WorkerTimeline.svelte");
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const view = { thread: { id: "switch-pin", project_id: "project", account_id: "first",
+    title: "switch", status: "idle", backend: "codex" }, items: [], decisions: [], revision: "1", running: false };
+  vi.spyOn(api, "threadGet").mockResolvedValue(view as unknown as import("./api.svelte").ThreadView);
+  const send = vi.spyOn(api, "threadSwitch").mockResolvedValue(undefined);
+  component = mount(WorkerTimeline, { target, props: { id: "switch-pin" } });
+  await vi.waitFor(() => expect(button("Switch account or model")?.disabled).toBe(false));
+  button("Switch account or model").click();
+  await settle();
+  const old = deferred<Snapshot>(), current = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+  change("Account", "first");
+  change("Account", "second");
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: {
+    scope: "agent", project_id: "project", provider: "codex", thread_id: "switch-pin", account_id: "second",
+  } });
+  old.resolve(data);
+  await settle();
+  expect(button("Switch").disabled).toBe(true);
+  button("Switch").click();
+  expect(send).not.toHaveBeenCalled();
+  const inherited = { ...data, models: [model, { ...model, account_id: "second" }, data.models[1]],
+    constraints: { pinned: true, model: model.id } };
+  current.resolve(inherited);
+  await settle();
+  expect([...select("Model").options].filter(o => !o.disabled).map(o => o.value)).toEqual(["", model.id]);
+  expect(button("Switch").disabled).toBe(false);
+  const pending = deferred<unknown>();
+  ipc.mockReturnValueOnce(pending.promise);
+  button("Preview route").click();
+  await settle();
+  expect(button("Switch").disabled).toBe(true);
+  pending.resolve({ ...selected, model: model.id, account_id: "second" });
+  await settle();
+  expect(button("Switch").disabled).toBe(false);
+  change("Model", "fixture-b");
+  button("Switch").click();
+  expect(send).not.toHaveBeenCalled();
 });

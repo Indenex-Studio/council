@@ -3,7 +3,7 @@
   import RoutingDecision from "./RoutingDecision.svelte";
   import {
     available, decisionProblem, getRouting, nativeRouting, previewRouting,
-    type Decision, type Policy, type Scope, type Snapshot,
+    type Decision, type Model, type Policy, type Scope, type Snapshot,
   } from "./orchestration";
 
   let { accountId, projectId, threadId, cloud = false, visual = false, model = $bindable(""), effort = $bindable(""),
@@ -32,21 +32,31 @@
     ? { scope: "agent", thread_id: threadId, project_id: projectId, provider }
     : { scope: "project", project_id: projectId, provider });
   const models = $derived(data?.models.filter(m => m.account_id === accountId && m.provider === provider) ?? []);
-  const selected = $derived(models.find(m => m.id === model && available(m)));
+  const rules = $derived(data?.constraints ?? data?.policy);
+  const fixedModel = $derived(rules?.pinned ? rules.model : undefined);
+  const fixedEffort = $derived(rules?.pinned ? rules.effort : undefined);
+  function eligible(m: Model) {
+    return available(m) && (!fixedModel || m.id === fixedModel) &&
+      (!fixedEffort || m.efforts.includes(fixedEffort)) &&
+      !rules?.denied?.includes(m.id) && (!rules?.allowed || rules.allowed.includes(m.id));
+  }
+  const selected = $derived(models.find(m => m.id === model && eligible(m)));
   const options = $derived<Policy>({ ...(model && { model }), ...(effort && { effort }) });
   const problem = $derived.by(() => {
     if (!usable) return "Choose an available account.";
     if (legacy) return /fable/i.test(model) ? "This model is disabled." : "";
     if (!data) return "";
     if (error) return "Preview failed. Retry or clear the selection.";
-    if (model && (!selected || data.policy.denied?.includes(model))) return "Model unavailable or denied.";
-    if (model && data.policy.pinned && data.policy.model !== model) return "This scope pins a different model.";
+    if ((fixedModel || fixedEffort || rules?.allowed) && !models.some(eligible)) return "No model satisfies the destination constraints.";
+    if (model && !selected) return "Model unavailable or conflicts with destination constraints.";
+    if (fixedEffort && cloud) return "Cloud workers cannot apply the pinned effort.";
+    if (fixedEffort && effort && effort !== fixedEffort) return "This destination pins a different effort.";
     if (effort && cloud) return "Cloud workers cannot override effort. Select inherited effort to continue.";
     if (effort && !selected?.efforts.includes(effort)) return "Choose a supported effort or inherit.";
     if (decision && cloud && decision.effort) return "Cloud launches cannot apply the previewed effort.";
-    return decision ? decisionProblem(decision, options, models) : "";
+    return decision ? decisionProblem(decision, { model: model || fixedModel, effort: effort || fixedEffort }, models.filter(eligible)) : "";
   });
-  $effect(() => { blocked = !!problem || previewing; });
+  $effect(() => { blocked = (!legacy && !data) || !!problem || previewing; });
 
   // Never carry a selection between two accounts, even on the same backend.
   $effect(() => {
@@ -56,7 +66,7 @@
     data = decision = undefined;
     previewing = false;
     if (accountId && nativeRouting && usable) {
-      void getRouting(scope).then(value => {
+      void getRouting(scope, accountId).then(value => {
         if (active) data = value;
       }, e => {
         if (active) error = String(e);
@@ -103,7 +113,7 @@
       <select id="tm" aria-label="Model" bind:value={model} disabled={!data}>
         <option value="">Use defaults</option>
         {#each models as m}
-          {@const disabled = !available(m) || data?.policy.denied?.includes(m.id) || (data?.policy.pinned && data.policy.model !== m.id)}
+          {@const disabled = !eligible(m)}
           <option value={m.id} {disabled}>{m.id}{disabled ? " (unavailable)" : ""}</option>
         {/each}
       </select>
@@ -112,7 +122,7 @@
           <select bind:value={effort} disabled={!model && !effort}>
             <option value="">Inherit</option>
             {#if effort && !selected?.efforts.includes(effort)}<option value={effort} disabled>{effort} (unsupported)</option>{/if}
-            {#each selected?.efforts ?? [] as level}<option value={level} disabled={cloud}>{level}</option>{/each}
+            {#each selected?.efforts ?? [] as level}<option value={level} disabled={cloud || (!!fixedEffort && fixedEffort !== level)}>{level}</option>{/each}
           </select>
         </label>
       {/if}
@@ -125,7 +135,7 @@
     {:else if !data}
       <span class="small muted" role="status">Checking available models…</span>
     {:else}
-      <span class="small muted">{!models.some(available) ? "No verified model choices for this account. " : ""}Standard speed · {threadId ? "effort follows routing" : cloud ? "no cloud effort override" : "effort is independent of speed"}</span>
+      <span class="small muted">{!models.some(eligible) ? "No verified model choices for this account. " : ""}Standard speed · {threadId ? "effort follows routing" : cloud ? "no cloud effort override" : "effort is independent of speed"}</span>
     {/if}
     {#if decision}
       <RoutingDecision {decision} {problem} />

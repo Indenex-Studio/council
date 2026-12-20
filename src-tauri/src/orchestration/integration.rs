@@ -727,3 +727,33 @@ fn visual_preview_and_creation_agree_on_preferences_and_hard_requests() {
     assert_eq!(ipc::preview_state(&st, input).unwrap()["status"], "blocked");
     assert!(projects::prepare_thread(&st, &n, json!({})).is_err());
 }
+
+#[test]
+fn picker_constraints_include_only_applicable_hard_fields() {
+    let (st, _, p, a, _) = fixture();
+    let t = worker_row(&st, &p, &a);
+    let request = json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id});
+    let set = |v| save(&st.store, &v).unwrap();
+    set(
+        json!({"scope":"global","policy":{"allowed":["a","b"],"denied":["c"],"model":"preference"}}),
+    );
+    set(json!({"scope":"provider","provider":"codex","policy":{"effort":"high","pinned":true}}));
+    set(
+        json!({"scope":"project","project_id":p,"policy":{"allowed":["a"],"model":"a","pinned":true}}),
+    );
+    let result = ipc::get_state(&st, request.clone()).unwrap();
+    assert_eq!(result["policy"], json!({}));
+    assert_eq!(
+        result["constraints"],
+        json!({"model":"a","effort":"high","allowed":["a"],"denied":["c"],"pinned":true})
+    );
+    let mut agent = request;
+    agent["scope"] = json!("agent");
+    agent["thread_id"] = json!(t.id);
+    assert_eq!(
+        ipc::get_state(&st, agent.clone()).unwrap()["constraints"],
+        result["constraints"]
+    );
+    set(json!({"scope":"agent","thread_id":t.id,"policy":{"model":"b","pinned":true}}));
+    assert!(ipc::get_state(&st, agent).is_err());
+}

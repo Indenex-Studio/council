@@ -116,6 +116,39 @@ fn risk(facts: &Value, visual: bool) -> Result<Value> {
     }))
 }
 
+// Shared by launch and destination pickers. Keep soft preferences out of
+// the constraint set so a suggested model never disables another choice.
+pub(super) fn constraints(policies: &[Value], account: Option<&str>) -> Result<Value> {
+    let mut pin = json!({});
+    let mut denied = Vec::new();
+    let mut allowed: Option<Vec<Value>> = None;
+    for p in policies {
+        if let Some(want) = p["account_id"].as_str() {
+            ensure!(Some(want) == account, "Account conflicts with pin");
+        }
+        if let Some(ids) = p["allowed"].as_array() {
+            allowed
+                .get_or_insert_with(|| ids.clone())
+                .retain(|v| ids.contains(v));
+        }
+        denied.extend(p["denied"].as_array().into_iter().flatten().cloned());
+        if p["pinned"] == true {
+            for k in ["model", "effort", "speed"] {
+                if !p[k].is_null() {
+                    ensure!(pin[k].is_null() || pin[k] == p[k], "Conflicting pins");
+                    pin[k] = p[k].clone();
+                    pin["pinned"] = json!(true);
+                }
+            }
+        }
+    }
+    if let Some(ids) = allowed {
+        pin["allowed"] = json!(ids);
+    }
+    pin["denied"] = json!(denied);
+    Ok(pin)
+}
+
 pub(super) fn select(
     store: &Store,
     s: &Settings,
@@ -146,22 +179,12 @@ pub(super) fn select(
         policies.push(request.clone());
     }
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
-    let mut denied = Vec::new();
-    let mut pin = json!({});
+    let pin = constraints(&policies, account)?;
     let mut enabled = facts["task_kind"].is_string()
         || facts["risk"].is_string()
         || review
         || explicit.is_some() && !thread.as_ref().is_some_and(|t| t.cloud);
-    let mut allowed: Option<Vec<Value>> = None;
     for p in &policies {
-        if let Some(want) = p["account_id"].as_str() {
-            ensure!(Some(want) == account, "Account conflicts with pin");
-        }
-        if let Some(ids) = p["allowed"].as_array() {
-            allowed
-                .get_or_insert_with(|| ids.clone())
-                .retain(|v| ids.contains(v));
-        }
         enabled |=
             p.get("allowed").is_some() || p.get("denied").is_some() || p["effort"].is_string();
         for layer in [p, &p["role_defaults"][role]] {
@@ -184,20 +207,7 @@ pub(super) fn select(
                         || (k == "effort" && layer != p);
                 }
             }
-            if layer["pinned"] == true {
-                for k in ["model", "effort", "speed"] {
-                    if !layer[k].is_null() {
-                        ensure!(pin[k].is_null() || pin[k] == layer[k], "Conflicting pins");
-                        pin[k] = layer[k].clone();
-                    }
-                }
-                if pin["model"].is_string() || pin["effort"].is_string() || pin["speed"].is_string()
-                {
-                    pin["pinned"] = json!(true);
-                }
-            }
         }
-        denied.extend(p["denied"].as_array().into_iter().flatten().cloned());
     }
     if !enabled {
         return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);
@@ -236,10 +246,6 @@ pub(super) fn select(
         }
     }
     input["risk"] = risk(&facts, input["visual"] == true)?;
-    if let Some(ids) = allowed {
-        input["allowed"] = json!(ids);
-    }
-    input["denied"] = json!(denied);
     input["scopes"] = json!({"global":pin});
     let mut hard = json!({"provider":provider,"pinned":true});
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {

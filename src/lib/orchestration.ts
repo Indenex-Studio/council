@@ -103,6 +103,7 @@ export interface RoutingTarget {
 }
 
 export interface Snapshot {
+  constraints?: Policy;
   policy: Policy;
   models: Model[];
   usage: Usage[];
@@ -138,6 +139,13 @@ function snapshot(value: unknown): Snapshot {
       !Array.isArray(value.usage) || !Array.isArray(value.agents)) {
     throw new Error("Invalid routing data. Refresh before editing.");
   }
+  const constraints = value.constraints;
+  if (constraints != null && (!record(constraints) ||
+      ["model", "effort", "speed"].some(k => k in constraints && typeof constraints[k] !== "string") ||
+      ["allowed", "denied"].some(k => k in constraints && !strings(constraints[k])) ||
+      ("pinned" in constraints && typeof constraints.pinned !== "boolean"))) {
+    throw new Error("Invalid destination constraints. Reload models.");
+  }
   const p = value.policy;
   if (["profile", "model", "effort", "speed"].some(k => k in p && typeof p[k] !== "string") ||
       ["preferred", "fallbacks", "denied", "allowed"].some(k => k in p && !strings(p[k])) ||
@@ -149,6 +157,7 @@ function snapshot(value: unknown): Snapshot {
   return {
     // Keep any additional fields intact. A save replaces the entire override.
     policy: p,
+    constraints: constraints ?? undefined,
     supported_policy_fields: strings(value.supported_policy_fields) ? value.supported_policy_fields : [],
     models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
       typeof m.id === "string" && m.id.trim() && strings(m.efforts) && strings(m.speeds))
@@ -162,8 +171,9 @@ function snapshot(value: unknown): Snapshot {
   };
 }
 
-export async function getRouting(scope: Scope) {
-  return snapshot(await invoke("orchestration_get", { input: scope }));
+export async function getRouting(scope: Scope, accountId?: string) {
+  const input = accountId ? { ...scope, account_id: accountId } : scope;
+  return snapshot(await invoke("orchestration_get", { input }));
 }
 
 // T191 extends the local creation request. Keep default and cloud requests

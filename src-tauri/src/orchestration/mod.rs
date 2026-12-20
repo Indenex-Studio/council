@@ -441,6 +441,25 @@ fn baseline() -> &'static Value {
 }
 
 pub fn get(store: &Store, input: &Value) -> Result<Value> {
+    let constraints = if let Some(account) = input["account_id"].as_str() {
+        let provider = input["provider"]
+            .as_str()
+            .context("Expected destination provider")?;
+        ensure!(
+            store.account(account)?.kind.as_str() == provider,
+            "Destination provider mismatch"
+        );
+        let layers = routing::layers(
+            store,
+            provider,
+            input["project_id"].as_str(),
+            input["thread_id"].as_str(),
+            None,
+        )?;
+        Some(routing::constraints(&layers, Some(account))?)
+    } else {
+        None
+    };
     let c = store.conn();
     let policy = read(&c, &key(input)?)?;
     let rows = |sql: &str| -> Result<Vec<Value>> {
@@ -473,7 +492,7 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
     Ok(
-        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 
