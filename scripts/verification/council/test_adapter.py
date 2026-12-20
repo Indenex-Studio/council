@@ -1,0 +1,290 @@
+"""Bounded offline tests on local Studio history and in-memory snapshots."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+import statistics
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import adapter as a
+
+
+BASE = "7c9a3479147d88c45d78f40d99be3422bbfe44b5"
+HEAD = "5d08f5ff7a878800d5ebf2ef093b08dcb53c5abd"
+MERGE = "6100034d5ae56d49ed46d9d32964db4b0dc84d05"
+TREE = "4f58fd8f745d31bcc8086fc4d0a20f295fa390f5"
+ANCESTOR = "6e9e121435fa98126f341ca1e4dcf2f07d52d0b8"
+T199 = "8190d326fa1348724210f754a79a8094839ee63b"
+ALL = set(a.RECIPES)
+# Linear, one-file Markdown.svelte edit from Studio history.
+UI_HEAD = "75728d9a3ca790648bdbcc05a05b6a28331a854a"
+UI = {"base": "f8bc1d379de1fba1ffb7c0f357f8e47f8b0ed7c5",
+      "head": UI_HEAD, "candidate": UI_HEAD}
+
+
+def fixture(name):
+    return a.digest({"fixture": "council-pr3", "input": name})
+
+
+PINS = {"base": BASE, "head": HEAD, "candidate": MERGE, "policy-revision": fixture("policy"),
+        **{key: fixture(key) for key in a.PROFILE_KEYS}}
+
+
+def invoke(*args):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = a.main(list(args))
+    return code, out.getvalue(), err.getvalue()
+
+
+def observe(**changes):
+    flags = [arg for key, value in (PINS | changes).items()
+             if value is not None for arg in ("--" + key, value)]
+    return invoke("plan", "--repo", str(ROOT), *flags)
+
+
+def fingerprints(plan):
+    return {c["check_id"]: c["input_fingerprint"] for c in plan["required_checks"]}
+
+
+class Selection(unittest.TestCase):
+    def test_areas_and_dependency_closure(self):
+        backend = {"remote.dispatch", "rust.lib", "rust.integration", "security.review"}
+        client = {"frontend.check", "frontend.test", "security.review"}
+        native = {"native.build", "frontend.check", "frontend.test", "rust.lib",
+                  "remote.dispatch", "security.review"}
+        cases = {
+            "README.md": set(),
+            "docs/samples/claude-chat.jsonl": backend,
+            "src-tauri/tests/fakes/fake_gh.sh": backend,
+            "src/lib/chat.mounted.test.ts": client,
+            "src/lib/Markdown.svelte": native | {"frontend.build"},
+            "src-tauri/src/projects/routine.rs": native | backend,
+            "src-tauri/src/projects/worker.rs": native | backend,
+            "src-tauri/src/remote/mod.rs": native | backend | {"frontend.build"},
+            "src/lib/remote.svelte.ts": native | backend | {"frontend.build"},
+            "src-tauri/src/store/schema.rs": ALL - {"release.verify"},
+            "src-tauri/src/store/signoff.rs": ALL - {"release.verify"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                reasons = a.select_checks({path})
+                self.assertEqual(set(reasons), expected)
+                for name, reason in reasons.items():
+                    self.assertTrue(reason)
+                    self.assertLessEqual(set(a.RECIPES[name].dependencies), expected)
+        combined = a.select_checks({"README.md", "src/lib/csv.test.ts", "src-tauri/tests/devices.rs"})
+        self.assertEqual(set(combined), backend | client)
+
+    def test_full_on_packaging_policy_and_uncertainty(self):
+        for path in (*a.REMOTE, "src-tauri/tauri.conf.json", "src-tauri/capabilities/main.json",
+                     "src-tauri/build.rs", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
+                     "package-lock.json", "vite.config.ts", "src-tauri/src/updater.rs",
+                     "src/lib/api.svelte.ts", "src/lib/devmock.ts", "src/views/Settings.svelte",
+                     "src-tauri/src/settings.rs", "src-tauri/src/mcp/tools.rs",
+                     "scripts/release.sh", ".github/workflows/release.yml", "unknown.file",
+                     "scripts/verification/council/adapter.py", "src-tauri/src/remote/foo.bin"):
+            with self.subTest(path=path):
+                self.assertEqual(set(a.select_checks({path, "README.md"})), ALL)
+        self.assertEqual(set(a.select_checks(set())), ALL)
+
+    def test_recipes_are_descriptions(self):
+        with patch.object(a.subprocess, "Popen", side_effect=AssertionError):
+            code, stdout, stderr = invoke("recipes")
+        self.assertEqual((code, stderr), (0, ""))
+        recipes = json.loads(stdout)
+        self.assertEqual(set(recipes), ALL)
+        self.assertEqual(recipes["remote.dispatch"]["argv"][-1], "--check")
+        self.assertIn("--no-bundle", recipes["native.build"]["argv"])
+        self.assertEqual(recipes["store.migrations"]["argv"][-1], "store::schema::tests")
+        seen = set()
+        for name, recipe in recipes.items():
+            self.assertLessEqual(set(recipe["dependencies"]), seen)
+            self.assertTrue(recipe["inputs"])
+            self.assertEqual(recipe["platform"], "linux-x86_64")
+            if name in ("security.review", "release.verify"):
+                self.assertIsNone(recipe["argv"])
+                self.assertTrue(recipe["required_artifacts"])
+            else:
+                self.assertIsInstance(recipe["argv"], list)
+                self.assertNotIn("--ignored", recipe["argv"])
+            seen.add(name)
+
+    def test_six_input_binding_and_gate_propagation(self):
+        source = {"base": BASE, "head": HEAD, "candidate": MERGE, "git_tree": TREE}
+        policy = fixture("policy")
+        profile = {key: fixture(key) for key in a.PROFILE_KEYS}
+
+        def inputs(name, **gates):
+            return a.inputs_for(name, source, policy, profile, gates)
+
+        original = inputs("remote.dispatch")
+        self.assertEqual(set(original), {"source_tree", "dependencies", "environment",
+                                         "toolchain", "flags", "recipe"})
+        gate = a.digest(original)
+        consumer = inputs("rust.lib", **{"remote.dispatch": gate})
+        changed = replace(a.RECIPES["remote.dispatch"], recipe_version="2")
+        with patch.dict(a.RECIPES, {"remote.dispatch": changed}):
+            new_gate = a.digest(inputs("remote.dispatch"))
+            self.assertNotEqual(gate, new_gate)
+            updated = inputs("rust.lib", **{"remote.dispatch": new_gate})
+            self.assertNotEqual(consumer["dependencies"], updated["dependencies"])
+        artifact_gate = replace(changed, required_artifacts=("generated",))
+        with patch.dict(a.RECIPES, {"remote.dispatch": artifact_gate}):
+            with self.assertRaises(a.Deferred):
+                inputs("rust.lib", **{"remote.dispatch": gate})
+
+
+class Planner(unittest.TestCase):
+    def successful(self, **changes):
+        code, stdout, stderr = observe(**changes)
+        self.assertEqual((code, stderr), (0, ""))
+        plan = json.loads(stdout)
+        required = fingerprints(plan)
+        excluded = {e["check_id"] for e in plan["exclusions"] if e["reason"]}
+        self.assertEqual(len(required), len(plan["required_checks"]))
+        self.assertEqual(len(excluded), len(plan["exclusions"]))
+        self.assertFalse(required.keys() & excluded)
+        self.assertEqual(required.keys() | excluded, ALL)
+        return plan
+
+    def deferred(self, **changes):
+        code, stdout, stderr = observe(**changes)
+        self.assertEqual((code, stdout), (2, ""))
+        info = json.loads(stderr)
+        self.assertTrue(info["deferred"])
+        self.assertEqual(set(info["required_checks"]), ALL)
+        return info
+
+    def test_pr3_commit_tree_and_deferral_fixtures(self):
+        plan = self.successful()
+        self.assertEqual(plan, json.loads((HERE / "examples/plan.json").read_bytes()))
+        self.assertEqual(set(fingerprints(plan)), ALL)
+        self.assertEqual(plan["policy_revision"], fixture("policy"))
+        self.assertEqual(self.deferred(candidate=None),
+                         json.loads((HERE / "examples/deferred.json").read_bytes()))
+        tree_plan = self.successful(candidate=TREE)
+        self.assertEqual(tree_plan["integration_candidate"], TREE)
+        self.assertEqual(set(fingerprints(tree_plan)), ALL)
+        self.assertTrue(set(fingerprints(plan).values()).isdisjoint(fingerprints(tree_plan).values()))
+
+    def test_incomplete_or_unrelated_objects(self):
+        for pin in ("HEAD", HEAD[:7], "0" * 40, "a" * 64, "--help", HEAD.upper(),
+                    HEAD, BASE, "f" * 40, "6b002d0979d14d424160387f7c2c129e4acd9691"):
+            with self.subTest(candidate=pin):
+                self.deferred(candidate=pin)
+        self.deferred(base=TREE)
+        self.deferred(base=ANCESTOR)  # wrong merge parents
+        self.deferred(head=None)
+        self.deferred(base=None)
+        self.assertEqual(invoke("plan", "--head", HEAD, "--head", HEAD)[0:2], (2, ""))
+
+    def test_profile_is_independent_and_required(self):
+        original = fingerprints(self.successful())
+        for name in ("policy-revision", *a.PROFILE_KEYS):
+            with self.subTest(name=name):
+                self.deferred(**{name: None})
+                self.deferred(**{name: "sha256:" + "0" * 64})
+                updated = fingerprints(self.successful(**{name: fixture("different")}))
+                self.assertTrue(all(updated[k] != v for k, v in original.items()))
+        self.deferred(**{"policy-revision": "local-branch"})
+
+    def test_linear_candidate_and_exclusions(self):
+        plan = self.successful(**UI)
+        self.assertEqual(set(fingerprints(plan)), set(a.select_checks({"src/lib/Markdown.svelte"})))
+        self.assertTrue(plan["exclusions"])
+
+    def test_candidate_cannot_remove_proposal_or_supply_policy(self):
+        # Use real IDs with in-memory ls-tree records for simulated changes.
+        def entry(path, oid=b"1", mode=b"100644"):
+            return mode + b" blob " + oid * 40 + b"\t" + path + b"\0"
+
+        test = b"src/lib/csv.test.ts"
+        policy = b"scripts/verification/council/adapter.py"
+        old = entry(test) + entry(policy)
+        proposal = entry(test, b"2") + entry(policy)
+        trees = {BASE: old, HEAD: proposal, TREE: old}
+
+        def metadata(repo, *args):
+            if args[0] == "ls-tree":
+                return trees[args[-1]]
+            if args[0] == "merge-base":
+                return BASE.encode()
+            return a_git(repo, *args)
+
+        a_git = a.git
+        with patch.object(a, "git", side_effect=metadata):
+            plan = self.successful(candidate=TREE)
+            self.assertEqual(set(fingerprints(plan)), set(a.select_checks({test.decode()})))
+            for candidate in (entry(test) + entry(policy, b"3"), entry(test),
+                              old + entry(b"README.md"), entry(test, mode=b"100755") + entry(policy),
+                              entry(test, mode=b"120000") + entry(policy),
+                              old + entry(b"new\nname\xff")):
+                trees[TREE] = candidate
+                plan = self.successful(candidate=TREE)
+                self.assertEqual(plan["policy_revision"], fixture("policy"))
+                self.assertEqual(set(fingerprints(plan)), ALL)
+
+    def test_only_local_git_is_invoked(self):
+        with patch.object(a.subprocess, "Popen", wraps=a.subprocess.Popen) as calls:
+            self.successful()
+        for call in calls.call_args_list:
+            command, = call.args
+            self.assertEqual(command[0], "git")
+            self.assertIn("--no-lazy-fetch", command)
+            self.assertIn("--no-replace-objects", command)
+            self.assertEqual(call.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
+            self.assertFalse(call.kwargs.get("shell"))
+            self.assertTrue(set(command) & {"rev-parse", "cat-file", "merge-base",
+                                            "rev-list", "ls-tree"})
+
+    def test_git_inspection_limits(self):
+        with patch.object(a, "select", return_value=([], [], [])):
+            self.assertIn("timed out", self.deferred()["reason"])
+        with patch.object(a, "git", return_value=b"true\nsha1\n\n"):
+            self.assertIn("complete", self.deferred()["reason"])
+        with patch.object(a, "git", return_value=b"false\nsha256\n\n"):
+            self.assertIn("format", self.deferred()["reason"])
+
+    def test_pinned_schema_when_available(self):
+        try:
+            from jsonschema import Draft202012Validator
+            schema = a.git(ROOT, "show", T199 + ":docs/verification/v1/plan.schema.json")
+        except (ImportError, a.Deferred):
+            self.skipTest("Optional local T199 object and jsonschema are needed")
+        validator = Draft202012Validator(json.loads(schema))
+        validator.validate(self.successful())
+        validator.validate(self.successful(candidate=TREE))
+        validator.validate(self.successful(**UI))
+
+
+def measure():
+    """Time only local planning with the synthetic profile. No execution."""
+    for label, changes in (("pr3", {}), ("linear_ui", UI)):
+        samples = []
+        for iteration in range(22):
+            start = time.perf_counter()
+            code, out, err = observe(**changes)
+            elapsed = (time.perf_counter() - start) * 1000
+            if code or err:
+                raise RuntimeError("Expected a complete fixture plan")
+            if iteration >= 2:
+                samples.append(elapsed)
+        print(label, "checks", len(json.loads(out)["required_checks"]),
+              "median_ms", round(statistics.median(samples), 2),
+              "p95_ms", round(sorted(samples)[18], 2))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--measure"]:
+        measure()
+    else:
+        unittest.main()

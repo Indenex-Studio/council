@@ -166,12 +166,16 @@ def select_checks(paths, *, diverged=False, structural=False):
                     "svelte.config.js", "vite.config.ts", "vitest.config.ts"):
             return full("Build, toolchain or shared dependency inputs changed.")
         if path in (*REMOTE, "src/lib/api.svelte.ts", "src/lib/devmock.ts",
-                    "src/lib/remote.svelte.ts", "src/lib/RemoteSettings.svelte",
-                    "public/sw.js") or path.startswith("src-tauri/src/remote/"):
+                    "src/App.svelte", "src/views/Settings.svelte", "src-tauri/src/settings.rs",
+                    "src-tauri/src/mcp/setup.rs", "src-tauri/src/mcp/tools.rs"):
+            return full("Update controls, IPC bindings or desktop-only restrictions changed.")
+        if (path in ("src/lib/remote.svelte.ts", "src/lib/RemoteSettings.svelte", "public/sw.js")
+                or path.startswith("src-tauri/src/remote/") and path.endswith(".rs")):
             require("Remote, command or client IPC contract changed.",
                     "remote.dispatch", "rust.integration", "frontend.build",
                     "native.build", "security.review")
-        elif path.startswith("src-tauri/src/store/") and path.endswith(".rs"):
+        elif (path.startswith("src-tauri/src/store/") and path.endswith(".rs")
+              or path in ("src-tauri/src/backup.rs", "src-tauri/src/paths.rs")):
             require("Persistent data or schema changed.",
                     "store.migrations", "rust.integration", "native.build",
                     "frontend.build", "security.review")
@@ -309,19 +313,24 @@ def pinned_digest(name, value):
     return value
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Do not echo invalid (possibly candidate-controlled) argument strings.
+        raise Deferred("Invalid command arguments.")
+
+
+def parse_args(argv):
+    parser = Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("recipes", help="describe fixed recipes without running them")
     plan = commands.add_parser("plan", allow_abbrev=False, help="inspect local Git objects")
-    plan.add_argument("--repo", default=".", help="trusted local Council repository root")
+    plan.add_argument("--repo", action="append", help="trusted local Council repository root")
     for name in ("base", "head", "candidate", "policy-revision", *PROFILE_KEYS):
         plan.add_argument("--" + name, action="append", metavar="PIN")
-    args = parser.parse_args(argv)
-    if args.command == "recipes":
-        print(json.dumps({k: asdict(v) for k, v in RECIPES.items()}, indent=2))
-        return 0
+    return parser.parse_args(argv)
 
+
+def main(argv=None):
     def pin(name):
         values = getattr(args, name)
         if values and len(values) != 1:
@@ -330,8 +339,12 @@ def main(argv=None):
 
     required = list(RECIPES)
     try:
+        args = parse_args(argv)
+        if args.command == "recipes":
+            print(json.dumps({k: asdict(v) for k, v in RECIPES.items()}, indent=2))
+            return 0
         base, head, candidate = pin("base"), pin("head"), pin("candidate")
-        tree, reasons = inspect_revisions(args.repo, base, head, candidate)
+        tree, reasons = inspect_revisions(pin("repo") or ".", base, head, candidate)
         policy = pinned_digest("policy revision", pin("policy_revision"))
         required = [name for name in RECIPES if name in reasons]
         profile = {name: pinned_digest(name, pin(name)) for name in PROFILE_KEYS}
