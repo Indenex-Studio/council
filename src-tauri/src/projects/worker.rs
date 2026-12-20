@@ -997,7 +997,13 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             workers.get(&thread_id).context("Cloud monitor stopped")?.check_generation(ctx.generation)?;
             let current = st.store.thread(&thread_id)?;
             if current.generation != ctx.generation { bail!("Stale cloud launch"); }
-            crate::orchestration::dispatch::require_ready(&st, &current)?;
+            if let Some(reason) = crate::orchestration::dispatch::hold(&st, &current)? {
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                super::note(&st, &sink, &thread_id, &format!("Cloud queue paused: {reason}"));
+                drain = false;
+                retries = 0;
+                continue;
+            }
             ctx.set_status("working", None);
         } else {
             ctx.set_status("working", None);
@@ -1193,6 +1199,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         let t = ctx.st.store.thread(&ctx.thread_id)?;
         super::cloud::check_profile(&t.profile)?;
         if t.generation != ctx.generation || t.backend != "codex" || t.account_id.as_ref() != Some(&launch.account.id)
+            || t.profile != current.profile || t.status != "working"
             || t.cloud_env != launch.env || t.session_id != ctx.codex_thread {
             bail!("Codex cloud session or account changed before dispatch");
         }
@@ -1219,6 +1226,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         // Keep the database guard adjacent to spawn, after the local git process.
         let origin = super::cloud::check_launcher(&launch.cwd, repo);
         check_target()?;
+        if let Some(it) = item {
+            let head = ctx.st.store.cloud_head(&ctx.thread_id)?.context("Missing cloud follow-up")?;
+            if head.id != it.id || head.status.as_deref() != Some("cloud_sending") {
+                bail!("Cloud follow-up claim changed before dispatch");
+            }
+        }
         origin
     }).await {
         Ok(child) => child,
@@ -1273,7 +1286,6 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         }
                         continue;
                     }
-                    if done || failed { continue; }
                     if kind == "thread.started" {
                         let id = v["thread_id"].as_str().unwrap_or_default();
                         if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, ctx.generation, id) {
@@ -1284,6 +1296,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         }
                         ctx.codex_thread.get_or_insert_with(|| id.to_owned());
                     }
+                    if done || failed { continue; }
                     events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
                     let now = now_ms();
                     match kind {

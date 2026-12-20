@@ -1,6 +1,137 @@
 use super::*;
 use std::fs;
 
+#[tokio::test]
+async fn concurrent_followup_claims_and_generation_handoff() {
+    let (dir, st, _, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let path = dir.path().join("fifo.sqlite");
+    st.store.snapshot_to(&path).unwrap();
+    let a = Store::open(&path).unwrap();
+    let b = Store::open(&path).unwrap();
+    let first = a.enqueue_codex_followup(&t, "User", "first").unwrap();
+    let second = b.enqueue_codex_followup(&t, "User", "second").unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let claim = |store: &Store| {
+        gate.wait();
+        store.cloud_transition(&t.id, t.generation, &first.id, "cloud_queued", "cloud_sending")
+    };
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| claim(&a));
+        let local = claim(&b);
+        assert_ne!(peer.join().unwrap().is_ok(), local.is_ok());
+    });
+    assert_eq!(b.item(&first.id).unwrap().status.as_deref(), Some("cloud_sending"));
+    let account = t.account_id.as_deref().unwrap();
+    let next = b.begin_codex_run(&t.id, account, t.generation, false).unwrap();
+    assert!(a.begin_codex_run(&t.id, account, t.generation, false).is_err());
+    assert!(a.enqueue_codex_followup(&t, "User", "stale").is_err());
+    assert!(a.save_cloud_monitor(&t.id, t.generation, &Default::default()).is_err());
+    assert!(a.cloud_transition(&t.id, t.generation, &first.id, "cloud_uncertain", "cloud_acknowledged").is_err());
+    assert_eq!(a.item(&first.id).unwrap().status.as_deref(), Some("cloud_uncertain"));
+    assert_eq!(a.item(&second.id).unwrap().status.as_deref(), Some("cloud_pending"));
+    assert!(a.cloud_transition(&t.id, next.generation, &second.id, "cloud_pending", "cloud_queued").is_err());
+    a.cloud_transition(&t.id, next.generation, &first.id, "cloud_uncertain", "cloud_acknowledged").unwrap();
+    assert_eq!(b.cloud_head(&t.id).unwrap().unwrap().id, second.id);
+    // Even with a matching local generation a changed target cannot receive the row.
+    b.conn().execute("UPDATE threads SET cloud_env='other' WHERE id=?", [&t.id]).unwrap();
+    assert!(a.cloud_transition(&t.id, next.generation, &second.id, "cloud_pending", "cloud_queued").is_err());
+    drop((a, b));
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.items(&t.id, None).unwrap().len(), 2);
+        assert_eq!(store.item(&first.id).unwrap().status.as_deref(), Some("cloud_acknowledged"));
+        assert_eq!(store.item(&second.id).unwrap().status.as_deref(), Some("cloud_pending"));
+    }
+}
+
+#[tokio::test]
+async fn stale_monitor_cannot_enqueue_or_acknowledge_current_generation() {
+    let (_dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+    let first = st.store.enqueue_codex_followup(&t, "User", "first").unwrap();
+    st.store.cloud_transition(&t.id, t.generation, &first.id, "cloud_queued", "cloud_sending").unwrap();
+    let next = st.store.begin_codex_run(&t.id, t.account_id.as_deref().unwrap(), t.generation, false).unwrap();
+    assert!(send(st.clone(), sink.clone(), &t.id, "stale", "Council").await.is_err());
+    for generation in [t.generation, next.generation] {
+        assert!(recover_cloud(&st, &sink, &t.id, generation, &first.id, "cloud_uncertain").await.is_err());
+    }
+    assert!(rx.try_recv().is_err());
+    assert_eq!(st.store.items(&t.id, None).unwrap().len(), 1);
+    assert_eq!(st.store.cloud_head(&t.id).unwrap().unwrap().status.as_deref(), Some("cloud_uncertain"));
+}
+
+#[tokio::test]
+async fn passive_restore_preserves_evidence_and_rejects_ambiguous_generation() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    st.settings.write().unwrap().codex_path = dir.path().join("fake").display().to_string();
+    let account = st.store.account(t.account_id.as_deref().unwrap()).unwrap();
+    crate::orchestration::events::begin(&st.store, &t.id, Some(&t.project_id), &account,
+        Some(t.generation), None, None).unwrap();
+    crate::orchestration::events::observe(&st.store, &t.id, t.generation,
+        &json!({"type":"thread.started","thread_id":"cloud-thread-1","model":"confirmed"})).unwrap();
+    for generation in 1..=2 {
+        resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+        wait_status(&st, &t.id, &["working"]).await;
+        stop_and_wait(&st, &t.id).await;
+        assert!(st.store.conn().query_row("SELECT generation=?1 AND json_extract(body,'$.generation')=?1
+                AND json_extract(body,'$.confirmed_model')='confirmed' FROM orchestration_runs WHERE id=?2",
+            rusqlite::params![generation, t.id], |r| r.get::<_, bool>(0)).unwrap());
+    }
+    st.store.conn().execute("UPDATE orchestration_runs SET generation=1 WHERE id=?", [&t.id]).unwrap();
+    assert!(resume(st.clone(), sink.clone(), &t.id, None).await.is_err());
+    assert_eq!(st.store.thread(&t.id).unwrap().generation, 2);
+    assert!(!is_running(&st, &t.id).await);
+    assert!(st.store.cloud_head(&t.id).unwrap().is_none());
+    assert!(!dir.path().join("calls").exists() && !dir.path().join("launches").exists());
+}
+
+#[tokio::test]
+async fn followup_rechecks_route_after_claim_and_respects_planner_hold() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    fake_launcher(dir.path());
+    let launch = worker::CloudLaunch {
+        program: dir.path().join("fake"),
+        account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+        cwd: dir.path().to_owned(),
+        env: None,
+        model: None,
+    };
+    // Change the route after help and the durable claim, immediately before spawn_checked.
+    let state = st.clone();
+    let project = t.project_id.clone();
+    let barrier: Sink = Arc::new(move |_, event| {
+        if event["kind"] == "item_updated" && event["item"]["status"] == "cloud_sending" {
+            crate::orchestration::ipc::set_state(&state, json!({
+                "scope":"project","project_id":project,"provider":"codex",
+                "policy":{"pinned":true,"model":"unverified"}
+            })).unwrap();
+        }
+    });
+    worker::spawn_cloud(st.clone(), barrier, t.id.clone(), t.generation, launch, None, false).await.unwrap();
+    wait_status(&st, &t.id, &["working"]).await;
+    let cap = |limit| crate::orchestration::ipc::set_state(&st, json!({
+        "scope":"project","project_id":t.project_id,"provider":"codex","policy":{"max_parallel":limit}
+    })).unwrap();
+    cap(0);
+    send(st.clone(), sink.clone(), &t.id, "hold", "Council").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while st.store.cloud_head(&t.id).unwrap().unwrap().status.as_deref() != Some("cloud_pending") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(!dir.path().join("calls").exists());
+    cap(1);
+    let current = st.store.thread(&t.id).unwrap();
+    let head = st.store.cloud_head(&t.id).unwrap().unwrap();
+    recover_cloud(&st, &sink, &t.id, current.generation, &head.id, "cloud_pending").await.unwrap();
+    wait_status(&st, &t.id, &["failed"]).await;
+    let error = st.store.thread(&t.id).unwrap().error.unwrap();
+    assert!(error.contains("Routing blocked"), "{error}");
+    assert_eq!(st.store.item(&head.id).unwrap().status.as_deref(), Some("cloud_pending"));
+    assert!(!dir.path().join("calls").exists() && !dir.path().join("launches").exists());
+}
+
 async fn retarget_at(root: &Path, st: &AppState, project: &str, path_only: bool) {
     tokio::time::timeout(Duration::from_secs(8), async {
         while !root.join("waiting").exists() {
