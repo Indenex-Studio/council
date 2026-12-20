@@ -2,7 +2,7 @@ import type { ChatView, ProjectChat, ThreadView, ThreadEvent } from "./api.svelt
 
 export type History = ChatView | ProjectChat | ThreadView;
 type Seat = ThreadView["thread"];
-export type Progress = Partial<Pick<Seat, "cloud_monitor" | "plan" | "last_activity" | "status" | "error" | "generation" | "session_id">>;
+export type Progress = Partial<Pick<Seat, "cloud_monitor" | "cloud_status" | "plan" | "last_activity" | "status" | "error" | "generation" | "session_id">>;
 
 export function seatFor(v: ProjectChat | ThreadView, id: string) {
   const t = "thread" in v ? v.thread : v.coordinator?.id === id ? v.coordinator : v.reviewer;
@@ -10,11 +10,12 @@ export function seatFor(v: ProjectChat | ThreadView, id: string) {
 }
 
 export function progressPatch(e: ThreadEvent): Progress | undefined {
-  if (e.kind === "cloud_monitor") return { cloud_monitor: e.monitor, session_id: e.session_id };
+  if (e.kind === "cloud_monitor") return { cloud_monitor: e.monitor, cloud_status: e.cloud_status, session_id: e.session_id };
   if (e.kind === "activity") return { last_activity: e.text };
   if (e.kind === "plan") return { plan: e.plan };
   if (e.kind === "status") {
     const patch: Progress = { status: e.status, error: e.error ?? null };
+    if (e.cloud_status !== undefined) patch.cloud_status = e.cloud_status;
     if (e.status === "cloud_pending" && e.session_id) patch.session_id = e.session_id;
     if (e.status !== "working" && e.status !== "waiting_for_you") patch.last_activity = null;
     return patch;
