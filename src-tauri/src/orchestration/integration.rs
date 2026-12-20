@@ -660,3 +660,70 @@ async fn switch_preview_and_wire_use_destination_even_on_same_provider() {
     }
     projects::stop(&st, &t.id).await.unwrap();
 }
+
+#[test]
+fn visual_preview_and_creation_agree_on_preferences_and_hard_requests() {
+    let (st, _, p, a, _) = fixture();
+    st.store
+        .conn()
+        .execute(
+            "INSERT INTO orchestration_models SELECT account,'fixture-visual',
+         json_set(body,'$.id','fixture-visual','$.capabilities[#]','vision')
+         FROM orchestration_models WHERE account=? AND model='fixture-codex'",
+            [&a.id],
+        )
+        .unwrap();
+    let mut input = json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id,
+        "policy":{"model":"fixture-codex"},"preview_kind":"policy"});
+    assert_eq!(
+        ipc::preview_state(&st, input.clone()).unwrap()["model"],
+        "fixture-codex"
+    );
+    input["task"] = json!({"visual":true});
+    let draft = ipc::preview_state(&st, input.clone()).unwrap();
+    assert_eq!(draft["model"], "fixture-visual", "{draft}");
+    ipc::set_state(&st, input.clone()).unwrap();
+    input.as_object_mut().unwrap().remove("preview_kind");
+    assert_eq!(
+        ipc::preview_state(&st, input.clone()).unwrap()["status"],
+        "blocked"
+    );
+    let mut n = projects::NewThread {
+        project_id: p.clone(),
+        title: "art".into(),
+        task: "visual work".into(),
+        account_id: a.id.clone(),
+        profile: "read_only".into(),
+        model: Some("fixture-codex".into()),
+        created_by: "user".into(),
+        issue: None,
+        visual: true,
+        cloud: false,
+        device: None,
+        start_from: None,
+    };
+    assert!(projects::prepare_thread(&st, &n, json!({})).is_err());
+    n.model = None;
+    input.as_object_mut().unwrap().remove("policy");
+    let preview = ipc::preview_state(&st, input.clone()).unwrap();
+    assert_eq!(preview["model"], draft["model"]);
+    let t = projects::prepare_thread(&st, &n, json!({})).unwrap();
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    let choice = launch(
+        &st.store,
+        &st.settings(),
+        &a,
+        Some(&p),
+        Some(&t.id),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(preview["model"].as_str(), choice.model.as_deref());
+    assert_eq!(preview["effort"].as_str(), choice.effort.as_deref());
+    let mut pin = input.clone();
+    pin["policy"] = json!({"model":"fixture-codex","pinned":true});
+    ipc::set_state(&st, pin).unwrap();
+    assert_eq!(ipc::preview_state(&st, input).unwrap()["status"], "blocked");
+    assert!(projects::prepare_thread(&st, &n, json!({})).is_err());
+}

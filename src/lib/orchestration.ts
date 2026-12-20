@@ -182,8 +182,8 @@ export function workerApi(base: Pick<typeof api, "threadCreate">, effort: string
 export async function setRouting(scope: Scope, policy: Policy) {
   return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
 }
-export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string): Promise<Decision> {
-  const input = { ...scope, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
+export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string, context: { preview_kind?: "policy"; task?: { visual: boolean } } = {}): Promise<Decision> {
+  const input = { ...scope, ...context, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
   const result = await invoke<Decision>("orchestration_preview", { input });
   if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
       (result.status === "selected" && (result.provider !== backend ||
@@ -246,13 +246,14 @@ export function policyProblem(p: Policy, models: Model[]): string {
 
 // Preview is advisory. Never copy a substituted or unverified selection into
 // an explicit thread request, even if the backend reports it as selected.
-export function decisionProblem(d: Decision, p: Policy, models: Model[]): string {
+export function decisionProblem(d: Decision, p: Policy, models: Model[], explicit = true): string {
+  const exact = explicit || p.pinned;
   if (d.status === "blocked") return d.reason || "Routing blocked.";
-  if (p.model && p.model !== d.model) return "The preview did not select the requested model.";
-  if (d.model && p.denied?.includes(d.model)) return "The preview selected a denied model.";
+  if (exact && p.model && p.model !== d.model) return "The preview did not select the requested model.";
+  if (d.model && (p.denied?.includes(d.model) || (p.allowed && !p.allowed.includes(d.model)))) return "The preview selected a denied model.";
   if (d.speed && d.speed !== "standard") return "The preview selected an unsupported speed.";
-  if (p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
-  if (d.model && !models.some(m => (p.model ? available(m) : automatic(m)) && m.provider === d.provider && m.id === d.model &&
+  if (exact && p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
+  if (d.model && !models.some(m => (exact && p.model ? available(m) : automatic(m)) && m.provider === d.provider && m.id === d.model &&
     (!d.effort || m.efforts.includes(d.effort)))) return "The selection is unverified for this account or effort.";
   return "";
 }

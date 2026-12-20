@@ -68,6 +68,7 @@ afterEach(async () => {
   app.view = { kind: "ask" };
   vi.restoreAllMocks();
   app.accounts = [];
+  app.accountStatus = {};
 });
 
 it("isolates late same-provider account reads and previews and clears the prior selection", async () => {
@@ -168,6 +169,7 @@ it("keeps project reads and in-flight saves scoped to their original project", a
 });
 
 it("keeps token events separate from quota windows and suppresses misleading trends and benchmark times", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(300);
   const sample = { provider: "codex", account_id: "first", observed_at_ms: 200, remaining_pct: 0,
     weekly_remaining_pct: null, weekly_reset_at_ms: 700, reset_at_ms: 500 };
   const row = { config: "baseline", phase: "cold", injection: "none", verified: 2, failed: 0, abandoned: 0, verified_ms: 4 };
@@ -320,4 +322,105 @@ it("loads the dialog on demand and keeps the actual switch preview on the agent 
     scope: "agent", thread_id: "worker", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id },
   } });
   expect(target.textContent).toContain("conflict with a pin");
+});
+
+const fallback = { ...model, id: "fixture-visual" };
+const selected = { provider: "codex", account_id: "first", status: "selected", model: fallback.id,
+  speed: "standard", effort: "high", reason: "Selected visual fallback" };
+
+it("accepts an eligible preference fallback while refusing a pin substitution", async () => {
+  ipc.mockResolvedValue({ ...data, models: [model, fallback] });
+  component = mount(RoutingPanel, { target, props: { projectId: "project" } });
+  await settle();
+  change("Scope", "codex");
+  await settle();
+  change("Model", model.id);
+  change("Preview account", "first");
+  ipc.mockResolvedValueOnce(selected);
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain(selected.reason);
+  expect(target.textContent).not.toContain("Blocked");
+  expect(button("Save routing").disabled).toBe(false);
+  expect(select("Model").value).toBe(model.id);
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ preview_kind: "policy" }) });
+  target.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  flushSync();
+  ipc.mockResolvedValueOnce(selected);
+  button("Preview route").click();
+  await settle();
+  expect(button("Save routing").disabled).toBe(true);
+  expect(target.textContent).toContain("Blocked");
+  expect(target.textContent).not.toContain(selected.reason);
+});
+
+it("expires only the reset window after an unknown balance event", async () => {
+  const now = Date.now();
+  const owner = { account_id: "first", provider: "codex" };
+  ipc.mockResolvedValueOnce({ ...data, usage: [
+    { ...owner, observed_at_ms: now, remaining_pct: null, reset_at_ms: null },
+    { ...owner, observed_at_ms: now - 5000, remaining_pct: 0, reset_at_ms: now - 1000,
+      weekly_remaining_pct: 0, weekly_reset_at_ms: now + 60000 },
+  ] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  expect(target.textContent).toContain("Window remaining · unknown");
+  expect(target.textContent).toContain("Weekly remaining · 0%");
+});
+
+it("invalidates a text preview on visual work and passes the same capability to create", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  ipc.mockResolvedValueOnce({ ...data, models: [model, fallback], policy: { model: model.id } });
+  openWorker();
+  await settle();
+  ipc.mockResolvedValueOnce({ ...selected, model: model.id, reason: "text preference" });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("text preference");
+  target.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  await settle();
+  expect(target.textContent).not.toContain("text preference");
+  ipc.mockResolvedValueOnce(selected);
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", task: { visual: true },
+  } });
+  expect(target.textContent).toContain(selected.reason);
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[0][0]).toMatchObject({ visual: true, account_id: "first", model: null });
+});
+
+it("keeps dirty profile and role edits when another account signs in and isolates scopes", async () => {
+  ipc.mockResolvedValue({ ...data, supported_policy_fields: ["role_defaults"] });
+  app.accountStatus.second = { id: "second", signed_in: false, detail: "", email: null, expires_at: null, error: null, fix: null };
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Profile", "quality");
+  change("Reviewer model", model.id);
+  app.accountStatus.second.signed_in = true;
+  await settle();
+  expect(select("Profile").value).toBe("quality");
+  expect(select("Reviewer model").value).toBe(model.id);
+  expect(button("Save routing").disabled).toBe(false);
+  change("Scope", "codex");
+  await settle();
+  expect(select("Profile").value).toBe("");
+  expect(select("Reviewer model").value).toBe("");
+});
+
+it("isolates unsaved agent changes when the same seat moves accounts", async () => {
+  app.view = { kind: "project", id: "first", section: "settings" };
+  component = mount(RoutingPanel, { target, props: {
+    get targets() {
+      return [{ id: "seat", backend: "codex" as const, account_id: app.view.kind === "project" ? app.view.id : null }];
+    },
+  } });
+  await settle();
+  change("Profile", "quality");
+  app.view = { kind: "project", id: "second", section: "settings" };
+  await settle();
+  expect(select("Profile").value).toBe("");
+  expect(button("Save routing").disabled).toBe(true);
 });

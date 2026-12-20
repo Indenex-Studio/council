@@ -25,6 +25,17 @@
       group.sort((a, b) => (b.observed_at_ms ?? 0) - (a.observed_at_ms ?? 0)));
   });
 
+  let now = $state(Date.now());
+  $effect(() => {
+    // Expire a visible balance even if no new event arrives at reset.
+    const resets = data.usage.flatMap(u => [u.reset_at_ms, u.weekly_reset_at_ms])
+      .filter((t): t is number => validTime(t) && t > now);
+    if (!resets.length) return;
+    const next = Math.min(...resets);
+    const timer = setTimeout(() => { now = Date.now(); }, Math.min(2147483647, Math.max(1, next - Date.now())));
+    return () => clearTimeout(timer);
+  });
+
   // Compare only two distinct, dated samples within the same reset window.
   // Never treat an unknown balance as 0% or estimate quota from token counts.
   function trend(latest: Usage, previous: Usage | undefined, weekly: boolean) {
@@ -69,10 +80,11 @@
           u.weekly_remaining_pct != null || u.weekly_reset_at_ms != null : u.remaining_pct != null || u.reset_at_ms != null)}
         {@const pct = weekly ? latest?.weekly_remaining_pct : latest?.remaining_pct}
         {@const reset = weekly ? latest?.weekly_reset_at_ms : latest?.reset_at_ms}
+        {@const expired = validTime(reset) && reset <= now}
         <div class="window">
-          <span>{weekly ? "Weekly" : "Window"} remaining · <strong>{validPct(pct) ? pct + "%" : "unknown"}</strong></span>
-          <span>Change · {latest ? trend(latest, previous, weekly) : "unknown"}</span>
-          <span>Reset · {time(reset)}{validTime(reset) && reset <= Date.now() ? " (past)" : ""}</span>
+          <span>{weekly ? "Weekly" : "Window"} remaining · <strong>{!expired && validPct(pct) ? pct + "%" : "unknown"}</strong></span>
+          <span>Change · {!expired && latest ? trend(latest, previous, weekly) : "unknown"}</span>
+          <span>Reset · {time(reset)}{expired ? " (past)" : ""}</span>
         </div>
         {#if latest}<div class="muted">Observed · {time(latest.observed_at_ms)}</div>{/if}
       {/each}

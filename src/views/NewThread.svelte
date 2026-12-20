@@ -117,7 +117,7 @@
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
-    <WorkerModel projectId={project.id} {accountId} cloud={cloud && isCodex && !!project.github_repo && !visual} bind:model bind:effort bind:blocked />
+    <WorkerModel {visual} projectId={project.id} {accountId} cloud={cloud && isCodex && !!project.github_repo && !visual} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">

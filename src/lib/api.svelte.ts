@@ -701,6 +701,8 @@ export interface OrchestrationTask {
   max_retries?: number;
 }
 export interface OrchestrationInput {
+  preview_kind?: "policy";
+  task?: { visual: boolean };
   account_id?: string;
   scope: "global" | "provider" | "project" | "agent";
   provider?: Provider;

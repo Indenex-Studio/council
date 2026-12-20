@@ -343,8 +343,9 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .map(|t| t.project_id.as_str())
         .or(input["project_id"].as_str());
     let destination = input.get("account_id").is_some();
-    let launch_preview =
-        destination && matches!(input["scope"].as_str(), Some("agent" | "project"));
+    let launch_preview = destination
+        && input["preview_kind"] != "policy"
+        && matches!(input["scope"].as_str(), Some("agent" | "project"));
     let explicit = if launch_preview {
         input["policy"]["model"].as_str()
     } else {
@@ -369,7 +370,7 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         proposal.as_object_mut().unwrap().remove("policy");
         if let Some(policy) = input.get("policy") {
             let mut request = policy.clone();
-            // The switch picker echoes the whole agent override alongside the
+            // Older switch pickers echo the whole agent override alongside the
             // proposed model. An unchanged default is still a preference.
             if id.is_some() {
                 let saved = read(&store.conn(), &key(input)?)?;

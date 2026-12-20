@@ -6,12 +6,13 @@
     type Decision, type Policy, type Scope, type Snapshot,
   } from "./orchestration";
 
-  let { accountId, projectId, threadId, cloud = false, model = $bindable(""), effort = $bindable(""),
+  let { accountId, projectId, threadId, cloud = false, visual = false, model = $bindable(""), effort = $bindable(""),
     blocked = $bindable(false) }: {
     accountId: string;
     projectId: string;
     threadId?: string;
     cloud?: boolean;
+    visual?: boolean;
     model: string;
     effort?: string;
     blocked?: boolean;
@@ -64,7 +65,7 @@
     return () => { active = false; request++; };
   });
   $effect(() => {
-    void model; void effort; void cloud;
+    void model; void effort; void cloud; void visual;
     request++;
     if (data) error = "";
     decision = undefined;
@@ -78,8 +79,9 @@
     error = "";
     decision = undefined;
     try {
-      const policy = model ? { ...data.policy, ...options } : undefined;
-      const result = await previewRouting(scope, provider, policy, accountId);
+      // The backend applies stored policy. Only picker values are explicit.
+      const result = await previewRouting(scope, provider, model ? options : undefined, accountId,
+        visual ? { task: { visual } } : {});
       if (token === request) decision = result;
     } catch (e) {
       if (token === request) error = String(e);

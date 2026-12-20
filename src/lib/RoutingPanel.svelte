@@ -13,8 +13,7 @@
     return qualifier ? { scope: "provider", provider: qualifier } : { scope: "global" };
   });
   const account = $derived(app.accounts.find(a => a.id === target?.account_id && a.kind === target.backend));
-  const identity = $derived(JSON.stringify([scope, target?.account_id, target?.generation, target?.model,
-    app.accounts.map(a => [a.id, a.kind, app.accountHealth(a.id) === "signed_out"])]));
+  const identity = $derived(JSON.stringify([scope, target?.account_id, target?.generation, target?.model]));
 </script>
 
 {#if !nativeRouting}

@@ -45,7 +45,7 @@
     }
     return policyProblem(policy, models);
   });
-  const mismatch = $derived(decision && decisionProblem(decision, policy, models.filter(m => !accountId || m.account_id === accountId)));
+  const mismatch = $derived(decision && decisionProblem(decision, policy, models.filter(m => !accountId || m.account_id === accountId), false));
   const agent = $derived(target && data?.agents.find(a => a.thread_id === target.id && a.provider === target.backend &&
     a.account_id === target.account_id && (target.generation == null || target.generation === a.generation)));
 
@@ -79,13 +79,23 @@
     edit(policy);
     busy = "Previewing…";
     try {
-      decision = await previewRouting(scope, backend, dirty ? policy : undefined, accountId);
+      const destination = accountId;
+      const context = scope.scope === "agent" || scope.scope === "project" ? { preview_kind: "policy" as const } : {};
+      const result = await previewRouting(scope, backend, dirty ? policy : undefined, destination, context);
+      if (destination === accountId) decision = result;
     } catch (e) {
       error = String(e);
     } finally {
       busy = "";
     }
   }
+  $effect(() => {
+    // A sign-out invalidates that account's preview, never the scope draft.
+    if (previewAccount && !accountId) {
+      previewAccount = "";
+      decision = undefined;
+    }
+  });
   onMount(() => { void refresh(); });
 </script>
 
