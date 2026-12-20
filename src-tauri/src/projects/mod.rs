@@ -3285,9 +3285,8 @@ done
                 let result = open_pr(&st, &sink, &t.id, "test", false).await;
                 assert_eq!(d.path().join("created").exists(), mode != "before");
                 let saved = st.store.thread(&t.id).unwrap();
-                // "ready": someone marked the PR ready meanwhile; it's still the reviewed commit, and
-                // Council marks reviewed PRs ready itself, so that's fine.
-                if mode == "stable" || mode == "ready" {
+                // "ready": the PR stopped being the draft this create made before Council verified it.
+                if mode == "stable" {
                     assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
                     assert!(saved.pr_url.is_some());
                 } else {

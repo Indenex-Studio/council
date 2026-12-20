@@ -151,7 +151,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
         // One offer for this project, even when follow-ups and a durable
         // page are due together. A rejected offer waits for the next wake.
         if !notes.is_empty() {
-            st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(p.id.clone()).or_default().extend(notes);
+            st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(p.id.clone()).or_default().extend(notes.into_iter().map(coordinator::PendingNote::plain));
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).

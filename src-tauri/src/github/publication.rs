@@ -323,6 +323,9 @@ impl<'a> DraftTarget<'a> {
         let number = pr["number"].as_u64().context("Missing draft number")?;
         let url = format!("https://github.com/{canonical}/pull/{number}");
         check_draft(pr, self.destination, self.branch, self.base, &url)?;
+        // Council creates drafts and marks them ready only after verification, so a just-created PR
+        // that isn't a draft is not the one this create made.
+        ensure!(pr["draft"] == true, "The new pull request is not the draft Council created");
         // A successful create must name this PR. It was sent to the canonical name.
         // Never adopt an unrelated draft just because its branch matches.
         ensure!(receipt.trim() == url, "Unexpected GitHub draft creation response");

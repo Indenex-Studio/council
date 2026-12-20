@@ -1302,6 +1302,7 @@ async fn held_cloud_queue_reopens_and_wakes_once_per_provider() {
             thread_id: busy.id,
             old: "starting".into(),
             new: "done".into(),
+            request: None,
         };
         tokio::join!(
             coordinator::on_status(&st, &sink, &released),

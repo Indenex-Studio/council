@@ -777,6 +777,7 @@ async fn failed_or_idle_is_not_dependency_approval() {
                 thread_id: parent.id.clone(),
                 old: "working".into(),
                 new: status.into(),
+                request: None,
             },
         )
         .await;

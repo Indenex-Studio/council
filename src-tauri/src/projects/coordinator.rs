@@ -314,6 +314,11 @@ pub struct PendingNote {
 }
 
 impl PendingNote {
+    /// A note about no particular request.
+    pub(crate) fn plain(text: String) -> Self {
+        Self { text, request: None }
+    }
+
     fn current(&self, st: &AppState) -> bool {
         self.request.as_ref().is_none_or(|r| r.open(st))
     }
@@ -712,7 +717,10 @@ mod tests {
     async fn fixture() -> Fixture {
         let (tmp, st, sink, _, p) = super::super::tests::setup(false);
         st.settings.write().unwrap().notifications = false;
-        let c = st.store.create_thread_kind(&p.id, "Coordinator", "chat", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        // The coordinator's account must be the project's, or Council refuses to send to it.
+        let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == crate::backends::BackendKind::Claude).unwrap().id;
+        st.store.conn().execute("UPDATE projects SET coordinator_account_id = ?1 WHERE id = ?2", rusqlite::params![a, p.id]).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "chat", "claude", &a, None, "read_only", "user", "coordinator").unwrap();
         st.store.set_thread_status(&c.id, "idle", None).unwrap();
         let w = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "read_only", "user").unwrap();
         let worker = st.store.begin_local_run(&w.id, "a", w.generation).unwrap();
