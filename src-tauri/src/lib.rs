@@ -116,6 +116,9 @@ pub fn run() {
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;
+                if optimization::notices::startup(&st).is_err() {
+                    eprintln!("council: could not recover worker notifications");
+                }
             });
             Ok(())
         })

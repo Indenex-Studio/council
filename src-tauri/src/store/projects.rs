@@ -650,13 +650,13 @@ impl Store {
     }
 
     pub(crate) fn finish_cloud_launch(&self, id: &str, session: Option<&str>, error: Option<&str>) -> Result<()> {
-        let n = self.conn().execute(
+        let n = self.status_write(id, None, |c| c.execute(
             "UPDATE threads SET status=CASE WHEN ?3 IS NULL THEN 'cloud_pending' ELSE 'failed' END,
                 error=?3, updated_at=?4
              WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
              AND (?3 IS NOT NULL OR (session_id=?2 AND ?2 IS NOT NULL))",
             params![id, session, error, now_ms()],
-        )?;
+        ))?;
         if n != 1 { bail!("Cannot confirm Claude launch persistence. Check claude.ai/code before retrying"); }
         Ok(())
     }
@@ -670,11 +670,11 @@ impl Store {
     }
 
     pub(crate) fn mark_worker_done(&self, id: &str, generation: i64) -> Result<()> {
-        let n = self.conn().execute(
+        let n = self.status_write(id, None, |c| c.execute(
             "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
              WHERE id=?1 AND generation=?3 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
             params![id, now_ms(), generation],
-        )?;
+        ))?;
         if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
         Ok(())
     }
@@ -807,12 +807,12 @@ impl Store {
     }
 
     pub(crate) fn fail_local_start(&self, t: &Thread, message: &str) -> Result<bool> {
-        Ok(self.conn().execute(
+        Ok(self.status_write(&t.id, None, |c| c.execute(
             "UPDATE threads SET status='failed',error=?4,last_activity=NULL,updated_at=?5
              WHERE id=?1 AND generation=?2 AND status=?3 AND status IN ('queued','starting')
                AND kind='worker' AND cloud=0 AND session_id IS NULL",
             params![t.id, t.generation, t.status, message, now_ms()],
-        )? == 1)
+        ))? == 1)
     }
 
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
@@ -833,12 +833,38 @@ impl Store {
 
     // A late process must never write progress into its successor's snapshot.
     pub fn set_run_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>) -> Result<bool> {
-        Ok(self.conn().execute(
+        self.set_turn_status(id, generation, status, error, None)
+    }
+
+    pub(crate) fn set_turn_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>, turn: Option<&str>) -> Result<bool> {
+        Ok(self.status_write(id, turn, |c| c.execute(
             "UPDATE threads SET status=?3, error=?4, updated_at=?5,
              last_activity=CASE WHEN ?3 IN ('working','waiting_for_you') THEN last_activity ELSE NULL END
              WHERE id=?1 AND generation=?2",
             params![id, generation, status, error, now_ms()],
-        )? == 1)
+        ))? == 1)
+    }
+
+    pub(crate) fn thread_in(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Thread> {
+        c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?"), [id], thread_row)
+    }
+
+    fn status_write(&self, id: &str, turn: Option<&str>,
+        write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>) -> Result<usize> {
+        let mut c = self.conn();
+        if !self.handoffs.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(write(&c)?);
+        }
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = write(&tx)?;
+        if n == 1 {
+            let t = Self::thread_in(&tx, id)?;
+            if t.kind == "worker" {
+                crate::optimization::notices::capture(&tx, &t, turn)?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     // A local observation must not advance the worker's progress timestamp.
@@ -954,11 +980,11 @@ impl Store {
     }
 
     pub(crate) fn fail_cloud_start(&self, t: &Thread, message: &str) -> Result<bool> {
-        Ok(self.conn().execute(
+        Ok(self.status_write(&t.id, None, |c| c.execute(
             "UPDATE threads SET status='failed',error=?3,updated_at=?4
              WHERE id=?1 AND generation=?2 AND cloud=1 AND status='starting'",
             params![t.id, t.generation, message, now_ms()],
-        )? == 1)
+        ))? == 1)
     }
 
     /// SQLite serializes competing writes, including launches from another connection.

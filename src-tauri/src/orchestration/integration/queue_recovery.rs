@@ -1,7 +1,7 @@
 //! Real MCP admission and supervisor hooks, with the repository's fake stdio transport.
 use super::*;
 use crate::mcp::{Grant, Owner};
-use crate::optimization::admission;
+use crate::optimization::{admission, notices};
 use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
@@ -270,4 +270,172 @@ async fn failed_queue_admission_signals_after_commit_and_never_retries() {
     coordinator::on_status(&st, &st.sink(), &event).await;
     assert_eq!(st.store.thread(&id).unwrap().generation, 0);
     assert!(rx.try_recv().is_err());
+}
+
+fn seat(st: &AppState, project: &str) -> Thread {
+    let p = st.store.project(project).unwrap();
+    st.store
+        .create_thread_kind(
+            project,
+            "Seat",
+            "fixture",
+            "codex",
+            p.coordinator_account_id.as_deref().unwrap(),
+            None,
+            "read_only",
+            "user",
+            "coordinator",
+        )
+        .unwrap()
+}
+
+async fn register_seat(
+    st: &AppState,
+    c: &Thread,
+) -> tokio::sync::mpsc::UnboundedReceiver<worker::Cmd> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(
+        c.id.clone(),
+        worker::Registration::fixture(c.generation, tx),
+    );
+    rx
+}
+
+#[tokio::test]
+async fn busy_coordinator_recovers_a_single_batch_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    let other = seat(&st, &projects[1]);
+    let successful = worker_row(&st, &projects[0], &account);
+    let failed = worker_row(&st, &projects[0], &account);
+    let passive = worker_row(&st, &projects[0], &account);
+    let stale = worker_row(&st, &projects[0], &account);
+    st.store
+        .set_turn_status(&successful.id, 0, "idle", None, Some("turn-1"))
+        .unwrap();
+    st.store
+        .set_turn_status(
+            &failed.id,
+            0,
+            "failed",
+            Some("private diagnosis"),
+            Some("turn-2"),
+        )
+        .unwrap();
+    st.store
+        .set_run_status(&passive.id, 0, "idle", None)
+        .unwrap();
+    st.store
+        .set_turn_status(&stale.id, 0, "idle", None, Some("old-turn"))
+        .unwrap();
+    st.store
+        .set_run_status(&stale.id, 0, "working", None)
+        .unwrap();
+    assert!(!st
+        .store
+        .set_turn_status(&stale.id, 1, "failed", None, Some("stale"))
+        .unwrap());
+    assert!(notices::pending(&st, &projects[0]));
+    assert!(!notices::pending(&st, &projects[1]));
+    assert!(notices::take(&st, &st.sink(), &c).is_none(), "busy");
+    let path = root.path().join("pending.sqlite");
+    st.store.snapshot_to(&path).unwrap();
+    let st = Arc::new(AppState::new(
+        st.paths.clone(),
+        Store::open(&path).unwrap(),
+        st.settings(),
+    ));
+    st.store.mark_threads_interrupted().unwrap();
+    let mut messages = register_seat(&st, &c).await;
+    st.store
+        .set_run_status(&c.id, c.generation, "idle", None)
+        .unwrap();
+    notices::startup(&st).unwrap();
+    notices::startup(&st).unwrap();
+    let Some(worker::Cmd::Send(batch)) =
+        tokio::time::timeout(Duration::from_secs(2), messages.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected one notification")
+    };
+    assert!(
+        batch.contains("Thread 1 finished") && batch.contains("Thread 2 failed"),
+        "{batch}"
+    );
+    assert!(
+        !batch.contains("Thread 3") && !batch.contains("Thread 4") && !batch.contains("private")
+    );
+    coordinator::wake(&st, &st.sink(), &c).await;
+    assert!(messages.try_recv().is_err());
+    assert_eq!(st.store.items(&c.id, None).unwrap().len(), 1);
+    assert!(st.store.items(&other.id, None).unwrap().is_empty());
+    assert!(!notices::pending(&st, &projects[0]));
+}
+
+#[tokio::test]
+async fn claim_and_notice_writes_are_atomic() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    let parent = worker_row(&st, &projects[0], &account);
+    let id = dependent(&st, &parent).await;
+    st.store.conn().execute_batch(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON optimization_notice BEGIN SELECT RAISE(ABORT,'fixture'); END;
+         CREATE TRIGGER reject_binding BEFORE INSERT ON optimization_dispatch BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(st
+        .store
+        .set_turn_status(&parent.id, 0, "idle", None, Some("turn"))
+        .is_err());
+    assert_eq!(st.store.thread(&parent.id).unwrap().status, "starting");
+    assert!(!notices::pending(&st, &c.project_id));
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    assert!(admission::claim(&st, &st.store.thread(&id).unwrap()).is_err());
+    let phase: String = st
+        .store
+        .conn()
+        .query_row(
+            "SELECT phase FROM optimization_work_queue WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "queued");
+}
+
+#[tokio::test]
+async fn failure_releases_other_project_while_its_dependent_stays_held() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    st.settings.write().unwrap().max_workers = 1;
+    let c = seat(&st, &projects[0]);
+    let mut messages = register_seat(&st, &c).await;
+    let failed = worker_row(&st, &projects[0], &account);
+    let blocked = dependent(&st, &failed).await;
+    let parent = worker_row(&st, &projects[1], &account);
+    let ready = dependent(&st, &parent).await;
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert_eq!(st.store.thread(&ready).unwrap().generation, 0);
+    projects::start_supervisor(st.clone());
+    assert!(st
+        .store
+        .set_turn_status(&failed.id, 0, "failed", None, Some("failure"))
+        .unwrap());
+    projects::status_changed(&st, &failed.id, "starting", "failed");
+    wait_session(&st, &ready, "claude-session").await;
+    assert_eq!(st.store.thread(&blocked).unwrap().generation, 0);
+    assert!(
+        messages.try_recv().is_err(),
+        "busy coordinator must not be interrupted"
+    );
+    assert!(notices::pending(&st, &projects[0]));
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+    projects::status_changed(&st, &c.id, "starting", "idle");
+    let msg = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+        .await
+        .unwrap();
+    assert!(matches!(msg, Some(worker::Cmd::Send(_))));
+    projects::stop(&st, &ready).await.unwrap();
 }

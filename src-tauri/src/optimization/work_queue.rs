@@ -27,7 +27,15 @@
 //!    and a fresh input revision. On [Change::Applied] wake the scheduler.
 //!    Repeat [inspect] on recovery or gate changes. It derives readiness
 //!    directly from the committed rows, so a missing wakeup loses no work.
-//! 4. To disable, stop claiming and reconcile outstanding attempts. Leave
+//! 4. For T224, a recheck proposal is a hint. Match the project, owner,
+//!    task, current version and registered worker before accepting verified
+//!    success. Keep the original queue attempt across worker reconnects. The
+//!    worker generation, journal sequence and output SHA never substitute for
+//!    the queue generation or input revision. Use [record_completion_in] or
+//!    [claim_next_in] when the host needs to commit related state atomically.
+//!    Signal only after commit. T226 must exclude these tasks from its other
+//!    dispatcher.
+//! 5. To disable, stop claiming and reconcile outstanding attempts. Leave
 //!    the table intact. Never feed unresolved work to a second dispatcher.
 
 use anyhow::{ensure, Result};
@@ -478,7 +486,17 @@ pub fn inspect(db: &Connection, host: &impl Host) -> Result<Vec<Decision>> {
 /// [begin_launch]. A duplicate wakeup must call this again with fresh evidence.
 pub fn claim_next(db: &mut Connection, host: &impl Host) -> Result<Option<Entry>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let decisions = inspect(&tx, host)?;
+    let claim = claim_next_in(&tx, host)?;
+    tx.commit()?;
+    Ok(claim)
+}
+
+/// Host-transaction variant of [claim_next]. Start an IMMEDIATE transaction
+/// under the registry lock. Persist the returned attempt with the host worker
+/// in the same transaction. Discard it on rollback or commit failure. Call
+/// [begin_launch] only after commit, never from within this transaction.
+pub fn claim_next_in(tx: &Transaction<'_>, host: &impl Host) -> Result<Option<Entry>> {
+    let decisions = inspect(tx, host)?;
     let mut heads = BTreeMap::new();
     for (i, decision) in decisions.iter().enumerate() {
         if let Status::Ready(rank) = decision.status {
@@ -492,9 +510,8 @@ pub fn claim_next(db: &mut Connection, host: &impl Host) -> Result<Option<Entry>
         return Ok(None);
     };
     let mut work = decisions[i].work.clone();
-    work.generation = save(&tx, &work, Phase::Unsent, work.starts)?;
+    work.generation = save(tx, &work, Phase::Unsent, work.starts)?;
     work.phase = Phase::Unsent;
-    tx.commit()?;
     Ok(Some(work))
 }
 
@@ -579,8 +596,18 @@ pub fn reconcile(
     attempt: &Attempt,
     observed: Observation<'_>,
 ) -> Result<Change> {
-    use Phase::*;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let change = reconcile_in(&tx, attempt, observed)?;
+    tx.commit()?;
+    Ok(change)
+}
+
+fn reconcile_in(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    observed: Observation<'_>,
+) -> Result<Change> {
+    use Phase::*;
     let work = {
         let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
         let mut rows = stmt.query(params![attempt.project, attempt.id])?;
@@ -619,8 +646,7 @@ pub fn reconcile(
     let first_start = matches!(work.phase, Uncertain | LaunchUnknown)
         && matches!(phase, Running | WorkerDied | Done);
     let starts = work.starts + i64::from(first_start);
-    save(&tx, &work, phase, starts)?;
-    tx.commit()?;
+    save(tx, &work, phase, starts)?;
     Ok(match phase.remedy() {
         Some(action) => Change::Stalled {
             owner: work.task.owner,
@@ -641,6 +667,19 @@ pub fn record_completion(
     current_revision: &str,
 ) -> Result<Change> {
     reconcile(db, attempt, Observation::Completed { current_revision })
+}
+
+/// Host-transaction variant of [record_completion]. Use an IMMEDIATE
+/// transaction to persist verified success with the matching source mutation
+/// or durable handoff consumption. Revalidate the source identity and version
+/// in that transaction. On error roll back. [Change::Applied] is provisional
+/// until commit and [Change::Stale] must never release a dependent.
+pub fn record_completion_in(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    current_revision: &str,
+) -> Result<Change> {
+    reconcile_in(tx, attempt, Observation::Completed { current_revision })
 }
 
 #[cfg(test)]
@@ -1134,6 +1173,135 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_write")?;
         assert_eq!(record_completion(&mut db, &a, REV)?, Change::Applied);
         assert_eq!(claim(&mut db)?.id, "child");
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_consumption_and_child_claim_commit_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("handoff.sqlite");
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        let host = Fake::default();
+        enqueue(
+            &mut db,
+            &[task("p", "parent", &[]), task("p", "child", &["parent"])],
+            &host,
+        )?;
+        let parent = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &parent, &host)?);
+        // Simulate T224's version-checked consumption and T226's durable
+        // worker mapping without installing either host's schema.
+        db.execute_batch(
+            "CREATE TABLE fixture(version INTEGER, child_generation INTEGER);
+                          INSERT INTO fixture VALUES(42, NULL);",
+        )?;
+        let reader = Connection::open(&path)?;
+        let saved = || {
+            reader.query_row("SELECT version,child_generation FROM fixture", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+        };
+
+        for expected in [41, 42] {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Applied);
+            let child = claim_next_in(&tx, &host)?.unwrap();
+            assert_eq!(child.task.id, "child");
+            assert_eq!(child.generation, 1);
+            let count = tx.execute(
+                "UPDATE fixture SET version=version+1, child_generation=? WHERE version=?",
+                params![child.generation, expected],
+            )?;
+
+            // No external observer can see a partial handoff.
+            assert_eq!(saved()?, (42, None));
+            let before = entries(&reader)?;
+            assert_eq!(before[0].phase, Phase::Uncertain);
+            assert_eq!(before[1].phase, Phase::Queued);
+            if expected == 41 {
+                assert_eq!(count, 0);
+                tx.rollback()?;
+                assert_eq!(entries(&reader)?, before);
+                assert!(!begin_launch(&mut db, &child.attempt(), &host)?);
+            } else {
+                assert_eq!(count, 1);
+                tx.commit()?;
+            }
+        }
+        assert_eq!(saved()?, (43, Some(1)));
+        let after = entries(&reader)?;
+        assert_eq!(after[0].phase, Phase::Done);
+        assert_eq!(after[1].phase, Phase::Unsent);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Unchanged);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        tx.commit()?;
+        assert!(begin_launch(&mut db, &after[1].attempt(), &host)?);
+        assert!(!begin_launch(&mut db, &after[1].attempt(), &host)?);
+        Ok(())
+    }
+
+    #[test]
+    fn completion_requires_original_attempt_and_current_input_after_reconnect() -> Result<()> {
+        let mut db = setup(&[task("p", "parent", &[]), task("p", "child", &["parent"])])?;
+        let host = Fake::default();
+        let a = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &a, &host)?);
+        reconcile(&mut db, &a, Observation::Running)?;
+        reconcile(&mut db, &a, Observation::Missing)?;
+        reconcile(&mut db, &a, Observation::Running)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Neither a queued worker's zero generation nor a new monitor's
+        // generation identifies the original claim. OTHER is the output SHA.
+        for generation in [0, 42] {
+            let worker = Attempt {
+                generation,
+                ..a.clone()
+            };
+            assert_eq!(record_completion_in(&tx, &worker, REV)?, Change::Stale);
+        }
+        assert_eq!(record_completion_in(&tx, &a, OTHER)?, Change::Stale);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        assert_eq!(entries(&tx)?[0].starts, 1);
+        assert_eq!(record_completion_in(&tx, &a, REV)?, Change::Applied);
+        tx.commit()?;
+        assert_eq!(claim(&mut db)?.id, "child");
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_of_waiting_tasks_does_not_hide_another_projects_release() -> Result<()> {
+        let mut tasks = vec![task("a", "root", &[])];
+        for n in 0..32 {
+            tasks.push(task("a", &format!("child-{n}"), &["root"]));
+        }
+        tasks.extend([task("b", "root", &[]), task("b", "child-0", &["root"])]);
+        let mut db = setup(&tasks)?;
+        let host = Fake::default();
+        let waiting_on = claim(&mut db)?;
+        assert_eq!(waiting_on.project, "a");
+        assert!(begin_launch(&mut db, &waiting_on, &host)?);
+        let ready = claim(&mut db)?;
+        assert_eq!(ready.project, "b");
+        assert!(begin_launch(&mut db, &ready, &host)?);
+        // The host committed success but lost the notification.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &ready, REV)?, Change::Applied);
+        tx.commit()?;
+        let child = claim(&mut db)?;
+        assert_eq!(
+            (child.project.as_str(), child.id.as_str()),
+            ("b", "child-0")
+        );
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(
+            inspect(&db, &host)?
+                .iter()
+                .filter(|d| matches!(d.status, Status::Waiting(_)))
+                .count(),
+            32
+        );
         Ok(())
     }
 

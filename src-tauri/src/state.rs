@@ -39,6 +39,7 @@ pub struct AppState {
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Notes for each project's coordinator, held until it can take them.
     pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
+    pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes admission. A heartbeat can continue past a page of held workers.
@@ -51,6 +52,9 @@ pub type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(paths: Paths, store: Store, settings: Settings) -> Self {
+        if crate::optimization::notices::configure(&store, settings.heartbeat_minutes > 0).is_err() {
+            eprintln!("council: durable worker notices unavailable");
+        }
         Self {
             paths,
             store,
@@ -68,6 +72,7 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             pending_notes: Default::default(),
+            notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
             selftest: crate::selftest::mode(),

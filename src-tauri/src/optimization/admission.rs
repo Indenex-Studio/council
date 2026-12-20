@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn init(store: &Store) -> Result<()> {
+pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
     queue::init(&c)?;
     c.execute_batch(
@@ -27,7 +27,7 @@ fn init(store: &Store) -> Result<()> {
 
 // The input is the immutable assignment, not a claim about the output
 // revision or a moving git ref. Include even dependencies outside this queue.
-fn revision(t: &Thread, facts: &Value) -> String {
+pub(super) fn revision(t: &Thread, facts: &Value) -> String {
     let input = json!([
         t.project_id,
         t.id,
@@ -272,20 +272,26 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
         observe(st, &parent)?;
     }
     let host = evidence(st, t)?;
-    let Some(entry) = queue::claim_next(&mut store.conn(), &host)? else {
-        return Ok(false);
-    };
-    let attempt = entry.attempt();
     // Claude web has a receipt but no local worker registration.
     let generation = t.generation + i64::from(!t.cloud || t.backend != "claude");
-    let prepared = (|| -> Result<bool> {
-        let n = store.conn().execute(
+    let attempt = {
+        let mut c = store.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(entry) = queue::claim_next_in(&tx, &host)? else {
+            return Ok(false);
+        };
+        let attempt = entry.attempt();
+        let n = tx.execute(
             "INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
              SELECT id,project_id,?3,?4,?5 FROM threads WHERE id=?1 AND project_id=?2 AND status='queued' AND generation=0
              ON CONFLICT(id) DO UPDATE SET attempt=excluded.attempt WHERE attempt < excluded.attempt AND revision=excluded.revision",
             params![t.id,t.project_id,attempt.input_revision,attempt.generation,generation],
         )?;
         ensure!(n == 1, "Queue claim changed");
+        tx.commit()?;
+        attempt
+    };
+    let prepared = (|| -> Result<bool> {
         let fresh = evidence(st, t)?;
         queue::begin_launch(&mut store.conn(), &attempt, &fresh)
     })();
@@ -294,6 +300,18 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
         queue::reconcile(&mut store.conn(), &attempt, Observation::AbandonedUnsent)?;
     }
     prepared
+}
+
+pub(super) fn complete(tx: &rusqlite::Transaction<'_>, t: &Thread, revision: &str) -> Result<()> {
+    let saved = tx.query_row(
+        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?",
+        params![t.project_id,t.id,t.generation],
+        |r| Ok(Attempt { project:t.project_id.clone(),id:t.id.clone(),input_revision:r.get(0)?,generation:r.get(1)? }),
+    ).optional()?;
+    if let Some(a) = saved {
+        queue::record_completion_in(tx, &a, revision)?;
+    }
+    Ok(())
 }
 
 /// Before any supervisor can send, recover only rights that provably have

@@ -4,6 +4,7 @@
 use super::{status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
+use crate::optimization::notices;
 use crate::state::AppState;
 use crate::store::{Item, Project, Thread};
 use anyhow::{bail, Context, Result};
@@ -271,17 +272,21 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         return;
     }
     let notes = take_notes(st, &t.project_id);
-    if notes.is_empty() {
+    if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
-    let text = notes.join("\n");
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
+        let mut messages = notes.clone();
+        if let Some(batch) = notices::take(st, sink, &t) {
+            messages.push(batch);
+        }
+        if messages.is_empty() { return Ok(()) }
         for n in &notes {
             let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
             emit_item(sink, &it);
         }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone())).await
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(messages.join("\n"))).await
     }
     .await;
     if let Err(e) = started {
@@ -292,16 +297,21 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
-    let notes = take_notes(st, &coordinator.project_id);
-    if notes.is_empty() {
-        return;
-    }
+    let mut notes = take_notes(st, &coordinator.project_id);
     for n in &notes {
         if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
             emit_item(sink, &it);
         }
     }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n"))).await;
+    if let Some(batch) = notices::take(st, sink, coordinator) {
+        notes.push(batch);
+    }
+    if !notes.is_empty() {
+        let workers = st.workers.lock().await;
+        if let Some(seat) = workers.get(&coordinator.id) {
+            let _ = seat.send_for_generation(coordinator.generation, super::worker::Cmd::Send(notes.join("\n")));
+        }
+    }
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -363,7 +373,13 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 _ => None,
             };
             if let Some(w) = what {
-                note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                if notices::enabled(st) && matches!(ch.new.as_str(), "idle" | "failed" | "usage_limit") {
+                    if notices::pending(st, &t.project_id) {
+                        notices::schedule(st, &t.project_id);
+                    }
+                } else {
+                    note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                }
                 if matches!(ch.new.as_str(), "idle" | "failed" | "waiting_for_you" | "usage_limit") {
                     let head = match ch.new.as_str() {
                         "idle" => "Worker finished",

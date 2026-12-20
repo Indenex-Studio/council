@@ -316,13 +316,18 @@ impl Ctx {
     }
 
     fn set_status(&mut self, s: &str, error: Option<&str>) {
+        self.transition(s, error, false);
+    }
+
+    fn transition(&mut self, s: &str, error: Option<&str>, completed: bool) {
         if self.status == s && error.is_none() {
             return;
         }
-        let old = std::mem::replace(&mut self.status, s.to_string());
-        if !self.st.store.set_run_status(&self.thread_id, self.generation, s, error).unwrap_or(false) {
+        let turn = (completed || matches!(s, "failed" | "usage_limit")).then_some(self.stream_turn.as_str());
+        if !self.st.store.set_turn_status(&self.thread_id, self.generation, s, error, turn).unwrap_or(false) {
             return;
         }
+        let old = std::mem::replace(&mut self.status, s.to_string());
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
@@ -358,7 +363,8 @@ impl Ctx {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
-                self.set_status(s, None);
+                let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
+                self.transition(s, None, completed);
             }
         }
         match e {
