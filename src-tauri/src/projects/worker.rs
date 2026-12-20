@@ -10,6 +10,7 @@
 use super::status;
 use crate::orchestration::events;
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
+use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{now_ms, CloudMonitor, Item, Thread};
@@ -1204,16 +1205,6 @@ async fn report_branch(ctx: &Ctx) {
         }
         Err(_) => {}
     }
-}
-
-fn rejected_busy(message: &str) -> bool {
-    message.lines().any(|l| l.trim().trim_start_matches("Error: ").eq_ignore_ascii_case("remote thread already has an active turn"))
-}
-
-fn stream_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    ["stream ended", "stream disconnected", "reconnect", "connection reset", "timed out", "transport error"]
-        .iter().any(|s| lower.contains(s))
 }
 
 // Only use the documented prompt-bearing interface. A cloud flag alone

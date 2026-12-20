@@ -59,7 +59,9 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
     let sink = st.sink();
     for id in ids {
         let Ok(t) = st.store.thread(&id) else { continue };
-        if t.kind != "worker" {
+        // Historical reviews are observed on local reads only. Even a
+        // coordinator note can wake a model, so skip the resume loop entirely.
+        if t.kind != "worker" || t.codex_history_only() {
             continue;
         }
         if claude_cloud::applies(&t) {
@@ -895,6 +897,7 @@ pub(crate) fn verify_review_sha(expected: Option<&str>, head: &str) -> Result<()
 /// Release a claimed issue: remove the labels and comment where the work stands.
 pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: &str) -> Result<()> {
     let t = st.store.thread(thread_id)?;
+    if t.codex_history_only() { bail!("Read-only Codex history cannot release issues"); }
     let project = st.store.project(&t.project_id)?;
     let (Some(issue), Some(repo)) = (t.issue, project.github_repo) else { bail!("This worker isn't working on a GitHub issue") };
     let where_ = if where_.trim().is_empty() { format!("Work so far is on branch {}.", t.branch.clone().unwrap_or_default()) } else { where_.to_string() };
@@ -905,7 +908,9 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 }
 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
-    if claude_cloud::applies(&st.store.thread(thread_id)?) {
+    let target = st.store.thread(thread_id)?;
+    if target.codex_history_only() { bail!("Read-only Codex history has no running worker"); }
+    if claude_cloud::applies(&target) {
         bail!("Stop or interrupt Claude manually at https://claude.ai/code. Council cannot cancel web sessions.");
     }
     let w = st.workers.lock().await;
@@ -963,6 +968,22 @@ fn enqueue_registered(st: &AppState, sink: &Sink, thread: &Thread, entry: &worke
 /// needs its own explicit action against the currently displayed generation.
 pub async fn recover_cloud(st: &AppState, sink: &Sink, id: &str, generation: i64, item_id: &str, expected: &str) -> Result<()> {
     let workers = st.workers.lock().await;
+    let t = st.store.thread(id)?;
+    if t.codex_history_only() {
+        // No sender exists for this observer. The store also binds the
+        // transition to the oldest row and its session, account and environment.
+        if expected != "cloud_uncertain" || t.generation != generation
+            || t.cloud_monitor.is_none() || workers.contains_key(id)
+        {
+            bail!("Only a confirmed uncertain message can be acknowledged in read-only history");
+        }
+        st.store.check_worker_target(&t, None)?;
+        crate::orchestration::events::cloud_request(&st.store, &t)?;
+        let item = st.store.cloud_transition(id, generation, item_id, "cloud_uncertain", "cloud_acknowledged")?;
+        emit(sink, id, "item_updated", json!({"item": item, "generation": generation,
+            "project_id": t.project_id, "account_id": t.account_id}));
+        return Ok(());
+    }
     let entry = workers.get(id).context("Restore the cloud monitor first")?;
     entry.check_generation(generation)?;
     let next = match expected {
@@ -1066,6 +1087,15 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
     }
     let _guard = Guard(thread_id.to_string());
     let thread = st.store.thread(thread_id)?;
+    if thread.codex_history_only() && message.is_none() {
+        // Refresh only the retained view. No registration, account lookup,
+        // launcher preparation, status transition or coordinator wakeup.
+        let monitor = thread.cloud_monitor.context("No confirmed Codex task history")?;
+        emit(&sink, thread_id, "cloud_monitor", json!({"monitor":monitor,
+            "session_id":thread.session_id, "generation":thread.generation,
+            "project_id":thread.project_id, "account_id":thread.account_id}));
+        return Ok(());
+    }
     if thread.cloud {
         cloud::check_profile(&thread.profile)?;
         st.store.require_cloud_session(&thread)?;
@@ -2155,9 +2185,10 @@ mod tests {
             assert!(effective_instructions(&st, &saved).unwrap_err().to_string().contains("unsupported"));
             assert!(st.store.require_cloud_session(&saved).is_err());
             assert!(worker_spec(&st, &saved).await.is_err());
-            for msg in [None, Some("retry".into())] {
-                assert!(resume(st.clone(), sink.clone(), &t.id, msg).await.unwrap_err().to_string().contains("unsupported"));
-            }
+            let passive = resume(st.clone(), sink.clone(), &t.id, None).await;
+            if kind == BackendKind::Codex { passive.unwrap(); }
+            else { assert!(passive.unwrap_err().to_string().contains("unsupported")); }
+            assert!(resume(st.clone(), sink.clone(), &t.id, Some("retry".into())).await.unwrap_err().to_string().contains("unsupported"));
             assert!(send(st.clone(), sink, &t.id, "more", "Coordinator").await.unwrap_err().to_string().contains("unsupported"));
             assert_eq!(st.store.items(&t.id, None).unwrap().len(), before);
             assert!(!is_running(&st, &t.id).await);

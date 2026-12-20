@@ -110,6 +110,7 @@ pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
 // A detached observer still uses "working" for silence warnings. Keep
 // counting actual launches, including live turns with a dropped stream.
 fn holds_slot(t: &Thread) -> bool {
+    if t.codex_history_only() { return false; }
     if t.cloud && t.backend == "codex" && t.status == "working"
         && t.cloud_monitor.as_ref().is_some_and(|m| m.passive)
     {

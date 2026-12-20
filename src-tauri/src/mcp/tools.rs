@@ -275,7 +275,15 @@ fn with_cloud_progress(t: &Thread, mut row: Value, now: i64) -> Value {
         let monitor = t.cloud_monitor.as_ref();
         let age = monitor.and_then(|m| m.progress_age_minutes(now));
         row["local_status"] = json!(t.status);
-        if t.status == "working" {
+        if t.codex_history_only() {
+            row["history_only"] = json!(true);
+            row["status"] = json!("unknown");
+            row["last_recorded_turn"] = json!(match monitor.map(|m| m.state.as_str()) {
+                Some("completed") => "completed",
+                Some("failed") => "failed",
+                _ => "unknown",
+            });
+        } else if t.status == "working" {
             row["status"] = json!(match monitor.map(|m| m.state.as_str()) {
                 Some("live") => "live",
                 Some("busy") => "busy_at_last_attempt",

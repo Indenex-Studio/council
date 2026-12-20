@@ -378,6 +378,18 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
     }
 }
 
+// Use the same evidence for live and retained cloud events. Neither a
+// busy rejection nor a transport diagnostic is a terminal turn failure.
+pub(crate) fn rejected_busy(message: &str) -> bool {
+    message.lines().any(|l| l.trim().trim_start_matches("Error: ").eq_ignore_ascii_case("remote thread already has an active turn"))
+}
+
+pub(crate) fn stream_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["stream ended", "stream disconnected", "reconnect", "connection reset", "timed out", "transport error"]
+        .iter().any(|s| lower.contains(s))
+}
+
 /// `codex exec --json` line.
 pub fn parse_exec_line(line: &str) -> Vec<BackendEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };

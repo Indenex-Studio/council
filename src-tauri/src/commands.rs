@@ -1025,6 +1025,7 @@ pub async fn thread_release(st: State<'_, Shared>, id: String, note: String) -> 
 #[tauri::command]
 pub async fn thread_pr_state(st: State<'_, Shared>, id: String) -> R<Option<github::PrState>> {
     let t = st.store.thread(&id).map_err(err)?;
+    if t.codex_history_only() { return Ok(None); }
     match t.pr_url {
         Some(u) => Ok(Some(github::pr_state(&st, &u).await.map_err(err)?)),
         None => Ok(None),

@@ -156,6 +156,17 @@ pub struct Thread {
     pub cloud_env: Option<String>,
 }
 
+impl Thread {
+    pub(crate) fn codex_history_only(&self) -> bool {
+        self.kind == "worker" && self.cloud && self.backend == "codex" && self.profile == "read_only"
+    }
+}
+
+fn valid_codex_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Item {
     pub id: String,
@@ -207,6 +218,7 @@ impl Store {
                  AND status IN ('cloud_pending','cloud_rejected','cloud_uncertain'))
                  THEN 'cloud_pending' ELSE 'cloud_queued' END,?6
              FROM threads WHERE id=?5 AND generation=?7 AND cloud=1 AND backend='codex'
+               AND profile IN ('edit_in_worktree','edit_and_push')
                AND cloud_phase='sent' AND length(trim(session_id))>0
                AND session_id=?8 AND account_id=?9 AND cloud_env IS ?10 AND status!='done'
              RETURNING {ITEM_COLS}"),
@@ -224,6 +236,12 @@ impl Store {
              AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
              AND EXISTS (SELECT 1 FROM threads WHERE id=?3 AND generation=?5 AND cloud=1 AND backend='codex'
                 AND cloud_phase='sent' AND length(trim(session_id))>0 AND status!='done'
+                AND (profile IN ('edit_in_worktree','edit_and_push') OR
+                     (profile='read_only' AND kind='worker' AND ?4='cloud_uncertain'
+                      AND ?1='cloud_acknowledged' AND status IN ('stopped','idle','failed','usage_limit')
+                      AND started_at IS NOT NULL AND length(trim(reserved_repo))>0
+                      AND length(trim(account_id))>0 AND EXISTS (
+                          SELECT 1 FROM accounts a WHERE a.id=threads.account_id AND a.kind='codex')))
                 AND session_id=json_extract(thread_items.data,'$.session')
                 AND account_id=json_extract(thread_items.data,'$.account')
                 AND json_type(thread_items.data,'$.env') IN ('text','null')
@@ -314,6 +332,81 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     })
 }
 const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";
+
+// Display a local observer for historical Codex reviews. Never write a
+// reconstructed observation back over the original snapshot or raw events.
+fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Thread> {
+    use crate::backends::codex::{rejected_busy, stream_error};
+    let mut t = thread_row(r)?;
+    if !t.codex_history_only() { return Ok(t); }
+    t.last_activity = None; // pre-monitor builds also stored local busy messages here
+    if t.error.as_deref() == Some("Council was closed while this worker was running. Resume to continue.") {
+        t.error = None;
+    }
+    let saved = t.cloud_monitor.take();
+    if r.get::<_, String>("cloud_phase")? != "sent"
+        || !t.session_id.as_deref().is_some_and(valid_codex_id) || t.generation < 0
+    {
+        return Ok(t);
+    }
+    let receipt: Option<Option<String>> = c.query_row(
+        "SELECT CASE WHEN json_type(raw,'$.thread_id')='text' THEN json_extract(raw,'$.thread_id') END
+         FROM events WHERE owner_kind='thread' AND owner_id=?1
+           AND CASE WHEN json_valid(raw) THEN json_extract(raw,'$.type')='thread.started' END
+         ORDER BY seq DESC, id DESC LIMIT 1",
+        [&t.id], |row| row.get(0),
+    ).optional()?;
+    if receipt.as_ref().is_some_and(|id| id != &t.session_id) {
+        // Preserve the timeline, but do not attribute it to a conflicting
+        // session or enable acknowledgement for that session.
+        return Ok(t);
+    }
+    let now = now_ms();
+    let mut monitor = saved.unwrap_or_default();
+    if receipt.is_some() {
+        // v0.1.47 stored exec events. Only a terminal record at the end
+        // of this session's stream certifies a previous turn outcome.
+        // Read typed fields only. A later start or malformed tail is unknown.
+        let tail: (Option<String>, i64, String) = c.query_row(
+            "WITH tail AS (
+                SELECT raw, ts FROM events WHERE owner_kind='thread' AND owner_id=?1
+                ORDER BY seq DESC, id DESC LIMIT 1
+             ) SELECT CASE WHEN json_valid(raw) THEN CAST(json_extract(raw,'$.type') AS TEXT) END,
+               ts, CASE WHEN NOT json_valid(raw) THEN '' WHEN json_extract(raw,'$.type')='turn.failed'
+                   THEN CAST(coalesce(json_extract(raw,'$.error.message'),json_extract(raw,'$.message'),'') AS TEXT)
+                   ELSE '' END FROM tail",
+            [&t.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let (event, at, message) = tail;
+        if at > monitor.last_event.unwrap_or(0) && at <= now {
+            monitor.state = match event.as_deref() {
+                Some("turn.completed") => "completed",
+                Some("turn.failed") if !rejected_busy(&message) && !stream_error(&message) => "failed",
+                _ => "unknown",
+            }.into();
+            if monitor.state != "unknown" { monitor.last_event = Some(at); }
+        }
+    }
+    monitor.last_activity = monitor.last_activity.filter(|at| *at > 0 && *at <= now);
+    if monitor.last_activity.is_none() {
+        // Use the whole local timeline, independent of the visible page.
+        // System notes, busy checks and user prompts are not progress.
+        monitor.last_activity = c.query_row(
+            "SELECT max(created_at) FROM thread_items WHERE thread_id=?1
+             AND kind IN ('assistant','tool') AND created_at BETWEEN 1 AND ?2",
+            params![t.id, now], |row| row.get(0),
+        )?;
+    }
+    if monitor.last_event.is_some_and(|at| at <= 0 || at > now || monitor.last_activity.is_some_and(|last| last > at))
+        || !matches!(monitor.state.as_str(), "completed" | "failed")
+    {
+        monitor.state = "unknown".into();
+    }
+    monitor.passive = true;
+    monitor.disconnected = true;
+    t.cloud_monitor = Some(monitor);
+    Ok(t)
+}
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -524,8 +617,9 @@ impl Store {
     }
 
     pub fn thread(&self, id: &str) -> Result<Thread> {
-        self.conn()
-            .query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"), params![id], thread_row)
+        let c = self.conn();
+        c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id = ?1"),
+            params![id], |r| thread_with_history(&c, r))
             .optional()?
             .with_context(|| format!("no thread with id {id}"))
     }
@@ -557,8 +651,8 @@ impl Store {
 
     pub fn threads(&self, project_id: Option<&str>) -> Result<Vec<Thread>> {
         let c = self.conn();
-        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE (?1 IS NULL OR project_id = ?1) ORDER BY number"))?;
-        let rows = st.query_map(params![project_id], thread_row)?;
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE (?1 IS NULL OR project_id = ?1) ORDER BY number"))?;
+        let rows = st.query_map(params![project_id], |r| thread_with_history(&c, r))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -688,8 +782,7 @@ impl Store {
             "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND generation=?2",
             params![id, generation], |r| r.get(0),
         )?;
-        let valid = !reported.is_empty() && reported.len() <= 256 && !reported.starts_with('-')
-            && reported.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let valid = valid_codex_id(reported);
         if !valid || saved.as_deref().is_some_and(|old| old != reported) {
             let old = saved.as_deref().unwrap_or("(none)");
             let new = if valid { reported } else { "(invalid)" };
@@ -722,6 +815,7 @@ impl Store {
         let tx = c.transaction()?;
         let t = Self::claim_run(&tx, id, account, generation)?;
         if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+        if t.codex_history_only() { bail!("Read-only Codex history cannot start a worker"); }
         let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)",
             [id], |r| r.get(0))?;
         if create {
@@ -1036,7 +1130,10 @@ impl Store {
                    WHERE cloud=1 AND backend='claude' AND status='starting' AND session_id IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
-            "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
+            "UPDATE threads SET status = 'stopped', error = CASE
+               WHEN cloud=1 AND backend='codex' AND profile='read_only' THEN NULL
+               ELSE 'Council was closed while this worker was running. Resume to continue.' END
+             WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
         )?;
         Ok(ids)

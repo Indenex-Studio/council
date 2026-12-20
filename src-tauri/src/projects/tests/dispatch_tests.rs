@@ -2,6 +2,131 @@ use super::*;
 use std::fs;
 
 #[tokio::test]
+async fn three_legacy_read_only_codex_sessions_recover_without_dispatch() {
+    use crate::mcp::{tools, Grant, Owner};
+    use crate::store::now_ms;
+    use rusqlite::params;
+    let (dir, initial, sink, p) = web_fixture();
+    let db = dir.path().join("history.sqlite");
+    let account = initial.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let coordinator = initial.store.create_thread_kind(&p.id, "Coordinator", "Observe", "codex",
+        &account.id, None, "read_only", "user", "coordinator").unwrap();
+    initial.store.set_thread_status(&coordinator.id, "stopped", None).unwrap();
+    let at = now_ms() - 65 * 60_000;
+    let saved = json!({"state":"failed","last_event":at+7,"last_activity":at,"last_check":at+9,
+        "extra_legacy_field":"preserve"}).to_string();
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let t = initial.store.insert_thread(&p.id, "Old review", "Review", "codex", &account.id,
+            None, "read_only", "user", "worker", true).unwrap();
+        let session = format!("saved-{n}");
+        initial.store.reserve_branch(&t.id, &p, &format!("codex/review-{n}"), "main").unwrap();
+        initial.store.conn().execute(
+            "UPDATE threads SET status='working',cloud_phase='sent',generation=7,session_id=?2,
+             started_at=?3,cloud_monitor=?4,last_activity='busy for 0 min' WHERE id=?1",
+            params![t.id, session, at-1, (n == 1).then_some(&saved)],
+        ).unwrap();
+        if n == 0 {
+            let old = initial.store.add_item(&t.id, "assistant", "Codex", "Saved answer", None, None, None).unwrap();
+            initial.store.conn().execute("UPDATE thread_items SET created_at=? WHERE id=?", params![at, old.id]).unwrap();
+            initial.store.add_events("thread", &t.id, &[
+                json!({"type":"thread.started","thread_id":session}).to_string(),
+                json!({"type":"turn.completed"}).to_string(),
+            ]).unwrap();
+        } else if n == 2 {
+            // Neither a busy rejection nor the local clock proves progress.
+            initial.store.add_events("thread", &t.id, &[
+                json!({"type":"thread.started","thread_id":session}).to_string(),
+                json!({"type":"turn.failed","error":{"message":"remote thread already has an active turn"}}).to_string(),
+            ]).unwrap();
+            let data = json!({"session":session,"account":account.id,"env":null});
+            for (id, status) in [("uncertain","cloud_sending"), ("held","cloud_queued")] {
+                initial.store.add_item_with_id(id, &t.id, "user", "User", id, Some(&data), Some(status), None).unwrap();
+            }
+        }
+        initial.store.add_item(&t.id, "system", "Council", "Busy", None, None, None).unwrap();
+        ids.push(t.id);
+    }
+    crate::orchestration::ipc::set_state(&initial, json!({"scope":"project",
+        "project_id":p.id,"provider":"codex","policy":{"max_parallel":0}})).unwrap();
+    let mut settings = initial.settings();
+    settings.resume_after_restart = true;
+    settings.codex_path = dir.path().join("missing-cli").display().to_string();
+    initial.store.snapshot_to(&db).unwrap();
+    drop(initial);
+    for pass in 0..2 {
+        let st = Arc::new(AppState::new(Paths::under(dir.path()), Store::open(&db).unwrap(), settings.clone()));
+        let interrupted = st.store.mark_threads_interrupted().unwrap();
+        assert_eq!(interrupted.len(), if pass == 0 { 3 } else { 0 });
+        *st.interrupted.lock().unwrap() = interrupted;
+        let before = st.store.change_count();
+        resume_interrupted(&st).await;
+        let grant = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() };
+        let rows: serde_json::Value = serde_json::from_str(&tools::call(&st, &grant, "list_workers", &json!({})).await.unwrap()).unwrap();
+        for (n, id) in ids.iter().enumerate() {
+            let view = thread_view(&st, id, Some(1), None, None).await.unwrap();
+            let t = &view.thread;
+            assert!(!view.running && t.codex_history_only());
+            assert_eq!((t.status.as_str(), t.generation), ("stopped", 7));
+            assert_eq!(t.session_id.as_ref().unwrap(), &format!("saved-{n}"));
+            let m = t.cloud_monitor.as_ref().unwrap();
+            assert!(m.passive && m.disconnected);
+            assert_eq!(m.state, ["completed", "failed", "unknown"][n]);
+            assert_eq!(m.last_activity, (n != 2).then_some(at));
+            assert_eq!(m.last_check, (n == 1).then_some(at+9));
+            assert_eq!(m.progress_age_minutes(at + 65 * 60_000), (n != 2).then_some(65));
+            let row = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap();
+            assert_eq!(row["history_only"], true);
+            assert_eq!(row["status"], "unknown");
+            assert_eq!(row["last_recorded_turn"], m.state);
+            assert_eq!(row["cloud_task"], format!("saved-{n}"));
+            resume(st.clone(), sink.clone(), id, None).await.unwrap();
+            assert!(st.store.require_cloud_session(t).is_err());
+            assert!(st.store.enqueue_codex_followup(t, "Council", "blocked").is_err());
+            assert!(send(st.clone(), sink.clone(), id, "blocked", "Council").await.is_err());
+            assert!(resume(st.clone(), sink.clone(), id, Some("blocked".into())).await.is_err());
+        }
+        assert_eq!(st.store.change_count(), before);
+        assert!(st.workers.lock().await.is_empty());
+        assert!(st.pending_notes.lock().unwrap().is_empty());
+        assert!(st.store.conn().query_row("SELECT NOT EXISTS(SELECT 1 FROM orchestration_tasks)
+            AND NOT EXISTS(SELECT 1 FROM orchestration_runs)", [], |r| r.get::<_,bool>(0)).unwrap());
+        let original: String = st.store.conn().query_row("SELECT cloud_monitor FROM threads WHERE id=?",
+            [&ids[1]], |r| r.get(0)).unwrap();
+        assert_eq!(original, saved);
+        let id = &ids[2];
+        assert!(recover_cloud(&st, &sink, id, 6, "uncertain", "cloud_uncertain").await.is_err());
+        if pass == 0 {
+            st.store.conn().execute("UPDATE threads SET cloud_env='changed' WHERE id=?", [id]).unwrap();
+            assert!(recover_cloud(&st, &sink, id, 7, "uncertain", "cloud_uncertain").await.is_err());
+            st.store.conn().execute("UPDATE threads SET cloud_env=NULL WHERE id=?", [id]).unwrap();
+            recover_cloud(&st, &sink, id, 7, "uncertain", "cloud_uncertain").await.unwrap();
+        }
+        assert!(recover_cloud(&st, &sink, id, 7, "uncertain", "cloud_uncertain").await.is_err());
+        assert!(recover_cloud(&st, &sink, id, 7, "held", "cloud_pending").await.is_err());
+        assert!(st.store.cloud_transition(id, 7, "held", "cloud_pending", "cloud_queued").is_err());
+        assert_eq!(st.store.item("uncertain").unwrap().status.as_deref(), Some("cloud_acknowledged"));
+        assert_eq!(st.store.item("held").unwrap().status.as_deref(), Some("cloud_pending"));
+        if pass == 1 {
+            // A different receipt invalidates both the outcome and the age,
+            // even when a retained assistant message is available.
+            st.store.add_events("thread", &ids[0], &[
+                json!({"type":"thread.started","thread_id":"other"}).to_string(),
+                json!({"type":"turn.completed"}).to_string(),
+            ]).unwrap();
+            let view = thread_view(&st, &ids[0], None, None, None).await.unwrap();
+            assert!(view.thread.cloud_monitor.is_none());
+            assert!(view.items.iter().any(|i| i.text == "Saved answer"));
+            assert!(resume(st.clone(), sink.clone(), &ids[0], None).await.is_err());
+        }
+        assert!(!cloud::launcher_dir(&st, &p.id, "org/demo", "main").exists());
+    }
+    for path in ["calls", "probes", "launches", "writes"] {
+        assert!(!dir.path().join(path).exists());
+    }
+}
+
+#[tokio::test]
 async fn concurrent_followup_claims_and_generation_handoff() {
     let (dir, st, _, t) = delivered_cloud_fixture(BackendKind::Codex).await;
     let path = dir.path().join("fifo.sqlite");

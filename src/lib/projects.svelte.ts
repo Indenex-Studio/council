@@ -6,6 +6,7 @@ import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
+import { isCodexHistory } from "./codexHistory";
 
 
 
@@ -628,6 +629,7 @@ export function cloudProgressAge(t: Thread, now: number): string {
 }
 
 export function workerStatus(t: Thread) {
+  if (isCodexHistory(t)) return { label: "Saved history", dot: "unknown" };
   if (!t.cloud || t.backend !== "codex" || t.status !== "working") return statusInfo[t.status];
   switch (t.cloud_monitor?.state) {
     case "live": return { label: "Live stream", dot: "work" };

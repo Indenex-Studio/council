@@ -65,12 +65,49 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it.each(["completed", "failed", "unknown"] as const)("shows saved read-only Codex history without a worker (%s)", async outcome => {
+  const item: Item = { id: "old", thread_id: identity.thread_id, kind: "user", text: "first",
+    created_at: 1, label: "User", data: { session: "old-task", account: identity.account_id, env: null },
+    status: "cloud_uncertain", ref: null };
+  const { snapshot, deliver } = open(false, [item, { ...item, id: "held", status: "cloud_pending" }]);
+  const previous = chat.now;
+  chat.now = 10_000_000;
+  Object.assign(snapshot.thread, { cloud: true, backend: "codex", session_id: "old-task", status: "stopped",
+    profile: "read_only", cloud_monitor: outcome === "unknown" ? null : {
+      state: outcome, passive: true, disconnected: true, last_activity: chat.now - 65 * 60_000,
+      last_event: chat.now - 64 * 60_000, last_check: chat.now, last_busy: null,
+    } });
+  const recover = vi.spyOn(api, "threadCloudRecover").mockResolvedValue(undefined);
+  const resumeWorker = vi.spyOn(api, "threadResume");
+  const send = vi.spyOn(api, "threadSend");
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("old-task");
+  expect(target.textContent).toContain("Current status unknown");
+  expect(target.textContent).toContain(outcome === "unknown" ? "Last turn outcome unknown" : "Last recorded turn " + outcome);
+  expect(target.textContent).toContain(outcome === "unknown" ? "Last Codex progress unknown" : "Last Codex progress 65 min ago");
+  expect(target.textContent).not.toMatch(/Restore monitor|Draft summary|Retry rejected|Send pending|Open reviewed draft/);
+  expect(target.querySelector("textarea")).toBeNull();
+  const ack = [...target.querySelectorAll("button")].find(b => b.textContent.includes("Acknowledge without resending"));
+  if (outcome === "unknown") {
+    expect(ack).toBeUndefined();
+  } else {
+    ack!.click();
+    await settle();
+    expect(recover).toHaveBeenCalledExactlyOnceWith("worker", 7, "old", "cloud_uncertain");
+  }
+  expect(resumeWorker).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  chat.now = previous;
+});
+
 it("offers recovery only for the oldest unsent cloud item and never retries uncertainty", async () => {
   const item: Item = { id: "old", thread_id: identity.thread_id, kind: "user", text: "first",
     created_at: 1, label: "User", data: null, status: "cloud_rejected", ref: null };
   const { snapshot, deliver } = open(true, [item, { ...item, id: "later", text: "second", status: "cloud_pending" }]);
   snapshot.thread.cloud = true;
   snapshot.thread.backend = "codex";
+  snapshot.thread.profile = "edit_in_worktree";
   const recover = vi.spyOn(api, "threadCloudRecover").mockResolvedValue(undefined);
   deliver();
   await settle();
@@ -95,6 +132,7 @@ it("ages provider progress across restart independently of local checks and busy
     last_busy: at("22:05"), transport_error: at("21:01"), disconnected: true, warned: true };
   snapshot.thread.cloud = true;
   snapshot.thread.backend = "codex";
+  snapshot.thread.profile = "edit_in_worktree";
   snapshot.thread.last_activity = "busy for 0 min";
   chat.now = at("22:05");
   deliver();
@@ -119,6 +157,7 @@ it("shows lost Codex progress on open and only drafts a recovery prompt", async 
   const { snapshot, deliver } = open(true);
   snapshot.thread.cloud = true;
   snapshot.thread.backend = "codex";
+  snapshot.thread.profile = "edit_in_worktree";
   const send = vi.spyOn(api, "threadSend");
   emit({ ...identity, kind: "cloud_monitor", session_id: "example-task", monitor: {
     state: "stale", since: 1, last_event: 2, last_activity: 2, activity: "Assistant message",
