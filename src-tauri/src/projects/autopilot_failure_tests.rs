@@ -83,8 +83,7 @@ fn rig_with(max_workers: u32, reviewer_accounts: usize, github: bool) -> Rig {
             short: "fl".into(),
             repo_path: Some(repo.display().to_string()),
             base_branch: Some("main".into()),
-            // Like the owner's projects. Without one, work the queue started never releases its
-            // dependents (see docs/orchestration-baseline.md).
+            // Like the owner's projects. `rig_with(.., false)` leaves it out.
             github_repo: github.then(|| "example/failures".into()),
             ..Default::default()
         })
@@ -221,7 +220,7 @@ impl Rig {
     }
 
     fn actions(&self, id: &str) -> Vec<String> {
-        autopilot::history(self.st(), id).unwrap().into_iter().map(|(_, a, _)| a).collect()
+        autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
@@ -418,12 +417,9 @@ async fn repeated_failures_escalate_once_and_keep_dependents_held() {
     r.assert_everything_kept();
 }
 
-/// Known gap: in a project without a GitHub repository, work the queue started is marked done
-/// but its completion proof needs the publication gate (which needs a GitHub remote), so its
-/// dependents stay queued forever and nobody is told. Un-ignore once local completion is
-/// recognised.
+/// In a project without a GitHub repository, work the queue started proves completion on local
+/// review evidence (there is no publication gate to pass), so its dependents start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known gap: queued work in a local-only project never releases its dependents"]
 async fn local_only_project_releases_dependents_of_queued_work() {
     let mut r = rig_with(1, 1, false);
     r.st().settings.write().unwrap().max_workers = 0;
@@ -433,6 +429,12 @@ async fn local_only_project_releases_dependents_of_queued_work() {
     queue::start_queued(r.st(), &r.st().sink()).await;
     let log = Mutex::new(vec![]);
     r.drive("the dependent to be done", true, &mut pass, &log, |r| r.status(&b) == "done").await;
+    assert_eq!(r.status(&a), "done");
+    for id in [&a, &b] {
+        assert_eq!(r.reviewers_of(id).len(), 1, "one review each");
+        assert!(crate::optimization::completion::satisfied(&r.st().store, &r.st().store.thread(id).unwrap()).unwrap(), "the queue recorded the result");
+    }
+    r.assert_everything_kept();
 }
 
 /// One sample of every thread's status.

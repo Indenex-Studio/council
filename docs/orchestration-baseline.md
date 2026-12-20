@@ -20,7 +20,7 @@ still exactly `"all"`.
 | `a_reviewer_that_crashes_is_replaced_on_the_next_reconcile` | The reviewer process dies mid-turn. | Nothing happens until a heartbeat reconcile pass; then one replacement on another account, and the work is done. |
 | `a_stalled_worker_holds_only_its_own_dependents` | One worker hangs (no progress). Two slots. | Independent work and its dependent are reviewed and done while it hangs; only the stalled worker's dependent waits; the stall finding fires; once it resumes, everything finishes with one review each. |
 | `repeated_failures_escalate_once_and_keep_dependents_held` | Every review fails. | Exactly `DEFAULT_CORRECTIONS` (2) corrections, three reviews, one escalation, one note to the user, no done, dependent never starts, and extra reconcile passes change nothing. |
-| `local_only_project_releases_dependents_of_queued_work` (ignored) | Known gap 1 below. | Un-ignore when fixed. |
+| `local_only_project_releases_dependents_of_queued_work` | Queued work in a project with no GitHub repository (gap 1, fixed). | The reviewed prerequisite completes on local evidence and its dependent starts, is reviewed and is done. |
 
 The PR #12 milestone test (`autopilot_tests::milestone_review_correction_release_and_restart`)
 still covers the restart and the correction loop on the happy path.
@@ -63,13 +63,16 @@ utilization. It is the first thing Workstream E (throughput) should take on.
 
 ## Gaps found
 
-1. **Queued work in a project without a GitHub repository never releases its dependents.**
-   Work started by the queue (rather than immediately on spawn) is marked done by the autopilot,
-   but `optimization::completion::verify` asks the publication gate for proof once a review item
-   exists, and that gate needs `github_repo` and a matching `origin` remote. Without them the
-   queue never records a result, `completion::satisfied` stays false, and dependents stay
-   `queued` ("dependencies") forever with no note to anyone. Reproduced by the ignored test.
-   The other tests give their project a GitHub repo and remote, as the owner's projects have.
+1. **Fixed: queued work in a project without a GitHub repository never released its dependents.**
+   Work started by the queue (rather than immediately on spawn) was marked done by the autopilot,
+   but `optimization::completion::verify` asked the publication gate for proof once a review item
+   existed, and that gate needs `github_repo` and a matching `origin` remote. Without them the
+   queue never recorded a result, `completion::satisfied` stayed false, and dependents stayed
+   `queued` ("dependencies") forever with no note to anyone. A local worker in a project with no
+   GitHub repository now proves completion with `projects::local_completion_gate`: the same
+   review, independence, critical and visual sign-off evidence for the current head, a worker
+   branch and a clean worktree, without the publication destination checks. Projects with a
+   GitHub repository, and cloud work, still need the full publication gate.
 2. **A spawn into a busy pool can fail outright.** In about 1 of 6 runs where tasks were spawned
    while others were finishing, `spawn_worker` returned `Planner held worker … parallel_limit`
    instead of queueing the task, and in an earlier run a task ended `failed` the same way and was
