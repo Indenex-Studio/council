@@ -1,0 +1,152 @@
+diff --git a/src/lib/images.svelte.ts b/src/lib/images.svelte.ts
+--- a/src/lib/images.svelte.ts
++++ b/src/lib/images.svelte.ts
+@@ -82,21 +82,24 @@
+     };
+   }
+
+-  async attach(files: File[] | "clipboard") {
++  async attach(files: File[] | "clipboard" | "clipboard-probe") {
+     const epoch = this.epoch;
+-    const count = files === "clipboard" ? 1 : files.length;
++    // An empty WebKit paste might be a GTK screenshot. Reserve a slot until
++    // we know, but don't turn a miss into an error or erase a prior failure.
++    const probe = files === "clipboard-probe";
++    const count = typeof files === "string" ? 1 : files.length;
+     if (this.pending.length + this.adding + count > 10) {
+-      this.imageError = "At most 10 images per message.";
++      if (!probe) this.imageError = "At most 10 images per message.";
+       return;
+     }
+     this.adding += count;
+-    this.imageError = "";
++    if (!probe) this.imageError = "";
+     try {
+-      if (files === "clipboard") {
++      if (typeof files === "string") {
+         const id = await api.clipboardImage!();
+         if (epoch !== this.epoch) return;
+         if (id) this.pending.push({ id, url: visualUrl(id) });
+-        else this.imageError = "No image found. Copy a screenshot or attach an image file.";
++        else if (!probe) this.imageError = "No image found. Copy a screenshot or attach an image file.";
+       } else {
+         for (const file of files) {
+           if (file.size > 20 * 1024 * 1024) throw Error("That image is over 20 MB");
+@@ -115,27 +118,35 @@
+   }
+ }
+
+-type Options = { draft: ImageDraft; scope: string; enabled: boolean };
++type Options = { draft: ImageDraft; scope: string; enabled: boolean; textOnly?: boolean };
+
+ // Bound to the composer, not the window. Let WebKit handle text and selection
+ // normally unless an actual image File needs to be consumed.
+ export function imageInput(node: HTMLElement, options: Options) {
+   function update(next: Options) {
+     options = next;
+-    if (next.enabled) next.draft.bindImages(next.scope);
++    if (next.textOnly) {
++      node.classList.remove("dragging");
++      if (next.draft.adding) next.draft.cancelImages();
++    } else if (next.enabled) next.draft.bindImages(next.scope);
+   }
+   update(options);
+   function paste(e: ClipboardEvent) {
+     if (!(e.target instanceof HTMLTextAreaElement) || e.defaultPrevented) return;
+     const data = e.clipboardData;
+-    const files = imageFiles(data);
+     const text = data?.getData?.("text/plain") ?? "";
+     const advertised = Array.from(data?.items ?? []).some(i => i.type.startsWith("image/")) ||
+       Array.from(data?.types ?? []).some(t => t.startsWith("image/"));
++    if (options.textOnly) {
++      if (!text && (advertised || data?.files?.length)) e.preventDefault();
++      return;
++    }
++    const files = imageFiles(data);
+     if (!options.enabled) {
+       if (files.length || advertised) options.draft.imageError = "Wait for chat verification, then paste the image again.";
+       return;
+     }
++    const empty = !text && !data?.files?.length && !data?.items?.length && !data?.types?.length;
+     if (files.length) {
+       e.preventDefault();
+       if (text) {
+@@ -143,22 +154,31 @@
+         e.target.dispatchEvent(new Event("input", { bubbles: true }));
+       }
+       void options.draft.attach(files);
+-    } else if ((advertised || !text) && e.isTrusted && api.clipboardImage && document.activeElement === e.target) {
++    } else if ((advertised || empty) && e.isTrusted && api.clipboardImage && document.activeElement === e.target) {
+       // WebKitGTK 2.52 fires a trusted paste with empty lists for GTK screenshots.
+-      void options.draft.attach("clipboard");
++      void options.draft.attach(advertised ? "clipboard" : "clipboard-probe");
+     } else if (advertised) {
+       options.draft.imageError = "This browser couldn't read the image. Attach the file instead.";
+     }
+   }
+   function drag(e: DragEvent) {
+-    if (options.enabled && Array.from(e.dataTransfer?.types ?? []).includes("Files")) {
+-      e.preventDefault();
+-      node.classList.add("dragging");
++    if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
++      if (options.textOnly) {
++        e.preventDefault();
++        e.dataTransfer.dropEffect = "none";
++      } else if (options.enabled) {
++        e.preventDefault();
++        node.classList.add("dragging");
++      }
+     }
+   }
+   function leave() { node.classList.remove("dragging"); }
+   function drop(e: DragEvent) {
+     leave();
++    if (options.textOnly) {
++      if (e.dataTransfer?.files?.length || Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
++      return;
++    }
+     if (!options.enabled) return;
+     const files = imageFiles(e.dataTransfer);
+     if (files.length) {
+diff --git a/src/views/WorkerTimeline.svelte b/src/views/WorkerTimeline.svelte
+--- a/src/views/WorkerTimeline.svelte
++++ b/src/views/WorkerTimeline.svelte
+@@ -112,7 +112,7 @@
+   });
+
+   async function send() {
+-    if (!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || !t || t.status === "done") return;
++    if (!t || !canSend) return;
+     const m = draft.text;
+     const images = draft.snapshot(m, t.account_id);
+     const revision = draft.revision;
+@@ -184,7 +184,9 @@
+     if (!host || !t || t.generation === undefined || !timeline.canApprove(i)) return;
+     await api.threadAllowSite(id, i.id, t.generation, host);
+   }
+-  const canAttach = $derived(timeline.canAct && !!t && t.status !== "done");
++  const canAttach = $derived(timeline.canAct && !!t && !t.cloud && t.status !== "done");
++  const canSend = $derived(timeline.canAct && !!t && t.status !== "done" && (!claudeWeb || !!t.session_id) &&
++    !draft.posting && !draft.blocked && (draft.pending.length ? canAttach : !!draft.text.trim()));
+   const scope = $derived(JSON.stringify([projectId, t?.account_id]));
+ </script>
+
+@@ -375,10 +377,16 @@
+     {/if}
+
+     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
+-    <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
++    <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope, textOnly: t.cloud }}>
+       <Attachments {draft} />
+       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || t.status === "done"}>Send</button></div>
++      <div class="row">
++        <span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span>
++        {#if t.cloud}<span class="small muted">Cloud workers accept text only.</span>
++        {:else}<AttachButton {draft} disabled={!canAttach} />{/if}
++        <MicButton onText={onDictation} />
++        <button class="primary" onclick={send} disabled={!canSend}>Send</button>
++      </div>
+     </div>
+   </div>
+ {/if}
