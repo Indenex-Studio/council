@@ -512,6 +512,15 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
+            if released && !t.cloud && super::autopilot::enabled(st) {
+                // A local slot freed: handoff messages (a correction, say) that found every slot
+                // taken try again, each in its own task so none delays the queue or the loop.
+                // The queue pass above goes first; queued work keeps its place.
+                for id in super::autopilot::take_held(st) {
+                    let (st, sink) = (st.clone(), sink.clone());
+                    tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
+                }
+            }
             if was_running && ch.new == "idle" && super::autopilot::enabled(st) {
                 // Off the status loop: a handoff can launch a reviewer or wait for a stop.
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
