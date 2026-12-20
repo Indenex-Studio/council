@@ -3,6 +3,7 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+pub(crate) mod auto_merge;
 pub(crate) mod publication;
 
 use crate::state::AppState;
@@ -49,6 +50,11 @@ fn check_args(args: &[String]) -> Result<()> {
 
 pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
     check_args(args)?;
+    run_gh(st, args).await
+}
+
+// Only the fixed, SHA-bound native enrollment operation can use this directly.
+async fn run_gh(st: &AppState, args: &[String]) -> Result<String> {
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
     c.args(args)
@@ -503,6 +509,7 @@ mod tests {
     #[test]
     fn never_merge_never_cleared() {
         assert!(check_args(&a(&["pr", "merge", "5"])).is_err());
+        assert!(check_args(&a(&["api", "graphql", "query=mutation{enablePullRequestAutoMerge(input:{})}"])).is_err());
         assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "cleared"])).is_err());
         assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "Cleared"])).is_err());
         assert!(check_args(&a(&["pr", "create", "--label", "cleared"])).is_err());
