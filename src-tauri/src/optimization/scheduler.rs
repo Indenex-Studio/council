@@ -55,6 +55,7 @@ pub struct Verification<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    /// Owner confirms authorization, dependencies, placement and all holds cleared.
     Eligible,
     Held,
     Unauthorized,
@@ -270,8 +271,10 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
     let mut outputs = Map::new();
     for j in jobs {
         *ids.entry(j.id).or_insert(0usize) += 1;
-        if let Some(k) = output(j) {
-            *outputs.entry(k).or_insert(0usize) += 1;
+        if j.state == State::Eligible {
+            if let Some(k) = output(j) {
+                *outputs.entry(k).or_insert(0usize) += 1;
+            }
         }
     }
     let mut queue = Vec::new();
@@ -308,7 +311,7 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
             action: skip,
         });
     }
-    report.decisions.sort_by_key(|d| d.id);
+    report.decisions.sort_by_key(|d| (d.id, d.wait_ms));
     // Rank within each project first, then interleave equal ranks across projects.
     let priority = |j: &Job<'a>| {
         let aged = s.now_ms - j.ready_ms >= AGING_MS;
@@ -326,7 +329,9 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
         for j in &queue {
             let n = rounds.entry(j.project).or_insert(0usize);
             rank.insert(j.id, *n);
-            *n += 1;
+            if s.now_ms - j.ready_ms < AGING_MS {
+                *n += 1;
+            }
         }
         queue.sort_unstable_by_key(|j| {
             let p = priority(j);
@@ -352,7 +357,7 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
                 )
                 && r.provider.map_or(
                     true,
-                    |p| matches!(budget.providers.get(p),Some(Some(n)) if *n>0),
+                    |p| matches!(budget.providers.get(p), Some(Some(n)) if *n > 0),
                 )
                 && !r.exclusive.is_some_and(|k| budget.locks.contains(k))
                 && ceiling
@@ -384,4 +389,350 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
     }
     report.elapsed_us = start.elapsed().as_micros();
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine() -> Snapshot<'static> {
+        let capacity = Resources {
+            cpu_millis: 2000,
+            memory_mib: 8,
+            disk_mib: 10,
+            io_slots: 2,
+            gpu_slots: 1,
+            network_slots: 1,
+            compile_slots: 1,
+        };
+        Snapshot {
+            enabled: true,
+            coalesce: true,
+            reconciled: true,
+            max_workers: 2,
+            devices: Map::from([(
+                "",
+                Device {
+                    available: true,
+                    capacity,
+                    reserved: Resources::default(),
+                },
+            )]),
+            providers: Map::from([("p", Some(1))]),
+            ..Default::default()
+        }
+    }
+    fn job(id: &str) -> Job<'_> {
+        Job {
+            id,
+            project: "a",
+            domain: "d",
+            state: State::Eligible,
+            ready_ms: 0,
+            critical_path_ms: 1,
+            request: Request {
+                device: "",
+                needs: Resources {
+                    cpu_millis: 1000,
+                    ..Default::default()
+                },
+                provider: None,
+                exclusive: None,
+            },
+            verification: None,
+        }
+    }
+    fn verify(id: &str) -> Job<'_> {
+        Job {
+            verification: Some(Verification {
+                digest: Some([1; 32]),
+                trusted: true,
+                independent: true,
+                share_authorized: true,
+                isolated_output: Some(id),
+            }),
+            ..job(id)
+        }
+    }
+    fn action<'a>(s: &Snapshot<'a>, j: Job<'a>) -> Action<'a> {
+        allocate(s, &[j]).decisions[0].action
+    }
+
+    #[test]
+    fn gates_recovery_and_no_implicit_retries() {
+        let mut s = machine();
+        let mut j = job("x");
+        for state in [
+            State::Held,
+            State::Unauthorized,
+            State::Superseded,
+            State::Interrupted,
+            State::Cancelled,
+        ] {
+            j.state = state;
+            assert_eq!(action(&s, j), Action::Skip(state));
+        }
+        j.state = State::Eligible;
+        s.enabled = false;
+        assert_eq!(action(&s, j), Action::Defer(Block::Disabled));
+        s.enabled = true;
+        s.reconciled = false;
+        assert_eq!(action(&s, j), Action::Defer(Block::Recovery));
+        s.reconciled = true;
+        s.max_workers = 1;
+        s.leases.push(Lease {
+            id: "x",
+            request: j.request,
+            expires_ms: 0,
+            interrupted: false,
+        });
+        assert_eq!(action(&s, j), Action::Defer(Block::Outstanding));
+        for (expires_ms, interrupted) in [(0, false), (1, true)] {
+            s.leases[0].expires_ms = expires_ms;
+            s.leases[0].interrupted = interrupted;
+            let r = allocate(&s, &[job("y")]);
+            assert!(r.reconcile.contains("x"));
+            assert_eq!(r.bottlenecks[&Block::Workers], 1);
+        }
+        s.leases.clear();
+        assert_eq!(action(&s, job("y")), Action::Admit);
+        s.devices.get_mut("").unwrap().available = false;
+        assert_eq!(action(&s, j), Action::Defer(Block::Device));
+    }
+
+    #[test]
+    fn reservations_and_each_resource_bind() {
+        let mut s = machine();
+        let d = s.devices.get_mut("").unwrap();
+        d.reserved = d.capacity;
+        d.reserved.disk_mib = u64::MAX;
+        let mut j = job("j");
+        macro_rules! check {
+            ($field:ident,$reason:ident) => {{
+                j.request.needs = Resources {
+                    $field: 1,
+                    ..Default::default()
+                };
+                assert_eq!(action(&s, j), Action::Defer(Block::$reason));
+            }};
+        }
+        check!(cpu_millis, Cpu);
+        check!(memory_mib, Memory);
+        check!(disk_mib, Disk);
+        check!(io_slots, Io);
+        check!(gpu_slots, Gpu);
+        check!(network_slots, Network);
+        check!(compile_slots, Compile);
+    }
+
+    #[test]
+    fn shared_limits_span_devices_and_projects() {
+        let mut s = machine();
+        s.devices.insert("remote", s.devices[""]);
+        let mut a = job("1");
+        let mut b = job("2");
+        b.project = "b";
+        b.request.device = "remote";
+        b.request.provider = Some("unknown");
+        assert_eq!(action(&s, b), Action::Defer(Block::UnknownProvider));
+        b.request.provider = Some("p");
+        a.request.provider = Some("p");
+        assert_eq!(
+            allocate(&s, &[b, a]).decisions[1].action,
+            Action::Defer(Block::Provider)
+        );
+        b.request.provider = None;
+        a.request.exclusive = Some("target");
+        b.request.exclusive = Some("target");
+        assert_eq!(
+            allocate(&s, &[b, a]).decisions[1].action,
+            Action::Defer(Block::Exclusive)
+        );
+    }
+
+    #[test]
+    fn joins_require_complete_matching_attestations() {
+        let mut s = machine();
+        let a = verify("1");
+        let b = verify("2");
+        assert_eq!(
+            allocate(&s, &[b, a]).decisions[1].action,
+            Action::WaitFor("1")
+        );
+        s.coalesce = false;
+        assert_eq!(allocate(&s, &[a, b]).decisions[1].action, Action::Admit);
+        s.coalesce = true;
+        for i in 0..10 {
+            let mut other = b;
+            let v = other.verification.as_mut().unwrap();
+            match i {
+                0 => other.project = "b",
+                1 => other.domain = "private",
+                2 => v.trusted = false,
+                3 => v.independent = false,
+                4 => v.share_authorized = false,
+                5 => v.digest = None,
+                6 => v.digest = Some([2; 32]),
+                7 => v.isolated_output = None,
+                8 => other.request.provider = Some("p"),
+                _ => other.verification = None,
+            }
+            assert_eq!(allocate(&s, &[a, other]).decisions[1].action, Action::Admit);
+        }
+        let mut collision = b;
+        collision.verification.as_mut().unwrap().isolated_output = Some("1");
+        assert_eq!(
+            allocate(&s, &[a, collision]).bottlenecks[&Block::Invalid],
+            2
+        );
+        collision.state = State::Cancelled;
+        assert_eq!(
+            allocate(&s, &[a, collision]).decisions[1].action,
+            Action::Admit
+        );
+        assert_eq!(allocate(&s, &[a, a]).bottlenecks[&Block::Invalid], 2);
+        for (id, state) in [("1", State::Superseded), ("2", State::Cancelled)] {
+            let pending = if id == "1" { b } else { a };
+            let r = allocate(
+                &s,
+                &[
+                    Job {
+                        state,
+                        ..verify(id)
+                    },
+                    pending,
+                ],
+            );
+            assert_eq!(
+                r.decisions[1],
+                Decision {
+                    id: pending.id,
+                    wait_ms: 0,
+                    action: Action::Admit
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn stable_rounds_criticality_and_age() {
+        let mut s = machine();
+        s.now_ms = AGING_MS;
+        let mut a = job("1");
+        a.ready_ms = 1;
+        a.critical_path_ms = 10;
+        let mut b = Job {
+            id: "2",
+            critical_path_ms: 20,
+            ..a
+        };
+        let c = Job {
+            project: "b",
+            ready_ms: 1,
+            ..job("3")
+        };
+        let r = allocate(&s, &[a, b, c]);
+        assert_eq!(r.decisions, allocate(&s, &[c, b, a]).decisions);
+        assert_eq!(
+            r.decisions.iter().map(|d| d.id).collect::<Vec<_>>(),
+            ["2", "3", "1"]
+        );
+        b.ready_ms = 0;
+        a.critical_path_ms = u64::MAX;
+        assert_eq!(allocate(&s, &[a, b]).decisions[0].id, "2");
+    }
+
+    #[test]
+    fn impossible_or_unknown_work_does_not_drain_capacity() {
+        let mut s = machine();
+        s.now_ms = AGING_MS;
+        let mut a = job("a");
+        a.request.needs.cpu_millis = u64::MAX;
+        let b = Job {
+            ready_ms: s.now_ms,
+            ..job("b")
+        };
+        assert_eq!(allocate(&s, &[a, b]).decisions[1].action, Action::Admit);
+        a.request.needs.cpu_millis = 2000;
+        a.request.provider = Some("p");
+        s.providers.insert("p", None);
+        s.leases.push(Lease {
+            id: "running",
+            request: job("running").request,
+            expires_ms: s.now_ms + 1,
+            interrupted: false,
+        });
+        assert_eq!(allocate(&s, &[a, b]).decisions[1].action, Action::Admit);
+        s.max_workers = 0;
+        assert_eq!(action(&s, b), Action::Defer(Block::Workers));
+    }
+
+    // A staggered two-slot stream leaves only one CPU free per tick. Compare
+    // work-conserving FIFO with identical gates, leases and arrival times.
+    #[test]
+    fn mixed_project_replay() {
+        for fair in [false, true] {
+            let start = Instant::now();
+            let names: Vec<_> = (0..16).map(|i| format!("small-{i:02}")).collect();
+            let mut s = machine();
+            let mut wide = job("wide");
+            wide.project = "build";
+            wide.request.needs.cpu_millis = 2000;
+            let mut pending = vec![wide];
+            s.leases.push(Lease {
+                id: "prior",
+                request: job("prior").request,
+                expires_ms: 10000,
+                interrupted: false,
+            });
+            let mut wide_wait = None;
+            let mut contention = 0;
+            let mut max_wait = 0;
+            let mut admitted = 0;
+            let mut over_threshold = 0;
+            for tick in 0..24 {
+                s.now_ms = tick * 10000;
+                // Simulated completion is confirmed at each scheduled end.
+                s.leases.retain(|l| l.expires_ms > s.now_ms);
+                if let Some(name) = names.get(tick as usize) {
+                    pending.push(Job {
+                        ready_ms: s.now_ms,
+                        project: if tick % 2 == 0 { "docs" } else { "check" },
+                        ..job(name)
+                    });
+                }
+                let r = plan(&s, &pending, fair);
+                contention += r.bottlenecks.values().sum::<usize>();
+                for d in r.decisions {
+                    if d.action == Action::Admit {
+                        let j = pending.remove(pending.iter().position(|j| j.id == d.id).unwrap());
+                        if j.id == "wide" {
+                            wide_wait = Some(d.wait_ms)
+                        }
+                        max_wait = max_wait.max(d.wait_ms);
+                        if d.wait_ms >= AGING_MS {
+                            over_threshold += 1
+                        }
+                        admitted += 1;
+                        s.leases.push(Lease {
+                            id: j.id,
+                            request: j.request,
+                            expires_ms: s.now_ms + 20000,
+                            interrupted: false,
+                        });
+                    }
+                }
+                assert!(
+                    s.leases
+                        .iter()
+                        .map(|l| l.request.needs.cpu_millis)
+                        .sum::<u64>()
+                        <= 2000
+                );
+            }
+            println!("fair={fair} admitted={admitted} deferrals={contention} waits_ge_30s={over_threshold} max_ms={max_wait} wide_ms={wide_wait:?} elapsed={:?}",start.elapsed());
+            assert_eq!(admitted, 17);
+            assert_eq!(wide_wait, Some(if fair { 40000 } else { 170000 }));
+        }
+    }
 }
