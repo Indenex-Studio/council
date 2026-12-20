@@ -144,7 +144,8 @@ elif '--cloud' in a:
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
     assert 'private-file' not in os.listdir()
     with open(root/'launch-paths','a') as f: print(os.getcwd(),file=f)
-    sid='session_0000'+str(os.getpid())
+    # Pad the PID: a short one (after PID wraparound) would make an ID too short for valid_id.
+    sid=f'session_{os.getpid():08d}'
     with open(root/'launches','a') as f: print(sid,file=f)
     if (root/'pause').exists():
         import time
