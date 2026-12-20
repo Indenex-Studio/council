@@ -8,7 +8,7 @@
 //! Local CLI output is stored raw. Cloud transport diagnostics are excluded from history.
 
 use super::status;
-use crate::orchestration::events;
+use crate::orchestration::{events, review_host, review_outbox::Launch};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prompt};
 use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
@@ -57,6 +57,11 @@ impl Registration {
         Ok(())
     }
 
+    pub(super) fn accepts_notes(&self, generation: i64) -> bool {
+        self.generation == generation && !self.tx.is_closed()
+            && !*self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
         self.check_generation(generation)?;
         self.send(cmd)
@@ -84,6 +89,8 @@ async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_
 #[derive(Clone, Copy)]
 enum Run<'a> {
     Local(Option<&'a Thread>),
+    Queued,
+    Review(&'a Launch),
     CreateCloud,
     Monitor(&'a Thread),
 }
@@ -115,6 +122,12 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     if candidate.generation != expected_generation {
         bail!("The runner changed while preparing the launch. Retry with the current account.");
     }
+    if review_host::assigned(&candidate) != matches!(run, Run::Review(_)) {
+        bail!("Review requires its original intent");
+    }
+    if matches!(run, Run::Queued | Run::Review(_)) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
+        bail!("Queued worker changed before registration");
+    }
     if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
             bail!("The session changed before dispatch");
@@ -136,8 +149,8 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         if let Some(plan) = &planned {
             crate::orchestration::dispatch::check(plan, &candidate)?;
         }
-        if let Some(spec) = prepared {
-            verify_route(st, &candidate, &spec, matches!(run, Run::Local(_)))?;
+        if let Some(spec) = prepared.as_ref() {
+            verify_route(st, &candidate, spec, matches!(run, Run::Local(_) | Run::Queued | Run::Review(_)))?;
         }
         if planned.is_some() {
             st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
@@ -146,7 +159,17 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
     let thread = match run {
-        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch)?,
+        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch, false)?,
+        Run::Queued => st.store.begin_prepared_run(id, account, expected_generation, None, true)?,
+        Run::Review(launch) => {
+            let spec = prepared.context("Missing prepared review")?;
+            if spec.model != Some(launch.model.as_str()) || spec.effort != Some(launch.effort.as_str()) {
+                bail!("Review model or effort changed");
+            }
+            review_host::verify(st, &candidate, launch)?;
+            st.store.begin_local_registration(id, account, expected_generation, None, true,
+                Some((launch, spec.account)))?
+        }
         Run::CreateCloud => st.store.begin_codex_run(id, account, expected_generation, true)?,
         Run::Monitor(_) => st.store.begin_codex_run(id, account, expected_generation, false)?,
     };
@@ -205,12 +228,31 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_ge
     spawn_prepared(st,sink,thread_id,expected_generation,spec,first,None).await
 }
 
-pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>,switch:Option<&Thread>) -> Result<()> {
+pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, spec: LaunchSpec, first: Option<Prompt>,switch:Option<&Thread>) -> Result<()> {
+    spawn_local(st, sink, thread_id, expected_generation, spec, first, Run::Local(switch)).await
+}
+
+pub(super) async fn spawn_queued(st: Arc<AppState>, sink: Sink, t: &Thread, spec: LaunchSpec, review: Option<&Launch>) -> Result<()> {
+    let run = review.map_or(Run::Queued, Run::Review);
+    spawn_local(st, sink, t.id.clone(), t.generation, spec, Some(t.task.clone().into()), run).await
+}
+
+async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>, admission: Run<'_>) -> Result<()> {
     if st.store.thread(&thread_id)?.cloud { bail!("Cloud workers cannot run locally"); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), Run::Local(switch)).await?;
-    super::attach_worker_tools(&st, &thread, &mut spec);
+    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), admission).await?;
+    #[cfg(test)]
+    if matches!(admission, Run::Review(_)) {
+        // The in-memory test transport ends at the real registry receipt.
+        // Do not attach a grant, spawn a process or send the task to a CLI.
+        let plan = crate::backends::plan(&spec);
+        assert!(!plan.args_str().iter().any(|a| a == "--cloud"));
+        return Ok(());
+    }
+    if !review_host::assigned(&thread) {
+        super::attach_worker_tools(&st, &thread, &mut spec);
+    }
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     if let Some(m) = first {
@@ -321,13 +363,18 @@ impl Ctx {
     }
 
     fn set_status(&mut self, s: &str, error: Option<&str>) {
+        self.transition(s, error, false);
+    }
+
+    fn transition(&mut self, s: &str, error: Option<&str>, completed: bool) {
         if self.status == s && error.is_none() {
             return;
         }
-        let old = std::mem::replace(&mut self.status, s.to_string());
-        if !self.st.store.set_run_status(&self.thread_id, self.generation, s, error).unwrap_or(false) {
+        let turn = (completed || matches!(s, "failed" | "usage_limit")).then_some(self.stream_turn.as_str());
+        if !self.st.store.set_turn_status(&self.thread_id, self.generation, s, error, turn).unwrap_or(false) {
             return;
         }
+        let old = std::mem::replace(&mut self.status, s.to_string());
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
@@ -371,7 +418,8 @@ impl Ctx {
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
-                self.set_status(s, None);
+                let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
+                self.transition(s, None, completed);
             }
         }
         match e {
@@ -440,6 +488,13 @@ impl Ctx {
                 };
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
+                        let (st, tid) = (self.st.clone(), self.thread_id.clone());
+                        tokio::spawn(async move {
+                            let _ = super::answer(&st, &tid, &it.id, false, false).await;
+                        });
+                        return;
+                    }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
                     let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
@@ -542,9 +597,10 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
         let current = st.store.thread(&thread_id)?;
         if current.generation != generation { bail!("Stale launch"); }
         verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
-        if attempt == 0 {
+        if attempt == 0 && !review_host::assigned(&thread) {
             events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
         }
+        if attempt != 0 && review_host::assigned(&thread) { bail!("Review retry held"); }
         let plan = crate::backends::plan(&spec);
         // SSH itself starts in Council's runtime folder. The device pins its
         // own directory in council node. Locally hold the fd through spawn.
@@ -571,6 +627,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
                 bail!("Worker worktree changed before launch");
             }
             if t.cloud || t.generation != generation { bail!("Local worker changed before launch"); }
+            if review_host::assigned(&t) {
+                review_host::receipt(&st, &t)?;
+            }
             if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
             verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;

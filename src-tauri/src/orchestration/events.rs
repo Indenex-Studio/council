@@ -34,7 +34,18 @@ pub fn begin(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<i64> {
-    let c = store.conn();
+    begin_in(&store.conn(), id, project, account, generation, model, effort)
+}
+
+pub(crate) fn begin_in(
+    c: &rusqlite::Connection,
+    id: &str,
+    project: Option<&str>,
+    account: &Account,
+    generation: Option<i64>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<i64> {
     let g = if let Some(g) = generation {
         ensure!(
             c.query_row(

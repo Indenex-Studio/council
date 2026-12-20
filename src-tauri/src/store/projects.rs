@@ -662,12 +662,17 @@ impl Store {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        if self.conn().execute(
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Read the launch evidence before the cascade removes it.
+        crate::optimization::admission::retire_in(&tx, id, None)?;
+        if tx.execute(
             "DELETE FROM projects WHERE id=?1 AND NOT EXISTS (
                 SELECT 1 FROM threads WHERE project_id=?1 AND cloud=1 AND backend='claude' AND status='starting'
             )", params![id])? == 0 {
             bail!("Project missing or Claude cloud launch still in progress");
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -715,6 +720,15 @@ impl Store {
         )?;
         // Persist provenance before this worker can enter the queue. A later
         // status change, policy removal or failed start cannot confer legacy rights.
+        if created_by == crate::orchestration::review_host::OWNER_REVIEW {
+            // Linearize enrollment with completion, before worktree setup.
+            let id = facts["review_of"].as_str().context("Missing review target")?;
+            if !c.query_row("SELECT EXISTS(SELECT 1 FROM optimization_work_queue
+                WHERE project=? AND id=? AND phase!='done')", params![project_id,id],
+                |r| r.get::<_,bool>(0))? {
+                bail!("Enroll the review before the implementation completes");
+            }
+        }
         if managed {
             c.execute("INSERT INTO orchestration_managed(id) VALUES(?)", [&id])?;
         }
@@ -858,13 +872,13 @@ impl Store {
     }
 
     pub(crate) fn finish_cloud_launch(&self, id: &str, session: Option<&str>, error: Option<&str>) -> Result<()> {
-        let n = self.conn().execute(
+        let n = self.status_write(id, None, |c| c.execute(
             "UPDATE threads SET status=CASE WHEN ?3 IS NULL THEN 'cloud_pending' ELSE 'failed' END,
                 error=?3, updated_at=?4
              WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
              AND (?3 IS NOT NULL OR (session_id=?2 AND ?2 IS NOT NULL))",
             params![id, session, error, now_ms()],
-        )?;
+        ))?;
         if n != 1 { bail!("Cannot confirm Claude launch persistence. Check claude.ai/code before retrying"); }
         Ok(())
     }
@@ -877,14 +891,45 @@ impl Store {
         )? == 1)
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_worker_done(&self, id: &str, generation: i64) -> Result<()> {
-        let n = self.conn().execute(
+        self.finish_worker(id, generation, None).map(|_| ())
+    }
+
+    pub(crate) fn finish_worker(&self, id: &str, generation: i64,
+        proof: Option<&crate::optimization::completion::Verified>) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = Self::thread_in(&tx, id)?;
+        let n = tx.execute(
             "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
              WHERE id=?1 AND generation=?3 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
             params![id, now_ms(), generation],
         )?;
         if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
-        Ok(())
+        let applied = if self.handoffs.load(std::sync::atomic::Ordering::Acquire) && before.kind=="worker" {
+            crate::optimization::completion::commit(&tx, &before, proof)?
+        } else { before.status != "done" };
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    pub(crate) fn result_state(c: &rusqlite::Connection, t: &Thread)
+        -> Result<(Project, Option<Item>, Option<Item>, Option<String>)> {
+        let p = c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?"),
+            [&t.project_id], project_row)?;
+        let unique: bool = c.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                AND reserved_repo IS ?3 COLLATE NOCASE AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![t.branch,p.id,p.github_repo,p.repo_path,t.id], |r| r.get(0))?;
+        if !unique || t.base.as_deref()!=Some(p.base_branch.as_deref().unwrap_or("main")) {
+            bail!("Worker destination changed");
+        }
+        let latest = |kind: &str| c.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=? AND kind=? ORDER BY rowid DESC LIMIT 1"),
+            params![t.id,kind],item_row).optional();
+        Ok((p, latest("review")?, latest("signoff")?, super::signoff::latest(c,&t.id)?))
     }
 
     #[cfg(test)]
@@ -960,6 +1005,7 @@ impl Store {
             if changed != 1 { bail!("Codex cloud run identity changed during restore"); }
         }
         if !create {
+            self.rebind_attempt(&tx, &t, generation)?;
             // The planner counts a failed status as at least one attempt,
             // even on older tasks with no counters. A passive status change
             // must not erase that floor or count as another attempt.
@@ -1003,10 +1049,16 @@ impl Store {
     // Return the pre-start status for notifications. Commit both writes before
     // publishing a sender or issuing any tool grants. Failure rolls back both.
     pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
-        self.begin_prepared_run(id,account,generation,None)
+        self.begin_prepared_run(id,account,generation,None,false)
     }
 
-    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>)->Result<Thread>{
+    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>,queued:bool)->Result<Thread>{
+        self.begin_local_registration(id, account, generation, switch, queued, None)
+    }
+
+    pub(crate) fn begin_local_registration(&self, id: &str, account: &str, generation: i64,
+        switch: Option<&Thread>, queued: bool,
+        review: Option<(&crate::orchestration::review_outbox::Launch, &crate::backends::Account)>) -> Result<Thread> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         if let Some(target)=switch {
@@ -1022,14 +1074,65 @@ impl Store {
         }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if thread.cloud { bail!("Cloud workers cannot run locally"); }
+        if crate::orchestration::review_host::assigned(&thread) != review.is_some() {
+            bail!("A review requires its original delivery authorization");
+        }
+        if !queued && switch.is_none() && thread.session_id.is_some() {
+            self.rebind_attempt(&tx, &thread, generation)?;
+        }
+        // claim_run returns the old status under the write lock. Discovery may
+        // have raced a same-generation owner action. Roll back the whole claim.
+        if queued && (thread.status != "queued" || thread.kind != "worker" || generation != 0
+            || thread.session_id.is_some() || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)", [id], |r| r.get::<_,bool>(0))?) {
+            bail!("Local queue entry changed or already ran");
+        }
         if tx.execute(
             "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",
             params![id, thread.generation, now_ms()],
         )? != 1 {
             bail!("The worker changed before startup");
         }
+        if let Some((launch, destination)) = review {
+            crate::orchestration::events::begin_in(&tx, id, Some(&thread.project_id),
+                destination, Some(thread.generation), Some(&launch.model), Some(&launch.effort))?;
+            crate::orchestration::review_host::registered_in(&tx, &thread, launch)?;
+        }
         tx.commit()?;
         Ok(thread)
+    }
+
+    // A verified reconnect replaces the local runner. It does not create a
+    // new queue attempt. Never carry this identity across an account switch.
+    fn rebind_attempt(&self, tx: &rusqlite::Transaction<'_>, t: &Thread, previous: i64) -> Result<()> {
+        if self.handoffs.load(std::sync::atomic::Ordering::Acquire) && t.kind == "worker" {
+            tx.execute("UPDATE optimization_dispatch SET generation=?4
+                WHERE project=?1 AND id=?2 AND generation=?3 AND EXISTS(
+                    SELECT 1 FROM optimization_work_queue WHERE project=?1 AND id=?2
+                    AND generation=optimization_dispatch.attempt
+                    AND json_extract(definition,'$.owner')=?5
+                    AND json_extract(definition,'$.input_revision')=optimization_dispatch.revision)",
+                params![t.project_id,t.id,previous,t.generation,t.account_id])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fail_queued_setup(&self, id: &str, message: &str) -> Result<bool> {
+        Ok(self.status_write(id, None, |c| c.execute(
+            "UPDATE threads SET status='failed',error=?2,updated_at=?3
+             WHERE id=?1 AND generation=0 AND status='queued' AND kind='worker'
+               AND session_id IS NULL AND (cloud=0 OR cloud_phase='pending')",
+            params![id, message, now_ms()],
+        ))? == 1)
+    }
+
+    pub(crate) fn fail_local_start(&self, t: &Thread, message: &str) -> Result<bool> {
+        Ok(self.status_write(&t.id, None, |c| c.execute(
+            "UPDATE threads SET status='failed',error=?4,last_activity=NULL,updated_at=?5
+             WHERE id=?1 AND generation=?2 AND status=?3 AND status IN ('queued','starting')
+               AND kind='worker' AND cloud=0 AND session_id IS NULL",
+            params![t.id, t.generation, t.status, message, now_ms()],
+        ))? == 1)
     }
 
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
@@ -1050,12 +1153,40 @@ impl Store {
 
     // A late process must never write progress into its successor's snapshot.
     pub fn set_run_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>) -> Result<bool> {
-        Ok(self.conn().execute(
+        self.set_turn_status(id, generation, status, error, None)
+    }
+
+    pub(crate) fn set_turn_status(&self, id: &str, generation: i64, status: &str, error: Option<&str>, turn: Option<&str>) -> Result<bool> {
+        Ok(self.status_write(id, turn, |c| c.execute(
             "UPDATE threads SET status=?3, error=?4, updated_at=?5,
              last_activity=CASE WHEN ?3 IN ('working','waiting_for_you') THEN last_activity ELSE NULL END
              WHERE id=?1 AND generation=?2",
             params![id, generation, status, error, now_ms()],
-        )? == 1)
+        ))? == 1)
+    }
+
+    pub(crate) fn thread_in(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Thread> {
+        c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?"), [id], thread_row)
+    }
+
+    fn status_write(&self, id: &str, turn: Option<&str>,
+        write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>) -> Result<usize> {
+        let mut c = self.conn();
+        if !self.handoffs.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(write(&c)?);
+        }
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx.query_row("SELECT status FROM threads WHERE id=? AND kind='worker'",
+            [id], |r| r.get(0)).optional()?;
+        let n = write(&tx)?;
+        if n == 1 && old.is_some() {
+            let t = Self::thread_in(&tx, id)?;
+            if old.as_deref() != Some(&t.status) {
+                crate::optimization::notices::capture(&tx, &t, turn)?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     #[cfg(test)]
@@ -1181,11 +1312,11 @@ impl Store {
     }
 
     pub(crate) fn fail_cloud_start(&self, t: &Thread, message: &str) -> Result<bool> {
-        Ok(self.conn().execute(
+        Ok(self.status_write(&t.id, None, |c| c.execute(
             "UPDATE threads SET status='failed',error=?3,updated_at=?4
              WHERE id=?1 AND generation=?2 AND cloud=1 AND status='starting'",
             params![t.id, t.generation, message, now_ms()],
-        )? == 1)
+        ))? == 1)
     }
 
     /// SQLite serializes competing writes, including launches from another connection.
@@ -1266,17 +1397,38 @@ impl Store {
         self.set_thread(id, "status", &"queued")
     }
 
-    /// Workers waiting for a free slot, oldest first.
+    #[cfg(test)]
     pub fn queued_threads(&self) -> Result<Vec<Thread>> {
+        Ok(self.queued_page(None, -1, false)?.into_iter().map(|(_, t)| t).collect())
+    }
+
+    /// Only initial launches. In particular, a pending follow-up is never a new job.
+    pub(crate) fn queued_page(&self, after: Option<(i64, i64)>, limit: i64, legacy_only: bool) -> Result<Vec<(i64, Thread)>> {
         let c = self.conn();
-        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE status = 'queued' AND kind = 'worker' ORDER BY updated_at, rowid"))?;
-        let rows = st.query_map([], thread_row)?;
+        // A disabled fresh store has no queue tables.
+        let filter = if legacy_only {
+            "AND NOT EXISTS (SELECT 1 FROM optimization_work_queue q
+                WHERE q.project=threads.project_id AND q.id=threads.id)"
+        } else { "" };
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS},rowid AS queue_row FROM threads
+            WHERE status = 'queued' AND kind = 'worker'
+            AND (cloud=1 OR (generation=0 AND session_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=threads.id)))
+            {filter} AND (coalesce(updated_at,0),rowid) > (?1,?2)
+            ORDER BY coalesce(updated_at,0),rowid LIMIT ?3"))?;
+        let (at, row) = after.unwrap_or((i64::MIN, i64::MIN));
+        let rows = st.query_map(params![at,row,limit], |r| Ok((r.get("queue_row")?, thread_row(r)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<()> {
         let mut c = self.conn();
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project: Option<String> = tx.query_row("SELECT project_id FROM threads WHERE id=?1",
+            params![id], |r| r.get(0)).optional()?;
+        if let Some(project) = project {
+            crate::optimization::admission::retire_in(&tx, &project, Some(id))?;
+        }
         let n = tx.execute(
             "DELETE FROM threads WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting' AND branch IS NOT NULL)",
             params![id],

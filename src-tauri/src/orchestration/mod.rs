@@ -4,6 +4,9 @@ pub mod events;
 #[cfg(test)]
 mod integration;
 pub mod ipc;
+mod review_handoff;
+pub(crate) mod review_outbox;
+pub(crate) mod review_host;
 mod routing;
 pub mod subscription;
 use crate::{backends::BackendKind, settings::Settings, store::Store};

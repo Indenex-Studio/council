@@ -1,9 +1,10 @@
 //! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
 //! the worker cap and its queue, and desktop notifications.
 
-use super::{status, worker::{emit, emit_item}};
+use super::{status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
+use crate::optimization::notices;
 use crate::state::AppState;
 use crate::store::{Item, Project, Thread};
 use anyhow::{bail, Context, Result};
@@ -316,37 +317,64 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         return;
     }
     let notes = take_notes(st, &t.project_id);
-    if notes.is_empty() {
+    if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
-    let text = notes.join("\n");
+    let mut page = None;
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
-        for n in &notes {
-            let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
-            emit_item(sink, &it);
-        }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone().into())).await
+        page = notices::take(st, sink, &t);
+        let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt.into())).await
     }
     .await;
-    if let Err(e) = started {
-        eprintln!("council: couldn't wake the coordinator: {e:#}");
-        // Keep the notes for next time.
-        st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(t.project_id.clone()).or_default().extend(notes);
-    }
+    finish_notes(st, sink, &t, notes, page, started);
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
-    let notes = take_notes(st, &coordinator.project_id);
-    if notes.is_empty() {
+    let workers = st.workers.lock().await;
+    let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else { return };
+    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
         return;
     }
-    for n in &notes {
-        if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
+    let notes = take_notes(st, &coordinator.project_id);
+    let page = notices::take(st, sink, coordinator);
+    let Some(prompt) = combined_prompt(&notes, &page) else { return };
+    let sent = super::send_local_registered(st, coordinator, seat, prompt.into());
+    finish_notes(st, sink, coordinator, notes, page, sent);
+}
+
+fn combined_prompt(notes: &[String], page: &Option<notices::Dispatch>) -> Option<String> {
+    if notes.is_empty() && page.is_none() {
+        return None;
+    }
+    Some(notes.iter().chain(page.iter().map(|p| &p.prompt)).map(String::as_str).collect::<Vec<_>>().join("\n"))
+}
+
+// Both registration and channel send return errors only before acceptance.
+// Cancellation, a lost reply or a later process failure cannot prove rejection.
+fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<String>, page: Option<notices::Dispatch>, sent: Result<()>) {
+    if let Err(e) = sent {
+        eprintln!("council: couldn't wake the coordinator: {e:#}");
+        if let Some(page) = page {
+            if let Err(e) = page.known_unsent(st) {
+                eprintln!("council: couldn't requeue delivery notices: {e:#}");
+            }
+        }
+        if !notes.is_empty() {
+            let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+            let later = pending.entry(c.project_id.clone()).or_default();
+            notes.append(later);
+            *later = notes;
+        }
+        return;
+    }
+    // The durable page already has a receipt. Only ordinary notes need one.
+    for n in notes {
+        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n, None, None, None) {
             emit_item(sink, &it);
         }
     }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n").into())).await;
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -373,9 +401,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
+            if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
+                let _ = crate::optimization::admission::observe(st, &t);
+            }
             let released = (was_running || ch.old == "cloud_pending")
                 && !is_running && ch.new != "cloud_pending";
-            if released || ch.new == "done" {
+            if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
             let codex_cloud = t.cloud && t.backend == "codex";
@@ -414,7 +445,13 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 _ => None,
             };
             if let Some(w) = what {
-                note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                if notices::enabled(st) && matches!(ch.new.as_str(), "idle" | "failed" | "usage_limit") {
+                    if notices::pending(st, &t.project_id) {
+                        notices::schedule(st, &t.project_id);
+                    }
+                } else {
+                    note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                }
                 if matches!(ch.new.as_str(), "idle" | "failed" | "waiting_for_you" | "usage_limit") {
                     let head = match ch.new.as_str() {
                         "idle" if codex_cloud => "Codex turn completed",
@@ -445,34 +482,7 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
 }
 
-/// Start queued workers while there is room under the cap.
-pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    let _guard = st.queue_lock.lock().await;
-    loop {
-        let full = running_workers(st, None) >= st.settings().max_workers as usize;
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().find(|t|
-            (t.cloud || !full) && matches!(crate::orchestration::dispatch::hold(st,t), Ok(None))) else { return };
-        if t.cloud {
-            // A failed claim must not overwrite another supervisor's result.
-            if super::dispatch_cloud_queue(st, sink, &t).await.is_err()
-                && st.store.thread(&t.id).is_ok_and(|row| row.status == "queued") {
-                return;
-            }
-            continue;
-        }
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone().into())).await
-        }
-        .await;
-        if let Err(e) = started {
-            let msg = format!("Couldn't start from the queue: {e:#}");
-            if st.store.set_run_status(&t.id, t.generation, "failed", Some(&msg)).unwrap_or(false) {
-                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
-            }
-        }
-    }
-}
+pub use super::queue::start_queued;
 
 #[derive(Serialize)]
 pub struct ChatView {
