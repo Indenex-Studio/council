@@ -1175,12 +1175,21 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     Ok(s)
 }
 
-pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
     let t = st.store.thread(thread_id)?;
-    st.store.mark_worker_done(thread_id, t.generation)?;
+    let proof = crate::optimization::completion::verify(st, &t).await;
+    let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
-    status_changed(st, thread_id, &t.status, "done");
+    if applied {
+        if t.status == "done" {
+            coordinator::start_queued(st, sink).await;
+        } else {
+            status_changed(st, thread_id, &t.status, "done");
+        }
+    } else if crate::optimization::notices::pending(st, &t.project_id) {
+        crate::optimization::notices::schedule(st, &t.project_id);
+    }
     Ok(())
 }
 

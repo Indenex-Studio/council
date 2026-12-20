@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+const MAX_CONTEXT: usize = 256;
+
 pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
     queue::init(&c)?;
@@ -21,6 +23,13 @@ pub(super) fn init(store: &Store) -> Result<()> {
             id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
             project TEXT NOT NULL, revision TEXT NOT NULL,
             attempt INTEGER NOT NULL, generation INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS optimization_work_reserved
+            ON optimization_work_queue(seq) WHERE phase NOT IN ('queued','done');
+        CREATE TABLE IF NOT EXISTS optimization_result (
+            id TEXT PRIMARY KEY REFERENCES optimization_dispatch(id) ON DELETE CASCADE,
+            project TEXT NOT NULL, owner TEXT NOT NULL, attempt INTEGER NOT NULL,
+            generation INTEGER NOT NULL, revision TEXT NOT NULL, sha TEXT NOT NULL
         );",
     )?;
     Ok(())
@@ -251,10 +260,10 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
          FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
          WHERE q.phase NOT IN ('queued','done') ORDER BY q.seq LIMIT ?"
-    )?.query_map([queue::MAX_CONTEXT + 1], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
+    )?.query_map([MAX_CONTEXT + 1], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
-        reservations.len() <= queue::MAX_CONTEXT,
+        reservations.len() <= MAX_CONTEXT,
         "Too many outstanding reservations"
     );
     let unregistered = reservations
@@ -273,8 +282,9 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
 // A billing change after a crash must never turn uncertain delivery into
 // a definitive setup failure. The actual claim repeats this check.
 pub(crate) fn can_preflight(st: &AppState, t: &Thread) -> Result<bool> {
-    Ok(queue::lookup(&st.store.conn(), &t.project_id, &t.id)?
-        .is_none_or(|entry| entry.phase == queue::Phase::Queued))
+    Ok(st.store.conn().query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=? AND phase!='queued')",
+        params![t.project_id,t.id], |r| r.get(0))?)
 }
 
 /// Called under queue_lock. A disabled host may still run ordinary T208
@@ -298,10 +308,10 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     // Enqueue validates the whole project graph. Do that only on initial
     // submission. Pre-upgrade rows retain their native T208 generation and
     // unsent-launch fences, without manufacturing a historical attempt.
-    let Some(selected) = queue::lookup(&store.conn(), &t.project_id, &t.id)? else {
+    if !enrolled(store, &t.project_id, &t.id)? {
         return Ok(true);
-    };
-    if selected.phase != queue::Phase::Queued {
+    }
+    if !can_preflight(st, t)? {
         return Ok(false);
     }
     let facts = dispatch::facts(store, &t.id)?;
@@ -309,17 +319,17 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    ensure!(
-        parents.len() < queue::MAX_CONTEXT,
-        "Queue context too large"
-    );
+    ensure!(parents.len() < MAX_CONTEXT, "Queue context too large");
     for dep in parents {
         let parent = store.thread(dep.as_str().context("Invalid prerequisite")?)?;
         ensure!(
             parent.project_id == t.project_id && parent.kind == "worker" && parent.status == "done",
             "Prerequisite held"
         );
-        observe(st, &parent)?;
+        ensure!(
+            super::completion::satisfied(store, &parent)?,
+            "Unverified prerequisite"
+        );
     }
     let host = evidence(st, t)?;
     // Claude web has a receipt but no local worker registration.
@@ -327,10 +337,16 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     let attempt = {
         let mut c = store.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(entry) = queue::claim_candidate_in(&tx, &selected, &host)? else {
+        let Some(entry) = queue::claim_next_in(&tx, &host)? else {
             return Ok(false);
         };
         let attempt = entry.attempt();
+        ensure!(
+            attempt.project == t.project_id
+                && attempt.id == t.id
+                && entry.task.owner == t.account_id.as_deref().unwrap_or_default(),
+            "Selection changed"
+        );
         let n = tx.execute(
             "INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
              SELECT id,project_id,?3,?4,?5 FROM threads WHERE id=?1 AND project_id=?2 AND kind='worker'
@@ -345,7 +361,7 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     };
     let prepared = (|| -> Result<bool> {
         let fresh = evidence(st, t)?;
-        queue::begin_launch_candidate(&mut store.conn(), &attempt, &fresh)
+        queue::begin_launch(&mut store.conn(), &attempt, &fresh)
     })();
     if !matches!(prepared, Ok(true)) {
         // Only an unsent reservation can be released by this observation.
@@ -354,35 +370,11 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     prepared
 }
 
-pub(super) fn complete(tx: &rusqlite::Transaction<'_>, t: &Thread, revision: &str) -> Result<()> {
-    let saved = tx.query_row(
-        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?",
-        params![t.project_id,t.id,t.generation],
-        |r| Ok(Attempt { project:t.project_id.clone(),id:t.id.clone(),input_revision:r.get(0)?,generation:r.get(1)? }),
-    ).optional()?;
-    if let Some(a) = saved {
-        queue::record_completion_in(tx, &a, revision)?;
-    }
-    Ok(())
-}
-
 /// Before any supervisor can send, recover only rights that provably have
 /// not been consumed. A crash after begin_launch always leaves a hold.
 pub(crate) fn recover(st: &AppState) -> Result<()> {
     if st.settings().heartbeat_minutes == 0 {
         return Ok(());
-    }
-    // Older hosts could commit explicit done immediately before crashing
-    // out of record_completion. Recheck those bindings in a bounded page.
-    let completed = st.store.conn().prepare(
-        "SELECT q.id FROM optimization_work_queue q INDEXED BY optimization_work_reserved
-         JOIN optimization_dispatch d ON d.id=q.id AND d.project=q.project AND d.attempt=q.generation
-         JOIN threads t ON t.id=d.id AND t.generation=d.generation
-         WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','running','launch_unknown','worker_missing')
-           AND t.status='done' ORDER BY q.seq LIMIT 32"
-    )?.query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in completed {
-        observe(st, &st.store.thread(&id)?)?;
     }
     let mut c = st.store.conn();
     let pending = c.prepare(
@@ -428,9 +420,6 @@ pub(crate) fn observe(st: &AppState, t: &Thread) -> Result<()> {
     }
     let mut c = st.store.conn();
     match t.status.as_str() {
-        "done" => {
-            queue::record_completion(&mut c, &attempt, &current)?;
-        }
         // A failed turn leaves the session available for owner-directed
         // follow-up. Only a definite process death would warrant WorkerDied.
         "failed"

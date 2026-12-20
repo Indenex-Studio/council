@@ -14,10 +14,12 @@ use std::sync::{atomic::Ordering, Arc};
 pub(crate) fn configure(store: &Store, enabled: bool) -> Result<()> {
     if enabled {
         admission::init(store)?;
-        store.conn().execute_batch(
+        let mut db = store.conn();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS optimization_cursor (
                 project TEXT REFERENCES projects(id) ON DELETE CASCADE,
-                owner TEXT, high INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0,
+                owner TEXT, high INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, wake_through INTEGER,
                 PRIMARY KEY(project,owner));
              CREATE TABLE IF NOT EXISTS optimization_notice (
                 project TEXT REFERENCES projects(id) ON DELETE CASCADE,
@@ -27,6 +29,12 @@ pub(crate) fn configure(store: &Store, enabled: bool) -> Result<()> {
                 PRIMARY KEY(project,owner,seq));
              CREATE INDEX IF NOT EXISTS optimization_current ON optimization_notice(worker) WHERE current=1;",
         )?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('optimization_cursor') WHERE name='wake_through')",[],|r|r.get::<_,bool>(0))? {
+            tx.execute_batch("ALTER TABLE optimization_cursor ADD COLUMN wake_through INTEGER;
+                UPDATE optimization_cursor SET wake_through=high WHERE high>consumed;")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS optimization_pending ON optimization_cursor(project) WHERE wake_through IS NOT NULL")?;
+        tx.commit()?;
     }
     store.handoffs.store(enabled, Ordering::Release);
     Ok(())
@@ -42,7 +50,7 @@ pub(crate) fn pending(st: &AppState, project: &str) -> bool {
             .store
             .conn()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM optimization_notice WHERE project=?)",
+                "SELECT EXISTS(SELECT 1 FROM optimization_cursor WHERE project=? AND wake_through IS NOT NULL)",
                 [project],
                 |r| r.get(0),
             )
@@ -56,7 +64,7 @@ pub(crate) fn startup(st: &Arc<AppState>) -> Result<()> {
     let projects = st
         .store
         .conn()
-        .prepare("SELECT DISTINCT project FROM optimization_notice LIMIT ?")?
+        .prepare("SELECT DISTINCT project FROM optimization_cursor WHERE wake_through IS NOT NULL LIMIT ?")?
         .query_map([h::PAGE_SIZE], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for project in projects {
@@ -65,7 +73,7 @@ pub(crate) fn startup(st: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-fn identity(tx: &Transaction<'_>, t: &Thread) -> Result<(String, i64)> {
+pub(super) fn identity(tx: &rusqlite::Connection, t: &Thread) -> Result<(String, i64)> {
     let facts: Option<String> = tx
         .query_row(
             "SELECT body FROM orchestration_tasks WHERE id=?",
@@ -98,12 +106,7 @@ pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> R
         "UPDATE optimization_notice SET current=0 WHERE worker=? AND current=1",
         [&t.id],
     )?;
-    if t.status == "done" {
-        // T208's explicit owner action closes the worker. It is not a
-        // review, a claim about an output SHA or a request for another turn.
-        let (revision, _) = identity(tx, t)?;
-        return admission::complete(tx, t, &revision);
-    }
+
     if !(matches!(t.status.as_str(), "failed" | "usage_limit")
         || t.status == "idle" && turn.is_some())
     {
@@ -133,7 +136,62 @@ pub(super) fn interrupted(
     Ok(())
 }
 
-fn append(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
+fn observation<'a>(
+    t: &'a Thread,
+    seq: u64,
+    revision: &'a str,
+    attempt: i64,
+    turn: Option<&'a str>,
+    status: &'a str,
+) -> (h::Task<'a>, h::Event<'a>) {
+    let owner = t.account_id.as_deref().unwrap_or_default();
+    let key = h::Key {
+        scope: h::Scope {
+            project_id: &t.project_id,
+            owner_id: owner,
+        },
+        task_id: &t.id,
+        attempt_generation: attempt,
+        input_revision: revision,
+        sha: None,
+        worker: Some(h::Worker {
+            thread_id: &t.id,
+            account_id: owner,
+            generation: t.generation,
+            turn_id: turn,
+            branch: None,
+        }),
+    };
+    let task = h::Task {
+        key,
+        version: seq,
+        work: h::Work::Pending { next_action: None },
+        status,
+        cloud: t.cloud,
+        profile: &t.profile,
+        available: !matches!(status, "queued" | "stopped"),
+        verified_completion: None,
+        latest_review: None,
+    };
+    let signal = if status == "idle" {
+        h::Signal::TurnDone {
+            ok: true,
+            interrupting: false,
+        }
+    } else {
+        h::Signal::Status(status)
+    };
+    (
+        task,
+        h::Event {
+            sequence: seq,
+            key,
+            signal,
+        },
+    )
+}
+
+pub(super) fn append(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
     let Some(owner) = t.account_id.as_deref() else {
         return Ok(());
     };
@@ -150,12 +208,43 @@ fn append(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (revision, attempt) = identity(tx, t)?;
-    let high: i64 = tx.query_row(
-        "INSERT INTO optimization_cursor(project,owner,high) VALUES(?,?,1)
-         ON CONFLICT(project,owner) DO UPDATE SET high=high+1 RETURNING high",
+    tx.execute(
+        "INSERT OR IGNORE INTO optimization_cursor(project,owner,high) VALUES(?,?,0)",
         params![t.project_id, owner],
-        |r| r.get(0),
     )?;
+    let (through, wake_through): (u64, Option<u64>) = tx.query_row(
+        "SELECT high,wake_through FROM optimization_cursor WHERE project=? AND owner=?",
+        params![t.project_id, owner],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let high = through + 1;
+    let (task, event) = observation(t, high, &revision, attempt, turn, &t.status);
+    let cursor = h::Cursor {
+        scope: task.key.scope,
+        through,
+        wake_through,
+    };
+    let page = h::catch_up(cursor, high, &[event], |_| Ok(Some(task)))
+        .map_err(|e| anyhow::anyhow!("Invalid worker observation journal: {e:?}"))?;
+    ensure!(
+        page.proposals.len() == 1 && page.cursor.wake_through == Some(high),
+        "Missing worker proposal"
+    );
+    ensure!(
+        tx.execute(
+            "UPDATE optimization_cursor SET high=?3,wake_through=?4
+        WHERE project=?1 AND owner=?2 AND high=?5 AND wake_through IS ?6",
+            params![
+                t.project_id,
+                owner,
+                page.cursor.through,
+                page.cursor.wake_through,
+                through,
+                wake_through
+            ]
+        )? == 1,
+        "Worker cursor changed"
+    );
     tx.execute(
         "INSERT INTO optimization_notice(project,owner,seq,worker,generation,turn,status,revision,attempt,seat,recipient)
          VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -182,7 +271,7 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
     let mut notes = vec![];
     let mut stmt = tx.prepare(
         "SELECT n.owner,seq,worker,generation,turn,status,revision,attempt,seat,recipient,current,
-                c.consumed,c.high
+                c.consumed,c.high,c.wake_through
          FROM optimization_notice n JOIN optimization_cursor c USING(project,owner)
          WHERE n.project=? ORDER BY n.rowid LIMIT ?",
     )?;
@@ -210,8 +299,13 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             old,
             high: row.get(12)?,
             through: old,
-            wake: None,
+            wake: row.get(13)?,
         });
+        ensure!(
+            seq == progress.through + 1 && seq <= progress.high,
+            "Worker journal gap"
+        );
+        progress.through = seq;
         let thread = Store::thread_in(&tx, &id).optional()?;
         let current = if let Some(t) = thread.as_ref() {
             row.get::<_, bool>(10)?
@@ -222,68 +316,23 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
                 && t.project_id == c.project_id
                 && t.account_id.as_deref() == Some(&owner)
                 && t.kind == "worker"
-                && identity(&tx, t)? == (revision, attempt)
+                && identity(&tx, t)? == (revision.clone(), attempt)
         } else {
             false
         };
-        let scope = h::Scope {
-            project_id: &c.project_id,
-            owner_id: &owner,
-        };
-        let key = h::Key {
-            scope,
-            task_id: &id,
-            sha: None,
-            worker: Some(h::Worker {
-                thread_id: &id,
-                account_id: &owner,
-                generation,
-                turn_id: turn.as_deref(),
-                // No output claim. The host input digest binds the branch.
-                branch: None,
-            }),
-        };
-        let task = thread.as_ref().filter(|_| current).map(|t| h::Task {
-            key,
-            version: seq,
-            work: h::Work::Pending { next_action: None },
-            status: &status,
-            cloud: t.cloud,
-            profile: &t.profile,
-            available: !matches!(status.as_str(), "queued" | "stopped"),
-            latest_review: None,
-        });
-        let signal = if status == "idle" {
-            h::Signal::TurnDone {
-                ok: true,
-                interrupting: false,
-            }
-        } else {
-            h::Signal::Status(&status)
-        };
-        let cursor = h::Cursor {
-            scope,
-            through: progress.through,
-            wake_through: progress.wake,
-        };
-        let event = h::Event {
-            sequence: seq,
-            key,
-            signal,
-        };
-        let page = h::catch_up(cursor, progress.high, &[event], |_| Ok(task))
-            .map_err(|e| anyhow::anyhow!("Invalid worker observation journal: {e:?}"))?;
-        progress.through = page.cursor.through;
-        progress.wake = page.cursor.wake_through;
-        let Some((_, proposal)) = page.proposals.first() else {
+        let Some(t) = thread.as_ref().filter(|_| current) else {
             continue;
         };
-        let Some(t) = thread.as_ref() else { continue };
+        let (task, event) = observation(t, seq, &revision, attempt, turn.as_deref(), &status);
+        let Some(proposal) = h::inspect(task, event.key, event.signal) else {
+            continue;
+        };
         ensure!(
             proposal.expected_version == seq,
             "Worker observation changed"
         );
         let action = match proposal.transition {
+            h::Transition::CheckOutput => "needs output verification. Check the branch and review before marking it done again",
             h::Transition::TurnFinished => "finished a turn. Check its result with read_worker",
             h::Transition::Failed => {
                 "failed. Check delivery and partial work before deciding what to do"
@@ -311,34 +360,62 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         )?;
         Some(id)
     };
-    // No cursor can commit ahead of consumption. On rollback the journal
-    // itself retains every unacknowledged wake, including across restart.
+    // A rollback leaves the journal and its exact pending wake intact.
     for (owner, p) in cursors {
-        let mut cursor = h::Cursor {
-            scope: h::Scope {
-                project_id: &c.project_id,
-                owner_id: &owner,
-            },
-            through: p.through,
+        let scope = h::Scope {
+            project_id: &c.project_id,
+            owner_id: &owner,
+        };
+        let cursor = h::Cursor {
+            scope,
+            through: p.high,
             wake_through: p.wake,
         };
-        if let Some(wake) = cursor.pending() {
-            ensure!(
-                item.is_some() && cursor.acknowledge(wake),
-                "Worker wake changed"
-            );
-        }
-        ensure!(tx.execute(
-            "UPDATE optimization_cursor SET consumed=?3 WHERE project=?1 AND owner=?2 AND consumed=?4 AND high=?5",
-            params![c.project_id,owner,cursor.through,p.old,p.high],
-        )? == 1, "Worker observation gap");
+        advance(&tx, cursor, p.old, p.through)?;
         tx.execute(
             "DELETE FROM optimization_notice WHERE project=? AND owner=? AND seq<=?",
-            params![c.project_id, owner, cursor.through],
+            params![c.project_id, owner, p.through],
         )?;
     }
     tx.commit()?;
     Ok(item)
+}
+
+// Compare the original wake and both watermarks. A partial page retains
+// the same wake. Superseded observations are durably consumed as no-ops.
+pub(super) fn advance(
+    tx: &Transaction<'_>,
+    mut cursor: h::Cursor<'_>,
+    old: u64,
+    covered: u64,
+) -> Result<()> {
+    let saved = cursor.wake_through;
+    ensure!(
+        old < covered && covered <= cursor.through,
+        "Invalid observation page"
+    );
+    if let Some(wake) = cursor.pending() {
+        if covered >= wake.through {
+            ensure!(cursor.acknowledge(wake), "Worker wake changed");
+        }
+    }
+    ensure!(
+        tx.execute(
+            "UPDATE optimization_cursor SET consumed=?3,wake_through=?4
+         WHERE project=?1 AND owner=?2 AND consumed=?5 AND high=?6 AND wake_through IS ?7",
+            params![
+                cursor.scope.project_id,
+                cursor.scope.owner_id,
+                covered,
+                cursor.wake_through,
+                old,
+                cursor.through,
+                saved
+            ]
+        )? == 1,
+        "Stale worker acknowledgment"
+    );
+    Ok(())
 }
 
 pub(crate) fn take(st: &AppState, sink: &Sink, c: &Thread) -> Option<String> {

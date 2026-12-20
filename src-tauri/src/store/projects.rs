@@ -669,14 +669,45 @@ impl Store {
         )? == 1)
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_worker_done(&self, id: &str, generation: i64) -> Result<()> {
-        let n = self.status_write(id, None, |c| c.execute(
+        self.finish_worker(id, generation, None).map(|_| ())
+    }
+
+    pub(crate) fn finish_worker(&self, id: &str, generation: i64,
+        proof: Option<&crate::optimization::completion::Verified>) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = Self::thread_in(&tx, id)?;
+        let n = tx.execute(
             "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
              WHERE id=?1 AND generation=?3 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
             params![id, now_ms(), generation],
-        ))?;
+        )?;
         if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
-        Ok(())
+        let applied = if self.handoffs.load(std::sync::atomic::Ordering::Acquire) && before.kind=="worker" {
+            crate::optimization::completion::commit(&tx, &before, proof)?
+        } else { before.status != "done" };
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    pub(crate) fn result_state(c: &rusqlite::Connection, t: &Thread)
+        -> Result<(Project, Option<Item>, Option<Item>, Option<String>)> {
+        let p = c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?"),
+            [&t.project_id], project_row)?;
+        let unique: bool = c.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                AND reserved_repo IS ?3 COLLATE NOCASE AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![t.branch,p.id,p.github_repo,p.repo_path,t.id], |r| r.get(0))?;
+        if !unique || t.base.as_deref()!=Some(p.base_branch.as_deref().unwrap_or("main")) {
+            bail!("Worker destination changed");
+        }
+        let latest = |kind: &str| c.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=? AND kind=? ORDER BY rowid DESC LIMIT 1"),
+            params![t.id,kind],item_row).optional();
+        Ok((p, latest("review")?, latest("signoff")?, super::signoff::latest(c,&t.id)?))
     }
 
     /// A second identity invalidates the stream, including the first event after reconnect.

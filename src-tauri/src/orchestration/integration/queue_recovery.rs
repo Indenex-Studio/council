@@ -1,7 +1,7 @@
 //! Real MCP admission and supervisor hooks, with the repository's fake stdio transport.
 use super::*;
 use crate::mcp::{Grant, Owner};
-use crate::optimization::{admission, notices};
+use crate::optimization::{admission, completion, notices};
 use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
@@ -18,6 +18,34 @@ fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
     config.short = "sc".into();
     let second = state.store.create_project(&config).unwrap();
     (st, [first, second.id], account)
+}
+
+fn repository(st: &AppState, root: &Path, project: &str) {
+    let path = root.join(project);
+    std::fs::create_dir_all(&path).unwrap();
+    projects::git::git(&path, &["init", "-b", "main"]).unwrap();
+    commit_fixture(&path);
+    let mut config = projects::project_input(&st.store.project(project).unwrap());
+    config.repo_path = Some(path.to_str().unwrap().into());
+    config.base_branch = Some("main".into());
+    st.store.update_project(project, &config).unwrap();
+}
+
+fn commit_fixture(path: &Path) {
+    projects::git::git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "synthetic result",
+        ],
+    )
+    .unwrap();
 }
 
 async fn dependent(st: &Arc<AppState>, parent: &Thread) -> String {
@@ -104,6 +132,7 @@ async fn two_projects_replay_committed_done_once_across_two_restarts() {
     let (st, projects, account) = host(root.path());
     let mut expected = Vec::new();
     for project in &projects {
+        repository(&st, root.path(), project);
         let first = worker_row(&st, project, &account);
         let parent = dependent(&st, &first).await;
         let child = dependent(&st, &st.store.thread(&parent).unwrap()).await;
@@ -117,8 +146,24 @@ async fn two_projects_replay_committed_done_once_across_two_restarts() {
             !admission::claim(&st, &selected).unwrap(),
             "stale selection"
         );
+        let t = st.store.thread(&parent).unwrap();
+        commit_fixture(Path::new(t.worktree_path.as_deref().unwrap()));
+        let head = projects::current_head(&st, &t).await.unwrap();
+        let proof = completion::verify(&st, &t).await.unwrap();
         // Crash after the atomic completion write, before status_changed.
-        st.store.mark_worker_done(&parent, 1).unwrap();
+        assert!(st.store.finish_worker(&parent, 1, Some(&proof)).unwrap());
+        let (revision, sha): (String, String) = st
+            .store
+            .conn()
+            .query_row(
+                "SELECT revision,sha FROM optimization_result WHERE id=?",
+                [&parent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sha, head);
+        assert_eq!(revision.len(), 64);
+        assert_ne!(revision, sha);
         let phase: String = st
             .store
             .conn()
@@ -188,6 +233,65 @@ async fn two_projects_replay_committed_done_once_across_two_restarts() {
 }
 
 #[tokio::test]
+async fn proof_guard_rolls_back_result_and_rejects_changed_input() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    repository(&st, root.path(), &projects[0]);
+    let c = seat(&st, &projects[0]);
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+    let first = worker_row(&st, &projects[0], &account);
+    let parent = dependent(&st, &first).await;
+    let child = dependent(&st, &st.store.thread(&parent).unwrap()).await;
+    st.store.mark_worker_done(&first.id, 0).unwrap();
+    assert!(admission::claim(&st, &st.store.thread(&parent).unwrap()).unwrap());
+    st.store
+        .begin_prepared_run(&parent, &account.id, 0, None, true)
+        .unwrap();
+    let t = st.store.thread(&parent).unwrap();
+    commit_fixture(Path::new(t.worktree_path.as_deref().unwrap()));
+    let proof = completion::verify(&st, &t).await.unwrap();
+    st.store
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_result BEFORE INSERT ON optimization_result
+        BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    assert!(st.store.finish_worker(&parent, 1, Some(&proof)).is_err());
+    assert_eq!(st.store.thread(&parent).unwrap(), t);
+    let state = || {
+        st.store.conn().query_row(
+        "SELECT phase,(SELECT COUNT(*) FROM optimization_result) FROM optimization_work_queue WHERE id=?",
+        [&parent],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap()
+    };
+    assert_eq!(state(), ("uncertain".into(), 0));
+    st.store
+        .conn()
+        .execute_batch("DROP TRIGGER temp.reject_result")
+        .unwrap();
+    // Change only the planner facts. The worker and output still match.
+    st.store
+        .conn()
+        .execute(
+            "UPDATE orchestration_tasks SET body=json_set(body,'$.priority',13) WHERE id=?",
+            [&parent],
+        )
+        .unwrap();
+    assert!(!st.store.finish_worker(&parent, 1, Some(&proof)).unwrap());
+    assert_eq!(state(), ("uncertain".into(), 0));
+    assert!(notices::take(&st, &st.sink(), &c)
+        .unwrap()
+        .contains("output verification"));
+    // Even an immediately submitted worker must see the outstanding hold.
+    let later = dependent(&st, &st.store.thread(&parent).unwrap()).await;
+    admission::recover(&st).unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    for id in [child, later] {
+        assert_eq!(st.store.thread(&id).unwrap().status, "queued");
+    }
+}
+
+#[tokio::test]
 async fn heartbeat_continues_past_held_page() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
@@ -216,6 +320,7 @@ async fn heartbeat_continues_past_held_page() {
 async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
+    repository(&st, root.path(), &projects[0]);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (done, mut commits) = tokio::sync::mpsc::unbounded_channel();
     st.sink_cell
@@ -252,6 +357,14 @@ async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
     );
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.thread(&next).unwrap().status, "queued");
+    commit_fixture(Path::new(
+        st.store
+            .thread(&id)
+            .unwrap()
+            .worktree_path
+            .as_deref()
+            .unwrap(),
+    ));
     projects::mark_done(&st, &st.sink(), &id).await.unwrap();
     let (parent, start) = commits.try_recv().unwrap();
     assert_eq!(parent, id);
@@ -661,10 +774,31 @@ async fn journal_ack_is_bounded_and_rolls_back_with_the_coordinator_note() {
         .conn()
         .execute_batch("DROP TRIGGER temp.reject_batch")
         .unwrap();
+    // A newer pending token between the read and acknowledgment must block
+    // both the stale cursor update and the corresponding timeline write.
+    st.store.conn().execute_batch("CREATE TEMP TRIGGER newer_wake AFTER INSERT ON thread_items
+        WHEN NEW.kind='note' BEGIN UPDATE optimization_cursor SET high=high+1,wake_through=high+1; END;").unwrap();
+    assert!(notices::take(&st, &st.sink(), &c).is_none());
+    assert_eq!(consumed(), 0);
+    assert!(st.store.items(&c.id, None).unwrap().is_empty());
+    st.store
+        .conn()
+        .execute_batch("DROP TRIGGER temp.newer_wake")
+        .unwrap();
     for (size, through) in [(32, 32), (1, 33)] {
         let note = notices::take(&st, &st.sink(), &c).unwrap();
         assert_eq!(note.matches("failed").count(), size);
         assert_eq!(consumed(), through);
+        let pending: i64 = st
+            .store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM optimization_cursor WHERE wake_through IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, i64::from(through == 32));
     }
     assert!(notices::take(&st, &st.sink(), &c).is_none());
     assert!(!notices::pending(&st, &projects[0]));
@@ -741,6 +875,7 @@ async fn failure_releases_other_project_while_its_dependent_stays_held() {
 async fn same_session_reconnect_keeps_the_original_attempt() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
+    repository(&st, root.path(), &projects[0]);
     let first = worker_row(&st, &projects[0], &account);
     let parent = dependent(&st, &first).await;
     let child = dependent(&st, &st.store.thread(&parent).unwrap()).await;
@@ -761,7 +896,8 @@ async fn same_session_reconnect_keeps_the_original_attempt() {
     let resumed = st.store.begin_local_run(&parent, &account.id, 1).unwrap();
     assert_eq!(resumed.generation, 2);
     assert!(st.store.mark_worker_done(&parent, 1).is_err());
-    st.store.mark_worker_done(&parent, 2).unwrap();
+    commit_fixture(Path::new(resumed.worktree_path.as_deref().unwrap()));
+    projects::mark_done(&st, &st.sink(), &parent).await.unwrap();
     let saved: (i64, i64) = st
         .store
         .conn()
@@ -860,8 +996,11 @@ async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
         .unwrap();
     coordinator::start_queued(&st, &st.sink()).await;
     assert_eq!(st.store.thread(&child).unwrap().status, "queued");
+    // Even explicit closure cannot turn a checkout receipt into output.
     st.store.mark_worker_done(&t.id, 0).unwrap();
     coordinator::start_queued(&st, &st.sink()).await;
-    wait_session(&st, &child, "claude-session").await;
-    projects::stop(&st, &child).await.unwrap();
+    assert_eq!(st.store.thread(&child).unwrap().status, "queued");
+    assert!(dispatch::hold(&st, &st.store.thread(&child).unwrap())
+        .unwrap()
+        .is_some());
 }

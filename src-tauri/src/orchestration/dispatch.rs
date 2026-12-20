@@ -197,7 +197,7 @@ pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> 
         row["provider"] = json!(peer.backend);
         row["status"] = json!(if active {
             "active"
-        } else if peer.status == "done" {
+        } else if peer.status == "done" && crate::optimization::completion::satisfied(store, peer)? {
             "done"
         } else {
             "hold"
