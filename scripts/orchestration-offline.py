@@ -85,10 +85,6 @@ for line in (root / 'src/lib.rs').read_text().splitlines():
             continue
         path = name+'.rs' if (root / 'src' / (name+'.rs')).exists() else name+'/mod.rs'
         code += f'#[path="../../src/{path}"] pub mod {name};\n'
-# Backup tests call the start-up settings loader in the crate root.
-lib = (root / 'src/lib.rs').read_text()
-start = lib.index("\nfn startup_settings(") + 1
-code += lib[start:lib.index("\n}", start) + 2] + "\n"
 # Compile the production handler bodies against a borrowed state wrapper.
 # Deliberately exclude the desktop attribute macros and native event loop.
 source = (root / "src/commands.rs").read_text()
@@ -97,7 +93,7 @@ mod orchestration_commands {
  #[cfg(test)] mod t197_followup { include!("../../src/orchestration/handler_tests.rs"); }
  use crate::{AppHandle, projects, chats, store::Thread, state::Shared};
  use serde::Deserialize;
- use serde_json::json;
+ #[allow(unused_imports)] use serde_json::json;
  type R<T> = Result<T, String>;
  pub struct State<'a,T>(&'a T);
  impl<'a,T> State<'a,T>{fn inner(&self)->&'a T {self.0}}
@@ -187,3 +183,6 @@ code += """
 (out / 'lib.rs').write_text(code)
 if not (out / 'tests').exists():
     (out / 'tests').symlink_to('../../tests')
+# Tests read recorded CLI output from CARGO_MANIFEST_DIR/../docs/samples, which is target/docs here.
+if not (out.parent / 'docs').exists():
+    (out.parent / 'docs').symlink_to('../../docs')
