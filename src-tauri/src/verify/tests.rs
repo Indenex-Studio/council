@@ -43,6 +43,15 @@ fn only_the_vocabulary_runs_and_heavy_work_is_classified() {
         "rm -rf target",
         "bash -c true",
         "git push",
+        "go test \"-exec=sh -c x\" ./...",
+        "go test -exec \"sh -c x\" ./...",
+        "go test --exec=sh ./...",
+        "go build -toolexec=x ./...",
+        "go vet -vettool=x ./...",
+        "go test -overlay=o.json ./...",
+        "go test -modfile=x.mod ./...",
+        "npm test --script-shell=x",
+        "npm run check --node-options=--require=x",
     ] {
         assert!(lane(bad).is_err(), "{bad:?}");
     }

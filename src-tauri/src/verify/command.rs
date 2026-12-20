@@ -90,8 +90,21 @@ fn escapes(arg: &str) -> bool {
         "--basetemp",
     ];
     REFUSED.iter().any(|r| arg == *r || arg.starts_with(&format!("{r}=")) || (r.len() == 2 && arg.starts_with(r)))
+        || runs_other_programs(arg)
         || arg.starts_with('/')
         || arg.split(['/', '=']).any(|part| part == "..")
+}
+
+/// Runner options that hand the build or its tests to a program named on the command line
+/// (`go test -exec`, `-toolexec`, `-vettool`, npm's `--script-shell`), in any of the spellings the
+/// tools accept: one or two dashes, with the value after `=` or as the next word.
+fn runs_other_programs(arg: &str) -> bool {
+    const REFUSED: [&str; 8] = ["exec", "toolexec", "vettool", "overlay", "modfile", "pkgdir", "script-shell", "node-options"];
+    let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+        return false;
+    };
+    let name = flag.split('=').next().unwrap_or_default();
+    REFUSED.contains(&name)
 }
 
 fn script_name(s: &str) -> bool {
