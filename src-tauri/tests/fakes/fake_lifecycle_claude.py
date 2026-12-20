@@ -13,6 +13,7 @@ Failure modes, chosen by a marker in the implementer's first prompt (its task):
 
 * `[crash-once]`: the first turn writes partial work and the process dies before its result.
   Later turns finish normally.
+* `[crash-always]`: every turn in this worktree writes partial work and dies, including resumes.
 * `[dirty]`: the first turn leaves its work uncommitted. Asked to commit, it commits.
 * `[approve]`: the turn asks Council's permission (`can_use_tool`, Bash) and waits for the
   answer. It writes the answer to CONTROL_DIR/approval.PID and commits only when allowed.
@@ -90,6 +91,7 @@ while True:
     turn += 1
     send(type="system", subtype="init", session_id=f"lifecycle-{os.getpid()}", model="fake")
     crashed = os.path.join(control, "crashed." + os.getcwd().replace(os.sep, "_"))
+    crashy = os.path.join(control, "crashy." + os.getcwd().replace(os.sep, "_"))
     if "Independently review" in text:
         with open(os.path.join(control, f"ready.{os.getpid()}"), "w") as f:
             f.write(text)
@@ -100,6 +102,11 @@ while True:
                 os._exit(3)
             time.sleep(0.02)
         result = "Verdict recorded."
+    elif "[crash-always]" in text or os.path.exists(crashy):
+        open(crashy, "w").close()
+        with open("work.txt", "a") as f:
+            f.write(f"partial (turn {turn})\n")
+        os._exit(3)
     elif "An independent review of your commit" in text:
         commit(f"fix after review (turn {turn})")
         result = "Fixed the findings and committed."

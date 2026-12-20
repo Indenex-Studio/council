@@ -13,6 +13,11 @@
 //!    its dependents through the existing queue.
 //! 5. After too many failed reviews, or when no reviewer can be found, Council stops and tells the
 //!    coordinator and the user once.
+//! 6. A worker whose process crashes (status `failed`) is resumed by itself after a short backoff,
+//!    within the planner's retry budget (`max_retries`) and the local worker limit, and never more
+//!    than `CRASH_RESUMES` times at the same commit (`CRASH_RESUMES_TOTAL` in all). After that
+//!    Council stops and tells the coordinator and the user once.
+//!    Partial work from a crashed turn is never reviewed: the resumed turn has to end first.
 //!
 //! Every step is decided from durable facts (the thread, its Git head and the recorded review
 //! items) and claimed once in `autopilot_actions` before it runs. The same decision is
@@ -48,6 +53,18 @@ pub const DEFAULT_CORRECTIONS: u32 = 2;
 const STALE_CLAIM_MS: i64 = 5 * 60_000;
 /// A reviewer still waiting on someone (a question, a usage limit) this long counts as silent.
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
+/// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
+/// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
+pub const CRASH_RESUMES: u32 = 2;
+pub const CRASH_RESUMES_TOTAL: u32 = 6;
+/// Wait before the first resume after a crash; it doubles for each further one at the same commit.
+#[cfg(not(test))]
+const RESUME_BACKOFF_MS: i64 = 15_000;
+#[cfg(test)]
+const RESUME_BACKOFF_MS: i64 = 150;
+/// Only a crash this recent (or a resume sequence still under way) is resumed by itself. A worker
+/// that failed while Council was closed, or long before, stays with the coordinator and the user.
+const RESUME_WINDOW_MS: i64 = 10 * 60_000;
 
 pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
@@ -209,6 +226,8 @@ pub(crate) enum Step {
     Review { count: usize },
     /// Send the failed verdicts at this head back to the worker.
     Correct { findings: Vec<String> },
+    /// The worker's process crashed: resume it (the `attempt`th time at this head).
+    Resume { attempt: u32 },
     /// Passed: mark done through the owner path.
     Done,
     /// Out of corrections or reviewers: tell the coordinator and the user once.
@@ -218,6 +237,11 @@ pub(crate) enum Step {
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
     pub idle: bool,
+    /// The worker's process ended without finishing its turn (crash, failed turn).
+    pub failed: bool,
+    /// Crash resumes already claimed at this head, and for any head.
+    pub resumes: u32,
+    pub resumes_total: u32,
     pub head: String,
     pub ahead: bool,
     pub dirty: bool,
@@ -234,6 +258,19 @@ pub(crate) struct Facts {
 }
 
 pub(crate) fn decide(f: &Facts) -> Step {
+    if f.failed {
+        if f.resumes >= CRASH_RESUMES {
+            return Step::Escalate {
+                reason: format!("its process stopped unexpectedly {} times at this commit; Council resumed it {} times by itself", f.resumes + 1, f.resumes),
+            };
+        }
+        if f.resumes_total >= CRASH_RESUMES_TOTAL {
+            return Step::Escalate {
+                reason: format!("its process keeps stopping unexpectedly; Council resumed it {} times by itself", f.resumes_total),
+            };
+        }
+        return Step::Resume { attempt: f.resumes + 1 };
+    }
     if !f.idle {
         return Step::Wait;
     }
@@ -329,6 +366,13 @@ pub(crate) fn review_target(st: &AppState, t: &Thread) -> Option<String> {
     .ok()
 }
 
+/// A worker whose CLI ran (it has a session to resume) and then ended without finishing its turn,
+/// recently. A launch or queue admission that never started has no session, so a "continue" would
+/// reach a fresh CLI without its task: that stays with the queue, the coordinator and the user.
+fn crashed(t: &Thread, last_resume: i64, now: i64) -> bool {
+    t.status == "failed" && t.session_id.is_some() && t.updated_at.unwrap_or(0).max(last_resume) >= now - RESUME_WINDOW_MS
+}
+
 fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let wt = Path::new(t.worktree_path.as_deref().context("Missing worktree")?);
     let base = t.base.as_deref().context("Missing base")?;
@@ -382,8 +426,16 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
+    // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
+    // waits for it (while it may still be running) and then takes over the same claim.
+    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
+    let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     Ok(Facts {
         idle,
+        // Cloud workers report their own failures; only a local CLI is resumed here.
+        failed: !t.cloud && crashed(t, last_resume, now),
+        resumes: resumes(true),
+        resumes_total: resumes(false),
         head: head.clone(),
         ahead,
         dirty,
@@ -552,9 +604,86 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;
             }
         }
+        Step::Resume { attempt } => resume_crashed(st, sink, t, &head, attempt).await?,
         Step::Escalate { reason } => escalate(st, sink, t, &head, &reason).await?,
     }
     Ok(())
+}
+
+/// Resume a crashed worker once its backoff has passed and a local slot is free. Each attempt is
+/// claimed once, so the status event, heartbeat passes and a restart never resume it twice. If
+/// someone else (the coordinator, the user, a redelivered instruction) restarts it first, this
+/// step finds it running and does nothing.
+async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
+    let action = format!("resume:{attempt}");
+    let last = history(st, &t.id)?.into_iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
+    let due = t.updated_at.unwrap_or(0).max(last) + (RESUME_BACKOFF_MS << (attempt - 1).min(6));
+    let now = now_ms();
+    if now < due {
+        schedule(st, sink, &t.id, (due - now) as u64);
+        return Ok(());
+    }
+    // The planner's retry budget (`max_retries`, counted in `orchestration_tasks.attempts`) is the
+    // same one a manual restart meets. Out of it, escalate instead of trying a start it would refuse.
+    match crate::orchestration::dispatch::hold(st, t) {
+        Ok(Some(reason)) if reason == "retries_exhausted" => {
+            return escalate(st, sink, t, head, "its process stopped unexpectedly again and its retry budget (max_retries) is used up").await;
+        }
+        // Held for now (a dependency, a file reservation, the parallel limit): a later pass retries.
+        Ok(Some(_)) => return Ok(()),
+        _ => {}
+    }
+    // Within the local worker limit. A later pass (a heartbeat, the next crash or turn end) retries.
+    if coordinator::running_workers(st, Some(&t.id)) >= st.settings().max_workers as usize {
+        return Ok(());
+    }
+    if !claim(st, &t.id, head, &action, t.error.as_deref())? {
+        return Ok(());
+    }
+    // Restarted, stopped or replaced since this pass read it.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "failed" || current.generation != t.generation {
+        release(st, &t.id, head, &action);
+        return Ok(());
+    }
+    let why = t.error.as_deref().map(|e| format!(" ({})", e.lines().next().unwrap_or(e))).unwrap_or_default();
+    let text = format!(
+        "Your previous run stopped unexpectedly before the turn finished{why}. Continue the task where you left off. Check `git status` first: partial changes from the interrupted turn may be uncommitted. Commit the finished work when you are done."
+    );
+    match super::send(st.clone(), sink.clone(), &t.id, &text, "Council").await {
+        Ok(()) => {
+            complete(st, &t.id, head, &action);
+            let msg = format!("Thread {} \"{}\" stopped unexpectedly. Council resumed it by itself (attempt {attempt} at {}).", t.number, t.title, &head[..8.min(head.len())]);
+            super::note(st, sink, &t.id, &msg);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] {msg} No action needed unless it stops again.")).await;
+        }
+        Err(_) if super::is_running(st, &t.id).await => release(st, &t.id, head, &action),
+        Err(e) => {
+            // A failed restart still counts, so a worker that can't start escalates in bounded time.
+            complete(st, &t.id, head, &action);
+            super::note(st, sink, &t.id, &format!("Council could not resume this worker (attempt {attempt}): {e:#}"));
+            schedule(st, sink, &t.id, (RESUME_BACKOFF_MS << attempt.min(6)) as u64);
+        }
+    }
+    Ok(())
+}
+
+/// Run one pass for a worker after `ms`. At most one is pending per worker.
+fn schedule(st: &Arc<AppState>, sink: &Sink, thread_id: &str, ms: u64) {
+    static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.iter().any(|id| id == thread_id) {
+            return;
+        }
+        pending.push(thread_id.to_string());
+    }
+    let (st, sink, id) = (st.clone(), sink.clone(), thread_id.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms + 10)).await;
+        PENDING.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| x != &id);
+        advance(&st, &sink, &id).await;
+    });
 }
 
 async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str) -> Result<()> {
@@ -745,9 +874,11 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
-        // Claude cloud workers are visited only for their one-time manual-handoff note.
+        // Claude cloud workers are visited only for their one-time manual-handoff note; crashed local
+        // workers to be resumed (see `resume_crashed`).
         let visit = |t: &Thread| {
             t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
+                || (t.status == "failed" && !t.cloud)
         };
         for t in threads.into_iter().filter(|t| t.kind == "worker" && visit(t)) {
             advance(st, sink, &t.id).await;
@@ -770,7 +901,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -847,6 +978,57 @@ mod tests {
         assert_eq!(decide(&f), Step::Review { count: 1 });
         f.reviewers = 2;
         f.silent_reviewers = 2;
+        assert!(matches!(decide(&f), Step::Escalate { .. }));
+    }
+
+    #[test]
+    fn only_a_recent_crash_of_a_started_cli_counts() {
+        let st = state();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let mut t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        t.session_id = None;
+        t.status = "failed".into();
+        t.updated_at = Some(1_000_000);
+        assert!(!crashed(&t, 0, 1_000_000), "a launch that never started has no session");
+        t.session_id = Some("s".into());
+        assert!(crashed(&t, 0, 1_000_000));
+        assert!(!crashed(&t, 0, 1_000_000 + RESUME_WINDOW_MS + 1), "an old failure is left alone");
+        assert!(crashed(&t, 1_000_000 + 60_000, 1_000_000 + RESUME_WINDOW_MS + 1), "a resume sequence under way continues");
+        t.status = "stopped".into();
+        assert!(!crashed(&t, 0, 1_000_000), "a stopped worker is never resumed");
+    }
+
+    #[test]
+    fn a_resume_cut_off_by_an_exit_keeps_its_attempt_number() {
+        let st = state();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap());
+        // Council exits before the restart: the attempt isn't spent, and nobody takes a second one.
+        let counted = |st: &AppState| history(st, "w").unwrap().iter().filter(|c| c.action.starts_with("resume:") && c.completed).count();
+        assert_eq!(counted(&st), 0);
+        assert!(!claim(&st, "w", "h", "resume:1", None).unwrap(), "a recent claim may still be running");
+        st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-?1", [STALE_CLAIM_MS + 1]).unwrap();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap(), "then the same attempt is taken over");
+        complete(&st, "w", "h", "resume:1");
+        assert_eq!(counted(&st), 1);
+    }
+
+    #[test]
+    fn a_crashed_worker_is_resumed_a_bounded_number_of_times_then_escalates() {
+        let mut f = facts();
+        f.idle = false;
+        f.failed = true;
+        f.dirty = true;
+        assert_eq!(decide(&f), Step::Resume { attempt: 1 }, "partial work is resumed, never committed or reviewed");
+        f.resumes = 1;
+        f.resumes_total = 1;
+        assert_eq!(decide(&f), Step::Resume { attempt: 2 });
+        f.resumes = CRASH_RESUMES;
+        f.resumes_total = CRASH_RESUMES;
+        assert!(matches!(decide(&f), Step::Escalate { .. }));
+        // A new commit is progress: a fresh budget, within the lifetime cap.
+        f.resumes = 0;
+        assert_eq!(decide(&f), Step::Resume { attempt: 1 });
+        f.resumes_total = CRASH_RESUMES_TOTAL;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
     }
 
