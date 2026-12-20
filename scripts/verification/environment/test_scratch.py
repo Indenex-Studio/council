@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from benchmark import sha256
+from benchmark import fixture, sha256
 from benchmark_scratch import ScratchFixture
 import preflight
 
@@ -69,6 +69,57 @@ class ScratchTests(unittest.TestCase):
                 self.assertEqual(changed["reused_bytes"], 0)
                 for field in ("dependency_key", "execution_key"):
                     self.assertNotEqual(cold[field], changed[field])
+
+    def test_source_and_run_are_execution_only(self):
+        ws, profile = self.host.request("run")
+        baseline = self.check((ws, profile))
+        for field, value in (("run_id", "another"), ("source_sha256", sha256(b"other"))):
+            with self.subTest(field=field):
+                # Compare independently derived identities. No pool survives a batch.
+                self.batch = preflight.Batch(scratch_root=self.host.scratch_root)
+                original = profile.read_bytes()
+                change(profile, **{field: value})
+                changed = self.check((ws, profile))
+                self.assertEqual(baseline["dependency_key"], changed["dependency_key"])
+                self.assertNotEqual(baseline["execution_key"], changed["execution_key"])
+                self.assertEqual(changed["reused_bytes"], 0)
+                profile.write_bytes(original)
+
+    def test_23_record_repin_cannot_hide_missing_archives(self):
+        ws, profile = self.host.request("short")
+        lock = ws / "Cargo.lock"
+        # Preamble, root and just 23 registry entries.
+        lock.write_text("[[package]]".join(lock.read_text().split("[[package]]")[:25]))
+        change(profile, lock_sha256=sha256(lock.read_bytes()))
+        self.check((ws, profile), "invalid_receipt_lock")
+
+    def test_npm_only_reuses_bytes_and_rejects_install_tree(self):
+        root = self.root / "npm"
+        root.mkdir()
+        project, profile = fixture(root, "npm")
+        pins = json.loads(profile.read_bytes())
+        scratch = root / "scratch"
+        scratch.mkdir(mode=0o700)
+        batch = preflight.Batch(scratch_root=scratch)
+        for name in ("first", "second", "installed"):
+            ws = scratch / name
+            ws.mkdir(mode=0o700)
+            for file in preflight.FILES["npm"]:
+                (ws / file).write_bytes((project / file).read_bytes())
+            change(profile, workspace=str(ws), run_id=name, source_sha256=sha256(b"fixture"),
+                   original_lock_sha256=pins["lock_sha256"])
+            modules = ws / "node_modules"
+            if name == "installed":
+                modules.mkdir()
+            report = batch.prepare("npm", ws, profile)
+            if name == "installed":
+                self.assertEqual(report["reason"], "existing_output")
+                self.assertFalse(batch.inputs)
+                self.assertTrue(modules.is_dir())
+            else:
+                self.assertFalse(modules.exists())
+                self.assertEqual(report["counts"], {"verified" if name == "first" else "reused": 2})
+                self.assertEqual(report["references"], 3)
 
     def test_host_approval_and_fresh_paths(self):
         first = self.host.request("first")
