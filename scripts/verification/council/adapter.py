@@ -153,8 +153,8 @@ def select_checks(paths, *, diverged=False, structural=False):
             reasons.setdefault(name, reason)
 
     for path in sorted(paths):
-        if path in ("README.md", "docs/PLAN.md", "docs/MEETINGS.md", "docs/cli-notes.md"):
-            continue
+        if path.lower().endswith(".md"):
+            return full("Markdown can contain code or be read by an unchanged build hook or importer.")
         if path.startswith(("scripts/verification/", ".github/", ".cargo/")):
             return full("Verification, workflow or policy surface changed.")
         if path in ("src-tauri/src/updater.rs", "src/lib/updates.svelte.ts",
@@ -210,8 +210,8 @@ def select_checks(paths, *, diverged=False, structural=False):
     return reasons
 
 
-def git(repo, *args):
-    """Read local metadata with a fixed environment and bounded output/time."""
+def git(repo, *args, stdin=subprocess.DEVNULL, limit=2 * 1024 * 1024):
+    """Read local Git data with a fixed environment and bounded output/time."""
     env = {
         "PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
@@ -221,7 +221,7 @@ def git(repo, *args):
                "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args]
     deadline = time.monotonic() + 3
     data = bytearray()
-    with subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+    with subprocess.Popen(command, cwd=repo, env=env, stdin=stdin,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
             while True:
@@ -232,8 +232,8 @@ def git(repo, *args):
                 if not chunk:
                     break
                 data.extend(chunk)
-                if len(data) > 2 * 1024 * 1024:
-                    raise Deferred("Git metadata exceeds the inspection limit.")
+                if len(data) > limit:
+                    raise Deferred("Git data exceeds the inspection limit.")
             if proc.wait(timeout=remaining):
                 raise Deferred("Local Git metadata unavailable.")
         finally:
@@ -253,6 +253,51 @@ def snapshot(repo, revision):
                 raise Deferred("Ambiguous tree entries.")
             entries[path] = info
     return entries
+
+
+def verify_blobs(repo, views, width):
+    """Read every distinct blob, including unchanged inputs, without a checkout."""
+    oids = set()
+    for entries in views:
+        for info in entries.values():
+            mode, kind, oid = info.split()
+            if (mode, kind) == (b"160000", b"commit"):
+                continue  # Gitlink, not a blob. Never enter a submodule.
+            if kind != b"blob" or len(oid) != width or not re.fullmatch(rb"[0-9a-f]+", oid):
+                raise Deferred("Unexpected Git tree entry.")
+            oids.add(oid)
+    if not oids:
+        return
+
+    # A bounded in-memory request avoids blocking on simultaneous pipe writes.
+    ordered = sorted(oids)
+    with os.fdopen(os.memfd_create("council-blob-ids"), "w+b") as request:
+        request.write(b"\n".join(ordered) + b"\n")
+        request.seek(0)
+        data = git(repo, "cat-file", "--batch", stdin=request, limit=16 * 1024 * 1024)
+
+    # Git can exit successfully with a "missing" record. Only accept a complete
+    # binary response in request order, with each payload bound to its Git ID.
+    pos = 0
+    for oid in ordered:
+        end = data.find(b"\n", pos, pos + 96)
+        prefix = oid + b" blob "
+        if end < 0 or not data.startswith(prefix, pos):
+            raise Deferred("Required Git blob missing or unreadable.")
+        size = data[pos + len(prefix):end]
+        if not size.isdigit():
+            raise Deferred("Required Git blob missing or unreadable.")
+        start = end + 1
+        stop = start + int(size)
+        if stop >= len(data) or data[stop] != 10:
+            raise Deferred("Incomplete Git blob data.")
+        obj = hashlib.new("sha1" if width == 40 else "sha256", b"blob " + size + b"\0")
+        obj.update(memoryview(data)[start:stop])
+        if obj.hexdigest().encode() != oid:
+            raise Deferred("Git blob content does not match its ID.")
+        pos = stop + 1
+    if pos != len(data):
+        raise Deferred("Unexpected Git blob data.")
 
 
 def inspect_revisions(repo, base, head, candidate):
@@ -293,6 +338,7 @@ def inspect_revisions(repo, base, head, candidate):
         raise Deferred("Candidate must be a tree or commit.")
 
     views = {pin: snapshot(repo, pin) for pin in dict.fromkeys((base, head, ancestor, tree))}
+    verify_blobs(repo, views.values(), width)
     comparisons = [(views[base], views[head]), (views[ancestor], views[head]),
                    (views[base], views[tree])]
     return tree, select_snapshots(comparisons, diverged=ancestor != base), views[tree]

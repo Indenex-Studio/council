@@ -39,6 +39,12 @@ PINS = {"base": BASE, "head": HEAD, "candidate": MERGE, "policy-revision": fixtu
         **{key: fixture(key) for key in a.PROFILE_KEYS}}
 
 
+def blob_entry(text):
+    data = text.encode()
+    oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return b"100644 blob " + oid.encode()
+
+
 def invoke(*args):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -63,7 +69,7 @@ class Selection(unittest.TestCase):
         native = {"native.build", "frontend.check", "frontend.test", "rust.lib",
                   "remote.dispatch", "security.review"}
         cases = {
-            "README.md": set(),
+            "README.md": ALL,
             "docs/samples/claude-chat.jsonl": backend,
             "src-tauri/tests/fakes/fake_gh.sh": backend,
             "src/lib/chat.mounted.test.ts": client,
@@ -78,7 +84,7 @@ class Selection(unittest.TestCase):
                 for name, reason in reasons.items():
                     self.assertTrue(reason)
                     self.assertLessEqual(set(a.RECIPES[name].dependencies), expected)
-        combined = a.select_checks({"README.md", "src/lib/csv.test.ts", "src-tauri/tests/devices.rs"})
+        combined = a.select_checks({"src/lib/csv.test.ts", "src-tauri/tests/devices.rs"})
         self.assertEqual(set(combined), backend | client)
 
     def test_full_on_packaging_policy_and_uncertainty(self):
@@ -94,7 +100,7 @@ class Selection(unittest.TestCase):
                      "docs/verification/v1/verify.py", "docs/AGENTS.md",
                      "scripts/verification/council/adapter.py", "src-tauri/src/remote/foo.bin"):
             with self.subTest(path=path):
-                self.assertEqual(set(a.select_checks({path, "README.md"})), ALL)
+                self.assertEqual(set(a.select_checks({path})), ALL)
         self.assertEqual(set(a.select_checks(set())), ALL)
 
     def test_recipes_are_descriptions(self):
@@ -205,27 +211,30 @@ class Planner(unittest.TestCase):
 
     def test_candidate_cannot_remove_proposal_or_supply_policy(self):
         # Use real IDs with in-memory ls-tree records for simulated changes.
-        def entry(path, oid=b"1", mode=b"100644"):
-            return mode + b" blob " + oid * 40 + b"\t" + path + b"\0"
+        real = a.snapshot(ROOT, TREE)
+
+        def entry(path, source=b"README.md", mode=b"100644"):
+            oid = real[source].split()[2]
+            return mode + b" blob " + oid + b"\t" + path + b"\0"
 
         test = b"src/lib/csv.test.ts"
         policy = b"scripts/verification/council/adapter.py"
         old = entry(test) + entry(policy)
-        proposal = entry(test, b"2") + entry(policy)
+        proposal = entry(test, b"package.json") + entry(policy)
         trees = {BASE: old, HEAD: proposal, TREE: old}
 
-        def metadata(repo, *args):
+        def metadata(repo, *args, **kwargs):
             if args[0] == "ls-tree":
                 return trees[args[-1]]
             if args[0] == "merge-base":
                 return BASE.encode()
-            return a_git(repo, *args)
+            return a_git(repo, *args, **kwargs)
 
         a_git = a.git
         with patch.object(a, "git", side_effect=metadata):
             plan = self.successful(candidate=TREE)
             self.assertEqual(set(fingerprints(plan)), set(a.select_checks({test.decode()})))
-            for candidate in (entry(test) + entry(policy, b"3"), entry(test),
+            for candidate in (entry(test) + entry(policy, b"index.html"), entry(test),
                               old + entry(b"README.md"), entry(test, mode=b"100755") + entry(policy),
                               entry(test, mode=b"120000") + entry(policy),
                               old + entry(b"new\nname\xff")):
@@ -234,9 +243,50 @@ class Planner(unittest.TestCase):
                 self.assertEqual(plan["policy_revision"], fixture("policy"))
                 self.assertEqual(set(fingerprints(plan)), ALL)
 
+    def test_missing_blob_with_complete_history(self):
+        # Keep real commits, ancestry, trees and the offline cat-file subprocess.
+        # Substitute one nonexistent blob reference in each ls-tree view in turn.
+        self.assertEqual(a.git(ROOT, "rev-parse", "--is-shallow-repository"), b"false\n")
+        read_snapshot = a.snapshot
+        absent = b"100644 blob " + b"f" * 40
+
+        for pin in (BASE, HEAD, ANCESTOR, TREE):
+            def incomplete(repo, revision):
+                entries = read_snapshot(repo, revision)
+                if revision == pin:
+                    entries[b"README.md"] = absent
+                return entries
+
+            with self.subTest(pin=pin), patch.object(a, "snapshot", incomplete):
+                self.assertIn("blob", self.deferred()["reason"])
+
+        # An unchanged, unreadable build hook must also prevent both outputs.
+        def unchanged(repo, revision):
+            return read_snapshot(repo, revision) | {b"src-tauri/build.rs": absent}
+
+        with patch.object(a, "snapshot", unchanged):
+            for command in ("plan", "advisory"):
+                code, out, err = observe(command, **UI)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(set(json.loads(err)["required_checks"]), ALL)
+
+    def test_blob_batch_rejects_incomplete_or_corrupt_content(self):
+        entry = blob_entry("one\ntwo\0")
+        oid = entry.split()[2]
+        views = [{b"a": entry, b"b": entry}]
+        header = oid + b" blob 8\n"
+        record = header + b"one\ntwo\0\n"
+        with patch.object(a, "git", return_value=record):
+            a.verify_blobs(ROOT, views, 40)
+        for bad in (b"", record[:-1], record + b"extra", header + b"bad data\n",
+                    record.replace(b" blob ", b" tree "), oid + b" missing\n"):
+            with patch.object(a, "git", return_value=bad), self.assertRaises(a.Deferred):
+                a.verify_blobs(ROOT, views, 40)
+
     def test_only_local_git_is_invoked(self):
         with patch.object(a.subprocess, "Popen", wraps=a.subprocess.Popen) as calls:
             self.successful()
+        self.assertTrue(any("--batch" in call.args[0] for call in calls.call_args_list))
         for call in calls.call_args_list:
             command, = call.args
             self.assertEqual(command[0], "git")
@@ -280,17 +330,29 @@ class ShadowInputs(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         return json.loads(out)
 
+    def test_markdown_content_cannot_establish_an_exemption(self):
+        for path in (b"README.md", b"docs/PLAN.md", b"docs/MEETINGS.md", b"docs/cli-notes.md"):
+            before = {path: blob_entry("# Overview\n")}
+            for text in ("# Revised overview\n", "# Example\n```python\nprint(42)\n```\n",
+                         "<script>console.log(42)</script>\n"):
+                after = {path: blob_entry(text)}
+                with self.subTest(path=path, text=text):
+                    self.assertEqual(set(a.select_snapshots([(before, after)])), ALL)
+
+    def test_unchanged_markdown_consumers_do_not_narrow_selection(self):
+        for path, source in ((b"src-tauri/build.rs", 'const DOC: &str = include_str!("../README.md");'),
+                             (b"src/main.ts", 'import doc from "../README.md?raw"')):
+            before = {path: blob_entry(source), b"README.md": blob_entry("First edition.")}
+            after = before | {b"README.md": blob_entry("Second edition.")}
+            with self.subTest(consumer=path):
+                self.assertEqual(set(a.select_snapshots([(before, after)])), ALL)
+
     def test_prose_controls_and_mixed_changes(self):
         # In-memory Git entries. No commands, embedded code or executable bits.
-        def prose(text):
-            data = text.encode()
-            oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-            return b"100644 blob " + oid.encode()
-
-        old = self.entries | {b"README.md": prose("# Council\n\nCouncil runs on Linux.\n")}
-        edit = old | {b"README.md": prose("# Council\n\nCouncil is a Linux desktop app.\n")}
-        added = old | {b"docs/overview.md": prose("# Overview\n\nChats belong to projects.\n")}
-        self.assertEqual(a.select_snapshots([(old, edit)]), {})
+        old = self.entries | {b"README.md": blob_entry("# Council\n\nCouncil runs on Linux.\n")}
+        edit = old | {b"README.md": blob_entry("# Council\n\nCouncil is a Linux desktop app.\n")}
+        added = old | {b"docs/overview.md": blob_entry("# Overview\n\nChats belong to projects.\n")}
+        self.assertEqual(set(a.select_snapshots([(old, edit)])), ALL)
         # The addition stays mandatory under the structural fallback.
         self.assertEqual(set(a.select_snapshots([(old, added)])), ALL)
         original = self.key(old)
@@ -356,8 +418,11 @@ class ShadowInputs(unittest.TestCase):
         edit = "77bd4e9b37ce36975ee5af24e943d4e952fdab38"
         report = self.report(base="7e9935325e13cd02dc03faa2890535a3ef5396bb",
                              head=edit, candidate=edit)
-        self.assertEqual(report["required_checks"], [])
-        self.assertEqual(report["independent_input_keys"], {})
+        self.assertEqual(set(report["required_checks"]), ALL)
+        plan = json.loads(observe(base="7e9935325e13cd02dc03faa2890535a3ef5396bb",
+                                  head=edit, candidate=edit)[1])
+        self.assertEqual(set(fingerprints(plan)), ALL)
+        self.assertEqual(plan["exclusions"], [])
 
     def test_t199_when_local(self):
         try:

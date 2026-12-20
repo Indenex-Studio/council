@@ -31,7 +31,7 @@ dependencies, native build or trusted evidence is asserted.
 
 ## Offline CLI
 
-Use Linux, Python 3.10+ standard library and a system Git supporting
+Use Linux with `memfd_create`, Python 3.10+ standard library and Git supporting
 `--no-lazy-fetch` (tested with /usr/bin/git 2.47.3). **Run a separately
 reviewed, immutable copy of adapter.py outside the candidate.** Use
 isolated Python so candidate modules and PYTHONPATH cannot supply imports.
@@ -74,12 +74,25 @@ python3 -I -B /trusted/council/adapter.py plan \
 ## Selection and limits
 
 Git reads object types, ancestry and NUL-delimited tree entries, including
-modes and object IDs. It never evaluates project scripts, reads a candidate
-policy or executes recipe argv. Each Git call is limited to three seconds
-and 2 MiB of stdout. Unavailable pins, ambiguous ancestry, shallow history, type
-or parent mismatches and inspection failures defer. Blob availability,
-build reproducibility, executor identity and artifact integrity remain
-unverified.
+modes and object IDs. The adapter never evaluates project scripts, adopts
+candidate policy or executes recipe argv. Both `plan` and `advisory` require every
+distinct blob in the base, head, common ancestor and candidate trees to be
+locally readable, including unchanged files and link contents. Gitlinks
+refer to commits and the adapter does not enter submodules.
+
+A single offline `git cat-file --batch` reads the raw blobs. The planner
+checks the response order, type, size, framing and Git object ID against
+each payload. A missing object can produce a successful Git exit with a
+`missing` record. This still defers the entire observation with empty stdout.
+The subprocess disables lazy fetches, replacement objects and transports.
+Blob bytes stay in memory and are never printed.
+
+Each Git call has a three-second deadline. Stdout is limited to 2 MiB
+per call except for the blob batch, which allows 16 MiB including framing.
+Exceeding a limit, unavailable pins, ambiguous ancestry, shallow history,
+type or parent mismatches and inspection failures defer. Readability at
+planning time cannot establish reproducibility, executor identity or
+artifact integrity.
 
 Selection takes the union of base→head, merge-base→head and base→candidate
 changes and adds prerequisite checks transitively. The catalogue order is
@@ -88,6 +101,7 @@ Exclusions describe shadow selection only.
 
 | Changed input | Required coverage before prerequisite expansion |
 | --- | --- |
+| Markdown, including ordinary prose | Full catalogue |
 | Rust backend | Integration, native build and security review |
 | Store, except signoff | Backend plus migration tests and frontend build |
 | Access and execution boundaries, including workers, signoff, Remote, backup, paths, Markdown rendering and the service worker | Full catalogue |
@@ -105,11 +119,13 @@ GitHub writes, Remote pairing, rendering, storage and update boundaries.
 Divergence, empty comparisons, additions, deletions, renames, mode changes,
 changed links/gitlinks, executable docs and unusual path bytes also require
 full verification.
-Only changes confined to the four listed prose files in `select_checks`
-can yield an empty plan. T199 cannot report that selection ready.
-Classification uses paths and tree metadata. It cannot infer new semantic
-dependencies inside existing files. Revisit the reviewed mapping whenever
-the project structure or execution model changes.
+
+There is no Markdown exemption. A regular 100644 file may contain code
+or feed an unchanged build script, Rust `include_str!` or frontend import.
+Neither the filename, mode nor a content scan establishes non-consumption.
+The planner has no independent proof of that property. Even an ordinary
+README change therefore keeps all ten checks. Revisit the reviewed mapping
+whenever the project structure or execution model changes.
 
 ## Recipe and fingerprint contract
 
@@ -185,7 +201,7 @@ list. Each imports os, re and sys and reads commands.rs and remote/dispatch.rs.
 The advisory source hashes all three raw blobs by SHA-256 with their exact
 paths, regular 100644 modes, repository and scope version. All other inputs
 still bind the recipe, flags, platform, policy and complete profile.
-The adapter reads the blobs from Git only for this optional comparison.
+Only the advisory comparison derives a separate key from these three blobs.
 Unrecognized generator bytes, missing entries, links, submodules, tracked
 attributes or unsupported invocation shapes suppress the key. Failed Git
 reads defer the diagnostic.
@@ -198,11 +214,11 @@ imports, review or release inputs. Their independence is unproven. Even
 a matching generator key leaves those requirements and the standalone
 check outstanding. No result reuse was attempted.
 
-### Bounded comparison after 571eadd5
+### Historical comparison at 4830cc93
 
-The following observations used one fixed synthetic profile. Each row had
-a distinct aggregate. The letters label equal standalone Remote keys in
-this sample only.
+These timings predate full blob validation. The observations used one
+fixed synthetic profile. Each row had a distinct aggregate. The letters
+label equal standalone Remote keys in this sample only.
 
 | Candidate | Selected | Remote key | Advisory median |
 | --- | ---: | --- | ---: |
@@ -210,12 +226,7 @@ this sample only.
 | Same head on `5e27a567`, tree `6d579b9d` | 10 | A | 34.64 ms |
 | PR #3 merge `6100034d` on `7c9a347` | 10 | B | 40.10 ms |
 | T199 `8190d326` on `7c9a347` | 10 | B | 33.92 ms |
-| Prose paragraph added to existing docs/MEETINGS.md | 0 | Excluded | 18.99 ms |
-| New docs/overview.md with a heading and one sentence | 10 | B | 30.55 ms |
 
-The last two rows were temporary local trees over `6100034d`, with both
-base and head pinned there. A new Markdown path still triggers structural
-fallback. The existing README edit at `77bd4e9` also selects zero.
 T199 adds 13 files including Python, so it remains fully selected.
 PR #4 changed five version files across its two candidate trees. Its later
 tree matched the merge preview. All ten exact fingerprints changed, and
@@ -232,11 +243,19 @@ timeout 15s python3 -I -B scripts/verification/council/test_adapter.py -v
 timeout 15s python3 -I -B scripts/verification/council/test_adapter.py --measure
 ```
 
-Tests use in-memory records and read-only Git metadata. The optional
+Tests use in-memory records and read-only Git objects. The optional
 schema test uses an existing jsonschema installation and the exact T199
 Git object. It reads the schema as data and skips if unavailable.
-All 18 tests ran here, including that test with jsonschema 4.26.0.
+All 22 tests ran here, including that test with jsonschema 4.26.0.
 No packages were installed. No application tests, generators or builds ran.
+
+The historical README edit at `77bd4e9` now selects all ten checks.
+Regression tests cover ordinary prose, fenced code, embedded scripts,
+unchanged build and import consumers, and absent or corrupt blob data.
+A separate RAM-only reproduction used a non-shallow repository with all
+266 commits through `6100034d` and three candidate trees differing only
+in README.md. Both commands retained all ten checks for prose and embedded
+Python. With an absent README blob, both exited 2 with zero stdout bytes.
 
 Studio main and PR #3 merge were both
 `6100034d5ae56d49ed46d9d32964db4b0dc84d05`. Base `7c9a347` and head
@@ -249,8 +268,8 @@ profile inputs.
 
 | Studio observation | Required / total | Median | p95 |
 | --- | ---: | ---: | ---: |
-| PR #3 with actual merge | 10 / 10 | 29.72 ms | 33.66 ms |
-| Ask UI edit `5b401fa` → `67c8cb6` | 7 / 10 | 23.91 ms | 26.71 ms |
+| PR #3 with actual merge | 10 / 10 | 66.35 ms | 78.27 ms |
+| Ask UI edit `5b401fa` → `67c8cb6` | 7 / 10 | 49.81 ms | 55.55 ms |
 
 Measured with Python 3.12.14, two warmups and 20 timed observations per
 case, nearest-rank p95. Includes argument parsing, local Git subprocesses,
@@ -261,8 +280,7 @@ These figures cannot predict CI savings.
 ## Rollback
 
 To disable the comparison, stop invoking `advisory` and discard its output.
-For the original pilot use the reviewed adapter at `571eadd5` with its
-corresponding external pins. To disable the entire pilot, stop invoking
-this adapter and discard shadow output. There is no persistent
-state, scheduler, CI configuration or approval change to undo. If removal
+To disable the entire pilot, stop invoking the adapter and discard shadow
+output. Earlier revisions lack the blob and Markdown safeguards. There is
+no persistent state, scheduler, CI configuration or approval change to undo. If removal
 is desired, revert only the changes under `scripts/verification/council/`.
