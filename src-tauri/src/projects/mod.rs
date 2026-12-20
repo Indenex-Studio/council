@@ -51,6 +51,11 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if matches!(new, "idle" | "done" | "stopped") {
         clean_worker_tmp(st, thread_id);
     }
+    report_status(st, thread_id, old, new);
+}
+
+/// `status_changed` without the cleanup, for a turn that ended while the CLI may already be in the next.
+fn report_status(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
     }
@@ -994,47 +999,90 @@ fn private_child(parent: &Path, name: &str, mut created: impl FnMut()) -> Result
 
 /// Only clean a managed local worker directory. Never follow a replacement
 /// symlink or walk scratch through a persisted device locator.
+///
+/// The next turn can write here as soon as this returns: the files are moved aside first, and only
+/// deleting what was moved happens in the background.
 pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
-    let Ok(t) = st.store.thread(thread_id) else { return };
-    if t.kind != "worker" || t.cloud { return; }
-    let Some(raw) = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none()) else { return };
-    let wt = if let Some(branch) = &t.branch {
-        let Ok(wt) = launch::local_worktree(st, &t.project_id, branch, Path::new(raw)) else { return };
-        wt
-    } else {
-        let scratch = scratch_dir(st, &t.project_id, thread_id);
-        if scratch != Path::new(raw) { return; }
-        let Ok(cwd) = launch::local_dir(st, &scratch) else { return };
-        cwd
-    };
-    let tmp = wt.join(WORKER_TMP);
-    std::thread::spawn(move || {
-        if workspace::check_dir(&tmp).is_err() { return; }
-        if t.branch.is_some() && !matches!(workspace::git(&wt, &["ls-files", "--", WORKER_TMP]), Ok(files) if files.is_empty()) {
-            return;
-        }
-        empty_dir(&tmp);
-    });
+    if let Some(old) = detach_worker_tmp(st, thread_id) {
+        std::thread::spawn(move || old.delete());
+    }
 }
 
-fn empty_dir(d: &Path) {
-    if workspace::check_dir(d).is_err() { return; }
-    let Ok((_guard, pinned)) = workspace::pinned(d) else { return };
-    if pinned.canonicalize().ok().as_deref() != Some(d) { return; }
-    let Ok(entries) = std::fs::read_dir(&pinned) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        // Codex keeps its sandbox's mount targets here while a session runs.
-        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("codex-")) {
-            continue;
+fn detach_worker_tmp(st: &AppState, thread_id: &str) -> Option<OldTmp> {
+    let t = st.store.thread(thread_id).ok()?;
+    if t.kind != "worker" || t.cloud { return None; }
+    let raw = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none())?;
+    let wt = if let Some(branch) = &t.branch {
+        launch::local_worktree(st, &t.project_id, branch, Path::new(raw)).ok()?
+    } else {
+        let scratch = scratch_dir(st, &t.project_id, thread_id);
+        if scratch != Path::new(raw) { return None; }
+        launch::local_dir(st, &scratch).ok()?
+    };
+    let tmp = wt.join(WORKER_TMP);
+    workspace::check_dir(&tmp).ok()?;
+    if t.branch.is_some() && !workspace::git(&wt, &["ls-files", "--", WORKER_TMP]).ok()?.is_empty() {
+        return None;
+    }
+    detach_tmp(&tmp)
+}
+
+/// Files a finished turn left, moved into a private folder that is held open. Deleting goes through
+/// these descriptors only, never through the temp folder's entries again.
+struct OldTmp {
+    parent: (std::fs::File, PathBuf),
+    dir: (std::fs::File, PathBuf),
+    name: String,
+}
+
+impl OldTmp {
+    fn delete(self) {
+        if let Ok(entries) = std::fs::read_dir(&self.dir.1) {
+            for e in entries.flatten() {
+                remove_entry(&e.path());
+            }
         }
-        let real_dir = p.is_dir() && !p.is_symlink();
-        let _ = if real_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        // Refuses anything but an empty folder. A leftover goes with the next cleanup.
+        let _ = std::fs::remove_dir(self.parent.1.join(&self.name));
+    }
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn remove_entry(p: &Path) {
+    let _ = if is_real_dir(p) { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+}
+
+/// Empty the temp folder by renaming its entries into a new 0700 folder inside it (same filesystem,
+/// already ignored by git). On return the folder is ready for the next turn.
+fn detach_tmp(d: &Path) -> Option<OldTmp> {
+    use std::os::unix::fs::DirBuilderExt;
+    workspace::check_dir(d).ok()?;
+    let parent = workspace::pinned(d).ok()?;
+    if parent.1.canonicalize().ok()? != d { return None; }
+    // Codex keeps its sandbox's mount targets here while a session runs.
+    let names: Vec<_> = std::fs::read_dir(&parent.1).ok()?.flatten().map(|e| e.file_name())
+        .filter(|n| !n.to_string_lossy().starts_with("codex-")).collect();
+    if names.is_empty() { return None; }
+    let name = format!(".council-old-{}", uuid::Uuid::new_v4());
+    let path = parent.1.join(&name);
+    std::fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
+    let dir = workspace::pinned(&path).ok()?;
+    for n in names {
+        let p = parent.1.join(&n);
+        let tests = n == WORKER_TESTS && is_real_dir(&p);
+        // Some folders can't be renamed (read-only, or a mount). Remove those now, not later.
+        if std::fs::rename(&p, dir.1.join(&n)).is_err() {
+            remove_entry(&p);
+        }
         // This also runs between turns, so the test folder must still be there for the next one.
-        if real_dir && p.file_name().is_some_and(|n| n == WORKER_TESTS) {
-            let _ = private_child(&pinned, WORKER_TESTS, || {});
+        if tests {
+            let _ = private_child(&parent.1, WORKER_TESTS, || {});
         }
     }
+    Some(OldTmp { parent, dir, name })
 }
 
 pub(crate) fn verify_review_sha(expected: Option<&str>, head: &str) -> Result<()> {
@@ -1416,6 +1464,8 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 
 pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
+    // Launches register under this lock, so none can start before the cleanup has moved the old files.
+    let _workers = st.workers.lock().await;
     let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
     let proof = crate::optimization::completion::verify(st, &t).await;
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
@@ -1856,6 +1906,174 @@ mod tests {
         let e2 = ev.clone();
         let sink: Sink = Arc::new(move |n: &str, v| e2.lock().unwrap().push((n.to_string(), v)));
         (t, st, sink, ev, proj)
+    }
+
+    /// Empty the temp folder completely (production deletes the old files in the background).
+    fn empty_dir(d: &Path) {
+        if let Some(old) = detach_tmp(d) { old.delete(); }
+    }
+
+    fn write_turn(tmp: &Path, turn: &str) {
+        std::fs::write(tmp.join("same-name"), turn).unwrap();
+        std::fs::write(tmp.join(turn), turn).unwrap();
+        std::fs::write(tmp.join(WORKER_TESTS).join("same-name"), turn).unwrap();
+        std::fs::create_dir_all(tmp.join(WORKER_TESTS).join("deep").join(turn)).unwrap();
+    }
+
+    fn assert_only_turn(tmp: &Path, turn: &str, old: &str) {
+        assert_eq!(std::fs::read_to_string(tmp.join("same-name")).unwrap(), turn);
+        assert_eq!(std::fs::read_to_string(tmp.join(turn)).unwrap(), turn);
+        assert_eq!(std::fs::read_to_string(tmp.join(WORKER_TESTS).join("same-name")).unwrap(), turn);
+        assert!(tmp.join(WORKER_TESTS).join("deep").join(turn).is_dir());
+        assert!(!tmp.join(old).exists() && !tmp.join(WORKER_TESTS).join("deep").join(old).exists());
+    }
+
+    /// A local worker without a repo, with its folders as a launch prepares them.
+    fn scratch_worker(st: &AppState, project: &Project) -> (Thread, PathBuf) {
+        let t = st.store.create_thread(&project.id, "t", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let dir = scratch_dir(st, &project.id, &t.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        st.store.set_thread_worktree(&t.id, dir.to_str().unwrap(), None, None).unwrap();
+        let tmp = worker_tmp(&launch::local_dir(st, &dir).unwrap(), None).unwrap();
+        worker_tests(&tmp).unwrap();
+        (st.store.thread(&t.id).unwrap(), tmp)
+    }
+
+    /// Path 1: the worker is launched again while the previous cleanup hasn't deleted anything yet.
+    /// Path 2: a follow-up in the live session writes at once, with no launch preparation.
+    #[test]
+    fn late_cleanup_never_touches_the_next_turns_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for relaunch in [true, false] {
+            let (home, st, _, _, project) = setup(false);
+            let (t, tmp) = scratch_worker(&st, &project);
+            let (_, other) = scratch_worker(&st, &project);
+            write_turn(&other, "other");
+            let outside = home.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("keep"), "user data").unwrap();
+            std::fs::create_dir(tmp.join("codex-mounts")).unwrap();
+            std::fs::write(tmp.join("codex-mounts/live"), "codex").unwrap();
+            write_turn(&tmp, "one");
+            symlink(&outside, tmp.join("link")).unwrap();
+            symlink(&outside, tmp.join(WORKER_TESTS).join("link")).unwrap();
+
+            let late_one = detach_worker_tmp(&st, &t.id).unwrap();
+            let held = late_one.name.clone();
+            let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(tmp.join(&held)), 0o700);
+            assert_eq!(mode(tmp.join(WORKER_TESTS)), 0o700);
+            assert_eq!(std::fs::read_dir(tmp.join(WORKER_TESTS)).unwrap().count(), 0);
+            if relaunch {
+                worker_tmp(tmp.parent().unwrap(), None).unwrap();
+                worker_tests(&tmp).unwrap();
+            }
+            write_turn(&tmp, "two");
+            // The second turn ends too, and the third writes, before either cleanup gets to run.
+            let late_two = detach_worker_tmp(&st, &t.id).unwrap();
+            write_turn(&tmp, "three");
+            late_one.delete();
+            assert_only_turn(&tmp, "three", "one");
+            late_two.delete();
+            assert_only_turn(&tmp, "three", "two");
+
+            assert!(!tmp.join("link").exists());
+            assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"user data");
+            assert_eq!(std::fs::read(tmp.join("codex-mounts/live")).unwrap(), b"codex");
+            assert_only_turn(&other, "other", "one");
+            let left = std::fs::read_dir(&tmp).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".council-old-")).count();
+            assert_eq!(left, 0, "old files are really deleted");
+        }
+    }
+
+    /// The same two steps through `status_changed`: the old files are gone when it returns.
+    #[test]
+    fn status_change_returns_with_the_temp_folder_ready() {
+        let (_home, st, _, _, project) = setup(false);
+        let (t, tmp) = scratch_worker(&st, &project);
+        for new in ["idle", "stopped", "done"] {
+            write_turn(&tmp, "old");
+            status_changed(&st, &t.id, "working", new);
+            assert!(!tmp.join("old").exists() && !tmp.join("same-name").exists());
+            assert_eq!(std::fs::read_dir(tmp.join(WORKER_TESTS)).unwrap().count(), 0);
+        }
+        write_turn(&tmp, "kept");
+        status_changed(&st, &t.id, "working", "failed");
+        report_status(&st, &t.id, "working", "idle");
+        assert_only_turn(&tmp, "kept", "old");
+    }
+
+    /// A real session: the follow-up goes through `worker::send` in the same process and generation.
+    /// The fake CLI writes the moment it reads a message; the message "overlap" is sent mid-turn, and
+    /// its turn writes before Council reads the first turn's result.
+    #[tokio::test]
+    async fn live_follow_up_keeps_its_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, st, sink, events, project) = setup(false);
+        let cli = home.path().join("live-claude");
+        std::fs::write(&cli, r#"#!/bin/sh
+say() { echo '{"type":"system","subtype":"init","session_id":"s","model":"fake"}'; }
+end() { echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","permission_denials":[]}'; }
+put() { echo "$1" > "$TMPDIR/same-name"; echo "$1" > "$TMPDIR/$1"; echo "$1" > "$TMPDIR/council-tests/same-name"; mkdir -p "$TMPDIR/council-tests/deep/$1"; }
+while IFS= read -r line; do
+  case "$line" in
+    *hold*) say; put hold; IFS= read -r line; put overlap; end; say; IFS= read -r line < "$TMPDIR/codex-go"; end ;;
+    *'"type":"user"'*) say; put follow; IFS= read -r line < "$TMPDIR/codex-go"; end ;;
+  esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (t, tmp) = scratch_worker(&st, &project);
+        let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        st.store.set_thread_runner(&t.id, "claude", &account.id, None).unwrap();
+        // A pipe the fake CLI waits on, so the test decides when a turn ends. codex-* is never cleaned.
+        let go = tmp.join("codex-go");
+        assert!(std::process::Command::new("mkfifo").arg(&go).status().unwrap().success());
+        let finish = || { let go = go.clone(); tokio::task::spawn_blocking(move || std::fs::write(go, "go\n").unwrap()) };
+
+        let t = st.store.thread(&t.id).unwrap();
+        let mut spec = worker_spec(&st, &t).await.unwrap();
+        spec.program = cli;
+        worker::spawn(st.clone(), sink, t.id.clone(), t.generation, spec, Some("hold".to_string().into())).await.unwrap();
+        let generation = st.store.thread(&t.id).unwrap().generation;
+        let wait_for = |p: PathBuf| async move {
+            for _ in 0..400 {
+                if p.exists() { return; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("never written: {}", p.display());
+        };
+        wait_for(tmp.join(WORKER_TESTS).join("deep/hold")).await;
+        // Sent mid-turn: its files are written before the first turn's result is even printed.
+        command(&st, &t.id, Cmd::Send("overlap".to_string().into())).await.unwrap();
+        wait_for(tmp.join(WORKER_TESTS).join("deep/overlap")).await;
+        // The idle event is published after the cleanup decision for the first result.
+        let idles = || events.lock().unwrap().iter().filter(|(_, v)| v["kind"] == "status" && v["status"] == "idle").count();
+        for _ in 0..400 {
+            if idles() == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(idles(), 1);
+        assert_eq!(std::fs::read_to_string(tmp.join("same-name")).unwrap().trim(), "overlap");
+        assert!(tmp.join(WORKER_TESTS).join("deep/overlap").is_dir());
+
+        // The overlapping turn ends with nothing outstanding: now its files go.
+        finish().await.unwrap();
+        for _ in 0..400 {
+            if idles() == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(idles(), 2);
+        assert!(!tmp.join("overlap").exists() && !tmp.join("hold").exists());
+
+        // A plain follow-up to the idle session.
+        command(&st, &t.id, Cmd::Send("follow".to_string().into())).await.unwrap();
+        wait_for(tmp.join(WORKER_TESTS).join("deep/follow")).await;
+        wait_status(&st, &t.id, &["working"]).await;
+        assert_eq!(std::fs::read_to_string(tmp.join("follow")).unwrap().trim(), "follow");
+        assert_eq!(st.store.thread(&t.id).unwrap().generation, generation, "same live session");
+        finish().await.unwrap();
+        stop_and_wait(&st, &t.id).await;
     }
 
     async fn wait_status(st: &AppState, id: &str, want: &[&str]) -> String {

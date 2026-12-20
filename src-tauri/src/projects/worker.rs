@@ -338,6 +338,9 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<Prompt>,
+    /// Turns the CLI may still owe: those we asked for, less those it finished. A message sent mid-turn
+    /// can start its own turn before we read the result of the one before.
+    turns_due: u32,
     spec: LaunchSpec,
 }
 
@@ -371,6 +374,7 @@ impl Ctx {
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
+            turns_due: 0,
             spec: spec.clone(),
         }
     }
@@ -399,7 +403,12 @@ impl Ctx {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
         }
-        super::status_changed(&self.st, &self.thread_id, &old, s);
+        if s == "idle" && self.turns_due > 0 {
+            // The temp folder may already hold the next turn's files. A later idle or the exit cleans it.
+            super::report_status(&self.st, &self.thread_id, &old, s);
+        } else {
+            super::status_changed(&self.st, &self.thread_id, &old, s);
+        }
         let mut event = json!({"status": s, "error": error, "turn_id": self.stream_turn});
         if self.cloud {
             let Ok(t) = self.st.store.thread(&self.thread_id) else { return };
@@ -435,6 +444,9 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
+        if matches!(e, BackendEvent::TurnDone { .. }) {
+            self.turns_due = self.turns_due.saturating_sub(1);
+        }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
@@ -806,7 +818,10 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
     if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
     if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
-        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)?).await?,
+        BackendKind::Claude => {
+            ctx.turns_due += 1;
+            write_line(stdin, &claude::user_message_line(&text)?).await?
+        }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => {
                 ctx.queued.push(text);
@@ -818,6 +833,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.turns_due += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
         },
@@ -1155,6 +1171,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: vec![],
+        turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
