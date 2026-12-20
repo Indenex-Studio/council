@@ -25,11 +25,14 @@ if (root/'pause').is_file() and (root/'pause').read_text() == phase:
     else:
         sys.exit('test barrier timed out')
 if probe:
+    with (root/'probes').open('a') as log:
+        print(phase,file=log)
     print('--cloud --json')
     sys.exit(0)
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
 if a[:2]==['exec','resume']:
     assert a[-2]=='cloud-thread-1'
+    assert '-m' not in a and '--model' not in a
     if a[-1]=='busy':
         sys.exit('Error: remote thread already has an active turn')
     print('{"type":"thread.started","thread_id":"cloud-thread-1"}')
@@ -38,9 +41,10 @@ if a[:2]==['exec','resume']:
     print('{"type":"turn.completed","usage":{}}')
 elif a[:2]==['exec','--cloud']:
     assert a[:5]==['exec','--cloud','--json','--env','frozen']
-    assert len(a)==6 and 'Do the thing' in a[-1]
+    model = (root/'expected-model').read_text() if (root/'expected-model').exists() else None
+    assert a[5:-1] == (['-m',model] if model else []) and 'Do the thing' in a[-1]
     with (root/'launches').open('a') as log: print('cloud-thread-1',file=log)
-    print('{"type":"thread.started","thread_id":"cloud-thread-1"}')
+    print(json.dumps(dict(type='thread.started',thread_id='cloud-thread-1',model=model)))
     print('{"type":"turn.completed","usage":{}}')
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])

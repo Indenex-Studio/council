@@ -210,6 +210,25 @@ pub(super) fn select(
         .as_ref()
         .map_or_else(|| options.is_some_and(|o| o["cloud"] == true), |t| t.cloud);
 
+    // Codex resume cannot change models. Feed the retained request into
+    // the same exact-model checks as a new explicit selection, before the
+    // legacy fast path. A provider-reported model alone is not a request.
+    let retained = if let Some(t) = thread.as_ref().filter(|t| {
+        t.cloud && t.backend == "codex" && t.session_id.is_some() && provider == "codex"
+    }) {
+        ensure!(
+            t.account_id.as_deref() == account && Some(t.project_id.as_str()) == project,
+            "Codex cloud destination changed"
+        );
+        events::cloud_request(store, t)?
+    } else {
+        None
+    };
+    if let (Some(request), Some(original)) = (explicit, retained.as_deref()) {
+        ensure!(request == original, "Cannot change a cloud task's model on resume");
+    }
+    let explicit = retained.as_deref().or(explicit);
+
     let facts = if let Some(t) = thread.as_ref() {
         dispatch::facts(store, &t.id)?
     } else {

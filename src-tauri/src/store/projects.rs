@@ -96,6 +96,9 @@ pub struct ProjectInput {
 #[serde(default)]
 pub struct CloudMonitor {
     pub state: String,
+    /// A restored observer has no turn reservation. Older monitor snapshots
+    /// default to false so an interrupted live turn is never assumed passive.
+    pub passive: bool,
     pub since: i64,
     pub last_event: Option<i64>,
     pub last_activity: Option<i64>,
@@ -741,6 +744,16 @@ impl Store {
             if changed != 1 { bail!("Codex cloud run identity changed during restore"); }
         }
         if !create {
+            // The planner counts a failed status as at least one attempt,
+            // even on older tasks with no counters. A passive status change
+            // must not erase that floor or count as another attempt.
+            if t.status == "failed" {
+                tx.execute(
+                    "INSERT INTO orchestration_tasks(id,body,attempts) VALUES(?,'{}',1)
+                     ON CONFLICT(id) DO UPDATE SET attempts=max(attempts,1)",
+                    [id],
+                )?;
+            }
             // A second connection may replace a generation without going
             // through startup recovery. Never drain its in-flight rows.
             Self::pause_cloud_rows(&tx, Some((id, t.generation)))?;

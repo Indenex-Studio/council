@@ -803,8 +803,14 @@ async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first
         bail!("The project's base changed during Codex cloud initialization");
     }
     let program = crate::setup::find_cli(BackendKind::Codex, &s, &st.paths.home)?;
-    let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
-    let model = crate::orchestration::events::cloud_model(&st.store, thread, choice)?;
+    let model = if create {
+        let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+        crate::orchestration::events::cloud_model(&st.store, thread, choice)?
+    } else {
+        // The observer needs the original binding, even if a new turn
+        // would be held. Every FIFO head goes through admission separately.
+        crate::orchestration::events::cloud_request(&st.store, thread)?
+    };
     let cwd = if create {
         cloud::prepare_launcher(&st, &project).await?
     } else {

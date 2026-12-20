@@ -67,8 +67,44 @@ pub fn begin(
     Ok(g)
 }
 
-/// Cloud resume has no verified model override. Preserve the original task's
-/// selection, including when the operator has since cleared a default.
+/// A provider session retains its original request across monitor generations.
+/// Missing history is possible for pre-routing tasks. A mismatched run is not
+/// evidence of a legacy task.
+pub(crate) fn cloud_request(
+    store: &Store,
+    thread: &crate::store::Thread,
+) -> Result<Option<String>> {
+    let c = store.conn();
+    let previous: Option<(String, bool)> = c
+        .query_row(
+            "SELECT body, generation=?2 AND project=?3 AND account=?4 AND provider='codex'
+                 AND json_extract(body,'$.generation')=?2 AND json_extract(body,'$.thread_id')=?1
+                 AND json_extract(body,'$.project_id')=?3 AND json_extract(body,'$.account_id')=?4
+                 AND json_extract(body,'$.provider')='codex'
+             FROM orchestration_runs WHERE id=?1",
+            params![thread.id, thread.generation, thread.project_id, thread.account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((raw, matches)) = previous else {
+        let managed = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_managed WHERE id=?)",
+            [&thread.id], |r| r.get::<_, bool>(0),
+        )?;
+        ensure!(!managed, "Missing Codex cloud run evidence");
+        return Ok(thread.model.clone());
+    };
+    ensure!(matches, "Codex cloud run identity changed");
+    let body: Value = serde_json::from_str(&raw)?;
+    let model = match body.get("requested_model") {
+        Some(Value::Null) => None,
+        Some(Value::String(m)) if !m.trim().is_empty() => Some(m.clone()),
+        _ => bail!("Invalid Codex cloud model evidence"),
+    };
+    Ok(model)
+}
+
+/// Resume has no model override. Never fill in an unchecked model after routing.
 pub fn cloud_model(
     store: &Store,
     thread: &crate::store::Thread,
@@ -81,24 +117,11 @@ pub fn cloud_model(
     if thread.session_id.is_none() {
         return Ok(choice.model);
     }
-    let previous: Option<String> = store
-        .conn()
-        .query_row(
-            "SELECT body FROM orchestration_runs WHERE id=?",
-            [&thread.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let original = if let Some(s) = &previous {
-        let body: Value = serde_json::from_str(&s)?;
-        body["requested_model"].as_str().map(String::from)
-    } else {
-        thread.model.clone()
-    };
+    let original = cloud_request(store, thread)?;
+    // A later, unscoped CLI default cannot override a provider-default
+    // session, including after its first monitored follow-up.
     ensure!(
-        choice.model.is_none()
-            || choice.model == original
-            || (!choice.scoped_model && previous.is_none() && original.is_none()),
+        choice.model == original || (!choice.scoped_model && original.is_none()),
         "Cannot change a cloud task's model on resume"
     );
     Ok(original)

@@ -87,6 +87,201 @@ async fn passive_restore_preserves_evidence_and_rejects_ambiguous_generation() {
 }
 
 #[tokio::test]
+async fn t197_inherited_cloud_model_requires_current_coverage_on_every_turn() {
+    use crate::orchestration::{events, ipc, subscription};
+    for case in ["revoked", "expired", "valid", "claim", "busy", "missing", "planner"] {
+        let (dir, mut st, sink, project) = web_fixture();
+        let root = dir.path();
+        Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+        st.settings.write().unwrap().codex_path = root.join("fake").display().to_string();
+        let mut config = project_input(&project);
+        config.worker_tools.codex_cloud_env = "frozen".into();
+        let project = st.store.update_project(&project.id, &config).unwrap();
+        git::git(&root.join("repo"), &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+        fs::write(root.join("expected-model"), "inherited").unwrap();
+        let mut req = new(&project, &st, BackendKind::Codex, "inherited route");
+        req.cloud = true;
+        let account = st.store.account(&req.account_id).unwrap();
+        let model = |name: &str| json!({"model":name,"inputModalities":["text"],
+            "supportedReasoningEfforts":[{"reasoningEffort":"high"}]});
+        events::catalog(&st.store, &account.id, &json!({
+            "data":[model("inherited"), model("alternative")],"nextCursor":null
+        })).unwrap();
+        let proof = |name: &str, action: &str| json!({
+            "provider":"codex","account_id":account.id,"model":name,"transport":"cloud",
+            "action":action,"current_generation":true,"subscription_only":true,
+            "expires_at_ms":crate::store::now_ms()+60000
+        });
+        subscription::set(&st.store, &proof("inherited", "confirm")).unwrap();
+        let policy = |value: serde_json::Value| ipc::set_state(&st, json!({
+            "scope":"project","project_id":project.id,"provider":"codex","policy":value
+        })).unwrap();
+        policy(json!({"model":"inherited"}));
+        let state = st.clone();
+        let project_id = project.id.clone();
+        let revoke = proof("inherited", "revoke");
+        let barrier: Sink = Arc::new(move |_, event| {
+            let status = event["item"]["status"].as_str();
+            if event["kind"] == "item_updated" && matches!((case, status),
+                ("claim", Some("cloud_sending")) | ("busy", Some("cloud_retry")))
+            {
+                subscription::set(&state.store, &revoke).unwrap();
+            }
+            if case == "planner" && status == Some("cloud_sending") {
+                ipc::set_state(&state, json!({"scope":"project","project_id":project_id,
+                    "provider":"codex","policy":{"max_parallel":0}})).unwrap();
+            }
+        });
+        let t = start_thread(st.clone(), barrier, req).await.unwrap();
+        wait_status(&st, &t.id, &["idle"]).await;
+        let current = st.store.thread(&t.id).unwrap();
+        assert!(current.model.is_none());
+        assert_eq!(current.session_id.as_deref(), Some("cloud-thread-1"));
+        assert_eq!(events::cloud_request(&st.store, &current).unwrap().as_deref(), Some("inherited"));
+        policy(json!({}));
+        // An otherwise eligible alternative must never replace the session's model.
+        subscription::set(&st.store, &proof("alternative", "confirm")).unwrap();
+        match case {
+            "revoked" => { subscription::set(&st.store, &proof("inherited", "revoke")).unwrap(); }
+            "expired" => {
+                st.store.conn().execute("UPDATE orchestration_subscription SET expires=1
+                    WHERE model='inherited' AND transport='cloud'", []).unwrap();
+            }
+            "missing" => {
+                st.store.conn().execute("DELETE FROM orchestration_runs WHERE id=?", [&t.id]).unwrap();
+            }
+            _ => {}
+        }
+        let route = crate::orchestration::launch(&st.store, &st.settings(), &account,
+            Some(&project.id), Some(&t.id), None, None);
+        let blocked = matches!(case, "revoked" | "expired" | "missing");
+        if blocked {
+            assert!(route.is_err());
+        } else {
+            assert_eq!(route.unwrap().model.as_deref(), Some("inherited"));
+        }
+        send(st.clone(), sink.clone(), &t.id, case, "Council").await.unwrap();
+        if case == "valid" {
+            wait_for_delivery(&st, &t.id, case, "cloud_sent").await;
+            stop_and_wait(&st, &t.id).await;
+        } else {
+            wait_status(&st, &t.id, &["failed"]).await;
+            let saved = st.store.thread(&t.id).unwrap();
+            let expected = match case {
+                "missing" => "Missing Codex cloud run evidence",
+                "planner" => "Planner held worker",
+                _ => "Routing blocked",
+            };
+            let error = saved.error.unwrap();
+            assert!(error.contains(expected), "{case}: {error}");
+            let held = st.store.cloud_head(&t.id).unwrap().unwrap();
+            assert_eq!(held.text, case);
+            let expected = if case == "busy" { "cloud_rejected" } else { "cloud_pending" };
+            assert_eq!(held.status.as_deref(), Some(expected));
+        }
+        let calls = fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let expected = if matches!(case, "valid" | "busy") { case } else { "" };
+        assert_eq!(calls.trim(), expected, "{case}");
+        let probes = fs::read_to_string(root.join("probes")).unwrap();
+        let expected = if blocked { 0 } else { 1 };
+        assert_eq!(probes.matches("exec resume --help").count(), expected, "{case}");
+        assert_eq!(fs::read_to_string(root.join("launches")).unwrap().lines().count(), 1);
+    }
+}
+
+async fn wait_for_delivery(st: &AppState, id: &str, text: &str, status: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !st.store.items(id, None).unwrap().iter().any(|item|
+            item.kind == "user" && item.text == text && item.status.as_deref() == Some(status))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("cloud delivery did not reach expected state");
+}
+
+#[tokio::test]
+async fn t197_passive_restore_and_ack_need_no_slot_or_prompt() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = dir.path();
+    st.settings.write().unwrap().codex_path = root.join("fake").display().to_string();
+    let cwd = cloud::launcher_dir(&st, &t.project_id, "org/demo", "main");
+    let cap = |limit: u64| crate::orchestration::ipc::set_state(&st, json!({
+        "scope":"project","project_id":t.project_id,"provider":"codex","policy":{"max_parallel":limit}
+    })).unwrap();
+    cap(0);
+    let first = st.store.enqueue_codex_followup(&t, "Council", "unknown").unwrap();
+    st.store.cloud_transition(&t.id, t.generation, &first.id, "cloud_queued", "cloud_sending").unwrap();
+    let next = st.store.enqueue_codex_followup(&t, "Council", "legacy").unwrap();
+    st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+    resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+    wait_status(&st, &t.id, &["working"]).await;
+    let current = st.store.thread(&t.id).unwrap();
+    let g = current.generation;
+    assert!(current.cloud_monitor.unwrap().passive);
+    assert!(resume(st.clone(), sink.clone(), &t.id, None).await.is_err());
+    assert!(recover_cloud(&st, &sink, &t.id, t.generation, &first.id, "cloud_uncertain").await.is_err());
+    assert!(recover_cloud(&st, &sink, &t.id, g, &next.id, "cloud_pending").await.is_err());
+    st.store.conn().execute("UPDATE threads SET cloud_env='changed' WHERE id=?", [&t.id]).unwrap();
+    assert!(recover_cloud(&st, &sink, &t.id, g, &first.id, "cloud_uncertain").await.is_err());
+    st.store.conn().execute("UPDATE threads SET cloud_env=NULL WHERE id=?", [&t.id]).unwrap();
+    recover_cloud(&st, &sink, &t.id, g, &first.id, "cloud_uncertain").await.unwrap();
+    assert!(recover_cloud(&st, &sink, &t.id, g, &first.id, "cloud_uncertain").await.is_err());
+    assert_eq!(st.store.item(&first.id).unwrap().status.as_deref(), Some("cloud_acknowledged"));
+    recover_cloud(&st, &sink, &t.id, g, &next.id, "cloud_pending").await.unwrap();
+    wait_for_delivery(&st, &t.id, "legacy", "cloud_pending").await;
+    assert!(!cwd.exists() && !root.join("probes").exists() && !root.join("calls").exists());
+    assert!(st.store.conn().query_row("SELECT NOT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?1)
+        AND NOT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1)", [&t.id], |r| r.get::<_, bool>(0)).unwrap());
+
+    // A genuine pre-routing session may still use its provider default.
+    // A peer can use the slot until the explicit legacy turn acquires it.
+    cap(1);
+    st.settings.write().unwrap().codex_model = "later-cli-default".into();
+    let peer = st.store.create_thread(&t.project_id, "Peer", "task", "codex",
+        t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+    st.store.set_thread_status(&peer.id, "stopped", None).unwrap();
+    dispatch::require_ready(&st, &peer).unwrap();
+    fake_launcher(&cwd);
+    fs::write(root.join("pause"), "exec resume").unwrap();
+    recover_cloud(&st, &sink, &t.id, g, &next.id, "cloud_pending").await.unwrap();
+    wait_for_fake(root).await;
+    assert!(dispatch::require_ready(&st, &peer).is_err());
+    assert!(recover_cloud(&st, &sink, &t.id, g, &next.id, "cloud_pending").await.is_err());
+    fs::write(root.join("release"), "").unwrap();
+    wait_for_delivery(&st, &t.id, "legacy", "cloud_sent").await;
+    stop_and_wait(&st, &t.id).await;
+    resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+    wait_status(&st, &t.id, &["idle"]).await;
+    let generation = st.store.thread(&t.id).unwrap().generation;
+    assert!(recover_cloud(&st, &sink, &t.id, generation, &next.id, "cloud_pending").await.is_err());
+    stop_and_wait(&st, &t.id).await;
+    assert!(st.store.cloud_head(&t.id).unwrap().is_none());
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "legacy\n");
+    assert_eq!(fs::read_to_string(root.join("probes")).unwrap(), "exec resume --help\n");
+    assert!(!root.join("launches").exists());
+}
+
+#[tokio::test]
+async fn t197_passive_restore_preserves_failed_legacy_retry_limit() {
+    let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    st.settings.write().unwrap().codex_path = dir.path().join("fake").display().to_string();
+    st.store.set_thread_status(&t.id, "failed", Some("prior failure")).unwrap();
+    crate::orchestration::ipc::set_state(&st, json!({
+        "scope":"project","project_id":t.project_id,"provider":"codex","policy":{"max_retries":0}
+    })).unwrap();
+    resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+    wait_status(&st, &t.id, &["working"]).await;
+    send(st.clone(), sink.clone(), &t.id, "held", "Council").await.unwrap();
+    wait_for_delivery(&st, &t.id, "held", "cloud_pending").await;
+    stop_and_wait(&st, &t.id).await;
+    let attempts: i64 = st.store.conn().query_row(
+        "SELECT attempts FROM orchestration_tasks WHERE id=?", [&t.id], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(attempts, 1);
+    assert!(!dir.path().join("probes").exists() && !dir.path().join("calls").exists());
+}
+
+#[tokio::test]
 async fn followup_rechecks_route_after_claim_and_respects_planner_hold() {
     let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
     fake_launcher(dir.path());

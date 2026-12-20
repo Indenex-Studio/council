@@ -76,8 +76,15 @@ impl Registration {
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
 #[cfg(test)]
-async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
-    register_prepared(st,sink,id,account,expected_generation,local,tx,None,None,false).await
+async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+    register_prepared(st, sink, id, account, expected_generation, tx, None, Run::Local(None)).await
+}
+
+#[derive(Clone, Copy)]
+enum Run<'a> {
+    Local(Option<&'a Thread>),
+    CreateCloud,
+    Monitor(&'a Thread),
 }
 
 struct Prepared<'a>{
@@ -98,7 +105,7 @@ fn verify_route(st: &AppState, candidate: &Thread, spec: &Prepared<'_>, local: b
     Ok(())
 }
 
-async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>, prepared:Option<Prepared<'_>>,switch:Option<&Thread>,create:bool) -> Result<Thread> {
+async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>, prepared: Option<Prepared<'_>>, run: Run<'_>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
@@ -107,7 +114,7 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     if candidate.generation != expected_generation {
         bail!("The runner changed while preparing the launch. Retry with the current account.");
     }
-    if let Some(target)=switch {
+    if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
             bail!("The session changed before dispatch");
         }
@@ -115,22 +122,32 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         candidate.backend=target.backend.clone();
         candidate.model=target.model.clone();
     }
-    let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
-    if let Some(plan) = &planned {
-        crate::orchestration::dispatch::check(plan, &candidate)?;
-    }
-    if let Some(spec)=prepared {
-        verify_route(st, &candidate, &spec, local)?;
-    }
-    if planned.is_some(){
-        st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
+    if let Run::Monitor(expected) = run {
+        // Repeat the original session check under the registration lock.
+        // This claims a generation only. Even an immediate follow-up must
+        // obtain a turn reservation when it reaches the front of the FIFO.
+        st.store.require_cloud_session(expected)?;
+        if expected.profile != candidate.profile {
+            bail!("The cloud profile changed during restore");
+        }
+    } else {
+        let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
+        if let Some(plan) = &planned {
+            crate::orchestration::dispatch::check(plan, &candidate)?;
+        }
+        if let Some(spec) = prepared {
+            verify_route(st, &candidate, &spec, matches!(run, Run::Local(_)))?;
+        }
+        if planned.is_some() {
+            st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
+        }
     }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = if local {
-        st.store.begin_prepared_run(id, account, expected_generation,switch)?
-    } else {
-        st.store.begin_codex_run(id, account, expected_generation, create)?
+    let thread = match run {
+        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch)?,
+        Run::CreateCloud => st.store.begin_codex_run(id, account, expected_generation, true)?,
+        Run::Monitor(_) => st.store.begin_codex_run(id, account, expected_generation, false)?,
     };
     let generation = thread.generation;
     entries.insert(id.to_owned(), Registration::new(generation, tx));
@@ -186,7 +203,7 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_ge
 pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>,switch:Option<&Thread>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, true, tx.clone(),Some(Prepared{account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()}),switch,false).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), Run::Local(switch)).await?;
     super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
@@ -904,9 +921,9 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expec
     if create && first.as_deref().is_none_or(|m| m.trim().is_empty()) {
         bail!("A new Codex cloud task needs a brief");
     }
-    if !create { st.store.require_cloud_session(&thread)?; }
+    let run = if create { Run::CreateCloud } else { Run::Monitor(&thread) };
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, false, tx,Some(Prepared{account:&launch.account,model:launch.model.as_deref(),effort:None}),None,create).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, tx, Some(Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None }), run).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
@@ -969,12 +986,13 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
     let mut retries = 0;
     if initial.is_none() && !drain {
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
+        monitor.passive = true;
         if monitor.state == "completed" {
             publish(&ctx, &monitor)?;
             ctx.set_status("idle", None);
         } else {
-            ctx.set_status("working", None);
             detached(&ctx, &mut monitor, false)?;
+            ctx.set_status("working", None);
         }
     }
     loop {
@@ -1015,12 +1033,19 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             workers.get(&thread_id).context("Cloud monitor stopped")?.check_generation(ctx.generation)?;
             let current = st.store.thread(&thread_id)?;
             if current.generation != ctx.generation { bail!("Stale cloud launch"); }
-            if let Some(reason) = crate::orchestration::dispatch::hold(&st, &current)? {
-                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
-                super::note(&st, &sink, &thread_id, &format!("Cloud queue paused: {reason}"));
-                drain = false;
-                retries = 0;
-                continue;
+            if let Some(plan) = crate::orchestration::dispatch::snapshot(&st, &current)? {
+                if let Err(reason) = crate::orchestration::dispatch::check(&plan, &current) {
+                    pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                    super::note(&st, &sink, &thread_id, &format!("Cloud queue paused: {reason}"));
+                    drain = false;
+                    retries = 0;
+                    continue;
+                }
+                st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [&thread_id])?;
+            }
+            if monitor.passive {
+                monitor.passive = false;
+                st.store.save_cloud_monitor(&thread_id, ctx.generation, &monitor)?;
             }
             ctx.set_status("working", None);
         } else {
@@ -1029,6 +1054,13 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         // A passive restore must not replace confirmed routing evidence.
         // Older monitored tasks have no run until an explicit follow-up.
         if !st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)", [&thread_id], |r| r.get::<_, bool>(0))? {
+            if item.is_some() {
+                // Never repair a missing managed run with a guessed model.
+                let current = st.store.thread(&thread_id)?;
+                if events::cloud_request(&st.store, &current)? != launch.model {
+                    bail!("Codex cloud model changed before dispatch");
+                }
+            }
             events::begin(&st.store, &thread_id, Some(&thread.project_id), &launch.account, Some(thread.generation), launch.model.as_deref(), None)?;
         }
         if retries == 0 && !monitor.disconnected {
@@ -1213,6 +1245,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let current = ctx.st.store.thread(&ctx.thread_id)?;
     if current.generation != ctx.generation { bail!("Stale cloud launch"); }
     let resume = ctx.codex_thread.is_some();
+    let spec = Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None };
+    // Reject withdrawn coverage before even starting a capability probe.
+    // Recheck after any awaits and on every OS spawn attempt below.
+    verify_route(&ctx.st, &current, &spec, false)?;
     let supported = supports_cloud(launch, resume).await;
     if *stop_guard() { return Ok(None); }
     monitor.last_check = Some(now_ms());
@@ -1234,7 +1270,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             || t.cloud_env != launch.env || t.session_id != ctx.codex_thread {
             bail!("Codex cloud session or account changed before dispatch");
         }
-        verify_route(&ctx.st,&t,&Prepared {account:&launch.account, model:launch.model.as_deref(),effort:None},false)?;
+        if resume {
+            crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
+        }
+        verify_route(&ctx.st, &t, &spec, false)?;
         ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
     };
     // Older installations used a different clone path. Passive restore never
@@ -1461,14 +1500,14 @@ mod registry_tests {
             })
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let first = register(&st, &sink, &id, "a", 0, true, tx.clone()).await.unwrap().generation;
-        assert!(register(&st, &sink, &id, "a", first, true, tx).await.is_err());
+        let first = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", first, tx).await.is_err());
         assert_eq!(st.store.thread(&id).unwrap().generation, first);
         assert_eq!(status::after_exit("usage_limit", false), "usage_limit");
         unregister(&st.workers, &sink, &id, first).await;
         let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(register(&st, &sink, &id, "a", 0, true, tx.clone()).await.is_err());
-        let next = register(&st, &sink, &id, "a", first, true, tx).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", 0, tx.clone()).await.is_err());
+        let next = register(&st, &sink, &id, "a", first, tx).await.unwrap().generation;
         assert!(next > first);
         {
             let workers = st.workers.lock().await;
@@ -1538,7 +1577,8 @@ mod worker_tests {
         thread.session_id = Some("remote".into());
         events::begin(store, &thread.id, Some(&thread.project_id), &account, Some(thread.generation), Some("initial"), None).unwrap();
         let choice = |m: Option<&str>| crate::orchestration::resolve(store, &state.settings(), account.kind, None, None, m, None).unwrap();
-        assert_eq!(events::cloud_model(store, &thread, choice(None)).unwrap().as_deref(), Some("initial"));
+        assert!(events::cloud_model(store, &thread, choice(None)).is_err());
+        assert_eq!(events::cloud_model(store, &thread, choice(Some("initial"))).unwrap().as_deref(), Some("initial"));
         assert!(events::cloud_model(store, &thread, choice(Some("different"))).is_err());
         let mut effort = choice(None);
         effort.effort = Some("medium".into());
