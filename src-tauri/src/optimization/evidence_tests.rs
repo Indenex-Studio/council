@@ -255,6 +255,74 @@ fn unknown_changed_or_stale_executions_cannot_establish_a_block_or_approval() {
     assert_eq!(summary(A, replay)["health"], "stale");
 }
 
+// Check the redacted snapshot that T206 actually displays. The five-second
+// capture window is independent of the fixture's execution and approval TTLs.
+fn check_captures(project: Project<'_>, expected: impl Fn(&str) -> Value) {
+    let projects = [project];
+    for (captured_at_ms, freshness) in [
+        (Some(AT), "fresh"),
+        (Some(AT - 5_000), "fresh"),
+        (Some(AT - 5_001), "stale"),
+        (None, "unknown"),
+        (Some(AT + 1), "unknown"),
+        (Some(0), "unknown"),
+    ] {
+        let snapshot = render(&Host {
+            now_ms: AT,
+            captured_at_ms,
+            ..host(&projects)
+        });
+        assert_eq!(snapshot["freshness"], freshness);
+        assert_eq!(snapshot["captured_at_ms"].is_null(), freshness == "unknown");
+        assert_eq!(
+            snapshot["projects"][0]["evidence"],
+            expected(freshness),
+            "capture {captured_at_ms:?}"
+        );
+        assert!(!snapshot.to_string().contains("private-"));
+    }
+}
+
+#[test]
+fn capture_freshness_bounds_healthy_summaries() {
+    let summary = Project {
+        evidence: Some(EvidenceHealth::Healthy),
+        ..project(A, 7)
+    };
+    check_captures(summary, |freshness| {
+        let health = if freshness == "fresh" {
+            "healthy"
+        } else {
+            freshness
+        };
+        json!({"health":health, "detail":null})
+    });
+}
+
+#[test]
+fn capture_freshness_never_hides_a_blocked_replay() {
+    let ledger = Ledger::new("failed");
+    let mut trust = ledger.trust();
+    let docs = ledger.runs.each_ref().map(Vec::as_slice);
+    let check = |trust: &Trust<'_>, detail: &str| {
+        let replay = Project {
+            evidence: Some(EvidenceHealth::Healthy),
+            evidence_replay: Some(observed(trust, &docs)),
+            ..project(A, 7)
+        };
+        check_captures(replay, |_| json!({"health":"partial", "detail":detail}));
+    };
+    check(&trust, "Blocked · Authenticated required check failed");
+    let mut conflict = ledger.policy.clone();
+    conflict["policy_revision"] = json!(sha256(b"other policy"));
+    trust.current_plan = Some(
+        SCOPE
+            .plan_binding(&serde_json::to_vec(&conflict).unwrap())
+            .unwrap(),
+    );
+    check(&trust, "Blocked · Verification conflict");
+}
+
 #[test]
 fn only_independent_approval_for_the_exact_current_head_can_show_ready() {
     let ledger = Ledger::new("passed");
@@ -269,25 +337,18 @@ fn only_independent_approval_for_the_exact_current_head_can_show_ready() {
         aggregate: result.aggregate.unwrap(),
         valid_until: trust.now + Duration::from_secs(60),
     });
-    assert_eq!(
-        summary(A, observed(&trust, &docs)),
-        json!({
-            "health":"healthy","detail":"Ready · Observation only"
-        })
-    );
-    let projects = [Project {
+    let replay = Project {
         evidence_replay: Some(observed(&trust, &docs)),
         ..project(A, 7)
-    }];
-    let stale_capture = Host {
-        now_ms: AT,
-        captured_at_ms: Some(AT - 5_001),
-        ..host(&projects)
     };
-    assert_eq!(
-        render(&stale_capture)["projects"][0]["evidence"]["health"],
-        "stale"
-    );
+    check_captures(replay, |freshness| match freshness {
+        "fresh" => json!({"health":"healthy","detail":"Ready · Observation only"}),
+        "stale" => json!({"health":"stale","detail":"Stale evidence · Verification required"}),
+        "unknown" => {
+            json!({"health":"unknown","detail":"Capture time unknown · Verification required"})
+        }
+        _ => unreachable!(),
+    });
 
     let mut moved = ledger.policy.clone();
     moved["integration_candidate"] = json!("d".repeat(40));

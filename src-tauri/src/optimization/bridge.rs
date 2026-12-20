@@ -207,7 +207,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
                 bottlenecks: reasons(p.bottlenecks),
                 recent,
                 cohort,
-                evidence: assessment::observe(p, host.now_ms, freshness == "fresh"),
+                evidence: assessment::observe(p, host.now_ms, freshness),
                 recommendations: report.as_ref().map(|r| proposals(r, p.key)),
             }
         })

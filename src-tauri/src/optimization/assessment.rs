@@ -117,11 +117,22 @@ pub(super) struct Evidence {
     detail: Option<&'static str>,
 }
 
-pub(super) fn observe(project: &Project<'_>, now_ms: u64, fresh: bool) -> Option<Evidence> {
+pub(super) fn observe(project: &Project<'_>, now_ms: u64, freshness: &str) -> Option<Evidence> {
     use EvidenceHealth::*;
+    const STALE: &str = "Stale evidence · Verification required";
+    // Use the snapshot's validated capture time for both sources. Only a
+    // fresh capture can support a positive indicator.
+    let capture_issue = match freshness {
+        "fresh" => None,
+        "stale" => Some((Stale, STALE)),
+        _ => Some((Unknown, "Capture time unknown · Verification required")),
+    };
     let Some(replay) = &project.evidence_replay else {
         return project.evidence.map(|health| Evidence {
-            health,
+            health: match (health, capture_issue) {
+                (Healthy, Some((status, _))) => status,
+                _ => health,
+            },
             detail: None,
         });
     };
@@ -145,21 +156,21 @@ pub(super) fn observe(project: &Project<'_>, now_ms: u64, fresh: bool) -> Option
     };
     // An aggregate is a review key, never an approval. Only T202's exact
     // decision with independent approval can display a fresh ready observation.
-    match decision["status"].as_str() {
-        Some("blocked")
+    match (decision["status"].as_str(), capture_issue) {
+        (Some("blocked"), _)
             if has_reason("Authenticated required check failed")
                 || has_reason("Authenticated required check failed in invalid batch") =>
         {
             assessment(Partial, "Blocked · Authenticated required check failed")
         }
-        Some("blocked") => assessment(Partial, "Blocked · Verification conflict"),
-        Some("ready") if fresh => assessment(Healthy, "Ready · Observation only"),
-        _ if !fresh
-            || has_reason("Revision moved, recompute the plan")
+        (Some("blocked"), _) => assessment(Partial, "Blocked · Verification conflict"),
+        (_, Some((health, detail))) => assessment(health, detail),
+        (Some("ready"), None) => assessment(Healthy, "Ready · Observation only"),
+        _ if has_reason("Revision moved, recompute the plan")
             || has_reason("Result belongs to a different plan revision")
             || has_reason("Result outside validity interval") =>
         {
-            assessment(Stale, "Stale evidence · Verification required")
+            assessment(Stale, STALE)
         }
         _ if has_reason("No current independent aggregate approval") => assessment(
             Partial,
