@@ -51,6 +51,56 @@ for marker in ("fn err(", "pub struct NewThreadReq {", "pub async fn thread_crea
     code += source[start:source.index("\n}", start)+2] + "\n"
 code += """
  #[tokio::test]
+ async fn subscription_destination_roundtrip() {
+    let store=crate::store::Store::in_memory().unwrap();
+    let mut config=crate::store::ProjectInput{name:"Offline".into(),short:"of".into(),github_repo:Some("fake/repo".into()),..Default::default()};
+    config.worker_tools.cloud_default=true;
+    let project=store.create_project(&config).unwrap();
+    let a=store.add_account(crate::backends::BackendKind::Codex,"fake",None).unwrap();
+    let paths=crate::paths::Paths::under(std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+    let state=std::sync::Arc::new(crate::state::AppState::new(paths,store,Default::default()));
+    crate::orchestration::events::catalog(&state.store,&a.id,&json!({"data":[{"model":"fixture","hidden":false,"inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}],"nextCursor":null})).unwrap();
+    let mut input=json!({"scope":"project","project_id":project.id,"provider":"codex","account_id":a.id,"policy":{"model":"fixture"}});
+    let read=|v:&serde_json::Value|orchestration_get(State(&state),v.clone()).unwrap();
+    let preview=|v:&serde_json::Value|orchestration_preview(State(&state),v.clone()).unwrap();
+    let mut proof=json!({"action":"confirm","account_id":a.id,"provider":"codex","model":"fixture","transport":"cloud","subscription_only":true,"expires_at_ms":crate::store::now_ms()+60000});
+    assert_eq!(read(&input)["models"][0]["can_confirm"],true);
+    assert_eq!(preview(&input)["status"],"blocked");
+    orchestration_subscription(State(&state),proof.clone()).unwrap();
+    assert_eq!(read(&input)["models"][0]["billing_source"],"owner");
+    assert_eq!(preview(&input)["effort_source"],"provider_managed");
+    assert!(preview(&input)["effort"].is_null());
+    input["cloud"]=json!(false);
+    assert_eq!(preview(&input)["status"],"blocked");
+    proof["transport"]=json!("local");
+    orchestration_subscription(State(&state),proof.clone()).unwrap();
+    assert_eq!(preview(&input)["effort"],"medium");
+    input["cloud"]=json!(true);
+    input["task"]=json!({"visual":true});
+    assert_eq!(read(&input)["models"][0]["transport"],"local");
+    input["task"]=json!({});
+    input["policy"]["effort"]=json!("medium");
+    assert_eq!(preview(&input)["status"],"blocked");
+    let mut req=json!({"project_id":project.id,"title":"held","task":"no launch","model":"fixture","cloud":true,"effort":"medium","account_id":a.id,"profile":"read_only"});
+    assert!(thread_create(State(&state),AppHandle,serde_json::from_value(req.clone()).unwrap()).await.unwrap_err().contains("effort"));
+    req.as_object_mut().unwrap().remove("effort");
+    input["policy"]=json!({"effort":"medium","pinned":true});
+    orchestration_set(State(&state),input.clone()).unwrap();
+    input["policy"]=json!({"model":"fixture"});
+    assert_eq!(read(&input)["inherited_effort"],true);
+    assert_eq!(preview(&input)["status"],"blocked");
+    assert!(thread_create(State(&state),AppHandle,serde_json::from_value(req).unwrap()).await.unwrap_err().contains("effort"));
+    assert!(state.store.threads(Some(&project.id)).unwrap().is_empty());
+    proof["action"]=json!("revoke");
+    orchestration_subscription(State(&state),proof).unwrap();
+    input["cloud"]=json!(false);
+    assert_eq!(read(&input)["models"][0]["available"],false);
+    input["cloud"]=json!(true);
+    assert_eq!(read(&input)["models"][0]["available"],true);
+    state.store.conn().execute("UPDATE orchestration_subscription SET expires=1",[]).unwrap();
+    assert_eq!(read(&input)["models"][0]["available"],false);
+ }
+ #[tokio::test]
  async fn command_roundtrip() {
     let store=crate::store::Store::in_memory().unwrap();
     let project=store.create_project(&crate::store::ProjectInput{name:"Offline".into(),short:"of".into(),..Default::default()}).unwrap();

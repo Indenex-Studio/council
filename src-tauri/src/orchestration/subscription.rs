@@ -72,6 +72,12 @@ pub(super) fn apply(c: &Connection, m: &mut Value, cloud: bool) -> Result<()> {
     let transport = if cloud { "cloud" } else { "local" };
     let now = now_ms();
     m["transport"] = json!(transport);
+    m["can_confirm"] = json!(
+        m["provider"] == "codex"
+            && m["source"] == "codex:model/list"
+            && m["id"].as_str().is_some_and(|id| model_id(id).is_ok())
+            && eligible(m)
+    );
     m["available"] = json!(false);
     m["auto"] = json!(false);
     m["current"] = Value::Null;

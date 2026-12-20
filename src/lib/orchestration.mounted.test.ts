@@ -38,8 +38,8 @@ function change(label: string, value: string) {
   field.dispatchEvent(new Event("change", { bubbles: true }));
   flushSync();
 }
-function openWorker() {
-  component = mount(NewThread, { target, props: { project } });
+function openWorker(destination = project) {
+  component = mount(NewThread, { target, props: { project: destination } });
   flushSync();
   for (const id of ["#tt", "#tk"]) {
     const field = target.querySelector<HTMLInputElement>(id)!;
@@ -119,7 +119,7 @@ it("blocks unverified, paid and unsupported options, including cloud effort and 
   button("Start worker").click();
   expect(create).not.toHaveBeenCalled();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
-    scope: "project", project_id: "project", provider: "codex", account_id: "first", policy: { model: model.id, effort: "high" },
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", cloud: false, policy: { model: model.id, effort: "high" },
   } });
 });
 
@@ -416,7 +416,7 @@ it("invalidates a text preview on visual work and passes the same capability to 
   button("Preview route").click();
   await settle();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: {
-    scope: "project", project_id: "project", provider: "codex", account_id: "first", task: { visual: true },
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", cloud: false, task: { visual: true },
   } });
   expect(target.textContent).toContain(selected.reason);
   button("Start worker").click();
@@ -464,7 +464,7 @@ it("holds create for destination constraints and preview, including inherited ef
   openWorker();
   await settle();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: {
-    scope: "project", project_id: "project", provider: "codex", account_id: "first",
+    scope: "project", project_id: "project", provider: "codex", account_id: "first", cloud: false,
   } });
   expect(button("Start worker").disabled).toBe(true);
   button("Start worker").click();
@@ -529,4 +529,73 @@ it("holds switch for the latest account, ignores stale reads and refuses inherit
   change("Model", "fixture-b");
   button("Switch").click();
   expect(send).not.toHaveBeenCalled();
+});
+
+it("uses the project cloud default for catalog, preview and create and ignores stale transport replies", async () => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  const cloud = { ...project, worker_tools: { ...project.worker_tools, cloud_default: true } };
+  openWorker(cloud);
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ account_id: "first", cloud: true }) });
+  change("Model", model.id);
+  const late = deferred<unknown>();
+  ipc.mockReturnValueOnce(late.promise);
+  button("Preview route").click();
+  const where = () => target.querySelectorAll<HTMLInputElement>('[name="where"]');
+  where()[1].click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
+  expect(select("Model").value).toBe(model.id);
+  late.resolve({ status: "blocked", reason: "old cloud decision" });
+  await settle();
+  expect(target.textContent).not.toContain("old cloud decision");
+  ipc.mockResolvedValueOnce({ ...selected, model: model.id, reason: "local result" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ cloud: false }) });
+  expect(target.textContent).toContain("local result");
+  const oldCatalog = deferred<Snapshot>();
+  ipc.mockReturnValueOnce(oldCatalog.promise);
+  where()[0].click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  expect(target.textContent).not.toContain("local result");
+  where()[1].click();
+  await settle();
+  oldCatalog.resolve({ ...data, models: [] });
+  await settle();
+  expect(select("Model").value).toBe(model.id);
+  where()[0].click();
+  await settle();
+  ipc.mockResolvedValueOnce({ ...selected, model: model.id, effort: null, effort_source: "provider_managed", reason: "cloud result" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ account_id: "first", cloud: true, policy: { model: model.id } }) });
+  expect(target.textContent).toContain("effort managed by provider");
+  button("Start worker").click();
+  await settle();
+  expect(create.mock.calls[0][0]).toMatchObject({ cloud: true, account_id: "first", model: model.id });
+  expect(create.mock.calls[0][0]).not.toHaveProperty("effort");
+});
+
+it("uses local routing for visual work and Claude despite cloud default, and blocks inherited cloud effort", async () => {
+  app.accounts[1].kind = "claude";
+  ipc.mockResolvedValueOnce({ ...data, inherited_effort: true });
+  openWorker({ ...project, worker_tools: { ...project.worker_tools, cloud_default: true } });
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  expect(target.textContent).toContain("cannot apply inherited effort");
+  const visual = target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  visual.click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false }) });
+  expect(button("Start worker").disabled).toBe(false);
+  ipc.mockResolvedValueOnce({ ...data, constraints: { pinned: true, effort: "medium", model: model.id } });
+  visual.click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(true);
+  expect(target.textContent).toContain("pinned effort");
+  account(1);
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false, provider: "claude", account_id: "second" }) });
 });

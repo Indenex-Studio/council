@@ -425,7 +425,7 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         Ok(c)
     }) {
         Ok(c) if c.model.is_some() => Ok(
-            json!({"status":"selected","account_id":account,"provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":c.reason}),
+            json!({"status":"selected","account_id":account,"provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","effort_source":if input["cloud"]==true || t.as_ref().is_some_and(|v|v.cloud) {"provider_managed"} else {"requested"},"reason":c.reason}),
         ),
         Ok(_) => Ok(
             json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),
@@ -454,6 +454,7 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
 
 fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>) -> Result<Value> {
     let scope = key(input)?;
+    let mut inherited_effort = false;
     let constraints = if let Some(account) = input["account_id"].as_str() {
         let provider = input["provider"]
             .as_str()
@@ -473,6 +474,9 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
             input["thread_id"].as_str(),
             replacement,
         )?;
+        inherited_effort = layers
+            .iter()
+            .any(|p| p["effort"].is_string() || p["role_defaults"]["worker"]["effort"].is_string());
         Some(routing::constraints(&layers, Some(account))?)
     } else {
         None
@@ -495,7 +499,8 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
     };
     let mut models = rows("SELECT body FROM orchestration_models ORDER BY account,model")?;
     for m in &mut models {
-        subscription::apply(c, m, input["cloud"] == true)?;
+        let cloud = input["cloud"] == true && m["provider"] == "codex";
+        subscription::apply(c, m, cloud)?;
     }
     let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;
     agents.retain(|v| {
@@ -503,7 +508,7 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
     Ok(
-        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

@@ -55,6 +55,7 @@
     if ((fixedModel || fixedEffort || rules?.allowed) && !models.some(eligible)) return "No model satisfies the destination constraints.";
     if (model && !selected) return "Model unavailable or conflicts with destination constraints.";
     if (fixedEffort && cloud) return "Cloud workers cannot apply the pinned effort.";
+    if (cloud && data.inherited_effort) return "Cloud workers cannot apply inherited effort.";
     if (fixedEffort && effort && effort !== fixedEffort) return "This destination pins a different effort.";
     if (effort && cloud) return "Cloud workers cannot override effort. Select inherited effort to continue.";
     if (effort && !selected?.efforts.includes(effort)) return "Choose a supported effort or inherit.";
@@ -65,13 +66,17 @@
 
   // Never carry a selection between two accounts, even on the same backend.
   $effect(() => {
+    void accountId; void provider; void projectId; void threadId;
+    model = effort = "";
+  });
+  $effect(() => {
     void reload;
     let active = true;
-    model = effort = error = "";
+    error = "";
     data = decision = undefined;
     previewing = false;
     if (accountId && nativeRouting && usable) {
-      void getRouting(scope, accountId).then(value => {
+      void getRouting(scope, accountId, threadId ? undefined : cloud).then(value => {
         if (active) data = value;
       }, e => {
         if (active) error = String(e);
@@ -96,7 +101,7 @@
     try {
       // The backend applies stored policy. Only picker values are explicit.
       const result = await previewRouting(scope, provider, model ? options : undefined, accountId,
-        visual ? { task: { visual } } : {});
+        { ...(!threadId && { cloud }), ...(visual && { task: { visual } }) });
       if (token === request) decision = result;
     } catch (e) {
       if (token === request) error = String(e);

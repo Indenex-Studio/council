@@ -7,7 +7,7 @@
 <div class="result small" class:blocked={!!problem} role="status">
   <strong>{problem ? "Blocked" : "Preview"}{decision.provider ? " · " + decision.provider : ""}</strong>
   {#if !problem && decision.status === "selected"}
-    <div>{decision.model || "CLI default"} · effort {decision.effort || "unknown"} · speed {decision.speed || "unknown"}</div>
+    <div>{decision.model || "CLI default"} · effort {decision.effort_source === "provider_managed" ? "managed by provider" : decision.effort || "unknown"} · speed {decision.speed || "unknown"}</div>
   {/if}
   {#if problem}<div>{problem}</div>{/if}
   {#if !problem && decision.reason}<div>{decision.reason}</div>{/if}

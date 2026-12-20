@@ -29,6 +29,7 @@
   });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
   const canCloud = $derived(isCodex && !!project.github_repo && !visual);
+  const useCloud = $derived(canCloud && cloud);
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
@@ -55,7 +56,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: canCloud && cloud, device: canCloud && cloud ? null : device });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: useCloud, device: useCloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -117,7 +118,7 @@
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
-    <WorkerModel {visual} projectId={project.id} {accountId} cloud={cloud && isCodex && !!project.github_repo && !visual} bind:model bind:effort bind:blocked />
+    <WorkerModel {visual} projectId={project.id} {accountId} cloud={useCloud} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">

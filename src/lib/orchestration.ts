@@ -39,6 +39,13 @@ export interface Model {
   efforts: string[];
   speeds: string[];
   capabilities?: string[];
+  source?: string;
+  transport?: "local" | "cloud";
+  billing_source?: string;
+  generation_source?: string;
+  can_confirm?: boolean;
+  superseded?: boolean;
+  expires_at_ms?: number;
   // Optional eligibility evidence supplied by the T192 registry.
   verified?: boolean;
   account_available?: boolean;
@@ -104,6 +111,8 @@ export interface RoutingTarget {
 }
 
 export interface Snapshot {
+  cloud?: boolean;
+  inherited_effort?: boolean;
   constraints?: Policy;
   policy: Policy;
   models: Model[];
@@ -114,6 +123,7 @@ export interface Snapshot {
 }
 
 export interface Decision {
+  effort_source?: "provider_managed" | "requested";
   account_id?: string | null;
   status: "selected" | "blocked";
   provider: Provider | null;
@@ -158,6 +168,8 @@ function snapshot(value: unknown): Snapshot {
   return {
     // Keep any additional fields intact. A save replaces the entire override.
     policy: p,
+    cloud: value.cloud === true,
+    inherited_effort: value.inherited_effort === true,
     constraints: constraints ?? undefined,
     supported_policy_fields: strings(value.supported_policy_fields) ? value.supported_policy_fields : [],
     models: value.models.filter(m => record(m) && provider(m.provider) && typeof m.account_id === "string" &&
@@ -172,8 +184,8 @@ function snapshot(value: unknown): Snapshot {
   };
 }
 
-export async function getRouting(scope: Scope, accountId?: string) {
-  const input = accountId ? { ...scope, account_id: accountId } : scope;
+export async function getRouting(scope: Scope, accountId?: string, cloud?: boolean) {
+  const input = { ...scope, ...(accountId && { account_id: accountId }), ...(cloud !== undefined && { cloud }) };
   return snapshot(await invoke("orchestration_get", { input }));
 }
 
@@ -193,7 +205,7 @@ export function workerApi(base: Pick<typeof api, "threadCreate">, effort: string
 export async function setRouting(scope: Scope, policy: Policy) {
   return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
 }
-export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string, context: { preview_kind?: "policy"; task?: { visual: boolean } } = {}): Promise<Decision> {
+export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string, context: { cloud?: boolean; preview_kind?: "policy"; task?: { visual: boolean } } = {}): Promise<Decision> {
   const input = { ...scope, ...context, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
   const result = await invoke<Decision>("orchestration_preview", { input });
   if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
