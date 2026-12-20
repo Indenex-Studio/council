@@ -123,3 +123,124 @@ impl CodexProgress {
         observation
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use Observation::*;
+
+    fn replay(lines: &str) -> Vec<Observation> {
+        let mut progress = CodexProgress::default();
+        lines
+            .trim()
+            .lines()
+            .map(|line| progress.observe(&serde_json::from_str(line).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn plan_revisions_count_once_even_when_replayed_out_of_order() {
+        let events = r#"
+{"type":"item.started","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":false},{"text":"Test","completed":false}]}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":true},{"text":"Test","completed":false}]}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"completed":true,"text":" Read "},{"text":"Test","completed":false}],"timestamp":99}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":false},{"text":"Test","completed":false}]}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":true},{"text":"Run tests","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":true},{"text":"Run tests","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_0","type":"todo_list","items":[{"text":"Read","completed":true},{"text":"Run tests","completed":false}]}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"text":"Late","completed":true}]}}
+"#;
+        assert_eq!(
+            replay(events),
+            [Progress("Plan"), Progress("Plan"), Ignore, Ignore, Progress("Plan"), TimelineOnly, Ignore, Ignore]
+        );
+    }
+
+    #[test]
+    fn diagnostics_and_local_checks_do_not_consume_a_provider_id() {
+        let events = r#"
+{"type":"thread.started","thread_id":"pinned"}
+{"type":"turn.started"}
+{"type":"local.check","item":{"id":"item_1","type":"agent_message"}}
+{"type":"error","message":"stream disconnected"}
+{"type":"turn.failed","error":{"message":"remote thread already has an active turn"}}
+{"type":"item.started","item":{"id":"item_1","type":"error","message":"reconnecting"}}
+{"type":"item.updated","item":{"id":"item_1","type":"error","message":"reconnecting"}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"connection reset"}}
+{"type":"item.completed","item":{"id":"item_1","type":"unknown"}}
+{"type":"item.updated","item":{"id":"item_1","type":"command_execution","status":"in_progress"}}
+{"type":"item.updated","item":{"id":"item_1","type":"todo_list","items":[{"text":"Check","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_1","type":"todo_list","items":[{"text":"Check","completed":true}]}}
+"#;
+        let observed = replay(events);
+        assert!(observed[..10].iter().all(|event| *event == Ignore));
+        assert_eq!(observed[10..], [Progress("Plan"), Progress("Plan")]);
+    }
+
+    #[test]
+    fn tool_results_are_delivered_once_without_counting_failure_as_health() {
+        let events = r#"
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","exit_code":1,"status":"failed"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Done","phase":"final_answer"}}
+"#;
+        assert_eq!(
+            replay(events),
+            [Progress("Command"), TimelineOnly, Ignore, Ignore, Progress("Assistant message")]
+        );
+    }
+
+    #[test]
+    fn reject_malformed_or_oversize_plans_before_recording_evidence() {
+        let mut progress = CodexProgress::default();
+        let mut event = json!({"type":"item.updated","item":{"id":"item_0","type":"todo_list"}});
+        for items in [
+            json!(null),
+            json!([]),
+            json!([{"text":" ", "completed":true}]),
+            json!([{"text":"Check", "completed":"true"}]),
+            json!([{"text":"Check", "completed":false}, {"text":"Missing flag"}]),
+            json!([{"text":"x".repeat(MAX_STEP_BYTES + 1), "completed":true}]),
+            json!(vec![json!({"text":"Check","completed":true}); MAX_STEPS + 1]),
+        ] {
+            event["item"]["items"] = items;
+            assert_eq!(progress.observe(&event), Ignore);
+        }
+        event["item"]["items"] = json!([{"text":"Check","completed":true}]);
+        for id in ["".to_owned(), " ".to_owned(), "x".repeat(MAX_ID_BYTES + 1)] {
+            event["item"]["id"] = json!(id);
+            assert_eq!(progress.observe(&event), Ignore);
+        }
+        assert!(progress.plans.is_empty() && progress.items.is_empty());
+    }
+
+    #[test]
+    fn saturation_never_reopens_old_items_or_plan_snapshots() {
+        let mut progress = CodexProgress::default();
+        let plan = |n: usize| json!({"type":"item.updated","item":{"id":"plan","type":"todo_list",
+            "items":[{"text":format!("Step {n}"),"completed":false}]}});
+        for n in 0..MAX_PLAN_STATES {
+            assert_eq!(progress.observe(&plan(n)), Progress("Plan"));
+        }
+        assert_eq!(progress.observe(&plan(MAX_PLAN_STATES)), Ignore);
+        assert_eq!(progress.observe(&plan(0)), Ignore);
+        assert_eq!(progress.plans.len(), MAX_PLAN_STATES);
+
+        let message = |n: usize| json!({"type":"item.completed","item":{
+            "id":format!("item_{n}"),"type":"agent_message","text":"Working","phase":"commentary"}});
+        for n in 0..MAX_ITEMS - 2 {
+            assert_eq!(progress.observe(&message(n)), Progress("Assistant message"));
+        }
+        assert_eq!(progress.observe(&message(MAX_ITEMS)), Ignore);
+        assert_eq!(progress.observe(&message(0)), Ignore);
+        let mut answer = message(MAX_ITEMS);
+        answer["item"]["phase"] = json!("final_answer");
+        assert_eq!(progress.observe(&answer), Progress("Assistant message"));
+        assert_eq!(progress.observe(&answer), Ignore);
+        assert_eq!(progress.items.len(), MAX_ITEMS);
+        assert_eq!(CodexProgress::default().observe(&message(0)), Progress("Assistant message"));
+    }
+}
