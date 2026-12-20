@@ -28,6 +28,7 @@ use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    pub(crate) handoffs: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -76,7 +77,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
         crate::orchestration::init(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

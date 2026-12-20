@@ -1,14 +1,69 @@
 """Generate a headless Cargo test target. No actual desktop IPC or provider access."""
 from pathlib import Path
+import re
+import subprocess
+import sys
 
 root = Path(__file__).resolve().parents[1] / "src-tauri"
+
+# Keep the approved source commit and its exact Git blob together. A later
+# integration commit can still contain an older copy of either contract.
+QUEUE_CONTRACTS = {
+    "work_queue.rs": ("T222", "696d83983cdf0ff23148abe962c760c20783c79a",
+                      "ef76d5a3939cf33c5c248cde7a70218e908a7e39"),
+    "handoff.rs": ("T224", "242a0ddf38694bd2a9c68400a8a1ec33345ffa1c",
+                   "129f8903577322b4540e5409c5c76438a35e8543"),
+}
+
+
+def check_queue_contracts(revision=None):
+    def git(*args, data=None):
+        return subprocess.check_output(["git", *args], cwd=root, input=data)
+
+    # Resolve once to avoid combining files from different revisions.
+    commit = git("rev-parse", "--verify", "--end-of-options",
+                 f"{revision}^{{commit}}").decode().strip() if revision else None
+
+    def read(name):
+        if commit:
+            return git("cat-file", "blob", f"{commit}:src-tauri/src/optimization/{name}")
+        return (root / "src/optimization" / name).read_bytes()
+
+    errors = []
+    for name, (task, pin, expected) in QUEUE_CONTRACTS.items():
+        actual = git("hash-object", "--stdin", data=read(name)).decode().strip()
+        if actual != expected:
+            errors.append(f"{task} {name} has blob {actual}, expected {expected} from {pin}")
+
+    # Also catch the older host that used a full queue scan with newer modules.
+    source = re.sub(r"//[^\n]*", "", read("admission.rs").decode())
+    calls = set(re.findall(r"\bqueue::(\w+)\s*\(", source))
+    missing = {"lookup", "claim_candidate_in", "begin_launch_candidate"} - calls
+    unbounded = calls & {"claim_next", "claim_next_in", "begin_launch", "entries", "inspect"}
+    if missing or unbounded:
+        errors.append(f"admission.rs missing {sorted(missing)}, full scans {sorted(unbounded)}")
+    if errors:
+        raise SystemExit("\n".join([f"Rejected queue contracts at {commit or 'working tree'}", *errors]))
+    return commit
+
+
+if sys.argv[1:2] == ["--check-queue-contracts"]:
+    if len(sys.argv) > 3:
+        raise SystemExit("Usage: orchestration-offline.py --check-queue-contracts [revision]")
+    checked = check_queue_contracts(sys.argv[2] if len(sys.argv) == 3 else None)
+    print(f"Queue contracts and targeted admission verified at {checked or 'working tree'}")
+    for task, pin, blob in QUEUE_CONTRACTS.values():
+        print(f"{task} {pin}  blob {blob}")
+    raise SystemExit(0)
+
+check_queue_contracts()
 out = root / "target/core"
 out.mkdir(exist_ok=True, parents=True)
 manifest = (root / "Cargo.toml").read_text()
 manifest = manifest[:manifest.index("crate-type")] + 'path = "lib.rs"\n\n' + manifest[manifest.index("[dependencies]"):]
 manifest = manifest.replace("[dependencies]", '[dependencies]\nhttp = "1"\nurl = "2"')
 (out / "Cargo.toml").write_text("\n".join(line for line in manifest.splitlines()
-    if not line.startswith(("tauri", "webkit", "whisper"))))
+    if not line.startswith(("tauri", "webkit", "whisper", "gtk"))))
 (out / "Cargo.lock").write_bytes((root / "Cargo.lock").read_bytes())
 code = """extern crate self as tauri;
 pub use http;
@@ -23,7 +78,7 @@ pub mod async_runtime {
 }
 """
 for line in (root / 'src/lib.rs').read_text().splitlines():
-    if line.startswith('pub mod ') or line == 'mod selftest;':
+    if line.startswith('pub mod ') or line in ('mod selftest;', 'mod outgoing;'):
         name = line.split()[-1][:-1]
         if name in ('voice', 'updater', 'remote'):
             continue

@@ -3,11 +3,13 @@
 pub mod cloud;
 pub mod claude_cloud;
 pub mod coordinator;
+pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
 mod launch;
 pub(crate) mod workspace;
 pub mod heartbeat;
+pub(crate) mod queue;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::publish_reviewed;
@@ -63,7 +65,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         let Ok(t) = st.store.thread(&id) else { continue };
         // Historical reviews are observed on local reads only. Even a
         // coordinator note can wake a model, so skip the resume loop entirely.
-        if t.kind != "worker" || t.codex_history_only() {
+        if t.kind != "worker" || t.codex_history_only() || crate::orchestration::review_host::assigned(&t) {
             continue;
         }
         if claude_cloud::applies(&t) {
@@ -363,7 +365,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let remote = launch::prepare(st, thread, project.repo_path.as_deref(), &mut spec).await.map_err(|e| {
         // A newly created worker retains its worktree for a safe retry.
         if thread.status == "starting" && !seat {
-            let _ = st.store.set_run_status(&thread.id, thread.generation, "failed", Some(&format!("{e:#}")));
+            if st.store.fail_local_start(thread, &format!("{e:#}")).unwrap_or(false) {
+                status_changed(st, &thread.id, &thread.status, "failed");
+            }
         }
         e
     })?;
@@ -420,7 +424,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 .cloned()
                 .collect();
             spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
-            if seat {
+            if seat || crate::orchestration::review_host::assigned(thread) {
                 spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
@@ -432,6 +436,21 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.model = choice.model;
     spec.effort = choice.effort;
     spec.route_reason = Some(choice.reason);
+    if crate::orchestration::review_host::assigned(thread) {
+        if remote.is_some() || profile != PermissionProfile::ReadOnly || thread.session_id.is_some() {
+            bail!("A review requires its original local read-only assignment");
+        }
+        spec.system_append = Some("Inspect only the assigned commit using read-only tools. Report the full SHA and findings in your reply. Do not publish, approve or change anything.".into());
+        spec.extra_dirs.clear();
+        spec.extra_allow.clear();
+        spec.allowlist.clear();
+        spec.writable_roots.clear();
+        spec.mcp_servers.clear();
+        spec.account_connectors = false;
+        spec.repo_settings = false;
+        spec.web_research = false;
+        spec.allowed_sites.clear();
+    }
     if let Some((dev, dir)) = remote {
         // CLI discovery can yield. Recheck the selected host and mapped directory.
         let d = crate::devices::get(&dev)?;
@@ -557,7 +576,8 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
     Ok(thread)
 }
 
-pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Result<Thread> {
+pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
+    crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     let thread=prepare_thread(&st,&n,options)?;
     let project=st.store.project(&n.project_id)?;
     let account=st.store.account(&n.account_id)?;
@@ -648,15 +668,19 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
             });
         }
     }
-    let label = if n.created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
+    let label = if n.created_by == "user" || crate::orchestration::review_host::assigned(&thread) { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
     let hold = dispatch::hold(&st, &thread)?;
-    if hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
+    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
-        note(&st, &sink, &thread.id, &format!("Queued: {}", hold.as_deref().unwrap_or("worker limit reached")));
+        if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
+        let reason = if crate::orchestration::review_host::assigned(&thread) {
+            "waiting for verified completion and local review authorization"
+        } else { hold.as_deref().unwrap_or("worker limit reached") };
+        note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
@@ -665,7 +689,9 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
         worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await
     }.await;
     if let Err(e)=result {
-        st.store.set_run_status(&thread.id,thread.generation,"failed",Some(&e.to_string()))?;
+        if st.store.fail_local_start(&thread, &e.to_string())? {
+            status_changed(&st, &thread.id, &thread.status, "failed");
+        }
         return Err(e);
     }
     st.store.thread(&thread.id)
@@ -698,6 +724,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     emit_item(&sink, &item);
     let thread = st.store.thread(&thread.id)?;
     if let Some(reason) = dispatch::hold(&st, &thread)? {
+        if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
         return Ok(thread);
@@ -946,6 +973,10 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let target = st.store.thread(thread_id)?;
     if target.codex_history_only() { bail!("Read-only Codex history has no running worker"); }
+    if crate::orchestration::review_host::assigned(&target)
+        && !matches!(&cmd, Cmd::Stop | Cmd::Interrupt | Cmd::Answer { allow: false, .. }) {
+        bail!("A single-use review cannot receive another turn or additional permissions");
+    }
     if claude_cloud::applies(&target) {
         bail!("Stop or interrupt Claude manually at https://claude.ai/code. Council cannot cancel web sessions.");
     }
@@ -1070,6 +1101,7 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
     if thread.cloud && !images.is_empty() {
         bail!("Cloud workers cannot receive images. Remove the attachments or use a local or device worker.");
     }
+    if crate::orchestration::review_host::assigned(&thread) { bail!("Single-use review assignment"); }
     if thread.cloud { cloud::check_profile(&thread.profile)?; }
     let mut prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     if !thread.cloud && thread.kind == "worker" && thread.branch.is_some() { st.store.check_worker_target(&thread, None)?; }
@@ -1172,6 +1204,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
             "project_id":thread.project_id, "account_id":thread.account_id}));
         return Ok(());
     }
+    if crate::orchestration::review_host::assigned(&thread) { bail!("Review delivery cannot be replayed"); }
     if thread.cloud {
         cloud::check_profile(&thread.profile)?;
         st.store.require_cloud_session(&thread)?;
@@ -1202,6 +1235,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
 pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: &str, model: Option<String>) -> Result<()> {
     let account = st.store.account(account_id)?;
     let before = st.store.thread(thread_id)?;
+    if crate::orchestration::review_host::assigned(&before) { bail!("Review destination is fixed"); }
     let model = model.filter(|m| !m.is_empty());
     crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&before.project_id), Some(thread_id), model.as_deref(), None)?;
     if before.cloud {
@@ -1276,18 +1310,30 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
     Ok(s)
 }
 
-pub async fn mark_done(st: &AppState, sink: &Sink, thread_id: &str) -> Result<()> {
+pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
-    let t = st.store.thread(thread_id)?;
-    st.store.mark_worker_done(thread_id, t.generation)?;
+    let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
+    let proof = crate::optimization::completion::verify(st, &t).await;
+    let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
-    status_changed(st, thread_id, &t.status, "done");
+    if applied {
+        if t.status == "done" {
+            coordinator::start_queued(st, sink).await;
+        } else {
+            status_changed(st, thread_id, &t.status, "done");
+        }
+    } else if crate::optimization::notices::pending(st, &t.project_id) {
+        crate::optimization::notices::schedule(st, &t.project_id);
+    }
     Ok(())
 }
 
 /// "Re-run with approval" for an action the CLI refused under the worker's profile: allow exactly
 /// that action for this worker, restart the session, and ask it to try again.
 pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_id: &str) -> Result<()> {
+    if crate::orchestration::review_host::assigned(&st.store.thread(thread_id)?) {
+        bail!("Single-use reviews cannot be retried with extra permissions");
+    }
     let it = st.store.item(item_id)?;
     if it.thread_id != thread_id || it.kind != "denied" {
         bail!("That isn't a denied action");
@@ -1985,7 +2031,7 @@ mod tests {
             let t = st.store.thread(id).unwrap();
             let warnings = st.store.items(id, None).unwrap().into_iter().filter(|i| i.text.starts_with("No new cloud progress")).count();
             assert_eq!(warnings, usize::from(n < 4));
-            assert!(heartbeat::findings(&[(t, None, 0)], now_ms(), 5).is_empty());
+            assert!(heartbeat::findings(&[(t, 0)], now_ms(), 5).is_empty());
         }
         // Resolve only the first rejected message. Other workers stay paused.
         std::fs::write(cwd.join("ready"), "").unwrap();

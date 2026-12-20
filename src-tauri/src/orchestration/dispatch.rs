@@ -121,7 +121,7 @@ fn holds_slot(t: &Thread) -> bool {
 
 /// Use Council's persisted thread state as the authority. Only the candidate
 /// competes in this snapshot; the queue re-evaluates after each reservation.
-pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
+pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     if t.kind != "worker" {
         return Ok(None);
     }
@@ -198,7 +198,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
         row["provider"] = json!(peer.backend);
         row["status"] = json!(if active {
             "active"
-        } else if peer.status == "done" {
+        } else if peer.status == "done" && crate::optimization::completion::satisfied(store, peer)? {
             "done"
         } else {
             "hold"
@@ -239,6 +239,11 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     if !t.cloud && other_local >= st.settings().max_workers as usize {
         config["max_parallel"] = json!(0)
     }
+    Ok(Some(config))
+}
+
+pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
+    let Some(config) = planner_input(st, t)? else { return Ok(None) };
     let p = planner::plan(&config);
     ensure!(
         p["blocked"][0]["reason"] != "invalid_input",

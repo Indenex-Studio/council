@@ -50,6 +50,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
         }
     }
     s.save(&st.paths.settings_file()).map_err(err)?;
+    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
     Ok(s)
 }
