@@ -175,6 +175,16 @@ struct Quota {
 /// Oversized optional sections become unavailable independently. Never trim
 /// a batch, a lease inventory or a set of jobs to make it fit.
 pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
+    snapshot_since(host, host.captured_at_ms)
+}
+
+// The desktop reads project counts and local counters in sequence. Age the
+// snapshot from the first read, while retaining the end of the capture window
+// as the upper bound for independently timestamped telemetry.
+pub(super) fn snapshot_since(
+    host: &Host<'_>,
+    started_at_ms: Option<u64>,
+) -> Option<OptimizationSnapshot> {
     let mut keys = BTreeSet::new();
     let mut aliases = BTreeSet::new();
     if host.projects.len() > MAX_PROJECTS
@@ -187,7 +197,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
     {
         return None;
     }
-    let captured_at_ms = timestamp(host, host.captured_at_ms);
+    let captured_at_ms = timestamp(host, started_at_ms);
     let freshness = freshness(host, captured_at_ms);
     let report = host
         .simulation

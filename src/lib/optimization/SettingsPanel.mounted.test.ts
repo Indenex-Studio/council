@@ -77,6 +77,68 @@ it("uses the older device timestamp and the same inclusive freshness boundary as
   expect(ipc).toHaveBeenCalledTimes(1);
 });
 
+it.each([29_000, 30_000, 30_001])("bounds a delayed reply without telemetry by refresh start at %i ms", async delay => {
+  let deliver!: () => void;
+  ipc.mockReturnValueOnce(new Promise(resolve => {
+    // Even if the backend stamps the response at completion, the request
+    // started earlier. Unavailable telemetry supplies no additional bound.
+    deliver = () => resolve({ ...fixture, captured_at_ms: Date.now(), devices: null });
+  }));
+  await refresh();
+  vi.advanceTimersByTime(delay);
+  deliver();
+  await tick();
+  flushSync();
+  if (delay <= 30_000) {
+    vi.advanceTimersByTime(30_000 - delay);
+    flushSync();
+    expect(table("Project summary")).not.toBeNull();
+    vi.advanceTimersByTime(1);
+    flushSync();
+  }
+  expect(table("Project summary")).toBeNull();
+  expect(target.textContent).toContain("Snapshot expired");
+  expect(ipc).toHaveBeenCalledTimes(1);
+});
+
+it.each([29_999, 30_001])("checks elapsed wall time when timers were suspended for %i ms", async delay => {
+  ipc.mockImplementationOnce(async () => {
+    // Advance wall time without running the pending timeout, as on resume.
+    vi.setSystemTime(fixture.captured_at_ms + delay);
+    return { ...fixture, captured_at_ms: Date.now(), devices: null };
+  });
+  await refresh();
+  if (delay <= 30_000) {
+    expect(table("Project summary")).not.toBeNull();
+    vi.advanceTimersByTime(30_001 - delay);
+    flushSync();
+  }
+  expect(table("Project summary")).toBeNull();
+  expect(target.textContent).toContain("Snapshot expired");
+  expect(ipc).toHaveBeenCalledTimes(1);
+});
+
+it("discards an expired reply even after a later manual refresh succeeds", async () => {
+  let deliver!: () => void;
+  ipc.mockReturnValueOnce(new Promise(resolve => {
+    deliver = () => resolve({ ...fixture, captured_at_ms: Date.now(), devices: null });
+  }));
+  await refresh();
+  vi.advanceTimersByTime(30_001);
+  flushSync();
+  expect(target.textContent).toContain("Snapshot expired");
+  expect(ipc).toHaveBeenCalledTimes(1);
+  ipc.mockResolvedValueOnce({ ...fixture, captured_at_ms: Date.now(), projects: [], devices: null });
+  await refresh();
+  expect(target.textContent).toContain("No project diagnostics reported");
+  deliver();
+  await tick();
+  flushSync();
+  expect(target.textContent).toContain("No project diagnostics reported");
+  expect(table("Project summary")).toBeNull();
+  expect(ipc).toHaveBeenCalledTimes(2);
+});
+
 it("drops prior data on an unavailable or failed refresh and redacts errors", async () => {
   await refresh();
   expect(table("Project summary")).not.toBeNull();

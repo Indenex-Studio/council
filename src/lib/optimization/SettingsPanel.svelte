@@ -7,46 +7,60 @@
   let snapshot = $state.raw<OptimizationSnapshot | null>(null);
   let loading = $state(false);
   let message = $state("");
-  let disposed = false;
+  let generation = 0;
   let expiry: ReturnType<typeof setTimeout> | undefined;
-
-  function expire() {
-    snapshot = null;
-    message = "Snapshot expired. Refresh to see current observations.";
-  }
+  // Observations are fresh through exactly 30 seconds.
+  const expiresAfterMs = 30_001;
 
   async function refresh() {
     if (!inTauri || loading) return;
+    const started = Date.now();
+    const request = ++generation;
+    function expire() {
+      if (request !== generation) return;
+      // Allow a manual retry and invalidate the outstanding reply.
+      generation++;
+      clearTimeout(expiry);
+      loading = false;
+      snapshot = null;
+      message = "Snapshot expired. Refresh to see current observations.";
+    }
     loading = true;
     message = "";
     clearTimeout(expiry);
     snapshot = null;
+    expiry = setTimeout(expire, expiresAfterMs);
     try {
       const next = await api.optimizationSnapshot();
-      if (disposed || !next) return;
-      // A device may have been sampled before the project capture. Expire
-      // the view at the earlier deadline. This timer never requests data.
+      if (request !== generation || !next) return;
+      // A delayed response cannot extend the original request deadline.
+      // Older observations can only shorten it.
       const now = Date.now();
       const captured = next.captured_at_ms;
-      if (captured == null || captured <= 0 || captured > now) return;
+      if (now < started || captured == null || captured <= 0 || captured > now) return;
       const oldest = (next.devices ?? []).reduce((time, device) =>
         device.freshness === "fresh" && device.observed_at_ms != null
-          ? Math.min(time, device.observed_at_ms) : time, captured);
-      // The bridge treats exactly 30 seconds as fresh.
-      const remaining = oldest + 30_001 - now;
-      if (remaining <= 0) return expire();
-      snapshot = next;
+          ? Math.min(time, device.observed_at_ms) : time, Math.min(started, captured));
+      const remaining = oldest + expiresAfterMs - now;
+      if (remaining <= 0 || next.freshness === "stale") return expire();
+      // The pending timer may have paused during suspend. Schedule only
+      // the time left until the original (or earlier) absolute deadline.
+      clearTimeout(expiry);
       expiry = setTimeout(expire, remaining);
+      snapshot = next;
     } catch {
       // IPC errors can contain system details. Never display them verbatim.
-      if (!disposed) message = "Couldn’t read the snapshot. Try again.";
+      if (request === generation) message = "Couldn’t read the snapshot. Try again.";
     } finally {
-      if (!disposed) loading = false;
+      if (request === generation) {
+        if (!snapshot) clearTimeout(expiry);
+        loading = false;
+      }
     }
   }
 
   onDestroy(() => {
-    disposed = true;
+    generation++;
     clearTimeout(expiry);
   });
 </script>

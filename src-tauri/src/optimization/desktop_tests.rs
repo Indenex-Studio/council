@@ -49,6 +49,60 @@ fn desktop_fixture_is_read_only_redacted_and_sampled_once() {
 }
 
 #[test]
+fn desktop_delayed_unavailable_sample_does_not_redate_project_counts() {
+    let db = catalog();
+    for (delay, expected) in [(30_001, "stale"), (30_000, "fresh"), (1, "fresh")] {
+        let time = Cell::new(NOW);
+        let response = capture(
+            "main",
+            || {
+                time.set(NOW + 1);
+                metadata(&db, RUNNING)
+            },
+            || {
+                time.set(NOW + delay);
+                json!({"sampled_at_ms": null, "cpu_percent": null})
+            },
+            || time.get(),
+        )
+        .unwrap();
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["freshness"], expected, "elapsed {delay} ms");
+        assert_eq!(value["captured_at_ms"], NOW);
+        assert_eq!(value["devices"][0]["freshness"], "unknown");
+        assert!(value["devices"][0]["cpu_used_pct"].is_null());
+    }
+}
+
+#[test]
+fn desktop_delayed_sample_keeps_its_own_valid_timestamp() {
+    let db = catalog();
+    for (sampled, expected) in [(NOW + 10, "fresh"), (NOW + 21, "unknown")] {
+        let time = Cell::new(NOW);
+        let response = capture(
+            "main",
+            || metadata(&db, RUNNING),
+            || {
+                time.set(NOW + 20);
+                json!({"sampled_at_ms":sampled, "interval_ms":500, "cpu_percent":25})
+            },
+            || time.get(),
+        )
+        .unwrap();
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["captured_at_ms"], NOW);
+        let local = &value["devices"][0];
+        assert_eq!(local["freshness"], expected);
+        if expected == "fresh" {
+            assert_eq!(local["observed_at_ms"], sampled);
+            assert_eq!(local["cpu_used_pct"], 25.0);
+        } else {
+            assert!(local["observed_at_ms"].is_null() && local["cpu_used_pct"].is_null());
+        }
+    }
+}
+
+#[test]
 fn desktop_guard_denies_other_windows_before_reading_or_sampling() {
     for caller in ["", "remote", "popout-123", "main-other"] {
         assert!(capture(

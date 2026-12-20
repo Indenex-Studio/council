@@ -1,7 +1,7 @@
 //! One read-only observation of the main desktop's project catalog. No
 //! renderer-supplied identifiers, repository access, dispatch or remote IPC.
-use super::bridge::{MAX_KEY, MAX_PROJECTS};
-use super::{snapshot, Host, OptimizationSnapshot, Project};
+use super::bridge::{snapshot_since, MAX_KEY, MAX_PROJECTS};
+use super::{Host, OptimizationSnapshot, Project};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -74,11 +74,12 @@ pub(crate) fn capture(
     window: &str,
     read: impl FnOnce() -> rusqlite::Result<Catalog>,
     sample: impl FnOnce() -> Value,
-    clock: impl FnOnce() -> i64,
+    mut clock: impl FnMut() -> i64,
 ) -> Result<Option<OptimizationSnapshot>, String> {
     if window != "main" {
         return Err("Open Optimization in the main desktop window.".into());
     }
+    let started_at_ms = u64::try_from(clock()).ok();
     let rows = read().map_err(|_| "Project observations unavailable.".to_string())?;
     if rows.len() > MAX_PROJECTS {
         return Ok(None);
@@ -95,7 +96,7 @@ pub(crate) fn capture(
         .collect();
     let local = sample();
     let now_ms = clock().max(0) as u64;
-    Ok(snapshot(&Host {
+    let host = Host {
         now_ms,
         captured_at_ms: Some(now_ms),
         fresh_for_ms: FRESH_MS,
@@ -106,7 +107,8 @@ pub(crate) fn capture(
         verification: None,
         job_observations: None,
         simulation: None,
-    }))
+    };
+    Ok(snapshot_since(&host, started_at_ms))
 }
 
 #[cfg(test)]
