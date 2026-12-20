@@ -109,7 +109,7 @@ def stage(work, sources, lock):
     shutil.copyfile(HERE / "Cargo.toml.in", work / "Cargo.toml")
 
 
-def check_lock(original, reduced):
+def check_lock(original, reduced, extra_pins=frozenset()):
     def packages(data):
         return tomllib.loads(data.decode())["package"]
 
@@ -122,8 +122,10 @@ def check_lock(original, reduced):
     roots = [key(p) for p in selected if p["name"] == "receipt_harness"]
     # The reduced lock includes non-Linux target metadata. Only 23 crates
     # were required for the reference Linux build.
+    count = 36 + len(extra_pins)
     if (roots != [("receipt_harness", "0.0.0", None, None)]
-            or len(deps) != 36 or len(set(deps)) != 36 or not set(deps) <= pins):
+            or len(deps) != count or len(set(deps)) != count or not set(deps) <= pins
+            or not extra_pins <= {(name, version) for name, version, _, _ in deps}):
         raise Stop("invalid_input", "dependency set differs from the pinned lock")
 
 
@@ -147,7 +149,7 @@ def tool_environment(work):
     return env
 
 
-def build(work, env, original):
+def build(work, env, original, extra_pins=frozenset()):
     def cargo(args, timeout, failure):
         result = command(["cargo", *args], work, env, timeout)
         if result.returncode:
@@ -157,7 +159,7 @@ def build(work, env, original):
 
     # Prune Council's app lock only inside this disposable, standalone workspace.
     cargo(["update", "--workspace", "--offline"], 30, "missing_input")
-    check_lock(original, (work / "Cargo.lock").read_bytes())
+    check_lock(original, (work / "Cargo.lock").read_bytes(), extra_pins)
     cargo(["metadata", "--format-version=1", "--filter-platform", TARGET, "--frozen"],
           30, "missing_input")
     output = cargo(["test", "--lib", "--no-run", "--frozen", "-j", "2",
@@ -186,7 +188,7 @@ def verify_run(result, expected, counts=COUNTS, filtered=27):
         raise Stop("tests_failed", f"exit {result.returncode}, expected all {count} named passes\n{tail}")
 
 
-def run(repo, scratch, *, prepare=prepare_sources, counts=COUNTS, filtered=27):
+def run(repo, scratch, *, prepare=prepare_sources, counts=COUNTS, filtered=27, extra_pins=frozenset()):
     start = time.monotonic()
     launched = finished = None
     try:
@@ -198,7 +200,7 @@ def run(repo, scratch, *, prepare=prepare_sources, counts=COUNTS, filtered=27):
             original, expected = prepare(repo, work)
             if not expected or len(expected) != sum(counts.values()):
                 raise Stop("invalid_input", "empty or incomplete test selection")
-            binary = build(work, env, original)
+            binary = build(work, env, original, extra_pins)
             args = [str(binary), "--exact", "--test-threads=1", "--color=never",
                     "--format=pretty", *sorted(expected)]
             launched = time.monotonic()
