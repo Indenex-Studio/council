@@ -33,14 +33,15 @@ struct Entry {
     bytes: Box<[u8]>,
 }
 
-struct Attempt<'a, T> {
-    source: &'a mut T,
+// Keep the synthetic authority paired exclusively with the fake transport.
+struct Attempt<'a> {
+    source: &'a mut Fake,
     scope: Scope,
     now: Instant,
     entry: Option<Entry>,
 }
 
-impl<T: Transport> Transport for Attempt<'_, T> {
+impl Transport for Attempt<'_> {
     async fn branch(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
         self.entry = None;
         self.source.branch(name).await
@@ -68,14 +69,14 @@ impl<T: Transport> Transport for Attempt<'_, T> {
     }
 }
 
-struct Reader<'a, T> {
-    source: T,
+struct Reader<'a> {
+    source: Fake,
     host: &'a Host,
     reuse: bool,
     saved: Option<Entry>,
 }
 
-impl<T: Transport> Reader<'_, T> {
+impl Reader<'_> {
     async fn read(&mut self, name: &str, args: &Value) -> Result<String> {
         // Take before any fallible work. Denial, cancellation, missing or bad
         // data, and even local page/offset/output errors leave nothing behind.
@@ -138,7 +139,7 @@ impl Host {
         Ok((scope, now))
     }
 
-    fn reader(&self, reuse: bool) -> Reader<'_, Fake> {
+    fn reader(&self, reuse: bool) -> Reader<'_> {
         Reader {
             source: Fake::default(),
             host: self,
@@ -222,6 +223,7 @@ async fn replay(reuse: bool) -> Result<(Vec<String>, Fake)> {
     let mut paths = Vec::new();
     let mut page = Some(1);
     while let Some(n) = page {
+        assert!(pages.len() < 3);
         let args = json!({"base": BASE, "head": HEAD, "page": n});
         let output = reader.read(COMPARE, &args).await?;
         let v: Value = serde_json::from_str(&output)?;
@@ -234,13 +236,16 @@ async fn replay(reuse: bool) -> Result<(Vec<String>, Fake)> {
     assert_eq!(paths, BLOBS.map(|(path, _)| path));
 
     let mut covered = 0;
+    let mut modeled_decoded_bytes = 0;
     for (path, (_, size)) in paths.iter().zip(BLOBS) {
         let mut offset = Some(0);
         let mut received = 0;
         while let Some(start) = offset {
+            assert!(pages.len() < 39);
             assert_eq!(start, received as u64);
             let args = json!({"commit": HEAD, "path": path, "offset": start});
             let output = reader.read(FILE, &args).await?;
+            modeled_decoded_bytes += size;
             let v: Value = serde_json::from_str(&output)?;
             received += v["content"].as_str().unwrap().len();
             offset = v["next_offset"].as_u64();
@@ -250,6 +255,7 @@ async fn replay(reuse: bool) -> Result<(Vec<String>, Fake)> {
         covered += received;
     }
     assert_eq!(covered, 354_215);
+    assert_eq!(modeled_decoded_bytes, 2_250_847);
     assert_eq!(pages.len(), 39);
     assert_eq!(host.checks.get(), 2 * pages.len());
     Ok((pages, reader.source))
@@ -277,6 +283,7 @@ async fn branch_lookups_are_live_and_validate_the_response() -> Result<()> {
             .responses
             .insert("branches/main".into(), sha.into());
         let out = reader.read(BRANCH, &args).await?;
+        assert!(reader.saved.is_none());
         assert_eq!(serde_json::from_str::<Value>(&out)?["sha"], sha);
     }
     reader
@@ -433,4 +440,141 @@ async fn backing_response_limit_and_opt_out_are_independent_of_page_size() -> Re
     reader.read(FILE, &args).await?;
     assert_eq!(reader.source.files, 5);
     Ok(())
+}
+
+#[tokio::test]
+async fn only_the_exact_pinned_route_can_hit() -> Result<()> {
+    let host = Host::new();
+    let mut reader = host.reader(true);
+    reader.source.respond(file_body(b"text"));
+    for changed in [
+        json!({"commit": BASE, "path": "a b"}),
+        json!({"commit": HEAD, "path": "A b"}),
+    ] {
+        reader.read(FILE, &file_args()).await?;
+        assert!(reader.read(FILE, &changed).await.is_err());
+        assert!(reader.saved.is_none());
+    }
+    assert_eq!(reader.source.files, 4);
+
+    let args = json!({"base": BASE, "head": HEAD});
+    reader.source.responses.insert(
+        format!("compare/{BASE}...{HEAD}?per_page=1&page=1"),
+        br#"{"files":[]}"#.to_vec(),
+    );
+    for changed in [
+        json!({"base": HEAD, "head": HEAD}),
+        json!({"base": BASE, "head": BASE}),
+    ] {
+        reader.read(COMPARE, &args).await?;
+        assert!(reader.read(COMPARE, &changed).await.is_err());
+        assert!(reader.saved.is_none());
+    }
+    assert_eq!(reader.source.comparisons, 4);
+
+    for (name, invalid) in [
+        (COMPARE, json!({"base": "main", "head": HEAD})),
+        (FILE, json!({"commit": "HEAD", "path": "a b"})),
+        (FILE, json!({"commit": HEAD, "path": "../a"})),
+        (FILE, json!({"commit": HEAD, "path": "a b", "repo": "X/Y"})),
+        ("record_review", json!({})),
+    ] {
+        assert!(reader.read(name, &invalid).await.is_err());
+    }
+    assert_eq!((reader.source.comparisons, reader.source.files), (4, 4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hits_still_validate_utf8_offsets_and_comparison_pages() -> Result<()> {
+    let host = Host::new();
+    let mut reader = host.reader(true);
+    let text = "x".repeat(FILE_CHUNK - 1) + "é";
+    reader.source.respond(file_body(text.as_bytes()));
+    let mut args = file_args();
+    let first = reader.read(FILE, &args).await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&first)?["next_offset"],
+        11_999
+    );
+    args["offset"] = json!(11_999);
+    let last = reader.read(FILE, &args).await?;
+    assert_eq!(serde_json::from_str::<Value>(&last)?["content"], "é");
+    args["offset"] = json!(12_000);
+    assert!(reader.read(FILE, &args).await.is_err());
+    assert!(reader.saved.is_none());
+    assert_eq!(reader.source.files, 1);
+
+    let mut files = vec![json!({"filename": "a"}); 300];
+    files[5]["patch"] = json!("x".repeat(3001));
+    reader.source.responses.insert(
+        format!("compare/{BASE}...{HEAD}?per_page=1&page=1"),
+        serde_json::to_vec(&json!({"files": files}))?,
+    );
+    let mut args = json!({"base": BASE, "head": HEAD});
+    reader.read(COMPARE, &args).await?;
+    args["page"] = json!(2);
+    let second = reader.read(COMPARE, &args).await?;
+    let v: Value = serde_json::from_str(&second)?;
+    assert_eq!(v["possibly_truncated_at_github_limit"], true);
+    assert_eq!(v["files"][0]["patch_omitted"], true);
+    args["page"] = json!(61);
+    assert!(reader.read(COMPARE, &args).await.is_err());
+    assert!(reader.saved.is_none());
+    assert_eq!(reader.source.comparisons, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_completion_cannot_publish_into_a_replacement_session() -> Result<()> {
+    let host = Host::new();
+    let args = file_args();
+    let mut old = host.reader(true);
+    old.source.respond(file_body(b"old"));
+
+    // Poll the first fetch to its yield point, then complete a new one first.
+    let mut pending = Box::pin(old.read(FILE, &args));
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("expected a pending read"),
+        _ = std::future::ready(()) => {}
+    }
+    let s = host.current.get().unwrap();
+    host.current.set(Some(Scope {
+        grant_generation: s.grant_generation + 1,
+        ..s
+    }));
+    let mut new = host.reader(true);
+    new.source.respond(file_body(b"new"));
+    new.read(FILE, &args).await?;
+    assert!(pending.await.is_err());
+    assert!(old.saved.is_none());
+    let out = new.read(FILE, &args).await?;
+    assert_eq!(serde_json::from_str::<Value>(&out)?["content"], "new");
+    assert_eq!((old.source.files, new.source.files), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_revocation_or_expiry_discards_in_flight_bytes() {
+    for revoke in [true, false] {
+        let host = Host::new();
+        let mut reader = host.reader(true);
+        reader.source.respond(file_body(b"text"));
+        let args = file_args();
+        let (result, ()) = tokio::join!(
+            biased;
+            reader.read(FILE, &args),
+            async {
+                if revoke {
+                    host.current.set(None);
+                } else {
+                    host.now.set(host.current.get().unwrap().valid_until);
+                }
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(reader.source.files, 1);
+        assert!(reader.saved.is_none());
+    }
 }

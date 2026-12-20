@@ -90,7 +90,8 @@ impl Transport for GitHub<'_> {
 }
 
 async fn get(source: &mut impl Transport, route: &str) -> Result<Option<Value>> {
-    source.pinned(route)
+    source
+        .pinned(route)
         .await?
         .map(|bytes| serde_json::from_slice(&bytes))
         .transpose()
@@ -167,7 +168,9 @@ async fn read_from(source: &mut impl Transport, name: &str, args: &Value) -> Res
     let result = match name {
         "github_branch_head" => {
             let Branch { branch } = serde_json::from_value(args.clone())?;
-            let head = resolve_branch(source, &branch).await?.context("Branch not found")?;
+            let head = resolve_branch(source, &branch)
+                .await?
+                .context("Branch not found")?;
             json!({"branch": branch, "sha": head})
         }
         "github_compare" => {
