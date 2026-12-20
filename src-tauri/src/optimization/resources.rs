@@ -94,6 +94,8 @@ mod linux {
 
     const MAX_AGE: Duration = Duration::from_secs(30);
     const MAX_INTERFACES: usize = 64;
+    // Eight procfs inputs, memory.current and two limits at each of nine
+    // levels cost at most 27 opens and under 52 KiB of input in total.
     const MAX_DEPTH: usize = 8;
     type Network = BTreeMap<String, [u64; 2]>;
 
@@ -191,7 +193,7 @@ mod linux {
         start: Stamp,
         read: &impl Fn(&str) -> Option<String>,
         space: Option<[u64; 2]>,
-        clock: impl Fn() -> Stamp,
+        mut clock: impl FnMut() -> Stamp,
     ) -> Report {
         let at = clock();
         let current = Counters {
@@ -282,12 +284,16 @@ mod linux {
         (total > 0).then(|| busy as f64 * 100.0 / total as f64)
     }
 
+    fn row<'a>(text: &'a str, key: &str) -> Option<std::str::SplitAsciiWhitespace<'a>> {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            (fields.next()? == key).then_some(fields)
+        })
+    }
+
     fn kib(text: &str, key: &str, unit: Option<&str>) -> Option<u64> {
-        let mut fields = text
-            .lines()
-            .map(str::split_ascii_whitespace)
-            .find(|f| f.clone().next() == Some(key))?;
-        let n = fields.nth(1)?.parse::<u64>().ok()?;
+        let mut fields = row(text, key)?;
+        let n = fields.next()?.parse::<u64>().ok()?;
         if fields.next() != unit || fields.next().is_some() {
             return None;
         }
@@ -299,10 +305,7 @@ mod linux {
     }
 
     fn avg10(text: &str, kind: &str) -> Option<f64> {
-        let mut fields = text
-            .lines()
-            .map(str::split_ascii_whitespace)
-            .find(|f| f.clone().next() == Some(kind))?;
+        let mut fields = row(text, kind)?;
         let n: f64 = fields
             .find_map(|s| s.strip_prefix("avg10="))?
             .parse()
@@ -393,5 +396,279 @@ mod linux {
         let quota = fields.next()?.parse::<u64>().ok()?;
         let period = fields.next()?.parse::<u64>().ok()?;
         (quota > 0 && period > 0 && fields.next().is_none()).then(|| quota as f64 / period as f64)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const NET1: &str = "Inter-| Receive | Transmit\n face |bytes |bytes
+ lo: 999 0 0 0 0 0 0 0 999 0 0 0 0 0 0 0
+ lan0: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0
+ lan1: 30 1 0 0 0 0 0 0 40 1 0 0 0 0 0 0\n";
+        const NET2: &str = "Inter-| Receive | Transmit\n face |bytes |bytes
+ lan1: 50 1 0 0 0 0 0 0 80 1 0 0 0 0 0 0
+ lan0: 15 1 0 0 0 0 0 0 30 1 0 0 0 0 0 0\n";
+
+        fn fixture(path: &str, second: bool) -> Option<String> {
+            let s = match path {
+                "/proc/stat" if second => "cpu 12 0 3 104 2 0 1 0 2 0\n",
+                "/proc/stat" => "cpu 10 0 2 100 0 0 0 0 0 0\ncpu0 1 2\n",
+                "/proc/vmstat" if second => "pgpgin 12\npgpgout 22\n",
+                "/proc/vmstat" => "pgpgin 9\npgpgout 20\n",
+                "/proc/net/dev" if second => NET2,
+                "/proc/net/dev" => NET1,
+                "/proc/meminfo" => "MemTotal: 1024 kB\nMemFree: 3 kB\nMemAvailable: 100 kB\n",
+                "/proc/pressure/cpu" => "some avg10=1.25 avg60=5.0 total=50\n",
+                "/proc/pressure/memory" => "some avg10=0.00\nfull avg10=0.00\n",
+                "/proc/pressure/io" => "some avg10=4.00\nfull avg10=2.00\n",
+                "/proc/self/cgroup" => "0::/team/session\n",
+                "/sys/fs/cgroup/team/session/memory.current" => "500\n",
+                "/sys/fs/cgroup/team/session/memory.max" => "max\n",
+                "/sys/fs/cgroup/team/session/cpu.max" => "25000 100000\n",
+                "/sys/fs/cgroup/team/memory.max" => "1024\n",
+                "/sys/fs/cgroup/team/cpu.max" => "200000 100000\n",
+                _ => return None,
+            };
+            bounded_text(path, s.as_bytes())
+        }
+
+        fn later(when: Stamp, seconds: u64) -> Stamp {
+            let d = Duration::from_secs(seconds);
+            Stamp {
+                instant: when.instant + d,
+                wall: when.wall + d,
+            }
+        }
+
+        fn take(last: &mut Option<Counters>, at: Stamp, second: bool) -> Value {
+            measure(last, at, &|p| fixture(p, second), None, || at).value()
+        }
+
+        #[test]
+        fn two_snapshots_compute_aggregate_deltas_and_keep_sources_private() {
+            let mut last = None;
+            let start = Stamp::now();
+            let first = take(&mut last, start, false);
+            for key in [
+                "cpu_percent",
+                "io_read_bytes_delta",
+                "network_rx_bytes_delta",
+                "interval_ms",
+                "gpu_percent",
+                "filesystem_available_bytes",
+            ] {
+                assert_eq!(first.get(key), Some(&Value::Null));
+            }
+            assert_eq!(first["memory_available_bytes"], 102400);
+            assert_eq!(first["memory_total_bytes"], 1048576);
+            assert_eq!(first["pressure"]["cpu_some_avg10"], 1.25);
+            assert_eq!(first["pressure"]["io_full_avg10"], 2.0);
+            assert_eq!(first["pressure"]["memory_some_avg10"], 0.0);
+            assert_eq!(
+                first["cgroup"],
+                json!({
+                    "cpu_max_cores": 0.25, "memory_current_bytes": 500, "memory_max_bytes": 1024
+                })
+            );
+            let next = take(&mut last, later(start, 2), true);
+            assert_eq!(next["interval_ms"], 2000);
+            assert_eq!(next["cpu_percent"], 40.0);
+            assert_eq!(next["io_read_bytes_delta"], 3072);
+            assert_eq!(next["io_write_bytes_delta"], 2048);
+            assert_eq!(next["network_rx_bytes_delta"], 25);
+            assert_eq!(next["network_tx_bytes_delta"], 50);
+            for private in ["lan0", "session", "/proc", "/sys"] {
+                assert!(!next.to_string().contains(private));
+            }
+        }
+
+        #[test]
+        fn stale_suspend_missing_and_slow_samples_do_not_replay_data() {
+            let start = Stamp::now();
+            let mut last = None;
+            take(&mut last, start, false);
+            let stale = take(&mut last, later(start, 31), false);
+            assert!(stale["interval_ms"].is_null());
+            assert!(stale["io_read_bytes_delta"].is_null());
+            assert_eq!(stale["memory_available_bytes"], 102400);
+            let next = take(&mut last, later(start, 32), true);
+            assert_eq!(next["cpu_percent"], 40.0);
+            let resumed = Stamp {
+                instant: later(start, 33).instant,
+                wall: later(start, 90).wall,
+            };
+            assert!(take(&mut last, resumed, true)["network_tx_bytes_delta"].is_null());
+            let at = later(resumed, 1);
+            let missing = measure(&mut last, at, &|_| None, None, || at).value();
+            assert!(missing["memory_available_bytes"].is_null());
+            assert!(take(&mut last, later(at, 1), true)["cpu_percent"].is_null());
+            let slow = measure(&mut last, at, &|p| fixture(p, true), None, || later(at, 31));
+            assert_eq!(slow.value(), Report::default().value());
+            assert!(last.is_none());
+        }
+
+        #[test]
+        fn counter_rollbacks_churn_and_overflow_are_unknown() {
+            assert!(busy_percent([0; 8], [0; 8]).is_none());
+            assert!(busy_percent([u64::MAX; 8], [0; 8]).is_none());
+            let mut prev = [0; 8];
+            prev[4] = 2;
+            assert!(busy_percent([1; 8], prev).is_none());
+            assert_eq!(delta([4, 11], [5, 9]), None);
+            let original = network(NET1).unwrap();
+            for changed in [NET2.replace("lan0", "lan2"), NET2.replace("15 ", "1 ")] {
+                assert_eq!(network_delta(&network(&changed).unwrap(), &original), None);
+            }
+            let mut over = network(NET2).unwrap();
+            over.get_mut("lan0").unwrap()[0] = u64::MAX;
+            assert_eq!(network_delta(&over, &original), None);
+            assert_eq!(network_delta(&original, &original), Some([0, 0]));
+        }
+
+        #[test]
+        fn stale_by_completion_and_zero_duration_suppress_deltas() {
+            let start = Stamp::now();
+            let mut last = None;
+            take(&mut last, start, false);
+            assert!(take(&mut last, start, false)["cpu_percent"].is_null());
+            let at = later(start, 29);
+            let mut times = [at, later(start, 31)].into_iter();
+            let report = measure(&mut last, at, &|p| fixture(p, true), None, || {
+                times.next().unwrap()
+            });
+            assert_eq!(report.interval_ms, None);
+            assert_eq!(report.cpu_percent, None);
+            assert_eq!(report.memory_available, Some(102400));
+        }
+
+        #[test]
+        fn malformed_data_and_invalid_units_are_unknown() {
+            assert_eq!(cpu_ticks("cpu0 0 0 0 0 0 0 0 0"), None);
+            assert_eq!(cpu_ticks("cpu 1 2 3"), None);
+            assert_eq!(io_bytes("pgpgin 1\npgpgout 18446744073709551615"), None);
+            assert_eq!(io_bytes("pgpgin 10\npgpgout -1"), None);
+            assert_eq!(
+                kib("MemAvailable: 50 MB", "MemAvailable:", Some("kB")),
+                None
+            );
+            assert_eq!(kib("MemFree: 50 kB", "MemAvailable:", Some("kB")), None);
+            for bad in ["NaN", "inf", "-1", "100.1", ""] {
+                assert_eq!(avg10(&format!("some avg10={bad}"), "some"), None);
+            }
+            assert_eq!(avg10("some avg60=10.00", "some"), None);
+            assert_eq!(quota("50000 0"), None);
+            assert_eq!(quota("max 100000"), None);
+            assert_eq!(network(&NET1.replace("10 1", "10")), None);
+        }
+
+        #[test]
+        fn bounds_reject_partial_data_and_excess_interfaces() {
+            assert_eq!(
+                bounded_text("/proc/stat", &b"cpu 1\ncpu0 2\n"[..]).unwrap(),
+                "cpu 1\n"
+            );
+            for path in [
+                "/proc/stat",
+                "/proc/vmstat",
+                "/proc/net/dev",
+                "/proc/meminfo",
+                "/proc/pressure/cpu",
+            ] {
+                let mut input = std::io::repeat(b'1').take(32 * 1024);
+                assert!(bounded_text(path, &mut input).is_none());
+                assert!(input.limit() >= 16 * 1024 - 1);
+            }
+            assert!(bounded_text("/proc/self/cgroup", &b"0::/part"[..]).is_none());
+            let mut net = "Receive\nbytes\n".to_string();
+            for i in 0..=MAX_INTERFACES {
+                net.push_str(&format!("n{i}: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0\n"));
+            }
+            assert!(network(&net).is_none());
+        }
+
+        #[test]
+        fn cgroup_paths_are_bounded_and_root_is_valid() {
+            for bad in [
+                "5:cpu:/v1",
+                "0::/../escape",
+                "0::/a//b",
+                "0::/a/./b",
+                "0::/1/2/3/4/5/6/7/8/9",
+            ] {
+                cgroup(
+                    &|p| {
+                        assert_eq!(p, "/proc/self/cgroup");
+                        Some(bad.into())
+                    },
+                    &mut Report::default(),
+                );
+            }
+            let mut report = Report::default();
+            cgroup(
+                &|p| match p {
+                    "/proc/self/cgroup" => Some("0::/".into()),
+                    "/sys/fs/cgroup/cpu.max" => Some("150000 100000".into()),
+                    "/sys/fs/cgroup/memory.max" => Some("max".into()),
+                    _ => None,
+                },
+                &mut report,
+            );
+            assert_eq!(report.cpu_limit, Some(1.5));
+            assert!(report.memory_limit.is_none());
+        }
+
+        #[test]
+        fn space_conversions_are_checked_and_zero_available_is_valid() {
+            assert_eq!(space_bytes(200, 20, 1024), Some([204800, 20480]));
+            assert_eq!(space_bytes(200, 0, 1), Some([200, 0]));
+            assert_eq!(space_bytes(200, 201, 1024), None);
+            assert_eq!(space_bytes(1, 1, 0), None);
+            assert_eq!(space_bytes(u64::MAX, 1, 4096), None);
+        }
+
+        #[test]
+        fn maximum_cgroup_depth_has_a_fixed_read_budget() {
+            let calls = std::cell::Cell::new(0);
+            let at = Stamp::now();
+            let read = |p: &str| {
+                calls.set(calls.get() + 1);
+                match p {
+                    "/proc/self/cgroup" => Some("0::/1/2/3/4/5/6/7/8\n".to_owned()),
+                    "/sys/fs/cgroup/memory.max" => Some("1024\n".to_owned()),
+                    _ => None,
+                }
+            };
+            let report = measure(&mut None, at, &read, None, || at);
+            assert_eq!(report.memory_limit, Some(1024));
+            assert_eq!(calls.get(), 27);
+        }
+
+        #[test]
+        fn synthetic_cost() {
+            // Fixed work, no real telemetry or machine-dependent time assertion.
+            let start = Stamp::now();
+            let at = later(start, 1);
+            let mut ns = [0; 512];
+            for elapsed in &mut ns {
+                let mut last = None;
+                take(&mut last, start, false);
+                let begin = Instant::now();
+                let result = std::hint::black_box(take(&mut last, at, true));
+                *elapsed = begin.elapsed().as_nanos();
+                assert_eq!(result["interval_ms"], 1000);
+                assert_eq!(result["cpu_percent"], 40.0);
+                assert_eq!(result["network_tx_bytes_delta"], 50);
+            }
+            ns.sort_unstable();
+            eprintln!(
+                "{} synthetic samples (ns) mean={} p50={} p95={} max={}",
+                ns.len(),
+                ns.iter().sum::<u128>() / ns.len() as u128,
+                ns[ns.len() / 2],
+                ns[ns.len() * 95 / 100],
+                ns[ns.len() - 1]
+            );
+        }
     }
 }
