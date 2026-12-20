@@ -1,6 +1,7 @@
 """In-memory migration fixtures. No repository, database or Rust toolchain needed."""
 
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 import check
 
 
-BASE, A, B, C = (digit * 40 for digit in "abcd")
+BASE, A, B, C, D = (digit * 40 for digit in "abcde")
 V22 = [f'"SELECT {i};"' for i in range(1, 23)]
 
 
@@ -42,6 +43,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual((code, report["status"], report["shared_through"]), (1, "conflict", 22))
         slot, = report["migrations"]
         self.assertEqual((slot["version"], slot["kind"]), (23, "conflict"))
+        self.assertEqual(slot["assessment"], "unknown_collision")
         self.assertEqual(len({v["sha256"] for v in slot["variants"]}), 3)
         owners = [v["owners"][0] for v in slot["variants"]]
         self.assertEqual(owners, ["T191", "T186", "T198"])
@@ -100,6 +102,75 @@ class Comparison(unittest.TestCase):
         code, report = run(first, ("two", B, schema(V22)), base="missing")
         self.assertEqual(code, 2)
         self.assertIn("error", report["base"])
+
+
+class Layouts(unittest.TestCase):
+    # Use small stand-ins for the exact files, including distinct runner text.
+    # Keep the fingerprints fixed when mutating the inputs.
+    launch = schema(V22 + ['"launch"']) + "pub fn migrate() { launch_guard(); }"
+    monitor = schema(V22 + ['"monitor"']) + "pub fn migrate() { skip_if_present(); }"
+    consent = schema(V22 + ['"consent"'])
+    reconciled = schema(V22 + ['"launch"', '"monitor"']) + "pub fn migrate() { reconcile(); }"
+
+    def setUp(self):
+        layouts = {
+            schema(V22): "Studio_v22", self.launch: "T191_launch_v23",
+            self.monitor: "T186_monitor_v23", self.consent: "T198_consent_v23",
+            self.reconciled: "T234_reconciled_v24",
+        }
+        fingerprints = {hashlib.sha256(s.encode()).hexdigest(): name for s, name in layouts.items()}
+        known = patch.dict(check.KNOWN_SCHEMAS, fingerprints, clear=True)
+        known.start()
+        self.addCleanup(known.stop)
+        self.trio = [("one", A, self.launch), ("two", B, self.monitor), ("three", C, self.consent)]
+        self.combined = ("four", D, self.reconciled)
+
+    def test_recognized_reconciliation_does_not_clear_collision(self):
+        code, report = run(*self.trio)
+        slot, = report["migrations"]
+        self.assertEqual((code, slot["assessment"], len(slot["variants"])), (1, "known_v23_collision", 3))
+        code, report = run(*self.trio, self.combined)
+        self.assertEqual((code, report["status"], report["shared_through"]), (1, "conflict", 22))
+        self.assertIs(report["upgrade_tested"], False)
+        v23, v24 = report["migrations"]
+        self.assertEqual(v23["assessment"], "known_v24_reconciliation")
+        self.assertEqual(v23["variants"][0]["owners"], ["one", "four"])
+        self.assertEqual(v23["variants"][1]["sha256"], v24["variants"][0]["sha256"])
+
+    def test_sequential_static_match_is_not_an_upgrade_test(self):
+        code, report = run(self.trio[0], self.combined)
+        self.assertEqual((code, report["shared_through"]), (0, 23))
+        self.assertIs(report["upgrade_tested"], False)
+        self.assertEqual(report["candidates"]["four"]["known_layout"], "T234_reconciled_v24")
+
+    def test_mutated_standard_runner_layout_stays_a_conflict(self):
+        changed = self.consent.replace("consent", "consent2")
+        code, report = run(*self.trio[:2], ("T198", C, changed), self.combined)
+        self.assertEqual((code, report["migrations"][0]["assessment"]), (1, "unknown_collision"))
+        self.assertIsNone(report["candidates"]["T198"]["known_layout"])
+
+    def test_exact_bytes_required_for_custom_runners(self):
+        for source, old, new in ((self.launch, "launch", "Launch"), (self.monitor, "monitor", "Monitor"),
+                                 (self.reconciled, "monitor", "Monitor"),
+                                 (self.reconciled, "reconcile", "reconcile2"),
+                                 (self.reconciled, "\n", "\r\n")):
+            with self.subTest(old=old):
+                changed = source.replace(old, new, 1)
+                code, report = run(*self.trio, ("T234", D, changed))
+                self.assertEqual((code, report["status"], report["shared_through"]), (2, "unknown", None))
+                self.assertEqual(report["migrations"][0]["assessment"], "unknown_collision")
+                record = report["candidates"]["T234"]
+                self.assertIn("error", record)
+                self.assertIsNone(record["known_layout"])
+                self.assertEqual(record["schema_sha256"], hashlib.sha256(changed.encode()).hexdigest())
+
+    def test_known_runner_does_not_bypass_prefix_or_base_checks(self):
+        code, report = run(self.trio[0], self.combined, base=self.monitor)
+        self.assertEqual(code, 2)
+        self.assertIn("v23 changed", report["candidates"]["four"]["error"])
+        code, report = run(self.trio[0], self.combined, base=schema(V22) + "\n")
+        self.assertEqual(code, 2)
+        self.assertIn("runner differs", report["candidates"]["four"]["error"])
 
 
 class Schema(unittest.TestCase):
