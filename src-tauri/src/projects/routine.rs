@@ -14,6 +14,10 @@ pub fn routine(tool: &str, input: &Value, root: Option<&Path>) -> Option<String>
     if asks_for_more(input) {
         return None;
     }
+    // The command is then only a description of what's typed; `stdin_routine` alone reads that.
+    if typed(input) {
+        return if tool == "commandExecution" { stdin_routine(input, root) } else { None };
+    }
     let cmd = match tool {
         "Bash" => input["command"].as_str()?,
         "commandExecution" => {
@@ -33,6 +37,11 @@ pub fn routine(tool: &str, input: &Value, root: Option<&Path>) -> Option<String>
 /// Codex asks for more than running the command: wider file access, or the network.
 fn asks_for_more(input: &Value) -> bool {
     !input["additionalPermissions"].is_null() || !input["networkApprovalContext"].is_null()
+}
+
+/// Input to a terminal that's already running, not a command of its own.
+fn typed(input: &Value) -> bool {
+    input["kind"] == "writeStdin"
 }
 
 /// Codex reports `/usr/bin/bash -lc "<command>"`; look at the command inside.
@@ -70,6 +79,8 @@ const NEVER: &[&str] = &[
     "crontab", "at", "mount", "umount",
     // can run anything
     "eval", "exec", "source", ".", "xargs", "env", "nohup", "setsid", "timeout", "nice", "bash", "sh", "zsh", "fish", "dash", "python", "python3", "node", "perl", "ruby", "claude", "codex",
+    // types into a running terminal; judged by `stdin_routine`, when the request says that's what it is
+    "write_stdin",
     // prints every variable, sign-in tokens included
     "printenv",
 ];
@@ -83,17 +94,18 @@ fn bad_subcommand(prog: &str, args: &[&str]) -> bool {
     let has = |x: &str| args.contains(&x);
     // Git accepts shortened long options (`--forc`) and joined short ones (`-qf`).
     let long = |x: &str| args.iter().any(|a| a.starts_with(x));
-    let short = |x: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(x));
+    let short = |x: &str| joined(args, x);
     match prog {
         "git" => {
             matches!(a1, "push" | "fetch" | "pull" | "clone" | "remote" | "submodule" | "ls-remote" | "clean" | "rm" | "filter-branch" | "gc" | "prune" | "reflog" | "update-ref" | "send-email" | "daemon" | "config")
                 || (a1 == "reset" && long("--h"))
-                || (a1 == "branch" && (short('D') || short('d') || long("--d") || short('f') || long("--forc")))
-                || (a1 == "tag" && (has("-d") || long("--d")))
+                || (a1 == "branch" && (short("D") || short("d") || long("--d") || short("f") || long("--forc")))
+                || (a1 == "tag" && (short("d") || long("--d")))
                 || (a1 == "stash" && matches!(args.get(1).copied(), Some("drop" | "clear")))
-                || (a1 == "checkout" && (has("--") || has(".") || short('f') || long("--f")))
-                || (a1 == "switch" && (short('f') || long("--f") || long("--di")))
+                || (a1 == "checkout" && (has("--") || has(".") || short("f") || long("--f")))
+                || (a1 == "switch" && (short("f") || long("--f") || long("--di")))
                 || (a1 == "archive" && long("--rem"))
+                || (a1 == "grep" && (short("O") || long("--op")))
                 || (a1 == "restore")
                 || (a1 == "worktree" && matches!(args.get(1).copied(), Some("remove" | "prune")))
         }
@@ -102,14 +114,15 @@ fn bad_subcommand(prog: &str, args: &[&str]) -> bool {
         "pip" | "pip3" => !matches!(a1, "list" | "show" | "freeze" | "check" | "--version"),
         "uv" => !matches!(a1, "run" | "--version") || has("--with"),
         "go" => matches!(a1, "get" | "install" | "mod" | "clean"),
-        "find" | "fd" | "fdfind" => args.iter().any(|a| FIND_ACTS.contains(a)),
+        "find" => args.iter().any(|a| FIND_ACTS.contains(a)),
+        "fd" | "fdfind" => short("xX") || long("--exec"),
         "deno" | "bun" => !matches!(a1, "test" | "fmt" | "lint" | "check" | "--version"),
         _ => false,
     }
 }
 
-/// `find` and `fd` options that run something, delete or write a file.
-const FIND_ACTS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-x", "--exec", "-X", "--exec-batch"];
+/// `find` options that run something, delete or write a file.
+const FIND_ACTS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"];
 
 /// The first look: plain text, quotes ignored, so a quoted `; rm x` is refused too. `commands_ok` then reads
 /// the command properly; both must agree.
@@ -125,7 +138,7 @@ fn is_routine(cmd: &str) -> bool {
     // Redirects that write outside the worktree can't be judged here; writing into it is ordinary.
     for (i, _) in c.match_indices('>') {
         let rest = c[i + 1..].trim_start_matches(['>', '&', '|']).trim_start();
-        if rest.starts_with('/') && !rest.starts_with("/dev/null") || rest.starts_with('~') || rest.starts_with("..") {
+        if rest.starts_with('/') && !rest.starts_with("/dev/null") || rest.starts_with('~') || rest.split_whitespace().next().is_some_and(climbs) {
             return false;
         }
     }
@@ -265,7 +278,22 @@ fn is_assignment(w: &str) -> bool {
 }
 
 fn outside(w: &str) -> bool {
-    w.starts_with('/') || w.starts_with('~') || w.starts_with("..")
+    w.starts_with('/') || w.starts_with('~') || climbs(w)
+}
+
+/// Does a path in here go up a folder anywhere: `../x`, `a/../../x`, `--out=a/..`, `-C..`, `{..,a}/x`?
+fn climbs(w: &str) -> bool {
+    w.split(['/', '=', ':', ',', '{', '}']).any(|p| p == ".." || (p.starts_with('-') && p.ends_with("..")))
+}
+
+/// Short options, possibly joined (`-rn`), that include one of these letters.
+fn joined(args: &[&str], letters: &str) -> bool {
+    args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(|c| letters.contains(c)))
+}
+
+/// Short options with a path joined on (`-t/etc`, `-at/etc`): which letter takes it isn't certain.
+fn path_joined(w: &str) -> bool {
+    w.starts_with('-') && !w.starts_with("--") && w.contains(['/', '~'])
 }
 
 /// Does the shell put a variable's value in here? (A `$` that ends a pattern doesn't count.)
@@ -279,7 +307,7 @@ fn writable(w: &str, tmpdir_kept: bool) -> bool {
         return !outside(w);
     }
     let Some(rest) = w.strip_prefix("$TMPDIR").or_else(|| w.strip_prefix("${TMPDIR}")) else { return false };
-    tmpdir_kept && (rest.is_empty() || rest.starts_with('/')) && !expands(rest) && !rest.split('/').any(|p| p == "..")
+    tmpdir_kept && (rest.is_empty() || rest.starts_with('/')) && !expands(rest) && !climbs(rest)
 }
 
 /// An option's attached value: `--name=value` or `-xvalue`.
@@ -292,7 +320,7 @@ fn attached(w: &str) -> &str {
 
 /// `dir` seen from `base`, when it really is (links resolved) inside the worktree.
 fn inside(root: Option<&Path>, base: Option<&Path>, dir: &str) -> Option<PathBuf> {
-    if dir.is_empty() || dir.starts_with('-') || dir.contains(['$', '~', '*', '?', '[', '{']) {
+    if dir.is_empty() || dir.starts_with('-') || climbs(dir) || dir.contains(['$', '~', '*', '?', '[', '{']) {
         return None;
     }
     let p = base?.join(dir).canonicalize().ok()?;
@@ -319,6 +347,100 @@ fn awk_filters(args: &[&str]) -> bool {
         }
     }
     true
+}
+
+/// sed can run programs (`e`, `s///e`) and write any file (`w`): only plain editing of files in the worktree.
+fn sed_edits(args: &[&str], tmpdir_kept: bool) -> bool {
+    let (mut scripts, mut files, mut named) = (vec![], vec![], false);
+    let suffix = |s: &str| !s.contains(['/', '*']) && !expands(s);
+    let mut it = args.iter().copied();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            files.extend(it.by_ref());
+        } else if a == "--expression" {
+            named = true;
+            scripts.extend(it.next());
+        } else if let Some(x) = a.strip_prefix("--expression=") {
+            named = true;
+            scripts.push(x);
+        } else if a.starts_with("--") {
+            let plain = ["--in-place", "--quiet", "--silent", "--regexp-extended", "--null-data", "--separate", "--unbuffered", "--posix"].contains(&a);
+            if !plain && !a.strip_prefix("--in-place=").is_some_and(suffix) {
+                return false;
+            }
+        } else if let Some(mut o) = a.strip_prefix('-') {
+            o = o.trim_start_matches(['n', 'E', 'r', 's', 'u', 'z']);
+            if let Some(x) = o.strip_prefix('e') {
+                named = true;
+                scripts.extend(if x.is_empty() { it.next() } else { Some(x) });
+            } else if !(o.is_empty() && a.len() > 1 || o.strip_prefix('i').is_some_and(suffix)) {
+                return false;
+            }
+        } else {
+            files.push(a);
+        }
+    }
+    if !named && !files.is_empty() {
+        scripts.push(files.remove(0));
+    }
+    scripts.iter().all(|x| !expands(x) && plain_sed(x)) && files.iter().all(|f| writable(f, tmpdir_kept))
+}
+
+/// A sed script made only of addresses, `s`, `y` and commands that stay in sed's own buffers.
+/// (A backslash was refused before this, so a delimiter always ends its part.)
+fn plain_sed(script: &str) -> bool {
+    let mut it = script.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            c if c.is_ascii_digit() || " \t\n;{},$~+!".contains(c) => continue,
+            '/' => {
+                if !it.any(|x| x == '/') {
+                    return false;
+                }
+                it.next_if(|x| matches!(x, 'I' | 'M'));
+                continue;
+            }
+            's' | 'y' => {
+                let Some(d) = it.next().filter(|d| !d.is_alphanumeric() && !d.is_whitespace()) else { return false };
+                if !it.any(|x| x == d) || !it.any(|x| x == d) {
+                    return false;
+                }
+                while c == 's' && it.next_if(|x| x.is_ascii_digit() || "gpIiMm".contains(*x)).is_some() {}
+            }
+            // Text up to the end of the line.
+            'a' | 'i' | 'c' => while it.next_if(|x| *x != '\n').is_some() {},
+            c if "pPdDqnNhHgGx=".contains(c) => {}
+            _ => return false,
+        }
+        // `pw x` isn't a `p`.
+        if it.peek().is_some_and(|x| !(" \t\n;}".contains(*x) || c == 'q' && x.is_ascii_digit())) {
+            return false;
+        }
+    }
+    true
+}
+
+/// What a plain search looks for, as opposed to where: `grep -rn token src` reads no file called token.
+/// None unless it's certain which word that is, and the search names its files, all in the worktree.
+fn search_pattern(words: &[String]) -> Option<&str> {
+    let skip = words.iter().take_while(|w| LEADING.contains(&w.as_str()) || *w == "time" || is_assignment(w)).count();
+    let words = &words[skip..];
+    let (flags, args) = match words.first()?.rsplit('/').next()? {
+        "grep" | "egrep" | "fgrep" => ("rRniwlLcohHvsEFPxIqaz", &words[1..]),
+        "rg" => ("niwlcohHvsSFPxIqaN", &words[1..]),
+        "git" if words.get(1).is_some_and(|w| w == "grep") => ("niwlLcohHvEFPIqaz", &words[2..]),
+        _ => return None,
+    };
+    let (options, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
+    let known = |o: &str| match o.strip_prefix("--") {
+        Some(long) => ["include=", "exclude=", "exclude-dir=", "color="].iter().any(|x| long.starts_with(x)) || ["line-number", "ignore-case", "word-regexp", "fixed-strings", "files-with-matches", "count"].contains(&long),
+        None => o.len() > 1 && o[1..].chars().all(|c| flags.contains(c)),
+    };
+    let (pattern, files) = rest.split_first()?;
+    // A pattern the shell would expand could turn into file names.
+    let literal = !expands(pattern) && !pattern.contains(['*', '?', '[', '{']);
+    let narrow = !files.is_empty() && files.iter().all(|f| !outside(f) && !expands(f) && !matches!(f.as_str(), "." | "./" | "*" | "./*"));
+    (literal && narrow && options.iter().all(|o| known(o))).then_some(pattern.as_str())
 }
 
 /// The second look at a command: what each part really runs once quotes, wrappers and options are read the
@@ -350,9 +472,11 @@ fn commands_ok(c: &str, root: Option<&Path>, cwd: Option<&str>, terminal: bool) 
         // Secrets by a path that leaves the worktree, by any name when this isn't the worktree, or by a file
         // name that is one. (Programs that read get the stricter check below.)
         let own = root.map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-        if cmd.words.iter().chain(&cmd.reads).any(|w| {
+        let sought = if away { None } else { search_pattern(&cmd.words) };
+        let named = || cmd.words.iter().chain(&cmd.reads).filter(|w| sought.is_none_or(|p| p.as_ptr() != w.as_ptr()));
+        if named().any(|w| {
             let w = if own.is_empty() { w.clone() } else { w.replace(&own, "") };
-            let leaves = away || outside(&w) || w.contains("=/") || w.contains('~') || w.contains("$HOME") || w.contains("${HOME");
+            let leaves = away || outside(&w) || path_joined(&w) || w.contains("=/") || w.contains('~') || w.contains("$HOME") || w.contains("${HOME");
             (leaves && is_secret(&w)) || secret_path(&w)
         }) {
             return false;
@@ -390,7 +514,7 @@ fn commands_ok(c: &str, root: Option<&Path>, cwd: Option<&str>, terminal: bool) 
                         };
                         w.drain(..n);
                     }
-                    if w.first().is_none_or(|lock| lock.is_empty()) {
+                    if w.first().is_none_or(|lock| lock.is_empty() || climbs(lock)) {
                         return false;
                     }
                     w.remove(0);
@@ -447,9 +571,16 @@ fn commands_ok(c: &str, root: Option<&Path>, cwd: Option<&str>, terminal: bool) 
                 if args.first().is_some_and(|s| !plain(s)) {
                     return false;
                 }
-                let out = args.iter().zip(args.iter().skip(1)).any(|(o, v)| matches!(*o, "-o" | "--output" | "--output-directory") && !writable(v, tmpdir_kept));
-                if out || args.iter().any(|a| (a.starts_with("-o") || a.starts_with("--ou")) && !writable(attached(a), tmpdir_kept)) {
-                    return false;
+                for (i, a) in args.iter().enumerate() {
+                    let to = match a.strip_prefix('-') {
+                        Some(long) if long.starts_with("-ou") => attached(a),
+                        Some(short) if !short.starts_with('-') && short.contains('o') => short.split_once('o').map(|(_, v)| v).unwrap_or(""),
+                        _ => continue,
+                    };
+                    let to = if to.is_empty() { args.get(i + 1).copied().unwrap_or("") } else { to };
+                    if !writable(to, tmpdir_kept) {
+                        return false;
+                    }
                 }
             }
             "cargo" => {
@@ -482,7 +613,21 @@ fn commands_ok(c: &str, root: Option<&Path>, cwd: Option<&str>, terminal: bool) 
         if bad_subcommand(prog, &args) {
             return false;
         }
-        if WRITERS.contains(&prog) && args.iter().any(|a| !writable(a, tmpdir_kept) || (a.starts_with('-') && !writable(attached(a), tmpdir_kept))) {
+        let sorts_to_file = prog == "sort" && !only_reads(prog, &args);
+        if sorts_to_file && args.iter().any(|a| a.starts_with("--co")) {
+            return false; // --compress-program runs it
+        }
+        if prog == "sed" {
+            if !sed_edits(&args, tmpdir_kept) {
+                return false;
+            }
+        } else if (WRITERS.contains(&prog) || sorts_to_file)
+            && args.iter().any(|a| !writable(a, tmpdir_kept) || path_joined(a) || (a.starts_with('-') && !writable(attached(a), tmpdir_kept)))
+        {
+            return false;
+        }
+        // Whatever else may write gets no path that goes up a folder.
+        if !INERT.contains(&prog) && !only_reads(prog, &args) && args.iter().any(|a| climbs(a)) {
             return false;
         }
         // Options that make these work in, or on, another folder.
@@ -491,13 +636,15 @@ fn commands_ok(c: &str, root: Option<&Path>, cwd: Option<&str>, terminal: bool) 
                 let dir = match *a {
                     "-C" | "--directory" | "--manifest-path" | "--prefix" => args.get(i + 1).copied().unwrap_or(""),
                     a if a.starts_with("--directory=") || a.starts_with("--manifest-path=") || a.starts_with("--prefix=") || (a.starts_with("-C") && prog != "cargo") => attached(a),
+                    // Joined (`-kC /x`, `tar xfC a /x`): which word is the folder isn't certain.
+                    a if matches!(prog, "make" | "gmake" | "ninja" | "tar") && a.contains('C') && (joined(&[a], "C") || (prog == "tar" && i == 0 && a.chars().all(|c| c.is_ascii_alphabetic()))) => "",
                     _ => continue,
                 };
                 elsewhere |= inside(root, here.as_deref(), dir).is_none();
             }
         }
         // What "reads" refuses for naming a secret isn't approved here as routine instead.
-        if only_reads(prog, &args) && cmd.words.iter().chain(&cmd.reads).any(|w| is_secret(&w.replace(&own, ""))) {
+        if only_reads(prog, &args) && named().any(|w| is_secret(&w.replace(&own, ""))) {
             return false;
         }
         let makes_branch = prog == "git" && args.first() == Some(&"branch") && args.iter().skip(1).any(|a| !a.starts_with('-'));
@@ -548,14 +695,18 @@ const READERS: &[&str] = &[
 /// that text is itself routine (no push, delete, network or privileges). Launching that terminal was
 /// already approved; this only covers what's typed into it.
 pub fn stdin_routine(input: &Value, root: Option<&Path>) -> Option<String> {
-    if input["kind"] != "writeStdin" || asks_for_more(input) {
+    if !typed(input) || asks_for_more(input) {
         return None;
     }
     let cmd = input["command"].as_str()?.trim();
     let rest = cmd.strip_prefix("write_stdin")?.trim_start();
     let rest = rest.strip_prefix("--session-id")?.trim_start();
     let text = rest.split_once(char::is_whitespace).map(|(_, t)| t.trim()).unwrap_or("");
-    let text = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(text);
+    let text = match text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        Some(t) if !t.contains('\'') => t,
+        None if !text.contains(['\'', '"']) => text,
+        _ => return None, // quoted some other way: what's typed isn't certain
+    };
     let text = text.replace("\\n", "\n");
     let text = text.trim();
     // Empty input (just Enter) is fine; anything typed must pass the routine check, as a whole: the shell
@@ -661,7 +812,7 @@ fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
 
 /// The command, when it only reads files and stays away from secrets: Council approves it by itself.
 pub fn read_only(tool: &str, input: &Value) -> Option<String> {
-    if asks_for_more(input) {
+    if asks_for_more(input) || typed(input) {
         return None;
     }
     let cmd = match tool {
@@ -716,11 +867,11 @@ fn is_read_only(cmd: &str) -> bool {
 /// Does this program, with these arguments, only read?
 fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
-        "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (a.starts_with("-O") || a.starts_with("--op")))) => false,
+        "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
         "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")
             || (args.first() == Some(&"branch") && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
-        "find" | "fd" | "fdfind" => !args.iter().any(|a| FIND_ACTS.contains(a)),
-        "sort" => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
+        "find" | "fd" | "fdfind" => !bad_subcommand(prog, args),
+        "sort" => !joined(args, "o") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--co")),
         "rg" => !args.iter().any(|a| a.starts_with("--pre")),
         p => READERS.contains(&p),
     }
@@ -1037,6 +1188,187 @@ mod tests {
         // A wrapper whose first and last quotes aren't a pair.
         for c in ["bash -c \"a\" ; time git push \"b\"", "bash -c \"ls x\" ; rm \"y\"", "bash -c 'ls' ; git push 'b'"] {
             assert_eq!(auto(c, &wt)[0], false, "{c}");
+        }
+    }
+
+    /// What Council does by itself, and what it lets the coordinator decide, for input to a terminal.
+    fn typed_in(line: &str, reason: &str, wt: &Path) -> [bool; 4] {
+        let input = json!({"kind": "writeStdin", "command": line, "reason": reason, "cwd": wt});
+        let by = |mode: &str| auto_decision(mode, false, true, "commandExecution", "", &input, Some(wt)).is_some();
+        [by("routine"), by("reads"), routine("commandExecution", &input, Some(wt)).is_some(), routine("commandExecution", &input, None).is_some()]
+    }
+
+    #[test]
+    fn terminal_input_is_judged_only_as_terminal_input() {
+        let (_t, wt) = worktree();
+        for reason in ["", "Send input to the running session", "bypassing any managed network proxy"] {
+            for text in ["cargo test", "cargo test\n", "ls\n", "git status\ncargo test\n", "get_text\n", "\n", "", "echo \"two words\"\n"] {
+                assert_eq!(typed_in(&format!("write_stdin --session-id 3 '{text}'"), reason, &wt), [true; 4], "{text:?} {reason}");
+            }
+            for text in [
+                "git push", "git push\n", "ls\ngit push\n", "cargo test\nrm -rf x\n", "time -p git push\n", "cd /other\n", "cd /other\ntouch x\n", "cd a/../..\ntouch x\n",
+                "f() { git push; }\nf\n", "echo \"open\ngit push\n", "cat .env\n", "true # \"\nX=1 git push # \"\n", "echo x > a/../../y\n",
+            ] {
+                assert_eq!(typed_in(&format!("write_stdin --session-id 3 '{text}'"), reason, &wt), [false; 4], "{text:?} {reason}");
+            }
+            // Not written the way Codex writes it: unclear what's typed, so the plain command check doesn't get a say.
+            for line in ["write_stdin --session-id 3 'ls' 'git push'", "write_stdin --session-id 3 \"git push\"", "write_stdin --session-id 3 'ls'; git push", "write_stdin 'ls'", "ls", "cargo test", "bash -lc 'ls'"] {
+                assert_eq!(typed_in(line, reason, &wt), [false; 4], "{line} {reason}");
+            }
+        }
+        // The same words without saying it's terminal input aren't a command either.
+        for c in ["write_stdin --session-id 3 \"git push\n\"", "write_stdin --session-id 3 ls", "time write_stdin --session-id 3 ls", "X=1 /bin/write_stdin --session-id 3 ls"] {
+            assert!(auto(c, &wt).iter().all(|a| !*a), "{c}");
+            assert!(routine("commandExecution", &json!({"command": c, "reason": "Send input"}), Some(&wt)).is_none(), "{c}");
+        }
+        let push = json!({"kind": "writeStdin", "command": "write_stdin --session-id 3 'git push\n'"});
+        assert!(auto_decision("all", false, true, "commandExecution", "", &push, Some(&wt)).is_some(), "Everything still means everything");
+    }
+
+    #[test]
+    fn every_parent_folder_is_outside() {
+        let (_t, wt) = worktree();
+        for c in [
+            "cp a src/../../x",
+            "cp src/../../x a",
+            "touch ./../x",
+            "touch src/..",
+            "mkdir -p \"src/../../a b\"",
+            "touch .\"\"./x",
+            "cp a {..,src}/x",
+            "cp --target-directory=src/../.. x",
+            "cp -t src/../.. x",
+            "cp -tsrc/../.. x",
+            "cp -t.. x",
+            "echo x > src/../../y",
+            "echo x >> \"src/../../y\"",
+            "cargo build 2> src/../../log",
+            "echo x > $TMPDIR/../../y",
+            "cat < src/../../token",
+            "cat src/../../token",
+            "tar cf src/../../x.tar src",
+            "tar xf a.tar --directory=src/../..",
+            "zip src/../../x.zip a",
+            "gcc -o src/../../x a.c",
+            "gcc -osrc/../../x a.c",
+            "git archive -o src/../../x HEAD",
+            "git archive --output=src/../../x HEAD",
+            "git worktree add ../x",
+            "git -C src-tauri/../.. commit -m x",
+            "make -C src-tauri/../..",
+            "make -C..",
+            "cd src-tauri/../.. && touch x",
+            "flock ../x.lock cargo test",
+            "flock src/../../x.lock cargo test",
+            "myapp --key-file=a/../../token",
+            "sort -o src/../../x a",
+        ] {
+            assert!(auto(c, &wt).iter().all(|a| !*a), "{c}");
+        }
+        for c in ["git diff main..dev", "git log ..dev", "git commit -m \"wait... what\"", "cat src/../README.md", "touch a..b", "cp a...b c"] {
+            assert!(auto(c, &wt).iter().all(|a| *a), "{c}");
+        }
+    }
+
+    #[test]
+    fn joined_options_and_sed_scripts() {
+        let (_t, wt) = worktree();
+        for c in [
+            "cp -at/etc x",
+            "cp -rt/etc x",
+            "install -Dt/etc x",
+            "git archive -vo/etc/x HEAD",
+            "git archive -vo /etc/x HEAD",
+            "git tag -fd v1",
+            "git branch -qD x",
+            "git grep -nO x",
+            "fd -Hx rm",
+            "fd -HX rm",
+            "sort -uo /etc/x a",
+            "sort -uo/etc/x a",
+            "sort --out=/etc/x a",
+            "sort --compress-program=x a",
+            "make -kC /other",
+            "tar xfC a.tar /other",
+            "tar -xfC a.tar /other",
+            "sed '1e git push' a",
+            "sed 's/x/git push/e' a",
+            "sed 's/x/y/ge' a",
+            "sed -n 'w /etc/x' a",
+            "sed 's/x/y/w out' a",
+            "sed -n '1,3p;1e id' a",
+            "sed -e 's/x/y/' -e '1e id' a",
+            "sed -ne '1e id' a",
+            "sed -e'1e id' a",
+            "sed --expression='1e id' a",
+            "sed -f script a",
+            "sed -nf script a",
+            "sed --file=script a",
+            "sed e a",
+            "sed \"1e id\" a",
+            "sed \"s|x|y|e\" a",
+            "sed -i.bak/../../x s/a/b/ a",
+            "sed -i s/a/b/ src/../../x",
+        ] {
+            assert!(auto(c, &wt).iter().all(|a| !*a), "{c}");
+        }
+        for c in [
+            "cp -r a b",
+            "cp -t src a",
+            "sort -uo out.txt a",
+            "fd -H name",
+            "git commit -am \"x\"",
+            "git archive -o out.zip HEAD",
+            "tar czf out.tar.gz src",
+            "sed -n '10,20p' a",
+            "sed -n 5p a",
+            "sed -i 's/foo/bar/g; s|a|b|2' a",
+            "sed -Ei.bak 's/(a|b)/x/gI' a",
+            "sed -ne '3,5p' a",
+            "sed -i -e 's/x/w file/' a",
+            "sed '1i new line' a",
+        ] {
+            assert!(auto(c, &wt).iter().all(|a| *a), "{c}");
+        }
+    }
+
+    #[test]
+    fn searching_for_a_word_is_not_reading_a_secret() {
+        let (_t, wt) = worktree();
+        for c in [
+            "grep -rn token src",
+            "grep -n \"access token\" src/main.rs",
+            "grep -in secrets src/a.rs src/b.rs",
+            "grep -rn --include=*.rs credentials src",
+            "rg -n token src",
+            "git grep -n token src",
+            "grep -n .env README.md",
+            "grep -rn token src | head -5",
+            "time grep token src/main.rs",
+        ] {
+            assert!(auto(c, &wt).iter().all(|a| *a), "{c}");
+        }
+        for c in [
+            "grep x .env",
+            "grep token .env",
+            "grep -rn token .",
+            "grep -rn token",
+            "grep -rn token *",
+            "grep -e x .env",
+            "grep x -e y .env",
+            "grep -f .env a",
+            "grep -nf .env a",
+            "grep --file=.env a b",
+            "grep {x,.env} a",
+            "grep token ~/a",
+            "grep token src/../../a",
+            "grep x secrets/a",
+            "rg -r token x .env",
+            "rg --files secrets",
+            "cat grep .env a",
+            "cd /other && grep token a",
+        ] {
+            assert!(auto(c, &wt).iter().all(|a| !*a), "{c}");
         }
     }
 
