@@ -1,0 +1,788 @@
+//! Advisory impact over a bounded, caller-supplied snapshot. No filesystem,
+//! package manager, build evaluation or check selection. Edges point from a
+//! consumer to a local dependency. Propagation walks the reverse direction.
+
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_FILES: usize = 96;
+const MAX_FILE_BYTES: usize = 64 * 1024;
+const MAX_BYTES: usize = 512 * 1024;
+const MAX_PATH: usize = 240;
+const MAX_CHANGES: usize = 128;
+const MAX_REFS: usize = 256;
+const UNSUPPORTED: &str = "unsupported or dynamic manifest";
+const UNRESOLVED: &str = "unresolved local reference";
+const UNSAFE: &str = "unsafe or nonliteral path";
+const AMBIGUOUS: &str = "ambiguous project or reference";
+const LIMIT: &str = "snapshot limit";
+type Result<T> = std::result::Result<T, &'static str>;
+type Roots = BTreeSet<String>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    Cargo,
+    Node,
+    Dotnet,
+}
+
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or((".", path))
+}
+
+// Snapshot paths must already be canonical. References alone may use ".."
+// within the snapshot. Never rebase an absolute or drive-relative reference.
+fn resolve<'a>(base: &'a str, reference: &'a str) -> Result<String> {
+    if reference.is_empty() || reference.len() > MAX_PATH {
+        return Err(UNSAFE);
+    }
+    let mut parts: Vec<&'a str> = base.split('/').filter(|p| *p != ".").collect();
+    for part in reference.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop().ok_or(UNSAFE)?;
+            }
+            _ if !part.is_empty()
+                && part.trim() == part
+                && !part.ends_with('.')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@ ".contains(&b)) =>
+            {
+                parts.push(part);
+            }
+            _ => return Err(UNSAFE),
+        }
+    }
+    let path = if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    };
+    if path.len() > MAX_PATH {
+        return Err(UNSAFE);
+    }
+    Ok(path)
+}
+
+fn canonical(path: &str) -> Result<()> {
+    if path == "." || resolve(".", path)? != path {
+        return Err(UNSAFE);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Graph {
+    files: Roots,
+    roots: BTreeMap<String, Family>,
+    edges: BTreeSet<(String, String)>,
+    names: BTreeMap<String, String>,
+    node_workspaces: BTreeMap<String, String>,
+    virtual_roots: Roots,
+    refs: usize,
+}
+
+impl Graph {
+    fn charge(&mut self) -> Result<()> {
+        self.refs += 1;
+        if self.refs > MAX_REFS {
+            return Err(LIMIT);
+        }
+        Ok(())
+    }
+
+    // Only exact, observed filenames may be targets. Directory references
+    // imply the adapter's manifest, never the first matching sibling.
+    fn target(&mut self, from: &str, raw: &str, implied: Option<&str>) -> Result<String> {
+        self.charge()?;
+        let mut path = resolve(from, raw)?;
+        if let Some(file) = implied {
+            if split(&path).1 != file {
+                path = resolve(&path, file)?;
+            }
+        }
+        if !self.files.contains(&path) {
+            return Err(UNRESOLVED);
+        }
+        Ok(split(&path).0.to_owned())
+    }
+
+    fn edge(&mut self, consumer: &str, dependency: String) {
+        self.edges.insert((consumer.to_owned(), dependency));
+    }
+
+    fn load(&mut self, inputs: &[(&str, &str)]) -> Result<()> {
+        if inputs.is_empty() {
+            return Err("unknown project");
+        }
+        if inputs.len() > MAX_FILES {
+            return Err(LIMIT);
+        }
+        let mut bytes = 0;
+        let mut unknown = false;
+        for &(path, data) in inputs {
+            canonical(path)?;
+            if data.len() > MAX_FILE_BYTES || data.len() > MAX_BYTES - bytes {
+                return Err(LIMIT);
+            }
+            bytes += data.len();
+            if !self.files.insert(path.to_owned()) {
+                return Err(AMBIGUOUS);
+            }
+            let (dir, file) = split(path);
+            let family = match file {
+                "Cargo.toml" => Family::Cargo,
+                "package.json" | "tsconfig.json" => Family::Node,
+                _ if file.ends_with(".csproj") => Family::Dotnet,
+                _ => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            if let Some(old) = self.roots.insert(dir.to_owned(), family) {
+                // A package.json and its tsconfig share a single owner.
+                if old != family || family != Family::Node {
+                    return Err(AMBIGUOUS);
+                }
+            }
+        }
+
+        if unknown {
+            return Err("unknown manifest");
+        }
+        let mut workspace = Workspace::default();
+        let mut js = Vec::new();
+        for &(path, data) in inputs {
+            let (dir, file) = split(path);
+            match file {
+                "Cargo.toml" => cargo(self, &mut workspace, dir, data)?,
+                "package.json" | "tsconfig.json" => {
+                    let doc: Value = serde_json::from_str(data).map_err(|_| UNSUPPORTED)?;
+                    if !doc.is_object() {
+                        return Err(UNSUPPORTED);
+                    }
+                    if file == "package.json" {
+                        if let Some(value) = doc.get("name") {
+                            let name = value.as_str().ok_or(UNSUPPORTED)?;
+                            if !package_name(name)
+                                || self.names.insert(name.into(), dir.into()).is_some()
+                            {
+                                return Err(AMBIGUOUS);
+                            }
+                        }
+                        if let Some(members) = doc.get("workspaces") {
+                            // An aggregator cannot claim orphan or shared sources.
+                            self.virtual_roots.insert(dir.to_owned());
+                            if self.node_workspaces.insert(dir.into(), dir.into()).is_some() {
+                                return Err(AMBIGUOUS);
+                            }
+                            let list = members.get("packages").unwrap_or(members);
+                            for member in list.as_array().ok_or(UNSUPPORTED)? {
+                                let raw = member.as_str().ok_or(UNSUPPORTED)?;
+                                let target = self.target(dir, raw, Some("package.json"))?;
+                                if self.node_workspaces.insert(target, dir.into()).is_some() {
+                                    return Err(AMBIGUOUS);
+                                }
+                            }
+                        }
+                    }
+                    js.push((dir, file, doc));
+                }
+                _ => dotnet(self, dir, data)?,
+            }
+        }
+        // Resolve inheritance and package names after indexing every project.
+        for (dir, name) in workspace.uses {
+            let root = workspace.members.get(&dir).ok_or(UNRESOLVED)?;
+            let dep = workspace.paths.get(&(root.clone(), name)).ok_or(UNRESOLVED)?;
+            self.edge(&dir, dep.clone());
+        }
+        for (dir, file, doc) in js {
+            javascript(self, dir, file, &doc)?;
+        }
+        if self.edges.iter().any(|(_, to)| self.virtual_roots.contains(to)) {
+            return Err(UNRESOLVED);
+        }
+        Ok(())
+    }
+
+    fn owner(&self, change: &str) -> Result<String> {
+        canonical(change)?;
+        let (mut dir, file) = split(change);
+        let extension = file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+        loop {
+            if let Some(family) = self.roots.get(dir) {
+                let source = match family {
+                    Family::Cargo => extension == "rs" && file != "build.rs",
+                    Family::Node => matches!(extension, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"),
+                    Family::Dotnet => extension == "cs",
+                };
+                if !source
+                    || self.virtual_roots.contains(dir)
+                    || file.contains(".generated.")
+                    || file.ends_with(".g.cs")
+                    || file.contains(".config.")
+                    || change.split('/').any(|p| p.starts_with('.'))
+                {
+                    return Err("shared or unknown change");
+                }
+                return Ok(dir.to_owned());
+            }
+            if dir == "." {
+                return Err("unknown owner");
+            }
+            dir = split(dir).0;
+        }
+    }
+
+    fn propagate(&self, changed: &[&str]) -> Result<Roots> {
+        if changed.is_empty() {
+            return Err("unknown changes");
+        }
+        if changed.len() > MAX_CHANGES {
+            return Err(LIMIT);
+        }
+        if self.roots.values().copied().collect::<BTreeSet<_>>().len() != 1 {
+            return Err("mixed stacks");
+        }
+
+        // Process leaves first. A node is ready only once all its dependencies
+        // are processed, so diamonds converge and a cycle cannot spin.
+        let mut affected = Roots::new();
+        for path in changed {
+            affected.insert(self.owner(path)?);
+        }
+        let mut pending: BTreeMap<&str, usize> =
+            self.roots.keys().map(|root| (root.as_str(), 0)).collect();
+        let mut consumers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (from, to) in &self.edges {
+            *pending.get_mut(from.as_str()).ok_or(UNRESOLVED)? += 1;
+            consumers.entry(to.as_str()).or_default().push(from.as_str());
+        }
+        let mut ready: VecDeque<&str> = pending
+            .iter()
+            .filter_map(|(&root, &n)| (n == 0).then_some(root))
+            .collect();
+        let mut visited = 0;
+        while let Some(root) = ready.pop_front() {
+            visited += 1;
+            for &user in consumers.get(root).into_iter().flatten() {
+                if affected.contains(root) {
+                    affected.insert(user.to_owned());
+                }
+                let count = pending.get_mut(user).ok_or(UNRESOLVED)?;
+                *count -= 1;
+                if *count == 0 {
+                    ready.push_back(user);
+                }
+            }
+        }
+        if visited != pending.len() {
+            return Err("dependency cycle");
+        }
+        Ok(affected)
+    }
+}
+
+/// Analyze relative (manifest path, UTF-8 text) pairs and changed source paths
+/// (both names for renames). Supply only safely pinned inputs and set complete
+/// false on scan gaps. The returned affected roots are for ordering full checks
+/// only. On fallback even the root inventory can be partial. Never skip checks.
+pub fn impact(manifests: &[(&str, &str)], changed: &[&str], complete: bool) -> Value {
+    let mut graph = Graph::default();
+    let result = graph.load(manifests).and_then(|()| {
+        if !complete {
+            return Err("incomplete snapshot");
+        }
+        graph.propagate(changed)
+    });
+    let roots: Vec<_> = graph.roots.keys().collect();
+    let edges: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|(from, to)| json!({"from":from, "to":to}))
+        .collect();
+    let reason = result.as_ref().err().copied();
+    let affected = result.unwrap_or_else(|_| graph.roots.keys().cloned().collect());
+    json!({
+        "version": 1, "scope": "full_project", "requirements": ["full"],
+        "advisory_only": true, "fallback": reason.is_some(), "reason": reason,
+        "roots": roots, "edges": edges, "affected": affected,
+        "limits": {"manifests": MAX_FILES, "bytes": MAX_BYTES, "file_bytes": MAX_FILE_BYTES,
+                   "path_bytes": MAX_PATH, "references": MAX_REFS, "changes": MAX_CHANGES}
+    })
+}
+
+// A deliberately small Cargo subset. Members are exact directories. Inherited
+// paths are relative to the workspace manifest, not the consuming crate.
+#[derive(Default)]
+struct Workspace {
+    members: BTreeMap<String, String>,
+    paths: BTreeMap<(String, String), String>,
+    uses: Vec<(String, String)>,
+}
+
+fn quoted(s: &str) -> Result<&str> {
+    let s = s.trim();
+    let value = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .ok_or(UNSUPPORTED)?;
+    if value.is_empty() || value.contains(['"', '\'', '\n', '\r']) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(value)
+}
+
+fn assignment(s: &str) -> Result<(&str, &str)> {
+    let (key, value) = s.split_once('=').ok_or(UNSUPPORTED)?;
+    Ok((key.trim(), value.trim()))
+}
+
+fn ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_PATH
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn cargo_dep(
+    graph: &mut Graph,
+    ws: &mut Workspace,
+    dir: &str,
+    name: &str,
+    fields: &str,
+    shared: bool,
+) -> Result<()> {
+    if !ident(name) {
+        return Err(UNSUPPORTED);
+    }
+    let mut source = None;
+    for field in fields.split(',') {
+        let (key, value) = assignment(field)?;
+        match key {
+            "path" | "workspace" if source.is_none() => source = Some((key, value)),
+            "package" | "version" => {
+                quoted(value)?;
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+    }
+    match source {
+        Some(("path", value)) => {
+            let target = graph.target(dir, quoted(value)?, Some("Cargo.toml"))?;
+            if shared {
+                if ws.paths.insert((dir.into(), name.into()), target).is_some() {
+                    return Err(AMBIGUOUS);
+                }
+            } else {
+                graph.edge(dir, target);
+            }
+        }
+        Some(("workspace", "true")) if !shared => {
+            graph.charge()?;
+            ws.uses.push((dir.into(), name.into()));
+        }
+        _ => return Err(UNRESOLVED),
+    }
+    Ok(())
+}
+
+fn cargo(graph: &mut Graph, ws: &mut Workspace, dir: &str, data: &str) -> Result<()> {
+    let mut lines = data.lines().map(|line| line.split('#').next().unwrap_or("").trim());
+    let mut table = "";
+    let mut seen = BTreeSet::new();
+    let mut package = false;
+    let mut workspace = false;
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            table = header.strip_suffix(']').ok_or(UNSUPPORTED)?.trim();
+            if table.len() > MAX_PATH || table.is_empty() {
+                return Err(UNSUPPORTED);
+            }
+            if table == "workspace" {
+                workspace = true;
+                if ws.members.insert(dir.into(), dir.into()).is_some() {
+                    return Err(AMBIGUOUS);
+                }
+            }
+            continue;
+        }
+        let (key, value) = assignment(line)?;
+        if key.len() > MAX_PATH || !seen.insert((table, key)) {
+            return Err(AMBIGUOUS);
+        }
+        match (table, key) {
+            ("package", "name") => {
+                if !ident(quoted(value)?) {
+                    return Err(UNSUPPORTED);
+                }
+                package = true;
+            }
+            ("package", "edition" | "version" | "rust-version") | ("workspace", "resolver") => {
+                quoted(value)?;
+            }
+            ("workspace", "members") => {
+                let mut list = value.to_owned();
+                while !list.ends_with(']') {
+                    list.push(' ');
+                    list.push_str(lines.next().ok_or(UNSUPPORTED)?);
+                }
+                let body = list.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    .ok_or(UNSUPPORTED)?.trim();
+                if !body.is_empty() {
+                    for item in body.trim_end_matches(',').split(',') {
+                        let member = graph.target(dir, quoted(item)?, Some("Cargo.toml"))?;
+                        if ws.members.insert(member, dir.into()).is_some() {
+                            return Err(AMBIGUOUS);
+                        }
+                    }
+                }
+            }
+            ("dependencies" | "build-dependencies" | "dev-dependencies" | "workspace.dependencies", _) => {
+                let shared = table == "workspace.dependencies";
+                if let Some(name) = key.strip_suffix(".workspace") {
+                    if shared || value != "true" {
+                        return Err(UNSUPPORTED);
+                    }
+                    cargo_dep(graph, ws, dir, name, "workspace=true", false)?;
+                } else {
+                    let fields = value
+                        .strip_prefix('{')
+                        .and_then(|v| v.strip_suffix('}'))
+                        .ok_or(UNRESOLVED)?;
+                    cargo_dep(graph, ws, dir, key, fields, shared)?;
+                }
+            }
+            (_, "path" | "workspace") => {
+                let (kind, name) = table.rsplit_once('.').ok_or(UNSUPPORTED)?;
+                if !matches!(kind, "dependencies" | "build-dependencies" | "dev-dependencies" | "workspace.dependencies") {
+                    return Err(UNSUPPORTED);
+                }
+                cargo_dep(graph, ws, dir, name, line, kind == "workspace.dependencies")?;
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+    }
+    if !package {
+        if !workspace {
+            return Err(UNSUPPORTED);
+        }
+        graph.virtual_roots.insert(dir.to_owned());
+    }
+    Ok(())
+}
+
+fn package_name(name: &str) -> bool {
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if name.len() > MAX_PATH {
+        return false;
+    }
+    match name.strip_prefix('@') {
+        Some(s) => s.split_once('/').is_some_and(|(org, pkg)| valid(org) && valid(pkg)),
+        None => valid(name),
+    }
+}
+
+fn javascript(graph: &mut Graph, dir: &str, file: &str, doc: &Value) -> Result<()> {
+    if file == "tsconfig.json" {
+        if ["extends", "include", "exclude", "files"]
+            .iter()
+            .any(|key| doc.get(*key).is_some())
+            || ["paths", "rootDirs", "baseUrl", "plugins"]
+                .iter()
+                .any(|key| doc["compilerOptions"].get(*key).is_some())
+        {
+            return Err(UNSUPPORTED);
+        }
+        if let Some(refs) = doc.get("references") {
+            for item in refs.as_array().ok_or(UNSUPPORTED)? {
+                let raw = item["path"].as_str().ok_or(UNSUPPORTED)?;
+                let target = graph.target(dir, raw, Some("tsconfig.json"))?;
+                graph.edge(dir, target);
+            }
+        }
+        return Ok(());
+    }
+
+    if ["imports", "overrides", "resolutions"].iter().any(|key| doc.get(*key).is_some()) {
+        return Err(UNSUPPORTED);
+    }
+    for key in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+        let Some(deps) = doc.get(key) else { continue };
+        for (name, spec) in deps.as_object().ok_or(UNSUPPORTED)? {
+            if !package_name(name) {
+                return Err(UNSAFE);
+            }
+            let spec = spec.as_str().ok_or(UNSUPPORTED)?;
+            let local = spec.strip_prefix("file:").or_else(|| spec.strip_prefix("link:"));
+            let target = if let Some(path) = local {
+                graph.target(dir, path, Some("package.json"))?
+            } else {
+                // The star in workspace:* is a version selector. The package
+                // name itself must identify exactly one observed workspace.
+                if !matches!(spec, "workspace:*" | "workspace:^" | "workspace:~") {
+                    return Err(UNRESOLVED);
+                }
+                graph.charge()?;
+                let target = graph.names.get(name).ok_or(UNRESOLVED)?;
+                let owner = graph.node_workspaces.get(dir).ok_or(UNRESOLVED)?;
+                if graph.node_workspaces.get(target) != Some(owner) {
+                    return Err(UNRESOLVED);
+                }
+                target.to_owned()
+            };
+            graph.edge(dir, target);
+        }
+    }
+    Ok(())
+}
+
+// Only literal, unconditional ProjectReference elements. Do not expand
+// entities, imports, properties, item lists, tasks or build conditions.
+fn dotnet(graph: &mut Graph, dir: &str, data: &str) -> Result<()> {
+    if data.contains(['&', '$', '%', '*', '?', ';']) || data.contains("@(") {
+        return Err(UNSUPPORTED);
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    let mut project = false;
+    let mut tags = data.trim().split('<');
+    if tags.next() != Some("") {
+        return Err(UNSUPPORTED);
+    }
+    for tag in tags {
+        let (inside, text) = tag.split_once('>').ok_or(UNSUPPORTED)?;
+        let inside = inside.trim();
+        if let Some(close) = inside.strip_prefix('/') {
+            if stack.pop() != Some(close) {
+                return Err(UNSUPPORTED);
+            }
+        } else {
+            let empty = inside.ends_with('/');
+            let inside = inside.strip_suffix('/').unwrap_or(inside).trim();
+            let (name, attrs) = inside.split_once(char::is_whitespace).unwrap_or((inside, ""));
+            let attrs = attrs.trim();
+            match (stack.last().copied(), name) {
+                (None, "Project") if !project => {
+                    project = true;
+                    if !attrs.is_empty() {
+                        let (key, value) = assignment(attrs)?;
+                        if key != "Sdk" || !package_name(quoted(value)?) {
+                            return Err(UNSUPPORTED);
+                        }
+                    }
+                }
+                (Some("Project"), "ItemGroup" | "PropertyGroup") if attrs.is_empty() => {}
+                (Some("PropertyGroup"), "TargetFramework" | "TargetFrameworks") if attrs.is_empty() => {}
+                (Some("ItemGroup"), "ProjectReference") => {
+                    let (key, value) = assignment(attrs)?;
+                    let raw = quoted(value)?;
+                    if key != "Include" || !raw.ends_with(".csproj") || raw.len() > MAX_PATH {
+                        return Err(UNSUPPORTED);
+                    }
+                    let target = graph.target(dir, &raw.replace('\\', "/"), None)?;
+                    graph.edge(dir, target);
+                }
+                _ => return Err(UNSUPPORTED),
+            }
+            if !empty {
+                stack.push(name);
+            }
+        }
+        if !text.trim().is_empty()
+            && !matches!(stack.last().copied(), Some("TargetFramework" | "TargetFrameworks"))
+        {
+            return Err(UNSUPPORTED);
+        }
+    }
+    if !project || !stack.is_empty() {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARGO: &[(&str, &str)] = &[
+        ("apps/ui/Cargo.toml", r#"[package]
+name = "ui"
+[build-dependencies.api]
+path = "../../api""#),
+        ("api/Cargo.toml", r#"[package]
+name = "api"
+[dependencies]
+shared.workspace = true"#),
+        ("shared/Cargo.toml", r#"[package]
+name = "shared""#),
+        ("shared-extra/Cargo.toml", r#"[package]
+name = "other""#),
+        ("Cargo.toml", r#"[workspace]
+members = [
+    "apps/ui", "api",
+    "shared", "shared-extra",
+]
+[workspace.dependencies]
+shared = { path = "shared" }"#),
+    ];
+
+    const NODE: &[(&str, &str)] = &[
+        ("package.json", r#"{"workspaces":["ui","lib","core","unrelated"]}"#),
+        ("ui/package.json", r#"{"dependencies":{"@org/lib":"workspace:*"},"scripts":{"build":"never-evaluate"}}"#),
+        ("lib/package.json", r#"{"name":"@org/lib","devDependencies":{"core":"file:../core"}}"#),
+        ("core/package.json", r#"{"name":"core"}"#),
+        ("unrelated/package.json", r#"{"name":"unrelated"}"#),
+    ];
+
+    const TYPESCRIPT: &[(&str, &str)] = &[
+        ("ui/tsconfig.json", r#"{"references":[{"path":"../lib"},{"path":"../core"}]}"#),
+        ("lib/tsconfig.json", r#"{"references":[{"path":"../core/tsconfig.json"}]}"#),
+        ("core/tsconfig.json", r#"{"compilerOptions":{"composite":true}}"#),
+        ("unrelated/tsconfig.json", r#"{}"#),
+    ];
+
+    const DOTNET: &[(&str, &str)] = &[
+        ("ui/App.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
+            <ProjectReference
+                Include="..\lib\Lib.csproj" />
+        </ItemGroup></Project>"#),
+        ("lib/Lib.csproj", r#"<Project><ItemGroup>
+            <ProjectReference Include='../core/Core.csproj' />
+        </ItemGroup></Project>"#),
+        ("core/Core.csproj", r#"<Project />"#),
+        ("unrelated/Other.csproj", r#"<Project />"#),
+    ];
+
+    const OUTSIDE: &[(&str, &str)] = &[
+        ("app/package.json", r#"{"dependencies":{"core":"workspace:*"}}"#),
+        ("package.json", r#"{"workspaces":["app"]}"#),
+        ("outside/package.json", r#"{"name":"core"}"#),
+    ];
+
+    const UNKNOWN: &[(&str, &str)] = &[("mystery.build", r#""#)];
+
+    const CYCLE: &[(&str, &str)] = &[
+        ("a/tsconfig.json", r#"{"references":[{"path":"../b"}]}"#),
+        ("b/tsconfig.json", r#"{"references":[{"path":"../a"}]}"#),
+        ("other/tsconfig.json", r#"{}"#),
+    ];
+
+    const MIXED: &[(&str, &str)] = &[
+        ("native/Cargo.toml", r#"[package]
+name = "native""#),
+        ("web/package.json", r#"{"name":"web"}"#),
+        ("cli/Tool.csproj", r#"<Project />"#),
+    ];
+
+    fn check(files: &[(&str, &str)], path: &str, expected: &[&str], reason: Option<&str>) {
+        let result = impact(files, &[path], true);
+        assert_eq!(result["scope"], "full_project");
+        assert_eq!(result["requirements"], json!(["full"]));
+        assert_eq!(result["advisory_only"], true);
+        assert_eq!(result["fallback"], reason.is_some(), "{result}");
+        assert_eq!(result["reason"], json!(reason));
+        assert_eq!(result["affected"], json!(expected));
+        assert!(!result.to_string().contains("never-evaluate"));
+    }
+
+    #[test]
+    fn shared_dependencies_propagate_to_consumers_only() {
+        check(CARGO, "shared/src/lib.rs", &["api", "apps/ui", "shared"], None);
+        check(CARGO, "shared-extra/lib.rs", &["shared-extra"], None);
+        check(NODE, "core/index.js", &["core", "lib", "ui"], None);
+        check(TYPESCRIPT, "core/index.ts", &["core", "lib", "ui"], None);
+        check(DOTNET, "core/Value.cs", &["core", "lib", "ui"], None);
+        check(DOTNET, "ui/Main.cs", &["ui"], None);
+        let mut reversed = CARGO.to_vec();
+        reversed.reverse();
+        let changes = ["apps/ui/src/main.rs", "shared-extra/lib.rs"];
+        let result = impact(&reversed, &changes, true);
+        assert_eq!(result, impact(CARGO, &changes, true));
+        assert_eq!(result["affected"], json!(["apps/ui", "shared-extra"]));
+    }
+
+    #[test]
+    fn uncertainty_retains_every_known_root() {
+        check(CYCLE, "a/index.ts", &["a", "b", "other"], Some("dependency cycle"));
+        check(MIXED, "web/index.js", &["cli", "native", "web"], Some("mixed stacks"));
+        check(CARGO, "Cargo.lock", &[".", "api", "apps/ui", "shared", "shared-extra"], Some("shared or unknown change"));
+        check(TYPESCRIPT, "orphan/api.ts", &["core", "lib", "ui", "unrelated"], Some("unknown owner"));
+        check(DOTNET, "core/types.g.cs", &["core", "lib", "ui", "unrelated"], Some("shared or unknown change"));
+        check(NODE, ".github/workflows/build.yml", &[".", "core", "lib", "ui", "unrelated"], Some("shared or unknown change"));
+        check(UNKNOWN, "lib.unknown", &[], Some("unknown manifest"));
+        check(OUTSIDE, "app/api.ts", &[".", "app", "outside"], Some("unresolved local reference"));
+        check(NODE, "orphan/api.ts", &[".", "core", "lib", "ui", "unrelated"], Some("shared or unknown change"));
+        assert_eq!(impact(NODE, &["ui/api.ts"], false)["reason"], "incomplete snapshot");
+        assert_eq!(impact(NODE, &[], true)["reason"], "unknown changes");
+    }
+
+    const REJECT: &[(&str, &str)] = &[
+        ("a/Cargo.toml", r#"[package]
+name = "a"
+[dependencies]
+x = { path = "../../outside" }"#),
+        ("Cargo.toml", r#"[workspace]
+members = ["pkg/*"]"#),
+        ("Cargo.toml", r#"[package]
+name = "a"
+[dependencies]
+missing = { workspace = true }"#),
+        ("package.json", r#"{"dependencies":{"x":"workspace:*"}}"#),
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("package.json", r#"{"dependencies":{"x":"file:$ROOT/x"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions":{"paths":{"@lib/*":["../lib/*"]}}}"#),
+        ("tsconfig.json", r#"{"references":[{"path":"/abs"}]}"#),
+        ("tsconfig.json", r#"{"references":[{"path":"missing"}]}"#),
+        ("App.csproj", r#"<Project><ItemGroup><ProjectReference Include="$(Base)\Lib.csproj" /></ItemGroup></Project>"#),
+        ("App.csproj", r#"<Project><ItemGroup><ProjectReference Include="C:\Lib.csproj" /></ItemGroup></Project>"#),
+        ("App.csproj", r#"<Project><ItemGroup><ProjectReference Include="*.csproj" /></ItemGroup></Project>"#),
+        ("App.csproj", r#"<Project><ItemGroup><ProjectReference Include="Missing.csproj" /></ItemGroup></Project>"#),
+        ("App.csproj", r#"<Project><ItemGroup Condition="false"><ProjectReference Include="Other.csproj" /></ItemGroup></Project>"#),
+        ("App.csproj", r#"<!DOCTYPE x><Project />"#),
+    ];
+
+    #[test]
+    fn unsafe_or_unresolved_references_never_create_edges() {
+        for &bad in REJECT {
+            let result = impact(&[bad], &["src/main.rs"], true);
+            assert_eq!(result["fallback"], true, "{bad:?}");
+            assert_eq!(result["edges"], json!([]));
+            assert!(matches!(result["reason"].as_str(), Some(UNSAFE | UNSUPPORTED | UNRESOLVED)));
+        }
+        for path in ["../app", "/abs", "a//b", "a/../b", "C:/app", r"\\server\app", "app/*"] {
+            assert_eq!(impact(NODE, &[path], true)["reason"], UNSAFE);
+        }
+        let duplicate = [
+            ("a/package.json", r#"{"name":"x"}"#),
+            ("b/package.json", r#"{"name":"x"}"#),
+        ];
+        assert_eq!(impact(&duplicate, &["a/app.js"], true)["reason"], AMBIGUOUS);
+    }
+
+    #[test]
+    fn work_budgets_fail_broad() {
+        let huge = " ".repeat(MAX_FILE_BYTES + 1);
+        let files = [("package.json", huge.as_str())];
+        assert_eq!(impact(&files, &[], true)["reason"], LIMIT);
+        assert_eq!(impact(&[NODE[0]; MAX_FILES + 1], &[], true)["reason"], LIMIT);
+        let paths: Vec<_> = (0..=MAX_BYTES / MAX_FILE_BYTES)
+            .map(|i| format!("{i}/package.json"))
+            .collect();
+        let inputs: Vec<_> = paths.iter()
+            .map(|p| (p.as_str(), &huge[..MAX_FILE_BYTES]))
+            .collect();
+        assert_eq!(impact(&inputs, &[], true)["reason"], LIMIT);
+        let long = "x".repeat(MAX_PATH + 1);
+        assert_eq!(impact(NODE, &[long.as_str()], true)["reason"], UNSAFE);
+        assert_eq!(impact(NODE, &["ui/a.js"; MAX_CHANGES + 1], true)["reason"], LIMIT);
+        let refs = vec![json!({"path":"../lib"}); MAX_REFS + 1];
+        let doc = json!({"references":refs}).to_string();
+        let files = [("ui/tsconfig.json", doc.as_str()), ("lib/tsconfig.json", "{}")];
+        assert_eq!(impact(&files, &["lib/main.ts"], true)["reason"], LIMIT);
+    }
+}
