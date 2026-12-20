@@ -7,6 +7,7 @@
 //!
 //! Local CLI output is stored raw. Cloud transport diagnostics are excluded from history.
 
+use super::cloud_failure::{self, CloudFailure};
 use super::codex_progress::{CodexProgress, Observation};
 use super::status;
 use crate::orchestration::{events, review_host, review_outbox::Launch};
@@ -1007,7 +1008,7 @@ enum CloudTurn {
     /// No terminal event. Remote progress and delivery are unknown.
     Dropped,
     Stopped,
-    Failed(String),
+    Failed(CloudFailure),
 }
 
 impl CloudLaunch {
@@ -1238,10 +1239,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 detached(&ctx, &mut monitor, true)?;
             }
             CloudTurn::Stopped => break,
-            CloudTurn::Failed(m) => {
+            CloudTurn::Failed(cause) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
-                ctx.add("error", &ctx.label.clone(), &m, None, None, None);
-                ctx.set_status("failed", Some(&m));
+                ctx.add("error", &ctx.label, cause.message(), Some(json!(cause)), None, None);
+                ctx.set_status("failed", Some(cause.message()));
             }
         }
         retries = 0;
@@ -1522,13 +1523,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
-    let mut failed = false;
+    let mut failure = None;
     let mut busy = false;
     let mut ambiguous = false;
     let mut stream = CloudStream::default();
     loop {
         tokio::select! {
-            _ = quiet_timer(monitor), if !monitor.warned && !done && !failed => warn_quiet(ctx, monitor).await?,
+            _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
@@ -1549,7 +1550,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         }
                         ctx.codex_thread.get_or_insert_with(|| id.to_owned());
                     }
-                    if done || failed { continue; }
+                    if done || failure.is_some() { continue; }
                     if kind == "error" || kind == "turn.failed" {
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
                         if stream_error(message) {
@@ -1558,7 +1559,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
-                            failed = true;
+                            // An unknown cause is still terminal. A retryable hint
+                            // never authorizes resending a possibly accepted prompt.
+                            failure = Some(cloud_failure::classify(&v).unwrap_or_default());
                         } else {
                             ambiguous = true;
                         }
@@ -1621,16 +1624,16 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let explicit_rejection = if err.trim().is_empty() { busy } else {
         err.trim().lines().count() == 1 && rejected_busy(&err)
     };
-    if resume && !stream.started && !failed && !ambiguous && explicit_rejection {
+    if resume && !stream.started && failure.is_none() && !ambiguous && explicit_rejection {
         return Ok(Some(CloudTurn::Busy));
     }
-    if failed && !ambiguous && !stream_error(&err) {
+    if let Some(cause) = failure.filter(|_| !ambiguous && !stream_error(&err)) {
         monitor.last_event = Some(now_ms());
         monitor.state = "failed".into();
         monitor.disconnected = true;
         monitor.stream_generation = None;
         publish(ctx, monitor)?;
-        return Ok(Some(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into())));
+        return Ok(Some(CloudTurn::Failed(cause)));
     }
     // EOF, transport errors and unrecognised diagnostics are ambiguous.
     // Never resubmit a possibly accepted prompt or echo raw stderr.

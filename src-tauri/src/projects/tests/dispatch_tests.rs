@@ -234,6 +234,61 @@ async fn codex_recovery_two_reopens_keep_seven_silent_workers_and_one_recent_ite
 }
 
 #[tokio::test]
+async fn codex_cloud_failure_is_safe_terminal_and_journaled_once() {
+    let (dir, st, _, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    fake_launcher(dir.path());
+    let account = st.store.account(t.account_id.as_deref().unwrap()).unwrap();
+    let mut project = project_input(&st.store.project(&t.project_id).unwrap());
+    project.coordinator_backend = Some("codex".into());
+    project.coordinator_account_id = Some(account.id.clone());
+    st.store.update_project(&t.project_id, &project).unwrap();
+    let seat = st.store.create_thread_kind(&t.project_id, "Seat", "Observe", "codex",
+        &account.id, None, "read_only", "user", "coordinator").unwrap();
+    st.store.set_thread_status(&seat.id, "stopped", None).unwrap();
+    crate::optimization::notices::configure(&st.store, true).unwrap();
+    let at = crate::store::now_ms() - 65 * 60_000;
+    st.store.save_cloud_monitor(&t.id, t.generation, &crate::store::CloudMonitor {
+        last_activity: Some(at), warned: true, ..Default::default()
+    }).unwrap();
+
+    let events: Events = Default::default();
+    let captured = events.clone();
+    let sink: Sink = Arc::new(move |name, event| captured.lock().unwrap().push((name.into(), event)));
+    let launch = worker::CloudLaunch {
+        program: fake("fake_codex_cloud.sh").into(), account,
+        cwd: dir.path().to_owned(), env: None, model: None,
+    };
+    worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation,
+        launch, Some("t242-failure".into()), false).await.unwrap();
+    wait_for_delivery(&st, &t.id, "t242-failure", "cloud_failed").await;
+    wait_status(&st, &t.id, &["failed"]).await;
+    stop_and_wait(&st, &t.id).await;
+
+    let current = st.store.thread(&t.id).unwrap();
+    let items = st.store.items(&t.id, None).unwrap();
+    let errors: Vec<_> = items.iter().filter(|i| i.kind == "error").collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].data, Some(json!({"category":"auth_failure","retryable":true})));
+    assert_eq!(errors[0].text, "Codex authentication failed. Check the account's sign-in status.");
+    assert_eq!(current.error.as_deref(), Some(errors[0].text.as_str()));
+    assert_eq!(current.cloud_monitor.as_ref().unwrap().last_activity, Some(at));
+    assert_eq!(current.cloud_status.as_ref().unwrap().busy_age_minutes, None);
+    assert!(!json!([current, items]).to_string().contains("fixture-secret"));
+    assert_eq!(st.store.event_count(&t.id), 0);
+    let events = events.lock().unwrap();
+    assert!(!serde_json::to_string(&*events).unwrap().contains("fixture-secret"));
+    let failures: Vec<_> = events.iter().map(|(_, e)| e)
+        .filter(|e| e["kind"] == "status" && e["status"] == "failed").collect();
+    assert_eq!(failures.len(), 1);
+    let turn = failures[0]["turn_id"].as_str().unwrap();
+    let journal: Vec<String> = st.store.conn().prepare(
+        "SELECT turn FROM optimization_notice WHERE worker=?1 AND status='failed'"
+    ).unwrap().query_map([&t.id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(journal, [turn]);
+    assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
 async fn codex_recovery_ambiguous_responses_never_dispatch_twice() {
     for (prompt, expected) in [
         ("t228-unbound", "cloud_uncertain"),
@@ -242,6 +297,7 @@ async fn codex_recovery_ambiguous_responses_never_dispatch_twice() {
         ("t228-late", "cloud_sent"),
         ("t228-duplicate", "cloud_failed"),
         ("t228-conflict", "cloud_uncertain"),
+        ("t242-ambiguous", "cloud_uncertain"),
     ] {
         let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
         fake_launcher(dir.path());
@@ -270,6 +326,10 @@ async fn codex_recovery_ambiguous_responses_never_dispatch_twice() {
             assert!(st.store.require_cloud_session(&current).is_err());
         }
         let items = st.store.items(&t.id, None).unwrap();
+        if prompt == "t242-ambiguous" {
+            assert!(!items.iter().any(|i| i.kind == "error"));
+            assert!(!json!([current, items]).to_string().contains("fixture-secret"));
+        }
         let answers: Vec<_> = items.iter().filter(|i| i.kind == "assistant").map(|i| i.text.as_str()).collect();
         if prompt == "t228-late" {
             assert_eq!(answers, ["Late answer"]);

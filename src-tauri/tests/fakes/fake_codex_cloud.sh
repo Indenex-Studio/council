@@ -7,6 +7,19 @@ echo "$*" >> calls
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
 case "$msg" in
+  t242-failure)
+    # A definite failure before turn.started vetoes even an explicit busy
+    # diagnostic on stderr. Later terminal frames must not replace it.
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","retryable":true,"message":"Bearer fixture-secret","details":{"token":"fixture-secret"}}}' \
+      '{"type":"turn.failed","error":{"code":"interrupted"}}' '{"type":"turn.completed"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t242-ambiguous)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    echo "transport error: fixture-secret" >&2
+    exit 1;;
   t228-unbound)
     printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
     echo "Error: remote thread already has an active turn" >&2
