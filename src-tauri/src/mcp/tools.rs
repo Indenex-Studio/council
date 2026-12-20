@@ -553,7 +553,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
                 if pr.state == "OPEN" {
                     let action = if t.cloud { "Verify cloud draft" } else { "Push reviewed commit to draft" };
-                    if !confirm(st, g, &format!("{action} {url} at {sha} ({branch} into {base})?")).await? {
+                    if !confirm_publication(st, g, &format!("{action} {url} at {sha} ({branch} into {base})?"), approved.enrollment_notice()).await? {
                         bail!("The user declined");
                     }
                     projects::publish_reviewed(st, &sink, &t, &approved, "", false, Some(url)).await?;
@@ -570,7 +570,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             };
             let action = if t.cloud { "Open a draft" } else { "Push the reviewed commit and open a draft" };
             let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue} Title: {subject}");
-            if !confirm(st, g, &question).await? {
+            if !confirm_publication(st, g, &question, approved.enrollment_notice()).await? {
                 bail!("The user declined");
             }
             let url = projects::publish_reviewed(st, &sink, &t, &approved, title, closes, None).await?;
@@ -753,6 +753,14 @@ async fn ask_allow(st: &Arc<AppState>, g: &Grant, question: &str) -> Result<bool
     let saved = st.store.decision(&id)?;
     Ok(saved.project_id == g.project_id && saved.thread_id == g.thread_id
         && saved.question == question && saved.answer.as_deref() == Some("Allow"))
+}
+
+async fn confirm_publication(st: &Arc<AppState>, g: &Grant, what: &str, notice: &str) -> Result<bool> {
+    if notice.is_empty() {
+        return confirm(st, g, what).await;
+    }
+    let (_, who) = author(st, g);
+    ask_allow(st, g, &format!("{who} wants to change GitHub. {what}{notice}")).await
 }
 
 async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {

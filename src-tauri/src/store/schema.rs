@@ -316,6 +316,23 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
     // 22: Only explicitly scoped scratch requests may lack a commit.
     "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
+    // 23: Desktop-only consent, deliberately outside editable project input.
+    r#"
+    CREATE TABLE auto_merge_consent(
+        project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        epoch TEXT UNIQUE NOT NULL
+    );
+    CREATE TRIGGER reset_auto_merge AFTER UPDATE OF github_repo, base_branch, repo_path ON projects
+    WHEN OLD.github_repo IS NOT NEW.github_repo OR OLD.base_branch IS NOT NEW.base_branch
+        OR OLD.repo_path IS NOT NEW.repo_path
+    BEGIN DELETE FROM auto_merge_consent WHERE project=NEW.id; END;
+    CREATE TABLE auto_merge_draft(
+        worker TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        epoch TEXT NOT NULL REFERENCES auto_merge_consent(epoch) ON DELETE CASCADE,
+        url TEXT NOT NULL, sha TEXT NOT NULL, review TEXT NOT NULL, signoff TEXT,
+        attempted INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

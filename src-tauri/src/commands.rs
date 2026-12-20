@@ -998,6 +998,39 @@ pub async fn github_boards(st: State<'_, Shared>, owner: String) -> R<Vec<serde_
 }
 
 #[tauri::command]
+pub fn auto_merge_enabled(st: State<'_, Shared>, id: String) -> R<bool> {
+    let conn = st.store.conn();
+    crate::store::auto_merge::consent(&conn, &id).map(|epoch| epoch.is_some()).map_err(err)
+}
+
+#[tauri::command]
+pub fn auto_merge_configure(st: State<'_, Shared>, id: String, repo: String, base: String, on: bool) -> R<()> {
+    if on {
+        github::enabled(&st).map_err(err)?;
+        github::check_repo(&repo).map_err(err)?;
+    }
+    let conn = st.store.conn();
+    crate::store::auto_merge::configure(&conn, &id, &repo, &base, on).map_err(err)
+}
+
+#[tauri::command]
+pub async fn auto_merge_status(st: State<'_, Shared>, id: String) -> R<Option<String>> {
+    projects::auto_merge_status(&st, &id).await.map(|s| s.map(str::to_owned)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn auto_merge_draft(st: State<'_, Shared>, id: String, title: String, closes: bool,
+    repo: String, branch: String, base: String, sha: String) -> R<String> {
+    let t = st.store.thread(&id).map_err(err)?;
+    let approval = projects::review_gate(&st, &t).await.map_err(err)?;
+    if approval.enrollment_notice().is_empty() || approval.repo != repo || approval.commit != sha
+        || t.branch.as_deref() != Some(&branch) || t.base.as_deref() != Some(&base) || t.pr_url.is_some() {
+        return Err("Draft target, consent or review changed. Reload and confirm again.".into());
+    }
+    projects::publish_reviewed(&st, &st.sink(), &t, &approval, &title, closes, None).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn thread_open_pr(st: State<'_, Shared>, id: String, title: String, closes: bool) -> R<String> {
     let sink = st.sink();
     projects::open_pr(&st, &sink, &id, &title, closes).await.map_err(err)

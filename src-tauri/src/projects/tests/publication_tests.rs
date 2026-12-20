@@ -658,10 +658,15 @@ async fn draft_confirmation_refuses_conditions_and_replaced_question() {
             thread_id: t.id.clone(),
             project_id: t.project_id.clone(),
         };
+        if replace {
+            crate::store::auto_merge::configure(&st.store.conn(), &t.project_id, "org/demo", "main", true).unwrap();
+            st.settings.write().unwrap().github_confirm_writes = false;
+        }
         let args = json!({"title":"Proposed draft"});
         let request = crate::mcp::tools::call(&st, &grant, "open_pr", &args);
         let answer = async {
             let card = st.store.open_decisions().unwrap().pop().unwrap();
+            assert_eq!(card.question.contains("GitHub auto-merge"), replace);
             for field in ["org/demo", "codex/task", "main", &sha, "Proposed draft"] {
                 assert!(card.question.contains(field), "{}", card.question);
             }

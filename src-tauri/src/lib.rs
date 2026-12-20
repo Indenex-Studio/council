@@ -97,6 +97,7 @@ pub fn run() {
                 }
                 projects::start_supervisor(st.clone());
                 projects::heartbeat::start(st.clone());
+                projects::start_auto_merge(st.clone());
                 // Codex accounts' usage %, now and every 10 minutes (Claude's arrives as it works).
                 let su = st.clone();
                 tauri::async_runtime::spawn(async move {
@@ -195,6 +196,10 @@ pub fn run() {
             commands::board_get,
             commands::board_set_status,
             commands::github_boards,
+            commands::auto_merge_enabled,
+            commands::auto_merge_configure,
+            commands::auto_merge_status,
+            commands::auto_merge_draft,
             commands::thread_open_pr,
             commands::thread_release,
             commands::thread_pr_state,

@@ -1,5 +1,6 @@
 //! SQLite store. One connection behind a mutex; every query lives in this module.
 
+pub(crate) mod auto_merge;
 mod chats;
 mod projects;
 mod schema;

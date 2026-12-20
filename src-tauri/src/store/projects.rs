@@ -918,7 +918,7 @@ impl Store {
     /// Recheck the exact decisions and both immutable destinations in one SQLite snapshot.
     /// Final publication also writes the URL and timeline entry in this transaction.
     pub(crate) fn publication_checkpoint(&self, t: &Thread, repo: &str, review: &Item, signoff: Option<&Item>,
-        finish: Option<(&str, &str)>) -> Result<Option<Item>> {
+        finish: Option<(&str, &str, bool)>, consent: Option<&str>, claim: bool) -> Result<Option<Item>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
@@ -949,11 +949,21 @@ impl Store {
             let head = review.data.as_ref().and_then(|d| d["commit"].as_str()).context("Missing reviewed commit")?;
             super::signoff::verify_approval(&tx, t, head, item)?;
         }
-        let item = if let Some((url, text)) = finish {
+        let draft = |epoch, url| super::auto_merge::Draft {
+            epoch, url, review: &review.id, signoff: signoff.map(|s| s.id.as_str()),
+            sha: review.data.as_ref().and_then(|d| d["commit"].as_str()).unwrap_or_default(),
+        };
+        if claim {
+            draft(consent.context("Auto-merge is off")?, t.pr_url.as_deref().context("Missing PR")?).claim(&tx, &t.id)?;
+        }
+        let item = if let Some((url, text, new)) = finish {
             let id = uuid::Uuid::new_v4().to_string();
             tx.execute("UPDATE threads SET pr_url=?2,updated_at=?3 WHERE id=?1", params![t.id, url, now_ms()])?;
             tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES (?1,?2,'system','Council',?3,?4)",
                 params![id, t.id, text, now_ms()])?;
+            if let Some(epoch) = consent {
+                draft(epoch, url).record(&tx, &t.id, new)?;
+            }
             Some(tx.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
         } else { None };
         tx.commit()?;
@@ -1050,6 +1060,36 @@ mod tests {
             reviewer_account_id: None,
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
+        }
+    }
+
+    #[test]
+    fn auto_merge_claim_revalidates_publication_atomically() {
+        use super::super::auto_merge;
+        for race in ["signoff", "review", "revoked", "stable"] {
+            let s = Store::in_memory().unwrap();
+            let p = s.create_project(&input("Test")).unwrap();
+            let repo = p.github_repo.as_deref().unwrap();
+            auto_merge::configure(&s.conn(), &p.id, repo, "main", true).unwrap();
+            let epoch = auto_merge::consent(&s.conn(), &p.id).unwrap().unwrap();
+            let w = s.create_thread(&p.id, "Worker", "test", "codex", "a1", None, "edit_in_worktree", "user").unwrap();
+            s.reserve_branch(&w.id, &p, "codex/test", "main").unwrap();
+            let t = s.thread(&w.id).unwrap();
+            let review = || s.add_item(&t.id, "review", "Reviewer", "ok",
+                Some(&serde_json::json!({"commit":"a".repeat(40)})), Some("passed"), None).unwrap();
+            let r = review();
+            let url = "https://github.com/Indenex-Studio/Hearthwood/pull/7";
+            s.publication_checkpoint(&t, repo, &r, None, Some((url, "verified", true)), Some(&epoch), false).unwrap();
+            let saved = s.thread(&w.id).unwrap();
+            match race {
+                "review" => { review(); }
+                "signoff" => { s.add_item(&w.id, "signoff", "Owner", "changes", None, Some("rejected"), None).unwrap(); }
+                "revoked" => auto_merge::configure(&s.conn(), &p.id, repo, "main", false).unwrap(),
+                _ => {}
+            }
+            let claim = || s.publication_checkpoint(&saved, repo, &r, None, None, Some(&epoch), true);
+            assert_eq!(claim().is_ok(), race == "stable", "{race}");
+            assert!(claim().is_err());
         }
     }
 

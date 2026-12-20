@@ -15,6 +15,7 @@ pub struct Approval {
     pub repo: String,
     pub(super) review: Item,
     signoff: Option<Item>,
+    consent: Option<String>,
 }
 
 pub(super) fn local_head(t: &Thread) -> Result<String> {
@@ -43,6 +44,7 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<Approval> {
 }
 
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
+    let consent = crate::store::auto_merge::consent(&st.store.conn(), &t.project_id)?;
     let commit = current_head(st, t).await?;
     let items = st.store.items(&t.id, None)?;
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
@@ -93,17 +95,27 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
         repo,
         review: review.clone(),
         signoff,
+        consent,
     };
-    approval.check(st, t, None)?;
+    approval.check(st, t, None, false)?;
     Ok(approval)
 }
 
 impl Approval {
+    pub(crate) fn enrollment_notice(&self) -> &'static str {
+        if self.consent.is_some() {
+            " For eligible Council drafts this also authorizes GitHub auto-merge after you mark ready. Later pushes may merge after fresh GitHub review and checks."
+        } else {
+            ""
+        }
+    }
+
     fn check(
         &self,
         st: &AppState,
         t: &Thread,
-        finish: Option<(&str, &str)>,
+        finish: Option<(&str, &str, bool)>,
+        claim: bool,
     ) -> Result<Option<Item>> {
         let branch = t.branch.as_deref().context("No worker branch")?;
         let base = t.base.as_deref().context("Missing base")?;
@@ -153,8 +165,15 @@ impl Approval {
                 git::git(wt, args)
             })?;
         }
-        st.store
-            .publication_checkpoint(t, &self.repo, &self.review, self.signoff.as_ref(), finish)
+        st.store.publication_checkpoint(
+            t,
+            &self.repo,
+            &self.review,
+            self.signoff.as_ref(),
+            finish,
+            self.consent.as_deref(),
+            claim,
+        )
     }
 }
 
@@ -166,7 +185,10 @@ pub async fn open_pr(
     closes: bool,
 ) -> Result<String> {
     let t = st.store.thread(thread_id)?;
-    let approved = capture(st, sink, &t).await?;
+    // This command is also exposed to paired devices. Only the separate
+    // desktop action or an explicitly confirmed MCP publication can opt in.
+    let mut approved = capture(st, sink, &t).await?;
+    approved.consent = None;
     publish_reviewed(st, sink, &t, &approved, title, closes, None).await
 }
 
@@ -183,7 +205,7 @@ pub(crate) async fn publish_reviewed(
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
-    let check = || approved.check(st, t, None).map(|_| ());
+    let check = || approved.check(st, t, None, false).map(|_| ());
     let result: Result<String> = async {
         check()?;
         if let Some(url) = existing {
@@ -246,7 +268,7 @@ pub(crate) async fn publish_reviewed(
             "Verified draft {url} at {sha}. Check its current head again before marking ready."
         );
         let item = approved
-            .check(st, t, Some((&url, &text)))?
+            .check(st, t, Some((&url, &text, existing.is_none())), false)?
             .context("Publication was not recorded")?;
         emit_item(sink, &item);
         emit(sink, &t.id, "pr", json!({"url": url}));
@@ -263,4 +285,81 @@ pub(crate) async fn publish_reviewed(
         );
     }
     result
+}
+
+/// Read fresh GitHub state even after submission. Never retry an ambiguous
+/// mutation or undo a maintainer's decision to turn auto-merge off.
+pub(crate) async fn auto_merge_status(st: &AppState, id: &str) -> Result<Option<&'static str>> {
+    use crate::store::auto_merge::candidate;
+    use github::auto_merge::{self, Status};
+    let t = st.store.thread(id)?;
+    let Some(url) = t.pr_url.as_deref() else {
+        return Ok(None);
+    };
+    let Some((epoch, sha, attempted)) = candidate(&st.store.conn(), id, url)? else {
+        return Ok(None);
+    };
+    github::enabled(st)?;
+    let repo = st
+        .store
+        .project(&t.project_id)?
+        .github_repo
+        .context("Missing project repository")?;
+    let target = auto_merge::Target {
+        repo: &repo,
+        url,
+        branch: t.branch.as_deref().context("Missing branch")?,
+        base: t.base.as_deref().context("Missing base")?,
+        sha: &sha,
+    };
+    let approval = if attempted {
+        None
+    } else {
+        Some(review_gate(st, &t).await?)
+    };
+    let claim = || {
+        github::enabled(st)?;
+        let a = approval
+            .as_ref()
+            .context("Already attempted. Check GitHub before taking further action.")?;
+        ensure!(
+            a.consent.as_deref() == Some(&epoch) && a.commit == sha && a.repo == repo,
+            "Consent or reviewed commit changed"
+        );
+        a.check(st, &t, None, true)?;
+        Ok(())
+    };
+    match auto_merge::check(st, &target, claim).await? {
+        Status::Pending => Ok(Some(
+            "Pending · Mark the draft ready on GitHub after checking its head.",
+        )),
+        Status::Enrolled => {
+            // Also retire a ticket when we observe a pre-existing enrollment.
+            if !attempted {
+                st.store.conn().execute("UPDATE auto_merge_draft SET attempted=1 WHERE worker=? AND epoch=? AND url=? AND attempted=0",rusqlite::params![id,epoch,url])?;
+            }
+            Ok(Some(
+                "Enrolled · GitHub controls the merge. Later pushes can remain enrolled.",
+            ))
+        }
+    }
+}
+
+pub(crate) fn start_auto_merge(st: crate::state::Shared) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+            if !st.settings().github_enabled {
+                continue;
+            }
+            let Ok(ids) = crate::store::auto_merge::pending(&st.store.conn()) else {
+                continue;
+            };
+            for id in ids {
+                // The desktop checks the same state on demand. Never notify
+                // coordinators or append repeated failures to the timeline.
+                let _ = auto_merge_status(&st, &id).await;
+            }
+        }
+    });
 }

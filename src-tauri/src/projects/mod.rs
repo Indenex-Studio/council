@@ -8,7 +8,7 @@ pub mod git;
 pub mod heartbeat;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::publish_reviewed;
+pub(crate) use publication::{auto_merge_status, publish_reviewed, start_auto_merge};
 pub mod routine;
 pub mod status;
 pub mod worker;
