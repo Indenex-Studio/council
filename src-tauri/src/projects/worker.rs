@@ -368,6 +368,9 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<Prompt>,
+    /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
+    /// response proves a durable instruction arrived (see `instructions`).
+    codex_inputs: HashMap<u64, String>,
     /// Turns the CLI may still owe: those we asked for, less those it finished. A message sent mid-turn
     /// can start its own turn before we read the result of the one before.
     turns_due: u32,
@@ -404,6 +407,7 @@ impl Ctx {
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
+            codex_inputs: HashMap::new(),
             turns_due: 0,
             spec: spec.clone(),
         }
@@ -476,9 +480,6 @@ impl Ctx {
     fn apply(&mut self, e: BackendEvent) {
         if matches!(e, BackendEvent::TurnDone { .. }) {
             self.turns_due = self.turns_due.saturating_sub(1);
-            if !self.cloud && self.kind == BackendKind::Codex {
-                super::instructions::turn_finished(&self.st, &self.thread_id, self.generation);
-            }
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
@@ -878,10 +879,12 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
             }
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
+                ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text)?)).await?;
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 ctx.turns_due += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
@@ -994,6 +997,13 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
         // A response to one of our requests.
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
+            if let Some(input) = ctx.codex_inputs.remove(&id) {
+                // Accepted into a turn (start or steer). A rejected request leaves it unread,
+                // so it is retried once this process ends.
+                if v.get("error").is_none() && !ctx.cloud {
+                    super::instructions::echoed(&ctx.st, &ctx.thread_id, &input);
+                }
+            }
             if id == ctx.init_id {
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
@@ -1232,6 +1242,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: vec![],
+        codex_inputs: HashMap::new(),
         turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

@@ -19,7 +19,7 @@ handoff. Cloud workers keep their existing durable FIFO and are not enrolled.
 | --- | --- | --- |
 | `pending` | Recorded, not yet handed over (or waiting for a retry) | `handed` when due |
 | `handed` | Given to the CLI for one attempt; claimed atomically, once | `consumed`, or back to `pending` |
-| `consumed` | The worker read it: Claude echoed it (`--replay-user-messages`, matched by a marker), or a Codex turn finished | final |
+| `consumed` | The worker read it: Claude echoed it (`--replay-user-messages`, matched by a marker), or Codex accepted the exact `turn/start` or `turn/steer` request that carried it | final |
 | `superseded` | A newer message with the same `key` replaced it, or its `for_commit` went stale | final |
 | `cancelled` | The worker is done or can't take instructions | final |
 | `failed` | Not read after `max_attempts` (3); the coordinator gets one note | final |

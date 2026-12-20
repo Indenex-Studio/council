@@ -11,7 +11,8 @@
 //! * `pending` → `handed` is claimed atomically, once per attempt, so only one caller hands a
 //!   given attempt to the worker.
 //! * `handed` → `consumed` only on proof the worker read it: Claude echoes each user message it
-//!   accepts (`--replay-user-messages`), matched by the instruction's marker; Codex finishes a turn.
+//!   accepts (`--replay-user-messages`), matched by the instruction's marker; Codex accepts the
+//!   exact `turn/start` or `turn/steer` request that carried it.
 //! * A `handed` row whose process is gone (exit, crash, Council restart) goes back to `pending`
 //!   with exponential backoff, or to `failed` after `max_attempts`, with one note to the coordinator.
 //!   The redelivered text says it is a redelivery, so a worker that had already acted on it can
@@ -241,7 +242,7 @@ fn requeue_in(c: &Connection, id: &str, error: &str, now: i64) -> Result<Option<
     Ok(Some(phase.into()))
 }
 
-/// Proof the worker read it: Claude's echo carries the marker.
+/// Proof the worker read it: the text Claude echoed, or Codex accepted, carries the marker.
 pub fn echoed(st: &AppState, thread_id: &str, text: &str) {
     let Some(start) = text.rfind("[instruction ins-") else { return };
     let Some(end) = text[start..].find(']') else { return };
@@ -252,14 +253,7 @@ pub fn echoed(st: &AppState, thread_id: &str, text: &str) {
                        WHERE id=?1 AND thread_id=?2 AND phase='handed'", params![id, thread_id, now_ms()]);
 }
 
-/// Codex gives no echo. A finished turn of the process that received it is the proof.
-pub fn turn_finished(st: &AppState, thread_id: &str, generation: i64) {
-    let c = st.store.conn();
-    if init(&c).is_err() { return; }
-    let _ = c.execute("UPDATE worker_instructions SET phase='consumed', updated_at=?3
-                       WHERE thread_id=?1 AND phase='handed' AND handed_generation=?2",
-        params![thread_id, generation, now_ms()]);
-}
+static CURSOR: LazyLock<StdMutex<String>> = LazyLock::new(Default::default);
 
 // One handoff at a time per worker keeps FIFO order across concurrent callers.
 static PUMPS: LazyLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
@@ -356,8 +350,9 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     let handed: Vec<Instruction> = {
         let c = st.store.conn();
         if init(&c).is_err() { return; }
-        let Ok(mut q) = c.prepare("SELECT * FROM worker_instructions WHERE phase='handed' ORDER BY seq LIMIT ?1") else { return };
-        q.query_map([PAGE], row).map(|r| r.flatten().collect()).unwrap_or_default()
+        // Only in-flight handoffs, so few. No limit: live ones must not hide orphans.
+        let Ok(mut q) = c.prepare("SELECT * FROM worker_instructions WHERE phase='handed' ORDER BY seq") else { return };
+        q.query_map([], row).map(|r| r.flatten().collect()).unwrap_or_default()
     };
     let live: HashMap<String, i64> = st.workers.lock().await.iter().map(|(id, r)| (id.clone(), r.generation())).collect();
     for i in handed {
@@ -374,14 +369,34 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
             }
         }
     }
-    let due: Vec<String> = {
-        let c = st.store.conn();
-        let Ok(mut q) = c.prepare("SELECT DISTINCT thread_id FROM worker_instructions WHERE phase='pending' AND next_at<=?1 LIMIT ?2") else { return };
-        q.query_map(params![now, PAGE], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
-    };
+    // Workers that stay stopped keep their rows pending. Walk the due workers from a rotating
+    // cursor, so a full page of waiting ones can't hide the rest.
+    let after = CURSOR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let due = due_page(st, now, &after);
+    let next = if (due.len() as i64) < PAGE { String::new() } else { due.last().cloned().unwrap_or_default() };
+    let mut due = due;
+    if (due.len() as i64) < PAGE && !after.is_empty() {
+        // Wrap around once to the workers before the cursor.
+        let room = PAGE as usize - due.len();
+        due.extend(due_page(st, now, "").into_iter().filter(|id| id.as_str() <= after.as_str()).take(room));
+    }
+    *CURSOR.lock().unwrap_or_else(|p| p.into_inner()) = next;
     for thread_id in due {
+        if st.store.thread(&thread_id).is_err() {
+            // The worker was deleted: nothing can deliver these.
+            let _ = st.store.conn().execute("UPDATE worker_instructions SET phase='cancelled', last_error='The worker was deleted', updated_at=?2
+                                             WHERE thread_id=?1 AND phase IN ('pending','handed')", params![thread_id, now]);
+            continue;
+        }
         pump(st, sink, &thread_id, false).await;
     }
+}
+
+fn due_page(st: &AppState, now: i64, after: &str) -> Vec<String> {
+    let c = st.store.conn();
+    let Ok(mut q) = c.prepare("SELECT DISTINCT thread_id FROM worker_instructions WHERE phase='pending' AND next_at<=?1
+                               AND thread_id>?2 ORDER BY thread_id LIMIT ?3") else { return vec![] };
+    q.query_map(params![now, after, PAGE], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
 }
 
 /// Called when a local worker process has ended and been unregistered.
@@ -648,5 +663,65 @@ mod tests {
         st.store.set_thread_status(&t.id, "done", None).unwrap();
         pump(&st, &sink, &t.id, false).await;
         assert_eq!(phase_of(&st, &late.id), "cancelled");
+    }
+
+    /// Codex: only the response to the request that carried the instruction counts. A turn that
+    /// was already running when it was sent, and ends without accepting it, does not.
+    #[tokio::test]
+    async fn codex_consumes_only_on_the_accepting_request() {
+        let (_home, st, sink, _, proj) = crate::projects::tests::setup(false);
+        let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+        let n = super::super::NewThread { project_id: proj.id.clone(), title: "Docs".into(), task: "Write docs".into(),
+            account_id: a.id, profile: "edit_in_worktree".into(), model: None, created_by: "user".into(), issue: None,
+            visual: false, cloud: false, device: None, start_from: None };
+        let t = super::super::start_thread(st.clone(), sink.clone(), n).await.unwrap();
+        wait_until("the first turn asks for approval", || st.store.thread(&t.id).unwrap().status == "waiting_for_you").await;
+        let t = st.store.thread(&t.id).unwrap();
+        // Mid-turn: sent as turn/steer, which this fake never answers.
+        let ask = |text: &'static str| Request { sender: "Coordinator", text, ..Default::default() };
+        let (_, steered) = issue(&st, &sink, &t, &ask("ignored steer")).await.unwrap();
+        assert_eq!(steered.phase, "handed");
+        let approval = st.store.items(&t.id, None).unwrap().into_iter().rev()
+            .find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).unwrap();
+        super::super::answer(&st, &t.id, &approval.id, true, false).await.unwrap();
+        wait_until("the turn ends", || st.store.thread(&t.id).unwrap().status == "idle").await;
+        assert_eq!(phase_of(&st, &steered.id), "handed", "the earlier turn's end is no proof");
+        // Idle: a new turn/start whose response accepts it.
+        let (_, started) = issue(&st, &sink, &t, &ask("start a new turn")).await.unwrap();
+        wait_until("accepted", || phase_of(&st, &started.id) == "consumed").await;
+        assert_eq!(phase_of(&st, &steered.id), "handed");
+        // When the process ends the unaccepted one goes back for another attempt.
+        super::super::stop_and_wait(&st, &t.id).await;
+        wait_until("requeued", || phase_of(&st, &steered.id) == "pending").await;
+    }
+
+    /// A page of workers that stay stopped can't hide others, and a deleted worker's rows close.
+    #[tokio::test]
+    async fn reconcile_pages_past_waiting_workers() {
+        let (_home, st, sink, _, proj) = crate::projects::tests::setup(false);
+        let mut ids = vec![];
+        for n in 0..(PAGE + 6) {
+            let t = st.store.create_thread(&proj.id, "T", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+            st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+            let t = st.store.thread(&t.id).unwrap();
+            let text = format!("instruction {n}");
+            let i = issue_in(&mut st.store.conn(), &t, &Request { sender: "Coordinator", text: &text, ..Default::default() }, 0).unwrap().instruction;
+            // Already tried once, so background delivery waits for the worker.
+            st.store.conn().execute("UPDATE worker_instructions SET attempts=1 WHERE id=?1", [&i.id]).unwrap();
+            ids.push((t.id.clone(), i.id));
+        }
+        // Delete workers spread across the order; their rows must still be reached.
+        let mut sorted: Vec<_> = ids.iter().map(|(t, _)| t.clone()).collect();
+        sorted.sort();
+        let gone = [sorted[0].clone(), sorted[sorted.len() - 1].clone()];
+        for g in &gone {
+            st.store.conn().execute("DELETE FROM threads WHERE id=?1", [g]).unwrap();
+        }
+        reconcile(&st, &sink).await;
+        reconcile(&st, &sink).await;
+        for (t, i) in &ids {
+            let want = if gone.contains(t) { "cancelled" } else { "pending" };
+            assert_eq!(phase_of(&st, i), want);
+        }
     }
 }
