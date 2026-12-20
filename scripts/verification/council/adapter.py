@@ -1,4 +1,4 @@
-"""Council shadow planner for Verification v1. Only Git metadata is inspected."""
+"""Council shadow planner for Verification v1. Read local Git objects only."""
 
 import argparse
 from dataclasses import asdict, dataclass
@@ -169,13 +169,19 @@ def select_checks(paths, *, diverged=False, structural=False):
                     "src/App.svelte", "src/views/Settings.svelte", "src-tauri/src/settings.rs",
                     "src-tauri/src/mcp/setup.rs", "src-tauri/src/mcp/tools.rs"):
             return full("Update controls, IPC bindings or desktop-only restrictions changed.")
-        if (path in ("src/lib/remote.svelte.ts", "src/lib/RemoteSettings.svelte", "public/sw.js")
-                or path.startswith("src-tauri/src/remote/") and path.endswith(".rs")):
-            require("Remote, command or client IPC contract changed.",
-                    "remote.dispatch", "rust.integration", "frontend.build",
-                    "native.build", "security.review")
-        elif (path.startswith("src-tauri/src/store/") and path.endswith(".rs")
-              or path in ("src-tauri/src/backup.rs", "src-tauri/src/paths.rs")):
+        if (path.startswith(("src-tauri/src/backends/", "src-tauri/src/projects/",
+                             "src-tauri/src/remote/", "src-tauri/src/mcp/",
+                             "src-tauri/src/github/", "src-tauri/src/artifacts/"))
+                or path in ("src-tauri/src/store/signoff.rs", "src-tauri/src/devices.rs",
+                            "src-tauri/src/backup.rs", "src-tauri/src/paths.rs",
+                            "src-tauri/src/runners.rs", "src-tauri/src/node.rs",
+                            "src-tauri/src/setup.rs", "src-tauri/src/selftest.rs",
+                            "src/lib/remote.svelte.ts", "src/lib/RemoteSettings.svelte",
+                            "src/lib/DecisionCard.svelte", "src/lib/Markdown.svelte",
+                            "src/lib/markdown.ts", "src/lib/ArtifactPreview.svelte",
+                            "src/lib/FilePreview.svelte", "public/sw.js")):
+            return full("Security-sensitive execution, access or rendering boundary changed.")
+        if path.startswith("src-tauri/src/store/") and path.endswith(".rs"):
             require("Persistent data or schema changed.",
                     "store.migrations", "rust.integration", "native.build",
                     "frontend.build", "security.review")
@@ -287,21 +293,28 @@ def inspect_revisions(repo, base, head, candidate):
         raise Deferred("Candidate must be a tree or commit.")
 
     views = {pin: snapshot(repo, pin) for pin in dict.fromkeys((base, head, ancestor, tree))}
+    comparisons = [(views[base], views[head]), (views[ancestor], views[head]),
+                   (views[base], views[tree])]
+    return tree, select_snapshots(comparisons, diverged=ancestor != base), views[tree]
+
+
+def select_snapshots(comparisons, *, diverged=False):
     changed = set()
     structural = False
-    for before, after in ((base, head), (ancestor, head), (base, tree)):
-        left, right = views[before], views[after]
+    for left, right in comparisons:
         for path in left.keys() | right.keys():
             if left.get(path) == right.get(path):
                 continue
             if (path not in left or path not in right
                     or left[path][:6] != right[path][:6]
                     or not left[path].startswith((b"100644 blob ", b"100755 blob "))
+                    or (left[path].startswith(b"100755 ")
+                        and (path.startswith(b"docs/") or path.endswith(b".md")))
                     or not re.fullmatch(rb"[a-zA-Z0-9_./@-]+", path)):
                 structural = True
             else:
                 changed.add(path.decode("ascii"))
-    return tree, select_checks(changed, diverged=ancestor != base, structural=structural)
+    return select_checks(changed, diverged=diverged, structural=structural)
 
 
 PROFILE_KEYS = ("environment", "toolchain", "dependencies")
@@ -311,6 +324,57 @@ def pinned_digest(name, value):
     if not value or not re.fullmatch("sha256:[0-9a-f]{64}", value) or not int(value[7:], 16):
         raise Deferred(f"Missing or invalid {name} digest.")
     return value
+
+
+# The only reviewed programs for this projection. A later generator may
+# read additional files even when its own blob is unchanged across two runs.
+DISPATCH_GENERATORS = {
+    "898b4a067a30c50b171911ffffec7917ea935ac8835d27d03b67fd08e8d6c6ee",  # 6100034d
+    "aeadff6ed47dd9a2707e47b9fc519b27bdf61c18bc9770a5e8c9bcf1bdba017c",  # ae45653d
+}
+
+
+def dispatch_key(repo, entries, policy, profile):
+    """Compare only the standalone generator check on isolated raw inputs."""
+    recipe = RECIPES["remote.dispatch"]
+    if (recipe.argv != ("python3", "-I", "-B", "scripts/gen-remote-dispatch.py", "--check")
+            or recipe.cwd != "." or recipe.dependencies or recipe.inputs != REMOTE):
+        return None
+    if any(not info.startswith((b"100644 blob ", b"100755 blob "))
+           or path.split(b"/")[-1] == b".gitattributes"
+           for path, info in entries.items()):
+        return None
+    files = {}
+    for path in REMOTE:
+        info = entries.get(path.encode(), b"")
+        if not info.startswith(b"100644 blob "):
+            return None
+        oid = info.split()[2].decode("ascii")
+        raw = git(repo, "cat-file", "blob", oid)
+        content = hashlib.sha256(raw).hexdigest()
+        if path == REMOTE[0] and content not in DISPATCH_GENERATORS:
+            return None
+        files[path] = {"mode": "100644", "sha256": content}
+    source = {"scope": "council.dispatch.v1", "repository": REPOSITORY, "files": files}
+    return digest(inputs_for("remote.dispatch", source, policy, profile, {}))
+
+
+def advisory(repo, tree, entries, plan, profile):
+    """Separate local diagnostic. Never feed these keys into a v1 plan or result."""
+    required = [check["check_id"] for check in plan["required_checks"]]
+    keys = {}
+    if "remote.dispatch" in required:
+        key = dispatch_key(repo, entries, plan["policy_revision"], profile)
+        if key is not None:
+            keys["remote.dispatch"] = key
+    return {
+        "advisory_only": True,
+        "aggregate": digest({"plan": plan, "git_tree": tree, "profile": profile}),
+        "integration_candidate": plan["integration_candidate"],
+        "git_tree": tree,
+        "required_checks": required,
+        "independent_input_keys": keys,
+    }
 
 
 class Parser(argparse.ArgumentParser):
@@ -323,10 +387,12 @@ def parse_args(argv):
     parser = Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("recipes", help="describe fixed recipes without running them")
-    plan = commands.add_parser("plan", allow_abbrev=False, help="inspect local Git objects")
-    plan.add_argument("--repo", action="append", help="trusted local Council repository root")
-    for name in ("base", "head", "candidate", "policy-revision", *PROFILE_KEYS):
-        plan.add_argument("--" + name, action="append", metavar="PIN")
+    for command, help_text in (("plan", "emit a v1 plan"),
+                               ("advisory", "compare component inputs outside v1")):
+        sub = commands.add_parser(command, allow_abbrev=False, help=help_text)
+        sub.add_argument("--repo", action="append", help="trusted local Council repository root")
+        for name in ("base", "head", "candidate", "policy-revision", *PROFILE_KEYS):
+            sub.add_argument("--" + name, action="append", metavar="PIN")
     return parser.parse_args(argv)
 
 
@@ -344,11 +410,14 @@ def main(argv=None):
             print(json.dumps({k: asdict(v) for k, v in RECIPES.items()}, indent=2))
             return 0
         base, head, candidate = pin("base"), pin("head"), pin("candidate")
-        tree, reasons = inspect_revisions(pin("repo") or ".", base, head, candidate)
+        repo = pin("repo") or "."
+        tree, reasons, entries = inspect_revisions(repo, base, head, candidate)
         policy = pinned_digest("policy revision", pin("policy_revision"))
         required = [name for name in RECIPES if name in reasons]
         profile = {name: pinned_digest(name, pin(name)) for name in PROFILE_KEYS}
         document = _plan(base, head, candidate, tree, policy, profile, reasons)
+        if args.command == "advisory":
+            document = advisory(repo, tree, entries, document, profile)
     except Deferred as exc:
         reason = str(exc)
     except (OSError, ValueError, subprocess.SubprocessError):

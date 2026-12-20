@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -24,9 +25,9 @@ TREE = "4f58fd8f745d31bcc8086fc4d0a20f295fa390f5"
 ANCESTOR = "6e9e121435fa98126f341ca1e4dcf2f07d52d0b8"
 T199 = "8190d326fa1348724210f754a79a8094839ee63b"
 ALL = set(a.RECIPES)
-# Linear, one-file Markdown.svelte edit from Studio history.
-UI_HEAD = "75728d9a3ca790648bdbcc05a05b6a28331a854a"
-UI = {"base": "f8bc1d379de1fba1ffb7c0f357f8e47f8b0ed7c5",
+# Linear Ask UI change including its mounted test, from Studio history.
+UI_HEAD = "67c8cb6546f8c47b4c832d4aaa2aa53fd54fbf17"
+UI = {"base": "5b401fa4319ff06df166abde5acfbee4d8d5ce5e",
       "head": UI_HEAD, "candidate": UI_HEAD}
 
 
@@ -45,10 +46,10 @@ def invoke(*args):
     return code, out.getvalue(), err.getvalue()
 
 
-def observe(**changes):
+def observe(command="plan", **changes):
     flags = [arg for key, value in (PINS | changes).items()
              if value is not None for arg in ("--" + key, value)]
-    return invoke("plan", "--repo", str(ROOT), *flags)
+    return invoke(command, "--repo", str(ROOT), *flags)
 
 
 def fingerprints(plan):
@@ -66,13 +67,9 @@ class Selection(unittest.TestCase):
             "docs/samples/claude-chat.jsonl": backend,
             "src-tauri/tests/fakes/fake_gh.sh": backend,
             "src/lib/chat.mounted.test.ts": client,
-            "src/lib/Markdown.svelte": native | {"frontend.build"},
-            "src-tauri/src/projects/routine.rs": native | backend,
-            "src-tauri/src/projects/worker.rs": native | backend,
-            "src-tauri/src/remote/mod.rs": native | backend | {"frontend.build"},
-            "src/lib/remote.svelte.ts": native | backend | {"frontend.build"},
+            "src/views/Ask.svelte": native | {"frontend.build"},
+            "src-tauri/src/chats.rs": native | backend,
             "src-tauri/src/store/schema.rs": ALL - {"release.verify"},
-            "src-tauri/src/store/signoff.rs": ALL - {"release.verify"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
@@ -91,6 +88,10 @@ class Selection(unittest.TestCase):
                      "src/lib/api.svelte.ts", "src/lib/devmock.ts", "src/views/Settings.svelte",
                      "src-tauri/src/settings.rs", "src-tauri/src/mcp/tools.rs",
                      "scripts/release.sh", ".github/workflows/release.yml", "unknown.file",
+                     "src-tauri/src/projects/routine.rs", "src-tauri/src/projects/worker.rs",
+                     "src-tauri/src/remote/mod.rs", "src-tauri/src/store/signoff.rs",
+                     "src/lib/remote.svelte.ts", "src/lib/Markdown.svelte",
+                     "docs/verification/v1/verify.py", "docs/AGENTS.md",
                      "scripts/verification/council/adapter.py", "src-tauri/src/remote/foo.bin"):
             with self.subTest(path=path):
                 self.assertEqual(set(a.select_checks({path, "README.md"})), ALL)
@@ -199,7 +200,7 @@ class Planner(unittest.TestCase):
 
     def test_linear_candidate_and_exclusions(self):
         plan = self.successful(**UI)
-        self.assertEqual(set(fingerprints(plan)), set(a.select_checks({"src/lib/Markdown.svelte"})))
+        self.assertEqual(set(fingerprints(plan)), set(a.select_checks({"src/views/Ask.svelte"})))
         self.assertTrue(plan["exclusions"])
 
     def test_candidate_cannot_remove_proposal_or_supply_policy(self):
@@ -264,6 +265,107 @@ class Planner(unittest.TestCase):
         validator.validate(self.successful())
         validator.validate(self.successful(candidate=TREE))
         validator.validate(self.successful(**UI))
+
+
+class ShadowInputs(unittest.TestCase):
+    def setUp(self):
+        self.entries = a.snapshot(ROOT, TREE)
+        self.profile = {name: PINS[name] for name in a.PROFILE_KEYS}
+
+    def key(self, entries):
+        return a.dispatch_key(ROOT, entries, PINS["policy-revision"], self.profile)
+
+    def report(self, **pins):
+        code, out, err = observe("advisory", **pins)
+        self.assertEqual((code, err), (0, ""))
+        return json.loads(out)
+
+    def test_prose_controls_and_mixed_changes(self):
+        # In-memory Git entries. No commands, embedded code or executable bits.
+        def prose(text):
+            data = text.encode()
+            oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+            return b"100644 blob " + oid.encode()
+
+        old = self.entries | {b"README.md": prose("# Council\n\nCouncil runs on Linux.\n")}
+        edit = old | {b"README.md": prose("# Council\n\nCouncil is a Linux desktop app.\n")}
+        added = old | {b"docs/overview.md": prose("# Overview\n\nChats belong to projects.\n")}
+        self.assertEqual(a.select_snapshots([(old, edit)]), {})
+        # The addition stays mandatory under the structural fallback.
+        self.assertEqual(set(a.select_snapshots([(old, added)])), ALL)
+        original = self.key(old)
+        self.assertIsNotNone(original)
+        self.assertEqual(self.key(edit), original)
+        self.assertEqual(self.key(added), original)
+        for path in (b"package.json", b".github/workflows/release.yml",
+                     b"src-tauri/src/projects/routine.rs", b"scripts/verification/policy.py"):
+            mixed = edit | {path: edit[b"README.md"]}
+            self.assertEqual(set(a.select_snapshots([(old, mixed)])), ALL)
+        for path, mode in ((b"README.md", b"100755"), (b"README.md", b"120000"),
+                           (b"docs/samples/example.jsonl", b"100755")):
+            before = {path: mode + old[b"README.md"][6:]}
+            after = {path: mode + edit[b"README.md"][6:]}
+            self.assertEqual(set(a.select_snapshots([(before, after)])), ALL)
+
+    def test_exact_aggregate_does_not_follow_component_key(self):
+        commit, tree = self.report(), self.report(candidate=TREE)
+        self.assertTrue(commit["advisory_only"])
+        self.assertEqual(set(commit["required_checks"]), ALL)
+        self.assertNotEqual(commit["aggregate"], tree["aggregate"])
+        keys = commit["independent_input_keys"]
+        self.assertEqual(set(keys), {"remote.dispatch"})
+        self.assertEqual(keys, tree["independent_input_keys"])
+        for name in ("policy-revision", *a.PROFILE_KEYS):
+            altered = self.report(**{name: fixture("different")})
+            self.assertNotEqual(altered["independent_input_keys"], keys)
+            self.assertNotEqual(altered["aggregate"], commit["aggregate"])
+        self.assertEqual(observe("advisory", environment=None)[:2], (2, ""))
+
+    def test_remote_inputs_must_be_complete_and_reviewed(self):
+        original = self.key(self.entries)
+        self.assertIsNotNone(original)
+        other = self.entries[b"README.md"]
+        generator, commands, output = (p.encode() for p in a.REMOTE)
+        for path in (commands, output):
+            changed = self.key(self.entries | {path: other})
+            self.assertIsNotNone(changed)
+            self.assertNotEqual(changed, original)
+        for path in (generator, commands, output):
+            missing = self.entries.copy()
+            del missing[path]
+            self.assertIsNone(self.key(missing))
+            self.assertIsNone(self.key(self.entries | {path: b"120000" + other[6:]}))
+        self.assertIsNone(self.key(self.entries | {generator: other}))
+        self.assertIsNone(self.key(self.entries | {b"src-tauri/.gitattributes": other}))
+        changed = replace(a.RECIPES["remote.dispatch"], argv=("python3", "other.py"))
+        with patch.dict(a.RECIPES, {"remote.dispatch": changed}):
+            self.assertIsNone(self.key(self.entries))
+
+    def test_release_inputs_keep_all_requirements(self):
+        # Use real older manifest blobs. The standalone Remote input set is
+        # unchanged even though these inputs invalidate build assumptions.
+        old = a.snapshot(ROOT, "ea0dd3bcac0f9624b780dae28efd5b1d54af4ef5")
+        manifests = (b"package.json", b"package-lock.json", b"src-tauri/Cargo.toml",
+                     b"src-tauri/Cargo.lock", b"src-tauri/tauri.conf.json")
+        changed = self.entries | {p: old[p] for p in manifests}
+        self.assertTrue(all(changed[p] != self.entries[p] for p in manifests))
+        self.assertEqual(set(a.select_snapshots([(self.entries, changed)])), ALL)
+        self.assertEqual(self.key(self.entries), self.key(changed))
+
+    def test_real_prose_edit(self):
+        edit = "77bd4e9b37ce36975ee5af24e943d4e952fdab38"
+        report = self.report(base="7e9935325e13cd02dc03faa2890535a3ef5396bb",
+                             head=edit, candidate=edit)
+        self.assertEqual(report["required_checks"], [])
+        self.assertEqual(report["independent_input_keys"], {})
+
+    def test_t199_when_local(self):
+        try:
+            a.git(ROOT, "cat-file", "-t", T199)
+        except a.Deferred:
+            self.skipTest("Optional local T199 history is needed")
+        report = self.report(base=BASE, head=T199, candidate=T199)
+        self.assertEqual(set(report["required_checks"]), ALL)
 
 
 def measure():
