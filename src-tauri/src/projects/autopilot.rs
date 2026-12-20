@@ -447,17 +447,28 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
 }
 
 /// Send a handoff message (commit request, correction, reminder). Sending starts the thread's
-/// next turn, so the planner holds it while every worker slot is taken. That is not a failure:
-/// the thread is remembered and advanced again on the next slot release (`take_held`), instead
-/// of waiting for a heartbeat reconcile.
-async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str) -> Result<()> {
+/// next turn, so the planner refuses it while every worker slot is taken. That is not a failure:
+/// once the caller's claim is released (`undo`, so a retry can claim again), the thread is
+/// remembered and advanced again on the next slot release (`take_held`), instead of waiting for
+/// a heartbeat reconcile. Other refusals keep the old path (the heartbeat).
+async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: impl FnOnce()) -> Result<()> {
     let sent = super::send(st.clone(), sink.clone(), id, text, "Council").await;
     if let Err(e) = &sent {
-        if held_by_planner(e) {
+        undo();
+        if slot_hold(e, id) {
             hold(st, sink, id);
         }
     }
     sent
+}
+
+/// The planner refused this thread only because every worker slot was taken.
+fn slot_hold(e: &anyhow::Error, id: &str) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<crate::orchestration::dispatch::Held>()).any(|h| {
+        serde_json::from_str::<Value>(&h.0).ok().and_then(|v| {
+            v.as_array()?.iter().find(|b| b["id"] == id).map(|b| b["reason"] == "parallel_limit")
+        }).unwrap_or(false)
+    })
 }
 
 /// Remember a held thread for the next slot release. A slot that freed between the planner's
@@ -486,10 +497,6 @@ fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
 pub(crate) struct Held {
     waiting: std::collections::HashSet<String>,
     retried: std::collections::HashSet<String>,
-}
-
-fn held_by_planner(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())
 }
 
 /// Threads whose handoff message waited for a slot, to advance now that one is free.
@@ -526,7 +533,7 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         return;
     }
     if let Err(e) = advance_worker(st, sink, &t).await {
-        if held_by_planner(&e) {
+        if slot_hold(&e, &t.id) {
             eprintln!("council: autonomous handoff for thread {} waits for a free worker slot", t.number);
         } else {
             eprintln!("council: autonomous handoff for thread {} skipped: {e:#}", t.number);
@@ -550,10 +557,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
                 let text = "Your turn ended with uncommitted changes. Commit the finished work on this branch (or discard what doesn't belong) so Council can send it for independent review.";
-                if let Err(e) = send_step(st, sink, &t.id, text).await {
-                    release(st, &t.id, &head, "commit");
-                    return Err(e);
-                }
+                send_step(st, sink, &t.id, text, || release(st, &t.id, &head, "commit")).await?;
                 complete(st, &t.id, &head, "commit");
             } else if answered_without_change(st, t, &head, "commit") {
                 return escalate(st, sink, t, &head, "it still has uncommitted changes after being asked to commit them").await;
@@ -624,10 +628,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 for finding in &findings {
                     text.push_str(&format!("\n- {finding}"));
                 }
-                if let Err(e) = send_step(st, sink, &t.id, &text).await {
-                    release(st, &t.id, &head, "correct");
-                    return Err(e);
-                }
+                send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
                 complete(st, &t.id, &head, "correct");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if answered_without_change(st, t, &head, "correct") {
@@ -804,9 +805,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     }
     if claim(st, &r.id, "", "remind", None).unwrap_or(false) {
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
-        if send_step(st, sink, &r.id, text).await.is_err() {
-            release(st, &r.id, "", "remind");
-        } else {
+        if send_step(st, sink, &r.id, text, || release(st, &r.id, "", "remind")).await.is_ok() {
             complete(st, &r.id, "", "remind");
         }
     } else if completed_at(st, &r.id, "", "remind").is_some_and(|at| r.updated_at.is_some_and(|u| u > at))
