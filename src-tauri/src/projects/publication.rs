@@ -42,12 +42,24 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<Approval> {
     capture(st, &st.sink(), t).await
 }
 
+fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
+    if crate::orchestration::dispatch::review_mode(&st.store,t)? == "require" {
+        let d=review.data.as_ref().context("Missing review data")?;
+        ensure!(matches!(d["by_backend"].as_str(), Some("claude" | "codex") if d["by_backend"] != t.backend),"An independent provider must review this commit");
+    }
+    if crate::orchestration::dispatch::critical(&st.store,t)? {
+        crate::orchestration::dispatch::critical_verdicts(&st.store,t,head)?;
+    }
+    Ok(())
+}
+
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
     let commit = current_head(st, t).await?;
     let items = st.store.items(&t.id, None)?;
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
     let review =
         latest("review").context("No review yet: start a read-only reviewer on this branch")?;
+    enforce(st,t,&commit,review)?;
     let d = review.data.as_ref().context("Missing review data")?;
     ensure!(
         d["invalidated"] != true,
@@ -153,6 +165,7 @@ impl Approval {
                 git::git(wt, args)
             })?;
         }
+        enforce(st,t,&self.commit,&self.review)?;
         st.store
             .publication_checkpoint(t, &self.repo, &self.review, self.signoff.as_ref(), finish)
     }

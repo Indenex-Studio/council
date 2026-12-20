@@ -110,6 +110,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     if let Some(s) = &spec.system_append {
         a.extend(["--append-system-prompt".into(), s.clone()]);
     }
+    if let Some(e) = &spec.effort {
+        a.extend(["--effort".into(), e.clone()]);
+    }
     if let Some(m) = &spec.model {
         a.extend(["--model".into(), m.clone()]);
     }
@@ -399,6 +402,8 @@ mod tests {
         s.resume = Some("abc".into());
         s.new_session_id = Some("ignored".into());
         s.model = Some("sonnet".into());
+        s.effort = Some("high".into());
+        assert_eq!(after(&args(&plan(&s)), "--effort"), Some("high"));
         let a = args(&plan(&s));
         assert!(!a.contains(&"--input-format".to_string()));
         assert_eq!(after(&a, "--resume"), Some("abc"));

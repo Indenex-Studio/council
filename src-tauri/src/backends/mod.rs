@@ -99,6 +99,8 @@ pub struct LaunchSpec {
     pub extra_dirs: Vec<PathBuf>,
     pub system_append: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
+    pub route_reason: Option<String>,
     pub mcp: Option<McpLaunch>,
     /// Session/thread id to resume.
     pub resume: Option<String>,
@@ -129,6 +131,8 @@ pub struct LaunchSpec {
     pub repo_settings: bool,
     /// Runs on another computer (Settings → Devices).
     pub remote: Option<RemoteTarget>,
+    /// Verified on the execution host. Shared by the process and permission builders.
+    pub(crate) checkout: Option<Box<crate::projects::workspace::Checkout>>,
     /// Chat seat in a project group chat: may read (never change) the repo it runs in.
     pub read_repo: bool,
     /// May search the web and read any page (Claude WebSearch + WebFetch; Codex `web_search="live"`, which
@@ -153,6 +157,8 @@ impl LaunchSpec {
             extra_dirs: vec![],
             system_append: None,
             model: None,
+            effort: None,
+            route_reason: None,
             mcp: None,
             resume: None,
             new_session_id: None,
@@ -169,6 +175,7 @@ impl LaunchSpec {
             repo_settings: false,
             read_repo: false,
             remote: None,
+            checkout: None,
             web_research: false,
             env_extra: vec![],
             device_tools: None,
@@ -196,12 +203,19 @@ impl CommandPlan {
         self.spawn_checked(|| Ok(())).await
     }
 
-    pub async fn spawn_checked(&self, check: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<tokio::process::Child> {
+    /// A guard returned by the check serializes the actual spawn with Stop.
+    /// Release it before any I/O or retry delay and reacquire on each attempt.
+    pub async fn spawn_checked<G>(&self, check: impl Fn() -> anyhow::Result<G>) -> anyhow::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
-            check()?;
-            match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            let mut command = self.to_command();
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let spawned = {
+                let _guard = check()?;
+                command.spawn()
+            };
+            match spawned {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -238,10 +252,13 @@ impl CommandPlan {
 }
 
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
-    let p = match spec.account.kind {
+    let mut p = match spec.account.kind {
         BackendKind::Claude => claude::plan(spec),
         BackendKind::Codex => codex::plan(spec),
     };
+    if spec.role == Role::Worker {
+        p.env_remove.extend(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"].map(String::from));
+    }
     match &spec.remote {
         Some(r) => remote_plan(spec, p, r),
         None => p,
@@ -260,10 +277,11 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         BackendKind::Codex => "codex",
     };
     let req = serde_json::json!({
-        "op": "run",
+        "op": "run_worker",
+        "checkout": spec.checkout,
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        "cwd": r.cwd,
+        "cwd": spec.cwd,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -274,8 +292,6 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
-    /// The working folder there.
-    pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
 }

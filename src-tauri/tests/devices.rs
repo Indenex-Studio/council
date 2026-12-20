@@ -2,7 +2,8 @@
 //! of that computer's checkout, and it runs like a local one. The "other computer" is this one with
 //! a separate home folder, reached through a stand-in for ssh (tests/fakes/fake_ssh.sh).
 
-use council_lib::backends::BackendKind;
+use council_lib::backends::{self, codex, BackendKind};
+use serde_json::{json, Value};
 use council_lib::chats::Sink;
 use council_lib::devices::{self, DeviceConfig};
 use council_lib::paths::Paths;
@@ -38,11 +39,11 @@ async fn worker_runs_on_another_computer() {
     git(&seed, &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "init"]);
     git(&seed, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&seed, &["push", "-q", "origin", "main"]);
-    let lap_home = t.path().join("laptop-home");
+    let lap_home = t.path().join("Linux Laptop");
     std::fs::create_dir_all(&lap_home).unwrap();
-    git(&lap_home, &["clone", "-q", origin.to_str().unwrap(), "Hearthwood"]);
-    git(&lap_home.join("Hearthwood"), &["config", "user.email", "t@x"]);
-    git(&lap_home.join("Hearthwood"), &["config", "user.name", "t"]);
+    git(&lap_home, &["clone", "-q", origin.to_str().unwrap(), "Laptop Repo"]);
+    git(&lap_home.join("Laptop Repo"), &["config", "user.email", "t@x"]);
+    git(&lap_home.join("Laptop Repo"), &["config", "user.name", "t"]);
     let bin = t.path().join("laptop-bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fake("fake_claude_worker.sh"), bin.join("claude")).unwrap();
@@ -54,13 +55,15 @@ async fn worker_runs_on_another_computer() {
     // The desktop: Council with a project whose repo is a clone too.
     let p = Paths::under(&t.path().join("desktop"));
     p.ensure().unwrap();
-    let desk_repo = t.path().join("desktop-repo");
+    let desk_repo = t.path().join("Desktop Repo");
     git(t.path(), &["clone", "-q", origin.to_str().unwrap(), desk_repo.to_str().unwrap()]);
     let mut s = Settings::default();
     s.claude_path = fake("fake_claude_worker.sh");
+    s.codex_path = fake("fake_codex_appserver.py");
     s.notifications = false;
     let store = Store::open(&t.path().join("council.db")).unwrap();
     let claude = store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+    let codex_account = store.add_account(BackendKind::Codex, "Codex", None).unwrap();
     let mut state = AppState::new(p.clone(), store, s);
     state.mcp_helper = Some(env!("CARGO_BIN_EXE_council").into());
     let st = Arc::new(state);
@@ -73,7 +76,7 @@ async fn worker_runs_on_another_computer() {
         ProjectInput { name: "Hearthwood".into(), short: "hw".into(), repo_path: Some(desk_repo.to_string_lossy().into()), base_branch: Some("main".into()), default_worker_accounts: vec![claude.id.clone()], ..Default::default() },
     )
     .unwrap();
-    let laptop = DeviceConfig { name: "laptop".into(), host: "laptop".into(), council: String::new(), repos: [(project.id.clone(), "~/Hearthwood".to_string())].into() };
+    let laptop = DeviceConfig { name: "laptop".into(), host: "laptop".into(), council: String::new(), repos: [(project.id.clone(), "~/Laptop Repo".to_string())].into() };
     devices::set(&[laptop.clone()], &p.runtime);
 
     // What's there.
@@ -128,8 +131,68 @@ async fn worker_runs_on_another_computer() {
     assert!(projects::delivery_of(&st.store.thread(&th.id).unwrap()).unwrap().uncommitted);
 
     // A file from there (share_media), and only from under its home.
-    assert_eq!(devices::read_file("laptop", "~/Hearthwood/a.txt").unwrap(), b"a\n");
+    assert_eq!(devices::read_file("laptop", "~/Laptop Repo/a.txt").unwrap(), b"a\n");
     assert!(devices::read_file("laptop", "/etc/hostname").is_err());
+
+    // Rebuild launch plans through the real fake-SSH node after the process
+    // has stopped. Neither session mode should change the persisted locator.
+    projects::stop(&st, &th.id).await.unwrap();
+    for _ in 0..200 {
+        if !projects::is_running(&st, &th.id).await { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!projects::is_running(&st, &th.id).await);
+    for account in [&claude, &codex_account] {
+        st.store.set_thread_runner(&th.id, account.kind.as_str(), &account.id, None).unwrap();
+        for session in [None, Some("saved")] {
+            let mut saved = st.store.thread(&th.id).unwrap();
+            saved.session_id = session.map(String::from);
+            let spec = projects::worker_spec(&st, &saved).await.unwrap();
+            let req: Value = serde_json::from_str(&backends::plan(&spec).preamble.unwrap()).unwrap();
+            assert_eq!(req["cwd"], json!(on_disk));
+            assert_eq!(spec.cwd, on_disk);
+            assert_eq!(req["checkout"]["repo"], json!(lap_home.join("Laptop Repo")));
+            assert!(!req.to_string().contains("@laptop:"));
+            assert!(!req.to_string().contains("Desktop Repo"));
+            assert!(spec.extra_dirs.is_empty());
+            if account.kind == BackendKind::Codex {
+                let params = match session {
+                    Some(id) => codex::thread_resume_params(&spec, id),
+                    None => codex::thread_start_params(&spec),
+                };
+                assert_eq!(params["cwd"], req["cwd"]);
+                assert_eq!(params["approvalPolicy"], "on-request");
+                assert_eq!(spec.writable_roots[0], lap_home.join("Laptop Repo/.git"));
+                assert_eq!(spec.writable_roots[1].parent().unwrap(), lap_home.join("Laptop Repo/.git/worktrees"));
+            } else {
+                assert_eq!(spec.resume.as_deref(), session);
+                assert!(spec.writable_roots.is_empty());
+            }
+        }
+    }
+    let saved = st.store.thread(&th.id).unwrap();
+    assert_eq!(saved.worktree_path.as_ref(), Some(&wt));
+    let mut moved = laptop.clone();
+    moved.host = "other-laptop".into();
+    devices::set(&[moved], &p.runtime);
+    assert!(projects::worker_spec(&st, &saved).await.is_err());
+    let mut changed = laptop.clone();
+    changed.repos.insert(project.id.clone(), "~/Laptop Repo-old".into());
+    devices::set(&[changed], &p.runtime);
+    assert!(projects::worker_spec(&st, &saved).await.is_err());
+    assert!(projects::remove_thread(&st, &th.id, true, true).await.is_err());
+    assert!(!lap_home.join("Laptop Repo-old").exists());
+    devices::set(&[laptop], &p.runtime);
+
+    let retained = lap_home.join("Retained Worktree");
+    std::fs::rename(&on_disk, &retained).unwrap();
+    assert!(projects::worker_spec(&st, &saved).await.is_err());
+    assert!(!on_disk.exists(), "a probe must not recreate the missing path");
+    std::os::unix::fs::symlink(&retained, &on_disk).unwrap();
+    assert!(projects::worker_spec(&st, &saved).await.is_err());
+    std::fs::remove_file(&on_disk).unwrap();
+    std::fs::rename(&retained, &on_disk).unwrap();
+    assert_eq!(std::fs::read(on_disk.join("b.txt")).unwrap(), b"b\n");
 
     // Removing the worker removes its worktree there.
     projects::remove_thread(&st, &th.id, true, true).await.unwrap();

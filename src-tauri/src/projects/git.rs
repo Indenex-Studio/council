@@ -74,18 +74,7 @@ pub fn valid_branch(repo: &Path, name: &str) -> Result<()> {
 
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    valid_branch(repo, branch)?;
-    if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
-        bail!("Branch {branch} already exists; pick another title or remove the old branch yourself");
-    }
-    if dir.exists() {
-        bail!("{} already exists", dir.display());
-    }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    git(repo, &["worktree", "add", &dir.to_string_lossy(), "-b", branch, base])?;
-    Ok(())
+    super::workspace::add_from_commit(repo, dir, branch, |_| Ok(base.to_owned()))
 }
 
 /// Whether the worktree has uncommitted or untracked changes.
