@@ -5,8 +5,10 @@
 //!
 //! `snapshot(&host)` returns a serializable T206 snapshot, or None when the
 //! project list is ambiguous or exceeds 32 entries. See the synthetic two-project
-//! example in mixed-project.snapshot.json and the separate comparison windows
-//! in verification.snapshot.json. Both have exact replays in tests.rs.
+//! summary in mixed-project.snapshot.json, the separate comparison windows
+//! in verification.snapshot.json and the complete scheduling replay in
+//! scheduling.snapshot.json. Job, device and provider aliases in the latter
+//! are scoped to one scheduling report.
 //! The host may omit any optional observations. Budget per project is 64 KiB
 //! for T203 and 16 reasons per list. A replay accepts up to 256 jobs, 256 leases,
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
@@ -17,7 +19,7 @@
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
 //! - T199 docs/verification/v1 8190d326fa1348724210f754a79a8094839ee63b (shadow only)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
-//! - T206 verification dashboard and types.ts 221b7d4cf9172dba6b2396f0384edb2fd66994f7
+//! - T206 verification and scheduling dashboard and types.ts 221b7d4cf9172dba6b2396f0384edb2fd66994f7
 //! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 
 mod bridge;
@@ -29,6 +31,7 @@ mod metrics;
 /// Standalone host sampler. Snapshot composition never calls these entry points.
 pub mod resources;
 mod scheduler;
+mod scheduling;
 
 pub use bridge::{snapshot, DiscoveryReplay, OptimizationSnapshot};
 pub use discovery::Refresh;
@@ -59,6 +62,9 @@ pub struct Host<'a> {
     /// keys. All rows must belong to listed projects. These windows are
     /// independent of project throughput, account usage and T199 assessments.
     pub verification: Option<&'a [&'a str]>,
+    /// Independent status and device observations at capture time, up to 256.
+    /// Only matching attempts in this simulation can appear in its table.
+    pub job_observations: Option<&'a [JobObservation<'a>]>,
     /// Omit to roll back all advice without changing any observations.
     pub simulation: Option<Simulation<'a>>,
 }
@@ -145,6 +151,32 @@ pub struct ProviderSample<'a> {
     pub public_models: &'a [&'a str],
     /// Reported account usage (percent, observation time). No derived quotas.
     pub observed_quota: Option<(f64, u64)>,
+}
+
+/// One trusted observation keyed by canonical project and globally unique
+/// attempt. Use None for unknown fields, Some("") for the local device.
+#[derive(Clone, Copy)]
+pub struct JobObservation<'a> {
+    pub project: &'a str,
+    pub id: &'a str,
+    pub status: Option<JobStatus>,
+    pub device: Option<&'a str>,
+}
+
+/// Council thread statuses only. Never pass through raw worker messages.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    CloudPending,
+    Queued,
+    Starting,
+    Working,
+    WaitingForYou,
+    Idle,
+    Done,
+    Failed,
+    Stopped,
+    UsageLimit,
 }
 
 /// Complete hypothetical T201 input at captured_at_ms, across all projects.

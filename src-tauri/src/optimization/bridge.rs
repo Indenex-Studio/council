@@ -7,8 +7,8 @@ pub(super) const MAX_PROJECTS: usize = 32;
 pub(super) const MAX_RESOURCES: usize = 32;
 const LOCAL_SAMPLE_MAX_MS: u64 = 30_000;
 const MAX_REASONS: usize = 16;
-const MAX_ATTEMPTS: usize = 256;
-const MAX_KEY: usize = 128;
+pub(super) const MAX_ATTEMPTS: usize = 256;
+pub(super) const MAX_KEY: usize = 128;
 pub(super) const MAX_PUBLIC_MODELS: usize = 128;
 pub(super) const MAX_BATCH_BYTES: usize = 64 * 1024;
 
@@ -112,6 +112,8 @@ pub struct OptimizationSnapshot {
     providers: Option<Vec<ProviderUsage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<Vec<comparisons::VerificationAggregate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduling: Option<scheduling::SchedulingReport>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +223,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
         projects,
         devices: devices(host),
         verification: comparisons::verification(host),
+        scheduling: report.as_ref().map(|r| scheduling::present(host, r)),
         providers: host
             .providers
             .filter(|p| p.len() <= MAX_RESOURCES)
@@ -434,6 +437,7 @@ fn replay<'a>(
     projects: &BTreeSet<&str>,
 ) -> Option<scheduler::Report<'a>> {
     let mut leases = BTreeSet::new();
+    let mut attempts = BTreeSet::new();
     if !sim.reconciled
         || sim.jobs.len() > MAX_ATTEMPTS
         || sim.leases.len() > MAX_ATTEMPTS
@@ -450,6 +454,8 @@ fn replay<'a>(
         })
         || sim.jobs.iter().any(|j| {
             j.id.len() > MAX_KEY
+                || j.id.trim().is_empty()
+                || !attempts.insert(j.id)
                 || j.domain.len() > MAX_KEY
                 || j.project.len() > MAX_KEY
                 || !projects.contains(j.project)
@@ -486,8 +492,7 @@ fn replay<'a>(
     Some(scheduler::allocate(&model, sim.jobs))
 }
 
-// Only descriptive counts cross this boundary. In particular, never forward
-// an executable decision, a leader ID, a reconciliation key or elapsed time.
+// Project summaries and the redacted scheduling table describe the same replay.
 fn proposals(report: &scheduler::Report<'_>, key: &str) -> Vec<Recommendation> {
     let (mut ready, mut waiting, mut deferred) = (0, 0, 0);
     let mut limits = BTreeMap::new();
@@ -498,7 +503,8 @@ fn proposals(report: &scheduler::Report<'_>, key: &str) -> Vec<Recommendation> {
             Action::Skip(_) => continue,
             Action::Defer(block) => {
                 deferred += 1;
-                *limits.entry(limit_name(block)).or_insert(0) += 1;
+                let (_, reason) = block_labels(block);
+                *limits.entry(reason).or_insert(0) += 1;
             }
         }
     }
@@ -519,26 +525,30 @@ fn proposals(report: &scheduler::Report<'_>, key: &str) -> Vec<Recommendation> {
     }]
 }
 
-fn limit_name(block: Block) -> &'static str {
+// Keep the T206 wire tag and project summary label exhaustive over T201.
+pub(super) fn block_labels(block: Block) -> (&'static str, &'static str) {
     match block {
-        Block::Disabled | Block::Recovery | Block::Invalid => "Simulation unavailable",
-        Block::NotReady => "Not ready",
-        Block::Outstanding => "Outstanding lease",
-        Block::Workers => "Worker limit",
-        Block::GlobalCompile => "Shared build limit",
-        Block::BuildPressure | Block::DeviceBuildPressure => "Build pressure",
-        Block::ProviderPressure => "Provider pressure",
-        Block::AgingReservation => "Reserved for older work",
-        Block::Device => "Device unavailable",
-        Block::UnknownProvider => "Unknown provider capacity",
-        Block::Provider => "Provider limit",
-        Block::Exclusive => "Exclusive resource",
-        Block::Cpu => "CPU",
-        Block::Memory => "Memory",
-        Block::Disk => "Disk",
-        Block::Io => "I/O",
-        Block::Gpu => "GPU",
-        Block::Network => "Network",
-        Block::Compile => "Device build limit",
+        Block::Disabled => ("Disabled", "Simulation unavailable"),
+        Block::Recovery => ("Recovery", "Simulation unavailable"),
+        Block::Invalid => ("Invalid", "Simulation unavailable"),
+        Block::NotReady => ("NotReady", "Not ready"),
+        Block::Outstanding => ("Outstanding", "Outstanding lease"),
+        Block::Workers => ("Workers", "Worker limit"),
+        Block::GlobalCompile => ("GlobalCompile", "Shared build limit"),
+        Block::BuildPressure => ("BuildPressure", "Build pressure"),
+        Block::DeviceBuildPressure => ("DeviceBuildPressure", "Build pressure"),
+        Block::ProviderPressure => ("ProviderPressure", "Provider pressure"),
+        Block::AgingReservation => ("AgingReservation", "Reserved for older work"),
+        Block::Device => ("Device", "Device unavailable"),
+        Block::UnknownProvider => ("UnknownProvider", "Unknown provider capacity"),
+        Block::Provider => ("Provider", "Provider limit"),
+        Block::Exclusive => ("Exclusive", "Exclusive resource"),
+        Block::Cpu => ("Cpu", "CPU"),
+        Block::Memory => ("Memory", "Memory"),
+        Block::Disk => ("Disk", "Disk"),
+        Block::Io => ("Io", "I/O"),
+        Block::Gpu => ("Gpu", "GPU"),
+        Block::Network => ("Network", "Network"),
+        Block::Compile => ("Compile", "Device build limit"),
     }
 }

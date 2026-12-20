@@ -22,6 +22,7 @@ fn host<'a>(projects: &'a [Project<'a>]) -> Host<'a> {
         devices: None,
         providers: None,
         verification: None,
+        job_observations: None,
         simulation: None,
     }
 }
@@ -198,10 +199,23 @@ fn mixed_project_replay_matches_t206_fixture_and_rolls_back() {
     let mut replay = render(&input);
     let expected: Value =
         serde_json::from_str(include_str!("mixed-project.snapshot.json")).unwrap();
-    assert_eq!(replay, expected);
     assert_eq!(render(&input), replay);
     assert_eq!(jobs[0].project, A);
     assert!(!replay.to_string().contains("private-"));
+    // T206 also consumes this summary fixture from before the optional table.
+    let report = replay
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduling")
+        .unwrap();
+    assert_eq!(report["ready"], 1);
+    assert_eq!(report["queued"], 1);
+    assert!(report["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["actual"].is_null()));
+    assert_eq!(replay, expected);
     for p in replay["projects"].as_array_mut().unwrap() {
         let proposal = &p["recommendations"][0];
         assert_eq!(proposal["adoption"], "proposed");
@@ -417,10 +431,8 @@ fn verification_v1_is_a_private_audit_even_alongside_valid_task_rows() {
     assert_eq!(observe(Some(&mixed.to_string())), expected);
 }
 
-#[test]
-fn hypothetical_sharing_is_project_local_and_leader_ids_stay_private() {
-    let projects = [project(A, 1), project(B, 2)];
-    let verify = |id, key| Job {
+fn verify(id: &'static str, key: &'static str) -> Job<'static> {
+    Job {
         verification: Some(Verification {
             digest: Some([7; 32]),
             trusted: true,
@@ -429,7 +441,201 @@ fn hypothetical_sharing_is_project_local_and_leader_ids_stay_private() {
             isolated_output: Some(id),
         }),
         ..job(id, key)
+    }
+}
+
+#[test]
+fn scheduling_matches_t206_without_promoting_placement_to_actual_state() {
+    let projects = [
+        Project {
+            running: Some(0),
+            queued: Some(2),
+            ..project(A, 7)
+        },
+        Project {
+            running: Some(1),
+            queued: Some(1),
+            ..project(B, 12)
+        },
+    ];
+    let local = Request {
+        device: "",
+        provider: None,
+        ..job("private-template", A).request
     };
+    let jobs = [
+        Job {
+            state: State::Held,
+            ready_ms: NOW,
+            request: local,
+            ..job("private-hold", A)
+        },
+        Job {
+            ready_ms: NOW - 8,
+            request: local,
+            ..verify("private-leader", A)
+        },
+        Job {
+            ready_ms: NOW - 6,
+            request: Request {
+                needs: Resources::default(),
+                exclusive: Some("private-lock"),
+                ..job("private-template", B).request
+            },
+            ..job("private-reason", B)
+        },
+        Job {
+            ready_ms: NOW - 4,
+            request: local,
+            ..verify("private-join", A)
+        },
+        Job {
+            ready_ms: NOW - 2,
+            ..job("private-other", B)
+        },
+    ];
+    let device = simulation(&jobs).devices[0].1;
+    let devices = [("", device), ("private-device", device)];
+    let observations = [
+        JobObservation {
+            project: B,
+            id: "private-reason",
+            status: Some(JobStatus::Working),
+            device: Some(""),
+        },
+        JobObservation {
+            project: A,
+            id: "private-leader",
+            status: Some(JobStatus::Queued),
+            device: Some("private-device"),
+        },
+    ];
+    let mut input = host(&projects);
+    input.job_observations = Some(&observations);
+    let actual = render(&input);
+    input.simulation = Some(Simulation {
+        coalesce: true,
+        devices: &devices,
+        providers: &[("private-provider", None)],
+        ..simulation(&jobs)
+    });
+    let mut replay = render(&input);
+    let expected: Value = serde_json::from_str(include_str!("scheduling.snapshot.json")).unwrap();
+    assert_eq!(replay, expected);
+    assert!(!replay.to_string().contains("private-"));
+
+    // Changing telemetry cannot affect any part of the hypothetical allocation.
+    let mut moved = observations;
+    moved[1].device = Some("private-second-device");
+    input.job_observations = Some(&moved);
+    replay["scheduling"]["decisions"][1]["actual"]["device"] = json!("Remote 2");
+    assert_eq!(render(&input), replay);
+    input.job_observations = None;
+    for row in replay["scheduling"]["decisions"].as_array_mut().unwrap() {
+        row["actual"] = Value::Null;
+    }
+    assert_eq!(render(&input), replay);
+    input.job_observations = Some(&observations);
+    input.simulation = None;
+    assert_eq!(render(&input), actual);
+}
+
+#[test]
+fn observations_require_exact_project_and_attempt_and_unambiguous_bounded_input() {
+    let projects = [project(A, 7), project(B, 12)];
+    let jobs = [job("private-job", A)];
+    let mut input = host(&projects);
+    input.simulation = Some(simulation(&jobs));
+    let advice = render(&input);
+    let row = JobObservation {
+        project: A,
+        id: jobs[0].id,
+        device: Some("private-device"),
+        status: Some(JobStatus::Working),
+    };
+    let mismatches = [
+        JobObservation { project: B, ..row },
+        JobObservation {
+            id: "private-old",
+            ..row
+        },
+    ];
+    let duplicates = [
+        row,
+        JobObservation {
+            status: Some(JobStatus::Stopped),
+            ..row
+        },
+    ];
+    let mut excess = [mismatches[0]; 257];
+    excess[0] = row;
+    for observations in [&mismatches[..], &duplicates[..], &excess[..]] {
+        input.job_observations = Some(observations);
+        assert_eq!(render(&input), advice);
+    }
+    let too_long = "x".repeat(129);
+    let partial = [JobObservation {
+        device: Some(&too_long),
+        ..row
+    }];
+    input.job_observations = Some(&partial);
+    assert_eq!(
+        render(&input)["scheduling"]["decisions"][0]["actual"],
+        json!({"status":"working","device":null})
+    );
+    let placement_only = [JobObservation {
+        status: None,
+        device: Some(""),
+        ..row
+    }];
+    input.job_observations = Some(&placement_only);
+    assert_eq!(
+        render(&input)["scheduling"]["decisions"][0]["actual"],
+        json!({"status":null,"device":""})
+    );
+}
+
+#[test]
+fn reconciliation_uses_attempt_aliases_and_never_supplies_actual_status() {
+    let projects = [project(A, 7)];
+    let mut jobs = [job("private-attempt", A)];
+    jobs[0].request.needs.compile_slots = u64::MAX;
+    let expired = Lease {
+        id: jobs[0].id,
+        request: jobs[0].request,
+        expires_ms: NOW,
+        interrupted: false,
+    };
+    let leases = [
+        expired,
+        Lease {
+            id: "private-orphan",
+            ..expired
+        },
+    ];
+    let mut input = host(&projects);
+    input.simulation = Some(Simulation {
+        leases: &leases,
+        ..simulation(&jobs)
+    });
+    let result = render(&input);
+    let schedule = &result["scheduling"];
+    let row = &schedule["decisions"][0];
+    assert_eq!(schedule["reconcile"], json!([row["id"], "Job 2"]));
+    assert_eq!(row["action"], json!({"Defer":"Outstanding"}));
+    assert!(row["actual"].is_null());
+    assert!(row["request"]["needs"]["compile_slots"].is_null());
+    assert!(!result.to_string().contains("private-"));
+    input.simulation = Some(simulation(&[]));
+    assert_eq!(
+        render(&input)["scheduling"],
+        json!({"ready":0,"queued":0,"decisions":[],"reconcile":[]})
+    );
+}
+
+#[test]
+fn hypothetical_sharing_is_project_local_and_leader_ids_stay_private() {
+    let projects = [project(A, 1), project(B, 2)];
     let jobs = [
         verify("private-a1", A),
         verify("private-a2", A),
@@ -486,6 +692,8 @@ fn incomplete_recovery_or_excess_input_suppresses_the_whole_simulation() {
     let duplicates = [expired; 2];
     let excess_jobs = [jobs[0]; 257];
     let foreign = [job("private-b", B)];
+    let repeated = [jobs[0], job("private-a", A)];
+    let blank = [job(" ", A)];
     for sim in [
         Simulation {
             reconciled: false,
@@ -501,6 +709,8 @@ fn incomplete_recovery_or_excess_input_suppresses_the_whole_simulation() {
         },
         simulation(&excess_jobs),
         simulation(&foreign),
+        simulation(&repeated),
+        simulation(&blank),
     ] {
         input.simulation = Some(sim);
         assert_eq!(render(&input), actual);
