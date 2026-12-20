@@ -1,5 +1,59 @@
 # Offline receipt harness
 
+## Consolidated offline shadow evaluation
+
+Run one observation from the Council root. Use a trusted Git object store
+with the five commits below, an installed toolchain and the existing offline
+Cargo cache. Keep the executable RAM scratch directory outside any candidate
+checkout. The command builds only a disposable evaluator binary.
+
+```sh
+python3 -I -B scripts/verification/receipt-harness/evaluate_shadow.py --repo /path/to/studio.git --scratch /dev/shm
+```
+
+* Append `--target-repo /path/to/complete.git` when T229 history lives
+  separately. The default is the pin store. Only T214 reads the candidate
+  metadata and Git blobs. No checkout or recipe execution occurs.
+* Append `--plan /path/to/plan.json` and repeat `--result /path/to/result.json`
+  for separate untrusted v1 documents. Keep their exact UTF-8 bytes. The
+  private process receives generated file names and a count. A result needs a
+  plan. Use regular files up to 1 MiB each and at most ten results totalling
+  up to 8 MiB. Repeated documents remain separate. No input can supply an
+  approval, trusted runner, target, current plan, receipt or review.
+* The command emits one redacted JSON report. Exit **2** (`missing`) signals
+  missing local prerequisites. Exit **3** (`blocked`) covers disconnected
+  eligibility, invalid input or evaluator failure. Check `reason`, `rust` and
+  the per-module observations. Only `rust: evaluated` indicates a completed
+  native observation. Preparation, planning inspection and native execution
+  times are separate. An unstarted stage has null timing.
+* These outcomes always retain existing CI and review. The offline command
+  cannot issue a pass, authenticate a failure or write a production decision.
+
+| Module | Frozen Studio commit | Offline role |
+| --- | --- | --- |
+| T214 | `beab3dc043bea1876646ff53ac607a363ee48b2e` | Check the fixed shadow request, withhold control pins and use the T229 outer adapter below |
+| T217 | `1ebf8a45d9d6030d57c1700262d967df6f293d5a` | Check exporter groups and gaps, require the disconnected pilot to return `Unavailable` |
+| T216 | `c0110adb78f91c03802d4dcd7e27e3bae02203df` | Recover an empty in-memory SQLite slot, require `FormalReviewRequired` for an advisory |
+| T202 | `9860ec139f35c56f5e17843d5cb32c72f8b026c5` | Evaluate supplied bytes without attestations or trusted inputs, report `missing_plan` if absent |
+| T225 | `1ef457e53618244563b11cb239f9a64f2848966b` | Evaluate the disconnected host with no authenticated current target or enrolled journal |
+
+T217's execution blob is unchanged from the earlier harness. Its measurement
+exporter (`90772e33b12d1fb9d71a3925f70a0bd6b05d6161`) defines unsigned
+records. T214 at this pin lacks the preflight Host interface that export
+requires. The command reports that gap and never calls a collector or
+fabricates an enrollment. Reuse of the runtime source loader, bridge,
+SQLite lock checks and frozen build preserves the earlier fixture pins.
+No old test selectors are invoked.
+
+For bounded regression checks, run
+`python3 -I -B scripts/verification/receipt-harness/test_evaluate_shadow.py --repo /path/to/studio.git`.
+The six Python cases need only local source objects. A seventh case builds
+once when the compiler is present and checks a missing plan, absent results,
+forged success and malformed input. A skipped native case leaves Rust
+behavior unverified.
+
+## Original receipt tests
+
 From the Council root, run the following with Python 3.11 or newer.
 
 ```sh
