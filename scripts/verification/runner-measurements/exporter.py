@@ -21,8 +21,8 @@ GROUPS = {
 FIELDS = frozenset().union(*GROUPS.values())
 MANIFESTS = FIELDS.difference(FILES, {"flags"})
 MIB = 1 << 20
-GAPS = ("unsigned_tool_observations", "snapshot_provenance_external",
-        "independent_runner_verification_required")
+GAPS = ("profile_enrollment_external", "unsigned_tool_observations",
+        "snapshot_provenance_external", "independent_runner_verification_required")
 
 
 @dataclass(frozen=True)
@@ -118,6 +118,7 @@ def _profile(profile, snapshot, host):
     for label in (ctx.project, ctx.trust_domain, ctx.runner, ctx.target, snapshot.request_id):
         _need(type(label) is str and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", label),
               "invalid_scope")
+    _need(ctx.target in ("linux-x86_64", "x86_64-unknown-linux-gnu"), "unsupported_target")
     _need(type(profile.pins) is tuple and len(profile.pins) == len(FIELDS)
           and all(type(pair) is tuple and len(pair) == 2 and type(pair[0]) is str
                   and pair[0] in FIELDS and _digest(pair[1]) for pair in profile.pins),
@@ -157,7 +158,8 @@ def scopes(preflight, collector, host, facts, profile, request_id):
         kind: collector.Scope(
             kind, ctx.project, ctx.runner, ctx.trust_domain, ctx.target,
             ctx.policy_revision.removeprefix("sha256:"),
-            _sha(_encode([binding, request_id, kind, sorted(profile.pins)]))[7:],
+            _sha(_encode([binding, request_id, kind, profile.valid_from, profile.expires_at,
+                          sorted(profile.pins)]))[7:],
         )
         for kind in TOOLS
     }
@@ -191,6 +193,8 @@ def _read(collector, scope, grant, clock, measured):
           and type(doc["tools"]) is dict and doc["tools"].keys() == grant.tools.keys(),
           "incomplete_" + scope.kind + "_observation")
     for name, tool in doc["tools"].items():
+        if type(tool) is dict and tool.get("state") in ("absent", "inaccessible", "changed", "unknown"):
+            raise _Gap(name + "_" + tool["state"])
         _need(tool == {"state": "present", "sha256": grant.tools[name].sha256},
               "unmeasured_" + name)
         measured[name] = "sha256:" + tool["sha256"]
@@ -237,21 +241,25 @@ def export(preflight, collector, *, host, facts, profile, snapshot, approvals, c
               and now - snapshot.observed_at <= host.max_age, "stale_snapshot")
         measured = _measure(snapshot, facts, pins)
         requested = scopes(preflight, collector, host, facts, profile, snapshot.request_id)
+        # Retain independent baselines but pass original grants so T223 can
+        # detect changes to each pin set between its individual reads.
         grants = _grants(collector, requested, approvals, pins, now)
         expires = min(profile.expires_at, snapshot.expires_at, policy.expires_at,
                       *(g.expires_at for g in grants.values()))
         observed = snapshot.observed_at
         observations = {}
         for kind, scope in requested.items():
-            _need(approvals == grants and current() < expires, "grants_changed_or_expired")
-            raw, started = _read(collector, scope, grants[kind], current, measured)
-            _need(now <= started <= current(), "invalid_observation_time")
+            before = current()
+            _need(approvals == grants and before < expires, "grants_changed_or_expired")
+            raw, started = _read(collector, scope, approvals[kind], current, measured)
+            _need(before <= started <= current(), "invalid_observation_time")
             observations[kind] = raw
             observed = min(observed, started)
 
         check_policy(current())
         finished = current()
-        _need(approvals == grants and source_facts == facts and source_manifests == snapshot.manifests
+        _need(approvals == grants and source_facts == facts
+              and source_manifests == snapshot.manifests
               and host.records == {"policy_revision": policy}, "context_changed")
         _need(finished < expires and finished - min(observed, policy.observed_at) <= host.max_age,
               "stale_observation")

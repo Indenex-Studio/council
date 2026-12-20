@@ -178,6 +178,18 @@ class RunnerTests(unittest.TestCase):
                     }))
             collect.assert_not_called()
 
+    def test_newly_enrolled_flags_change_the_content_fingerprints(self):
+        first = self.observe()
+        flags = FLAGS[::-1]
+        self.snapshot = replace(self.snapshot, flags=flags)
+        pins = tuple((expected() | {"flags": p.adapter.digest(flags)}).items())
+        self.profile = replace(self.profile, pins=pins)
+        self.rejected()  # Old grants cannot describe the new profile.
+        self.grants = self.fixture_grants()
+        second = self.observe()
+        for key in e.GROUPS:
+            self.assertNotEqual(first.records[key].manifest, second.records[key].manifest)
+
     def test_changed_lock_cannot_be_hidden_by_new_runner_pins(self):
         for name in ("package-lock.json", "src-tauri/Cargo.lock"):
             new = b"changed"
@@ -226,11 +238,35 @@ class RunnerTests(unittest.TestCase):
         cargo.chmod(0o755)
         cargo.write_bytes(b"private changed bytes")
         cargo.chmod(0o555)
-        self.assertEqual(self.rejected(), ("unmeasured_cargo",))
+        self.assertEqual(self.rejected(), ("cargo_changed",))
         cargo.chmod(0o111)
-        self.assertEqual(self.rejected(), ("unmeasured_cargo",))
+        self.assertEqual(self.rejected(), ("cargo_inaccessible",))
         cargo.unlink()
-        self.assertEqual(self.rejected(), ("unmeasured_cargo",))
+        self.assertEqual(self.rejected(), ("cargo_absent",))
+
+    def test_profile_window_and_target_cannot_be_replaced(self):
+        with patch.object(collector, "collect") as collect:
+            for change in ({"valid_from": 91}, {"expires_at": 121}):
+                self.rejected(profile=replace(self.profile, **change))
+            ctx = replace(self.profile.context, target="aarch64-unknown-linux-gnu")
+            data = parts() | {"target": ctx.target.encode()}
+            pins = tuple((expected() | {"target": p.sha(data["target"])}).items())
+            self.profile = replace(self.profile, context=ctx, pins=pins)
+            self.snapshot = replace(self.snapshot, context=ctx, manifests=data)
+            self.grants = self.fixture_grants()
+            self.assertEqual(self.rejected(), ("unsupported_target",))
+            collect.assert_not_called()
+
+    def test_revoke_original_tool_pins_before_the_collector_opens_any_file(self):
+        original = collector.collect
+
+        def revoke(*args, **kwargs):
+            self.grants["rust"].tools.clear()
+            return original(*args, **kwargs)
+
+        with patch.object(collector, "collect", side_effect=revoke), patch("os.open") as opened:
+            self.rejected()
+            opened.assert_not_called()
 
     def test_revocation_and_mutation_during_collection(self):
         self.rejected(host=replace(self.host, verify_policy=Mock(side_effect=[self.policy, None])))
