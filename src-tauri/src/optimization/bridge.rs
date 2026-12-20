@@ -1,0 +1,396 @@
+use super::*;
+use scheduler::{Action, Block};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_PROJECTS: usize = 32;
+const MAX_RESOURCES: usize = 32;
+const MAX_REASONS: usize = 16;
+const MAX_ATTEMPTS: usize = 256;
+const MAX_KEY: usize = 128;
+const MAX_PUBLIC_MODELS: usize = 128;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+
+/// Serialize directly for T206. The only strings derived from private inputs
+/// are numeric aliases, measurements and host-confirmed public model IDs.
+#[derive(Serialize)]
+pub struct OptimizationSnapshot {
+    captured_at_ms: Option<u64>,
+    freshness: &'static str,
+    projects: Vec<ProjectDiagnostics>,
+    devices: Option<Vec<DeviceResources>>,
+    providers: Option<Vec<ProviderUsage>>,
+}
+
+#[derive(Serialize)]
+struct ProjectDiagnostics {
+    project_id: String,
+    project_name: String,
+    running: Option<u32>,
+    queued: Option<u32>,
+    queue_reasons: Option<Vec<Reason>>,
+    bottlenecks: Option<Vec<Reason>>,
+    recent: Option<Throughput>,
+    cohort: Option<Throughput>,
+    evidence: Option<Evidence>,
+    recommendations: Option<Vec<Recommendation>>,
+}
+
+#[derive(Serialize)]
+struct Evidence {
+    health: EvidenceHealth,
+    detail: (), // No free-form evidence or check names.
+}
+
+#[derive(Serialize)]
+struct Throughput {
+    label: String,
+    completed: u64,
+    tasks_per_hour: f64,
+}
+
+#[derive(Serialize)]
+struct Recommendation {
+    action: String,
+    reason: String,
+    adoption: &'static str,
+    savings: (), // A simulation has no attributable savings, including estimates.
+}
+
+#[derive(Serialize)]
+struct DeviceResources {
+    device: String,
+    observed_at_ms: Option<u64>,
+    freshness: &'static str,
+    cpu_used_pct: Option<f64>,
+    memory_used_pct: Option<f64>,
+    expensive_builds: Option<Workload>,
+    reasoning: Option<Workload>,
+}
+
+#[derive(Serialize)]
+struct ProviderUsage {
+    provider: Provider,
+    account: Option<String>,
+    confirmed_model: Option<String>,
+    observed_quota: Option<Quota>,
+}
+
+#[derive(Serialize)]
+struct Quota {
+    observed_at_ms: u64,
+    freshness: &'static str,
+    used_pct: f64,
+}
+
+/// None is T206's unavailable snapshot. Reject ambiguous project identities.
+/// Oversized optional sections become unavailable independently. Never trim
+/// a batch, a lease inventory or a set of jobs to make it fit.
+pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
+    let mut keys = BTreeSet::new();
+    let mut aliases = BTreeSet::new();
+    if host.projects.len() > MAX_PROJECTS
+        || host.projects.iter().any(|p| {
+            p.key.len() > MAX_KEY
+                || p.key.trim().is_empty()
+                || !keys.insert(p.key)
+                || !aliases.insert(p.alias)
+        })
+    {
+        return None;
+    }
+    let captured_at_ms = timestamp(host, host.captured_at_ms);
+    let mut devices = BTreeSet::new();
+    let report = host
+        .simulation
+        .as_ref()
+        .and_then(|s| replay(s, captured_at_ms?, &keys));
+    let projects = host
+        .projects
+        .iter()
+        .map(|p| {
+            let (recent, cohort) = throughput(p).unzip();
+            ProjectDiagnostics {
+                project_id: format!("project-{}", p.alias),
+                project_name: format!("Project {}", p.alias),
+                running: p.running,
+                queued: p.queued,
+                queue_reasons: reasons(p.queue_reasons),
+                bottlenecks: reasons(p.bottlenecks),
+                recent,
+                cohort,
+                evidence: p.evidence.map(|health| Evidence { health, detail: () }),
+                recommendations: report.as_ref().map(|r| proposals(r, p.key)),
+            }
+        })
+        .collect();
+    Some(OptimizationSnapshot {
+        captured_at_ms,
+        freshness: freshness(host, captured_at_ms),
+        projects,
+        devices: host
+            .devices
+            .filter(|d| d.len() <= MAX_RESOURCES && d.iter().all(|v| devices.insert(v.alias)))
+            .map(|list| list.iter().map(|d| device(host, d)).collect()),
+        providers: host
+            .providers
+            .filter(|p| p.len() <= MAX_RESOURCES)
+            .map(|list| list.iter().map(|p| provider(host, p)).collect()),
+    })
+}
+
+fn reasons(items: Option<&[Reason]>) -> Option<Vec<Reason>> {
+    items.filter(|r| r.len() <= MAX_REASONS).map(<[_]>::to_vec)
+}
+
+fn timestamp(host: &Host<'_>, ms: Option<u64>) -> Option<u64> {
+    ms.filter(|&t| {
+        t > 0
+            && t <= host.now_ms
+            && t <= host.captured_at_ms.unwrap_or(host.now_ms)
+            && t <= 8_640_000_000_000_000
+    })
+}
+
+fn freshness(host: &Host<'_>, ms: Option<u64>) -> &'static str {
+    match ms {
+        None => "unknown",
+        Some(t) if host.now_ms - t <= host.fresh_for_ms => "fresh",
+        Some(_) => "stale",
+    }
+}
+
+fn percent(n: f64) -> Option<f64> {
+    (0.0..=100.0).contains(&n).then_some(n)
+}
+
+fn device(host: &Host<'_>, d: &DeviceSample) -> DeviceResources {
+    let time = timestamp(host, d.observed_at_ms);
+    DeviceResources {
+        device: format!("Device {}", d.alias),
+        observed_at_ms: time,
+        freshness: freshness(host, time),
+        cpu_used_pct: time.and(d.cpu_used_pct).and_then(percent),
+        memory_used_pct: time.and(d.memory_used_pct).and_then(percent),
+        expensive_builds: time.and(d.expensive_builds),
+        reasoning: time.and(d.reasoning),
+    }
+}
+
+fn public_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 64
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !matches!(
+            model.to_ascii_lowercase().as_str(),
+            "auto"
+                | "unknown"
+                | "default"
+                | "requested"
+                | "unconfirmed"
+                | "cli_default"
+                | "cli-default"
+        )
+}
+
+fn provider(host: &Host<'_>, p: &ProviderSample<'_>) -> ProviderUsage {
+    ProviderUsage {
+        provider: p.provider,
+        account: p.account_alias.map(|a| format!("Account {a}")),
+        confirmed_model: p
+            .confirmed_model
+            .filter(|m| {
+                public_model(m)
+                    && p.public_models.len() <= MAX_PUBLIC_MODELS
+                    && p.public_models.contains(m)
+            })
+            .map(str::to_owned),
+        observed_quota: p.observed_quota.and_then(|(pct, ms)| {
+            let time = timestamp(host, Some(ms))?;
+            Some(Quota {
+                observed_at_ms: time,
+                freshness: freshness(host, Some(time)),
+                used_pct: percent(pct)?,
+            })
+        }),
+    }
+}
+
+// T203 pairs by ID inside one batch. Check ownership BEFORE aggregation, so
+// the same task ID in two projects can never produce a cross-project pair.
+// A partial comparison must not turn unknowns into measured zero completions.
+fn throughput(project: &Project<'_>) -> Option<(Throughput, Throughput)> {
+    let input = project
+        .observed_metrics
+        .filter(|s| s.len() <= MAX_BATCH_BYTES)?;
+    let batch: Value = serde_json::from_str(input).ok()?;
+    let rows = batch["rows"].as_array()?;
+    if batch["compare_models"] == true
+        || rows.iter().any(|row| {
+            row["project"] != project.key
+                || row["kind"] != "observed"
+                || row["model_confirmed"] != true
+                || !row["model"].as_str().is_some_and(public_model)
+                || !matches!(
+                    row["outcome"].as_str(),
+                    Some("accepted" | "merged" | "failed")
+                )
+        })
+    {
+        return None;
+    }
+    let report = metrics::aggregate(input).ok()?;
+    let side = |name: &str, label: &str, window: u64| {
+        let stats = &report[name];
+        if stats["tasks"].as_u64()? * 2 != rows.len() as u64 {
+            return None;
+        }
+        let duration = if window % 60_000 == 0 {
+            format!("{} min", window / 60_000)
+        } else {
+            format!("{window} ms")
+        };
+        Some(Throughput {
+            label: format!("Observed acceptances · {label} ({duration})"),
+            completed: stats["accepted"].as_u64()?,
+            tasks_per_hour: stats["accepted_per_hour"].as_f64()?,
+        })
+    };
+    Some((
+        side(
+            "candidate",
+            "recent",
+            batch["candidate_window_ms"].as_u64()?,
+        )?,
+        side(
+            "baseline",
+            "baseline",
+            batch["baseline_window_ms"].as_u64()?,
+        )?,
+    ))
+}
+
+fn bounded_request(r: &Request<'_>) -> bool {
+    r.device.len() <= MAX_KEY
+        && r.provider
+            .into_iter()
+            .chain(r.exclusive)
+            .all(|s| s.len() <= MAX_KEY)
+}
+
+fn replay<'a>(
+    sim: &Simulation<'a>,
+    captured_at_ms: u64,
+    projects: &BTreeSet<&str>,
+) -> Option<scheduler::Report<'a>> {
+    let mut leases = BTreeSet::new();
+    if !sim.reconciled
+        || sim.jobs.len() > MAX_ATTEMPTS
+        || sim.leases.len() > MAX_ATTEMPTS
+        || sim.pressure_samples.len() > MAX_ATTEMPTS
+        || sim.devices.len() > MAX_RESOURCES
+        || sim.providers.len() > MAX_RESOURCES
+        || sim.devices.iter().any(|(k, _)| k.len() > MAX_KEY)
+        || sim.providers.iter().any(|(k, _)| k.len() > MAX_KEY)
+        || sim.leases.iter().any(|l| {
+            l.id.len() > MAX_KEY
+                || l.id.trim().is_empty()
+                || !leases.insert(l.id)
+                || !bounded_request(&l.request)
+        })
+        || sim.jobs.iter().any(|j| {
+            j.id.len() > MAX_KEY
+                || j.domain.len() > MAX_KEY
+                || j.project.len() > MAX_KEY
+                || !projects.contains(j.project)
+                || !bounded_request(&j.request)
+                || j.verification
+                    .and_then(|v| v.isolated_output)
+                    .is_some_and(|s| s.len() > MAX_KEY)
+        })
+    {
+        return None;
+    }
+
+    let mut model = scheduler::Snapshot {
+        now_ms: captured_at_ms,
+        enabled: true,
+        reconciled: sim.reconciled,
+        max_workers: sim.max_workers,
+        max_compile_slots: sim.max_compile_slots,
+        coalesce: sim.coalesce,
+        devices: sim.devices.iter().copied().collect(),
+        providers: sim.providers.iter().copied().collect(),
+        leases: sim.leases.to_vec(),
+        ..Default::default()
+    };
+    if model.devices.len() != sim.devices.len() || model.providers.len() != sim.providers.len() {
+        return None;
+    }
+    for &(scope, pct) in sim.pressure_samples {
+        if matches!(scope, Scope::Provider(k) | Scope::DeviceBuilds(k) if k.len() > MAX_KEY) {
+            return None;
+        }
+        model.pressure.observe(scope, pct);
+    }
+    Some(scheduler::allocate(&model, sim.jobs))
+}
+
+// Only descriptive counts cross this boundary. In particular, never forward
+// an executable decision, a leader ID, a reconciliation key or elapsed time.
+fn proposals(report: &scheduler::Report<'_>, key: &str) -> Vec<Recommendation> {
+    let (mut ready, mut waiting, mut deferred) = (0, 0, 0);
+    let mut limits = BTreeMap::new();
+    for decision in report.decisions.iter().filter(|d| d.project == key) {
+        match decision.action {
+            Action::Admit => ready += 1,
+            Action::WaitFor(_) => waiting += 1,
+            Action::Skip(_) => continue,
+            Action::Defer(block) => {
+                deferred += 1;
+                *limits.entry(limit_name(block)).or_insert(0) += 1;
+            }
+        }
+    }
+    if ready + waiting + deferred == 0 {
+        return vec![];
+    }
+    let mut reason = String::from("FIFO remains authoritative.");
+    for (name, count) in limits {
+        reason.push_str(&format!(" {name} ({count})."));
+    }
+    vec![Recommendation {
+        action: format!(
+            "Simulation only · {ready} ready, {waiting} waiting for shared results, {deferred} deferred"
+        ),
+        reason,
+        adoption: "proposed",
+        savings: (),
+    }]
+}
+
+fn limit_name(block: Block) -> &'static str {
+    match block {
+        Block::Disabled | Block::Recovery | Block::Invalid => "Simulation unavailable",
+        Block::NotReady => "Not ready",
+        Block::Outstanding => "Outstanding lease",
+        Block::Workers => "Worker limit",
+        Block::GlobalCompile => "Shared build limit",
+        Block::BuildPressure | Block::DeviceBuildPressure => "Build pressure",
+        Block::ProviderPressure => "Provider pressure",
+        Block::AgingReservation => "Reserved for older work",
+        Block::Device => "Device unavailable",
+        Block::UnknownProvider => "Unknown provider capacity",
+        Block::Provider => "Provider limit",
+        Block::Exclusive => "Exclusive resource",
+        Block::Cpu => "CPU",
+        Block::Memory => "Memory",
+        Block::Disk => "Disk",
+        Block::Io => "I/O",
+        Block::Gpu => "GPU",
+        Block::Network => "Network",
+        Block::Compile => "Device build limit",
+    }
+}

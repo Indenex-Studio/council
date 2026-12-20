@@ -1,0 +1,69 @@
+{
+  "captured_at_ms": 1760000000000,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "project_id": "project-7",
+      "project_name": "Project 7",
+      "running": 1,
+      "queued": 2,
+      "queue_reasons": ["Dependencies"],
+      "bottlenecks": [],
+      "recent": { "label": "Observed acceptances · recent (60 min)", "completed": 2, "tasks_per_hour": 2.0 },
+      "cohort": { "label": "Observed acceptances · baseline (120 min)", "completed": 2, "tasks_per_hour": 1.0 },
+      "evidence": { "health": "partial", "detail": null },
+      "recommendations": [
+        {
+          "action": "Simulation only · 0 ready, 0 waiting for shared results, 1 deferred",
+          "reason": "FIFO remains authoritative. Shared build limit (1).",
+          "adoption": "proposed",
+          "savings": null
+        }
+      ]
+    },
+    {
+      "project_id": "project-12",
+      "project_name": "Project 12",
+      "running": 0,
+      "queued": 1,
+      "queue_reasons": [],
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": { "health": "missing", "detail": null },
+      "recommendations": [
+        {
+          "action": "Simulation only · 1 ready, 0 waiting for shared results, 0 deferred",
+          "reason": "FIFO remains authoritative.",
+          "adoption": "proposed",
+          "savings": null
+        }
+      ]
+    }
+  ],
+  "devices": [
+    {
+      "device": "Device 3",
+      "observed_at_ms": 1759999995000,
+      "freshness": "fresh",
+      "cpu_used_pct": 0.0,
+      "memory_used_pct": 42.5,
+      "expensive_builds": { "active": 0, "capacity": 2 },
+      "reasoning": { "active": 1, "capacity": null }
+    }
+  ],
+  "providers": [
+    {
+      "provider": "Codex",
+      "account": "Account 4",
+      "confirmed_model": "demo-model",
+      "observed_quota": { "used_pct": 0.0, "observed_at_ms": 1759999994000, "freshness": "stale" }
+    },
+    {
+      "provider": "Claude",
+      "account": null,
+      "confirmed_model": null,
+      "observed_quota": null
+    }
+  ]
+}

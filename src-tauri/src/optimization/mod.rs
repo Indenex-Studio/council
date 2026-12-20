@@ -1,0 +1,144 @@
+//! Observation-only integration. FIFO and all verification gates remain authoritative.
+//! No store, IPC, worker handles, callbacks or state shared between snapshots.
+//!
+//! `snapshot(&host)` returns a serializable T206 snapshot, or None when the
+//! project list is ambiguous or exceeds 32 entries. See the synthetic two-project
+//! example in mixed-project.snapshot.json and its exact replay in tests.rs.
+//! The host may omit any optional observations. Budget per project is 64 KiB
+//! for T203 and 16 reasons per list. A replay accepts up to 256 jobs, 256 leases,
+//! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
+//!
+//! Studio pins for the unchanged modules and reference contracts
+//! - T201 scheduler.rs c2165ca86de23d4c6f6d183e8a3b1b050bcc0f37
+//! - T203 metrics.rs 448f08d2f6e0b01608052ab916e96c9794621d79
+//! - T199 docs/verification/v1 34b3b5a9440ffba50761a0fc9e416a100e2837d1 (reference)
+//! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
+
+mod bridge;
+mod metrics;
+mod scheduler;
+
+pub use bridge::{snapshot, OptimizationSnapshot};
+// Only the input vocabulary is shared. Decisions and raw audits stay private.
+pub use scheduler::{Device, Job, Lease, Request, Resources, Scope, State, Verification};
+use serde::Serialize;
+
+#[cfg(test)]
+mod tests;
+
+/// One coherent sample prepared by the trusted host, never deserialized from a
+/// project or a model response. All times are Unix milliseconds. Use stable
+/// numeric display aliases, independent of list order, for private identities.
+/// None means unobserved, Some(&[]) means observed empty.
+pub struct Host<'a> {
+    pub now_ms: u64,
+    pub captured_at_ms: Option<u64>,
+    pub fresh_for_ms: u64,
+    pub projects: &'a [Project<'a>],
+    pub devices: Option<&'a [DeviceSample]>,
+    pub providers: Option<&'a [ProviderSample<'a>]>,
+    /// Omit to roll back all advice without changing any observations.
+    pub simulation: Option<Simulation<'a>>,
+}
+
+#[derive(Default)]
+pub struct Project<'a> {
+    /// Private canonical join key for T201 jobs and every row of this T203 batch.
+    pub key: &'a str,
+    pub alias: u32,
+    pub running: Option<u32>,
+    pub queued: Option<u32>,
+    pub queue_reasons: Option<&'a [Reason]>,
+    pub bottlenecks: Option<&'a [Reason]>,
+    /// Independent host assessment under T199. Never inferred from metric rows,
+    /// self-reported results, scheduling eligibility or repository files.
+    pub evidence: Option<EvidenceHealth>,
+    /// T203 request for this project only, with observed baseline and recent
+    /// candidate windows. Serialize with unique keys. The host authenticates
+    /// provenance and model confirmations.
+    pub observed_metrics: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvidenceHealth {
+    Healthy,
+    Partial,
+    Stale,
+    Missing,
+    Unknown,
+}
+
+/// No free-form queue text or log messages cross the presentation boundary.
+#[derive(Clone, Copy, Serialize)]
+pub enum Reason {
+    Dependencies,
+    Review,
+    Held,
+    Workers,
+    Provider,
+    Device,
+    Builds,
+    #[serde(rename = "CPU")]
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Other,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Workload {
+    pub active: Option<u32>,
+    pub capacity: Option<u32>,
+}
+
+/// Only measured utilization and host-reported counts, independent of T201's
+/// placement estimates. An offline device can have a stale last observation.
+#[derive(Default)]
+pub struct DeviceSample {
+    pub alias: u32,
+    pub observed_at_ms: Option<u64>,
+    pub cpu_used_pct: Option<f64>,
+    pub memory_used_pct: Option<f64>,
+    pub expensive_builds: Option<Workload>,
+    pub reasoning: Option<Workload>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+pub struct ProviderSample<'a> {
+    pub provider: Provider,
+    pub account_alias: Option<u32>,
+    /// Public model ID independently confirmed by the provider. Leave absent
+    /// for requests, defaults, estimates and unrecognized model identities.
+    pub confirmed_model: Option<&'a str>,
+    /// Independently recognized public IDs for this provider. Never use a
+    /// session's reported strings as its own display list.
+    pub public_models: &'a [&'a str],
+    /// Reported account usage (percent, observation time). No derived quotas.
+    pub observed_quota: Option<(f64, u64)>,
+}
+
+/// Complete hypothetical T201 input at captured_at_ms, across all projects.
+/// Include every outstanding lease, even if expired or interrupted. Omit this
+/// input when inventory is incomplete. No lease or job is changed by replay.
+#[derive(Default)]
+pub struct Simulation<'a> {
+    /// False during recovery or while lease inventory is incomplete.
+    pub reconciled: bool,
+    pub jobs: &'a [Job<'a>],
+    pub leases: &'a [Lease<'a>],
+    pub devices: &'a [(&'a str, Device)],
+    pub providers: &'a [(&'a str, Option<usize>)],
+    pub max_workers: usize,
+    pub max_compile_slots: Option<u64>,
+    pub coalesce: bool,
+    /// Ordered utilization observations sufficient to reconstruct hysteresis
+    /// for each scope, including any prior pause still in effect.
+    pub pressure_samples: &'a [(Scope<'a>, u8)],
+}
