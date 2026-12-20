@@ -15,6 +15,17 @@ pub(crate) struct Checkout {
     pub repo: PathBuf,
     // Detect a replacement even if Git reports the same paths and branch name.
     pub directories: [(u64, u64); 3],
+    // Never accept a project identity from a device response.
+    #[serde(skip)]
+    pub(super) local_project: Option<LocalProject>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LocalProject {
+    repo: PathBuf,
+    common: PathBuf,
+    own: PathBuf,
+    directories: [(u64, u64); 3],
 }
 
 pub(crate) fn check_path(raw: &str) -> Result<()> {
@@ -83,7 +94,15 @@ impl Checkout {
         }
         ensure!(self.branch == branch && !branch.is_empty(), "worker is on the wrong branch (expected {branch})");
         ensure!(self.own.parent() == Some(self.common.join("worktrees").as_path()), "unexpected worktree metadata");
-        ensure!(self.common == self.repo.join(".git"), "unexpected shared Git directory");
+        if let Some(project) = &self.local_project {
+            ensure!(self.repo == project.repo && self.common == project.common, "worker belongs to a different repository");
+            ensure!(self.cwd != self.repo && self.own != project.own
+                && self.directories[0] != project.directories[0] && self.directories[2] != project.directories[2],
+                "worker must have its own worktree");
+            ensure!(self.directories[1] == project.directories[1], "shared Git directory changed");
+        } else {
+            ensure!(self.common == self.repo.join(".git"), "unexpected shared Git directory");
+        }
         Ok(())
     }
 
@@ -97,7 +116,12 @@ impl Checkout {
     }
 
     pub fn recheck(&self) -> Result<()> {
-        ensure!(inspect(&self.cwd, &self.repo, &self.branch)? == *self, "worker workspace changed since preparation");
+        let current = if self.local_project.is_some() {
+            inspect_local(&self.cwd, &self.repo, &self.branch)?
+        } else {
+            inspect(&self.cwd, &self.repo, &self.branch)?
+        };
+        ensure!(current == *self, "worker workspace changed since preparation");
         Ok(())
     }
 }
@@ -159,6 +183,66 @@ fn verify_root(path: &Path, repo: &Path) -> Result<()> {
     Ok(())
 }
 
+// Git resolves symlinks before reporting --git-dir. Check the actual files too.
+// Relative worktree links can start with a run of ../ components. After those
+// the path must be the exact canonical target, without a detour through an alias.
+fn verify_link(file: &Path, prefix: &str, expected: &Path) -> Result<()> {
+    let meta = file.symlink_metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 8192, "unsafe worktree marker");
+    let text = fs::read_to_string(file)?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let link = line.strip_suffix('\r').unwrap_or(line).strip_prefix(prefix).context("invalid worktree marker")?;
+    ensure!(!link.is_empty() && !link.chars().any(char::is_control), "malformed worktree link");
+    let parent = file.parent().context("missing marker directory")?;
+    let mut base = parent;
+    let mut rest = Path::new(link);
+    while let Ok(tail) = rest.strip_prefix("..") {
+        base = base.parent().context("worktree link escapes the filesystem root")?;
+        rest = tail;
+    }
+    ensure!(base.join(rest) == expected && parent.join(link).canonicalize()? == expected,
+        "unexpected worktree link at {}", file.display());
+    Ok(())
+}
+
+fn verify_registration(cwd: &Path, common: &Path, own: &Path) -> Result<()> {
+    ensure!(own.parent() == Some(common.join("worktrees").as_path()), "unexpected worktree Git directory");
+    check_dir(own)?;
+    let marker = cwd.join(".git");
+    verify_link(&marker, "gitdir: ", own)?;
+    verify_link(&own.join("commondir"), "", common)?;
+    verify_link(&own.join("gitdir"), "", &marker)?;
+
+    // A second admin directory can still claim the same path after a move.
+    let list = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
+    let matches = list.split('\0').filter_map(|field| field.strip_prefix("worktree "))
+        .filter(|p| Path::new(p).canonicalize().ok().as_deref() == Some(cwd)).count();
+    ensure!(matches == 1, "missing or ambiguous worktree registration");
+    Ok(())
+}
+
+fn local_project(path: &Path, repo: &Path) -> Result<LocalProject> {
+    check_dir(repo)?;
+    let marker = repo.join(".git");
+    let (common, own) = if marker.symlink_metadata()?.is_file() {
+        ensure!(path.canonicalize()? == repo, "worker repository changed");
+        let (common, own) = metadata_at(path, repo)?;
+        // Only support a linked checkout of an ordinary, independently verified
+        // main checkout. Bare repositories and separate gitdirs fail closed.
+        let main = common.parent().context("missing main checkout")?;
+        ensure!(common == main.join(".git"), "unexpected shared Git directory");
+        check_dir(main)?;
+        verify_root(main, main)?;
+        verify_registration(repo, &common, &own)?;
+        (common, own)
+    } else {
+        verify_root(path, repo)?;
+        (marker.clone(), marker)
+    };
+    let directories = [identity(repo)?, identity(&common)?, identity(&own)?];
+    Ok(LocalProject { repo: repo.to_owned(), common, own, directories })
+}
+
 pub(crate) fn check_dir(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "worker folder must be absolute");
     check_path(path.to_str().context("invalid worker folder")?)?;
@@ -180,20 +264,36 @@ pub(crate) fn check_branch(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pin the configured checkout across fetch and worktree creation. Recheck
-/// the destination after a potentially slow fetch. Never reuse an existing tree.
 pub(crate) fn add_from_commit(
     repo: &Path, dir: &Path, branch: &str, resolve: impl FnOnce(&Path) -> Result<String>,
 ) -> Result<()> {
+    add_checked(repo, dir, branch, resolve, |path, repo| {
+        verify_root(path, repo)?;
+        identity(&repo.join(".git"))
+    })
+}
+
+pub(super) fn add_local_from_commit(
+    repo: &Path, dir: &Path, branch: &str, resolve: impl FnOnce(&Path) -> Result<String>,
+) -> Result<()> {
+    add_checked(repo, dir, branch, resolve, local_project)
+}
+
+/// Pin the configured checkout across fetch and worktree creation. Recheck
+/// the destination after a potentially slow fetch. Never reuse an existing tree.
+fn add_checked<T: PartialEq>(
+    repo: &Path, dir: &Path, branch: &str, resolve: impl FnOnce(&Path) -> Result<String>,
+    verify: impl Fn(&Path, &Path) -> Result<T>,
+) -> Result<()> {
     check_branch(branch)?;
     check_destination(dir)?;
-    let (_guard, root) = verified_repo(repo)?;
+    check_dir(repo)?;
+    let (_guard, root) = pinned(repo)?;
+    let metadata = verify(&root, repo)?;
     ensure!(git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err(),
         "Branch {branch} already exists; pick another title or remove the old branch yourself");
-    let metadata = identity(&repo.join(".git"))?;
     let start = resolve(&root)?;
-    verify_root(&root, repo)?;
-    ensure!(identity(&repo.join(".git"))? == metadata, "repository metadata changed during fetch");
+    ensure!(verify(&root, repo)? == metadata, "repository metadata changed during fetch");
     let commit = git(&root, &["rev-parse", "--verify", "--end-of-options", &format!("{start}^{{commit}}")])?;
     check_destination(dir)?;
     git(&root, &["--git-dir=.git", "worktree", "add", "-q", "-b", branch,
@@ -226,20 +326,34 @@ fn verify_backlink(own: &Path, marker: &Path) -> Result<()> {
 }
 
 pub(crate) fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Checkout> {
+    inspect_worker(cwd, repo, branch, None)
+}
+
+pub(super) fn inspect_local(cwd: &Path, repo: &Path, branch: &str) -> Result<Checkout> {
+    inspect_worker(cwd, repo, branch, Some(local_project(repo, repo)?))
+}
+
+fn inspect_worker(cwd: &Path, repo: &Path, branch: &str, local_project: Option<LocalProject>) -> Result<Checkout> {
     check_dir(cwd)?;
     check_dir(repo)?;
     ensure!(cwd.join(".git").symlink_metadata()?.is_file(), "expected a linked worktree");
     let (common, own) = metadata_at(cwd, cwd)?;
-    let (expected, main) = metadata_at(repo, repo)?;
-    ensure!(common == expected && main == expected, "worker belongs to a different repository");
+    if local_project.is_none() {
+        let (expected, main) = metadata_at(repo, repo)?;
+        ensure!(common == expected && main == expected, "worker belongs to a different repository");
+    }
     let head = git(cwd, &["symbolic-ref", "HEAD"])?;
     let directories = [identity(cwd)?, identity(&common)?, identity(&own)?];
     let ws = Checkout {
         branch: head.strip_prefix("refs/heads/").context("invalid worker ref")?.into(),
-        cwd: cwd.to_owned(), common, own, repo: repo.to_owned(), directories,
+        cwd: cwd.to_owned(), common, own, repo: repo.to_owned(), directories, local_project,
     };
     ws.validate(branch)?;
-    verify_backlink(&ws.own, &ws.cwd.join(".git"))?;
+    if ws.local_project.is_some() {
+        verify_registration(&ws.cwd, &ws.common, &ws.own)?;
+    } else {
+        verify_backlink(&ws.own, &ws.cwd.join(".git"))?;
+    }
     git(&ws.cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     Ok(ws)
 }

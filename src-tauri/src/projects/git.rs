@@ -74,7 +74,7 @@ pub fn valid_branch(repo: &Path, name: &str) -> Result<()> {
 
 /// `git worktree add <dir> -b <branch> <base>`. Never reuses another worker's branch.
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
-    super::workspace::add_from_commit(repo, dir, branch, |_| Ok(base.to_owned()))
+    super::workspace::add_local_from_commit(repo, dir, branch, |_| Ok(base.to_owned()))
 }
 
 /// Whether the worktree has uncommitted or untracked changes.

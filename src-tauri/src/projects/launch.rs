@@ -82,7 +82,7 @@ pub(super) async fn prepare(
     } else {
         let cwd = local_worktree(st, &thread.project_id, branch, &spec.cwd)?;
         let repo = Path::new(repo.context("worker repository missing")?);
-        (workspace::inspect(&cwd, repo, branch)?, None)
+        (workspace::inspect_local(&cwd, repo, branch)?, None)
     };
     apply(spec, checkout)?;
     if remote.is_none() {
@@ -127,6 +127,7 @@ mod tests {
         let checkout = Checkout {
             common: repo.join(".git"), own: repo.join(".git/worktrees/codex-task"),
             repo: repo.clone(), cwd: cwd.clone(), branch: branch.into(), directories: [(1, 2); 3],
+            local_project: None,
         };
         for path in [relative.as_str(), cwd.to_str().unwrap()] {
             let raw = devices::remote_path("laptop", path);
@@ -204,7 +205,7 @@ mod tests {
         for kind in [BackendKind::Codex, BackendKind::Claude] {
             let mut spec = worker(kind, PermissionProfile::EditInWorktree, cwd.to_str().unwrap());
             spec.branch = Some("test/topic".into());
-            let checkout = workspace::inspect(&cwd, &repo, "test/topic")?;
+            let checkout = workspace::inspect_local(&cwd, &repo, "test/topic")?;
             apply(&mut spec, checkout.clone())?;
             local_tmp(&mut spec)?;
             assert!(tests.is_dir());
