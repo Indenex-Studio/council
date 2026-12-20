@@ -293,39 +293,65 @@ attempts requested. The run IDs, app slugs, names, times and conclusions are
 historical metadata. No job was launched or replayed. Both heads used base
 `5e27a567649e5e0b0af1f81963b48d8fab366190`.
 
-| PR #4 head | Candidate | Analyze jobs | Advanced Security CodeQL verdict |
+| PR #4 head | Candidate | Analyze jobs | Reported CodeQL verdict |
 | --- | --- | --- | --- |
 | `ae45653d96e633608c93f4172c44df9ec47e765c` | Preview `62900709047897025c5278ef9d5281cce4d428d9` | 4 successful | [Failure, 156076283030](https://github.com/Indenex-Studio/council/runs/156076283030) |
 | `b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba` | Merge `c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34` | 4 successful | [Success, 156080180191](https://github.com/Indenex-Studio/council/runs/156080180191) |
 
-The Actions, JavaScript/TypeScript, Python and Rust analysis jobs ran
-successfully on both heads. Only the separate `github-advanced-security`
-check named `CodeQL` supplies its verdict. The adapter has no dedicated
-CodeQL recipe. The earlier failure remains in `unmatched_failure_ids`.
-Neither `security.review` nor a successful Rust analysis establishes
-equivalence to another check. The later verdict belongs to its own head.
+### PR #4 external requirement
+
+For the two pinned comparisons above, `required_external_checks` contains
+one entry, `security.codeql`. It is separate from all ten adapter recipes
+and has no worker command. Only the exact `github-advanced-security` app
+and `CodeQL` check name at the PR head map to this entry. The four successful
+Analyze jobs, a same-named job from another app and `security.review` cannot
+satisfy it. A known head or candidate paired with the wrong pins yields
+`context_mismatch`. No requirement is inferred for unrelated comparisons.
+
+* `reported_codeql_verdict` summarizes the snapshot. The earlier failure
+  remains in `failed_run_ids` and maps to `security.codeql` through
+  `mapped_run_ids`. An empty `unmatched_failure_ids` means all failures
+  have a matching label or external context. They still count as failures.
+* `codeql_verdict` mirrors the external entry's verdict. The CLI reports
+  `unknown` for **both** snapshots with reason `no_independent_evidence`.
+  The files contain neither authentication nor a validity window. No JSON
+  field or command-line option can confer trust.
+* An integrating Python caller may pass `codeql_evidence=CodeQLEvidence(...)`
+  to `compare()` only after independently authenticating the GitHub source,
+  the complete set of attempts and the current record. The caller supplies
+  a timezone-aware expiry. Never derive this evidence from the input file.
+  This module has no provider client or trust engine. The tests simulate
+  this caller and its clock in memory.
+* The origin must be `github-check-runs` for Studio Council PR #4, with
+  the exact base, head and candidate above. Exactly one completed aggregate
+  must match the independently supplied record in every field, including
+  run ID, app, name, SHA, status, conclusion and timestamps. Start must
+  precede or equal completion, and completion must be at or before the
+  current time and before expiry. Only an unexpired record can report
+  `success` or `failure`. Missing, ambiguous, conflicting, stale or
+  unverifiable evidence leaves the external verdict `unknown`.
+
+The verdict applies to the head alone. `candidate_verification` remains
+`unknown` even with a matched success. This comparison cannot clear CI,
+issue a v1 decision or authorize reuse.
 
 ### Reading the comparison
 
-* With complete local objects, `compare.py` calls the adapter's existing
-  revision inspection and selection. The PR #4 objects were absent here.
-  Both heads touched the generator and Cargo manifest, recorded from the
-  earlier PR comparison and the merged PR file list. Those paths alone
-  trigger all ten recipes. `full_catalogue_from_reported_paths` labels
-  that projection. Partial paths can never establish exclusions.
-  If they cannot establish the full catalogue, selection is `unknown`.
+* With complete local objects, both pinned comparisons used `local_git`
+  and selected all ten recipes. When objects are missing, the reported
+  generator and Cargo manifest paths still trigger the full catalogue.
+  `full_catalogue_from_reported_paths` labels that projection. Partial
+  paths can never establish exclusions. If they cannot establish the
+  full catalogue, selection is `unknown`.
 * No GitHub job matched a planned recipe ID. The comparison records only
   literal job-name overlap for `github-actions`. Even a matching name says
   nothing about argv, environment, artifacts or a different candidate.
-  All ten recipe outcomes are unknown here. Missing local Git objects,
-  trusted profile and policy pins, and authenticated candidate results
-  prevent an exact v1 comparison. No plan, reuse or decision is issued.
-* Grouping uses one head, app and exact check name. Any failure, timeout
-  or startup failure survives retries. Success requires all reported
-  attempts to be completed successes. Missing, skipped, pending or
-  otherwise inconclusive checks remain unknown. The synthetic regression
-  gives every planned name a success and adds a different app's CodeQL
-  success. The failed verdict remains visible.
+  All ten recipe outcomes are unknown here. Trusted profile and policy
+  pins and authenticated candidate results are absent.
+* Raw observations group attempts by head, app and exact name. Any
+  failure, timeout or startup failure survives retries. Reported success
+  requires all attempts to be completed successes. Missing, skipped,
+  pending or otherwise inconclusive checks remain unknown.
 
 ### Supplying other local observations
 
