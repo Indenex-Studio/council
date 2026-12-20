@@ -304,6 +304,10 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
     }
 
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
+    if thread.status == "starting" {
+        // A new thread is created as starting, so no status change reports its slot.
+        super::throughput::observe(&st, &thread, "", "starting");
+    }
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
