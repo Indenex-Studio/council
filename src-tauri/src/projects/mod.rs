@@ -488,34 +488,36 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
     start_configured(st, sink, n, json!({})).await
 }
 
-pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Result<Thread> {
+pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value)->Result<Thread>{
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
-    let model = n.model.filter(|m| !m.is_empty());
+    let model = n.model.clone().filter(|m| !m.is_empty());
     let mut options = options;
     let task = options.as_object_mut().context("Expected launch options")?.remove("task").unwrap_or_else(||json!({}));
     dispatch::validate_task(&st.store, &project.id, &n.profile, n.cloud, &task)?;
+    // Only supplied fields are hard. Never materialize a routed default as a pin.
+    if n.created_by=="coordinator" {
+        if let Some(m)=&model { options["model"]=json!(m); }
+    }
+    if ["model","effort","speed"].iter().any(|k|options.get(*k).is_some()) {
+        options["pinned"]=json!(true);
+    }
     let pending = uuid::Uuid::new_v4().to_string();
     let mut input = json!({"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options,"task":task});
     input["task"]["visual"] = json!(n.visual);
-    if options["effort"].is_string() { input["task"]["effort"] = options["effort"].clone(); }
+
     let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&pending), model.as_deref(), Some(&input))?;
     if n.cloud && choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
-    let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
-    if let Err(e) = dispatch::attach(&st.store, &thread, &task) {
-        st.store.delete_thread(&thread.id)?;
-        return Err(e);
-    }
-    input["policy"].as_object_mut().context("Invalid launch settings")?.retain(|k, _| k == "effort" || k == "speed");
-    if input["policy"] != json!({}) {
-        input["thread_id"] = json!(thread.id);
-        if let Err(e) = crate::orchestration::save(&st.store, &input) {
-            st.store.delete_thread(&thread.id)?;
-            return Err(e);
-        }
-    }
+    let thread = st.store.create_configured_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by,"worker",&task,&options)?;
+    Ok(thread)
+}
+
+pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Result<Thread> {
+    let thread=prepare_thread(&st,&n,options)?;
+    let project=st.store.project(&n.project_id)?;
+    let account=st.store.account(&n.account_id)?;
     if let Some(i) = n.issue {
         if i <= 0 {
             st.store.delete_thread(&thread.id)?;
@@ -613,8 +615,14 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await?;
+    let result = async {
+        let spec = worker_spec(&st, &thread).await?;
+        worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await
+    }.await;
+    if let Err(e)=result {
+        st.store.set_run_status(&thread.id,thread.generation,"failed",Some(&e.to_string()))?;
+        return Err(e);
+    }
     st.store.thread(&thread.id)
 }
 
@@ -664,7 +672,10 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         return st.store.thread(&thread.id);
     }
     let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
-    start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
+    if let Err(e)=start_cloud(st.clone(), sink, &thread, Some(brief)).await {
+        st.store.set_run_status(&thread.id,thread.generation,"failed",Some(&e.to_string()))?;
+        return Err(e);
+    }
     st.store.thread(&thread.id)
 }
 
@@ -981,7 +992,10 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let mut target = before.clone();
     target.backend = account.kind.as_str().to_owned();
     target.account_id = Some(account.id.clone());
+    target.model = model;
+    if target.account_id != before.account_id { target.session_id=None; }
     dispatch::require_ready(&st, &target)?;
+    let spec=worker_spec(&st,&target).await?;
     stop_and_wait(&st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
@@ -990,21 +1004,13 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     }
     let resume = thread.account_id.as_deref() == Some(account_id) && thread.backend == account.kind.as_str() && thread.session_id.is_some();
     let handoff = if resume { None } else { Some(handoff_summary(&st, &thread, &old)?) };
-    {
-        let workers = st.workers.lock().await;
-        if workers.contains_key(thread_id) || st.store.thread(thread_id)?.generation != thread.generation {
-            bail!("The worker changed during the switch. Retry with the current session.");
-        }
-        st.store.set_thread_runner(thread_id, account.kind.as_str(), &account.id, model.as_deref().filter(|m| !m.is_empty()))?;
-    }
+    worker::spawn_prepared(st.clone(),sink.clone(),thread_id.to_owned(),thread.generation,spec,handoff,Some(&target)).await?;
     if resume {
         note(&st, &sink, thread_id, "Resuming this account's session with the new launch settings.");
     } else {
         note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     }
-    let thread = st.store.thread(thread_id)?;
-    let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, handoff).await
+    Ok(())
 }
 
 /// A plain summary built from the timeline and git, no model call.

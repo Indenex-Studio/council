@@ -116,7 +116,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     let task = facts(store, &t.id)?;
     let mut config = json!({});
     for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
-        for k in ["profile", "max_parallel", "max_retries"] {
+        for k in ["profile", "max_parallel", "max_retries", "provider_caps"] {
             if !p[k].is_null() {
                 config[k] = p[k].clone()
             }

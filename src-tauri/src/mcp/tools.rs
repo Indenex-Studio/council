@@ -284,6 +284,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let account = crate::orchestration::delegate(st,&project,args,&options)?;
             let backend = account.kind.as_str();
+            if args.get("backend").is_some() { options["provider"]=json!(backend); }
+            if args.get("account").is_some() { options["account_id"]=json!(account.id); }
             if backend != "codex" && args["cloud"] == true { bail!("Only Codex supports cloud here"); }
             let t = projects::start_configured(
                 st.clone(),

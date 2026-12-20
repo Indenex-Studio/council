@@ -314,3 +314,329 @@ fn account_listing_is_not_a_subscription_attestation() {
     let legacy = launch(&st.store, &st.settings(), &a, Some(&p), None, None, None).unwrap();
     assert!(legacy.model.is_none() && legacy.effort.is_none());
 }
+
+fn twin(st: &AppState, a: &Account) -> Account {
+    let b = st.store.add_account(a.kind, "fake-twin", Some(Path::new("/run/media/system/NVME2TB/WAR/council-test/twin"))).unwrap();
+    st.store.conn().execute("INSERT INTO orchestration_models SELECT ?1,model,json_set(body,'$.account_id',?1) FROM orchestration_models WHERE account=?2",params![b.id,a.id]).unwrap();
+    b
+}
+
+#[test]
+fn same_provider_quota_survives_token_flood_and_selects_only_eligible_account() {
+    let (st, _, p, a, _) = fixture();
+    let b = twin(&st, &a);
+    let project = st.store.project(&p).unwrap();
+    let args = json!({"backend":"codex","model":"fixture-codex","task_kind":"coding"});
+    let options = json!({"task":{"task_kind":"coding"},"model":"fixture-codex"});
+    let pick = |args: &Value| delegate(&st, &project, args, &options);
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"primary":{"usedPercent":100,"windowDurationMins":300}}),
+    )
+    .unwrap();
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"secondary":{"usedPercent":20,"windowDurationMins":10080}}),
+    )
+    .unwrap();
+    events::limits(
+        &st.store,
+        &b.id,
+        &json!({"primary":{"usedPercent":5,"windowDurationMins":300}}),
+    )
+    .unwrap();
+    events::begin(&st.store, "tokens", Some(&p), &a, None, None, None).unwrap();
+    for _ in 0..130 {
+        events::observe(
+            &st.store,
+            "tokens",
+            1,
+            &json!({"type":"turn.completed","usage":{"input_tokens":4}}),
+        )
+        .unwrap();
+    }
+    let v = get(&st.store, &json!({"scope":"global"})).unwrap();
+    assert_eq!(v["usage"][0]["input_tokens"], 4);
+    assert!(v["usage"][0]["remaining_pct"].is_null());
+    assert_eq!(pick(&args).unwrap().id, b.id);
+    let mut fixed = args.clone();
+    fixed["account"] = json!(a.id);
+    assert!(pick(&fixed).is_err());
+    let preview = |id: &str| {
+        ipc::preview_state(&st,json!({"scope":"project","project_id":p,"provider":"codex","account_id":id,"policy":{"model":"fixture-codex"}})).unwrap()
+    };
+    assert_eq!(preview(&a.id)["status"], "blocked");
+    assert_eq!(preview(&b.id)["status"], "selected");
+    st.store.conn().execute("UPDATE orchestration_usage SET body=json_set(body,'$.observed_at_ms',1) WHERE account=?",[&a.id]).unwrap();
+    assert!(preview(&a.id)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unknown"));
+}
+
+#[test]
+fn hard_fields_and_intersecting_restrictions_survive_preferences() {
+    let (st, _, p, a, _) = fixture();
+    let set =
+        |policy: Value| ipc::set_state(&st, json!({"scope":"global","policy":policy})).unwrap();
+    set(json!({"allowed":["fixture-codex"],"model":"fixture-codex","pinned":true}));
+    ipc::set_state(&st,json!({"scope":"project","project_id":p,"policy":{"model":"missing","effort":"high","allowed":["fixture-codex","missing"]}})).unwrap();
+    let preview = |policy: Value| {
+        ipc::preview_state(&st,json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id,"policy":policy})).unwrap()
+    };
+    assert_eq!(preview(json!({}))["effort"], "high");
+    assert_eq!(preview(json!({"effort":"medium"}))["effort"], "medium");
+    for policy in [
+        json!({"effort":"low"}),
+        json!({"model":"missing"}),
+        json!({"allowed":["missing"]}),
+        json!({"denied":["fixture-codex"]}),
+    ] {
+        assert_eq!(preview(policy)["status"], "blocked");
+    }
+    set(json!({"effort":"high","pinned":true}));
+    assert_eq!(preview(json!({"effort":"medium"}))["status"], "blocked");
+    set(json!({"provider":"claude","denied":["fixture-codex"]}));
+    assert_eq!(preview(json!({}))["status"], "blocked");
+}
+
+#[tokio::test]
+async fn delegated_constraints_atomic_and_failed_switch_preserves_session() {
+    let (st, _, p, a, b) = fixture();
+    let other = twin(&st, &a);
+    let options = json!({"account_id":a.id,"provider":"codex","model":"fixture-codex","effort":"high","speed":"standard","pinned":true,"task":{"risk":"standard"}});
+    let n = projects::NewThread {
+        project_id: p.clone(),
+        title: "job".into(),
+        task: "wire objective".into(),
+        account_id: a.id.clone(),
+        profile: "read_only".into(),
+        model: Some("fixture-codex".into()),
+        created_by: "coordinator".into(),
+        issue: None,
+        visual: false,
+        cloud: false,
+        device: None,
+        start_from: None,
+    };
+    st.store.conn().execute_batch("CREATE TEMP TRIGGER fail_pin BEFORE INSERT ON orchestration_policy BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert!(projects::prepare_thread(&st, &n, options.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("injected"));
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+    st.store
+        .conn()
+        .execute_batch("DROP TRIGGER fail_pin")
+        .unwrap();
+    let t = projects::prepare_thread(&st, &n, options).unwrap();
+    let agent = json!({"scope":"agent","thread_id":t.id});
+    let saved = ipc::get_state(&st, agent.clone()).unwrap();
+    assert_eq!(
+        saved["policy"],
+        json!({"account_id":a.id,"provider":"codex","model":"fixture-codex","effort":"high","pinned":true,"speed":"standard"})
+    );
+    st.store
+        .set_thread_session(&t.id, Some("original"))
+        .unwrap();
+    st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+    for (account, model) in [(&other, None), (&b, None), (&a, Some("missing".into()))] {
+        assert!(
+            projects::switch(st.clone(), st.sink(), &t.id, &account.id, model)
+                .await
+                .is_err()
+        );
+        let current = st.store.thread(&t.id).unwrap();
+        assert_eq!(current.session_id.as_deref(), Some("original"));
+        assert_eq!(current.generation, t.generation);
+        assert_eq!(current.account_id, t.account_id);
+    }
+    let request = |acct: &Account| {
+        launch(
+            &st.store,
+            &st.settings(),
+            acct,
+            Some(&p),
+            Some(&t.id),
+            None,
+            None,
+        )
+    };
+    assert_eq!(request(&a).unwrap().effort.as_deref(), Some("high"));
+    assert!(request(&other).is_err());
+    ipc::set_state(&st, json!({"scope":"agent","thread_id":t.id,"policy":{}})).unwrap();
+    assert!(request(&other).is_ok());
+}
+
+#[tokio::test]
+async fn assigned_provider_reserves_one_slot_only_after_route_validation() {
+    let (st, _, p, a, b) = fixture();
+    ipc::set_state(&st,json!({"scope":"project","project_id":p,"policy":{"profile":"balanced","max_parallel":2,"provider_caps":{"codex":1,"claude":1}}})).unwrap();
+    let make = |risk: &str| {
+        let t = worker_row(&st, &p, &a);
+        st.store.set_thread_status(&t.id, "queued", None).unwrap();
+        dispatch::attach(&st.store, &t, &json!({"risk":risk,"task_kind":"coding"})).unwrap();
+        st.store.thread(&t.id).unwrap()
+    };
+    let mut ready = vec![];
+    for risk in ["routine", "standard", "high", "critical"] {
+        let t = make(risk);
+        let plan = dispatch::snapshot(&st, &t).unwrap().unwrap();
+        assert_eq!(plan["briefs"][&t.id]["risk"], risk);
+        assert_eq!(plan["assignments"][&t.id], "codex");
+        let route = ipc::preview_state(
+            &st,
+            json!({"scope":"agent","thread_id":t.id,"provider":"codex","account_id":a.id}),
+        )
+        .unwrap();
+        assert_eq!(route["status"], "selected", "{route}");
+        assert_eq!(
+            route["effort"],
+            if matches!(risk, "high" | "critical") {
+                "high"
+            } else {
+                "medium"
+            }
+        );
+        ready.push(t);
+    }
+    let x = &ready[2];
+    let y = &ready[3];
+    let spec = |t: &Thread| {
+        let choice = launch(
+            &st.store,
+            &st.settings(),
+            &a,
+            Some(&p),
+            Some(&t.id),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut spec = crate::backends::LaunchSpec::chat_seat(
+            st.settings().codex_path.into(),
+            a.clone(),
+            env!("CARGO_MANIFEST_DIR").into(),
+        );
+        spec.model = choice.model;
+        spec.effort = choice.effort;
+        spec
+    };
+    let spawn = |t: &Thread, s| {
+        worker::spawn(
+            st.clone(),
+            st.sink(),
+            t.id.clone(),
+            0,
+            s,
+            Some("probe".into()),
+        )
+    };
+    let mut wrong = spec(x);
+    wrong.account = b;
+    assert!(spawn(x, wrong).await.is_err());
+    let stale = spec(x);
+    let deny = |policy: Value| {
+        ipc::set_state(
+            &st,
+            json!({"scope":"agent","thread_id":x.id,"policy":policy}),
+        )
+        .unwrap()
+    };
+    deny(json!({"denied":["fixture-codex"]}));
+    assert!(spawn(x, stale).await.is_err());
+    assert_eq!(st.store.thread(&x.id).unwrap().generation, 0);
+    assert!(dispatch::hold(&st, y).unwrap().is_none());
+    deny(json!({}));
+    let (one, two) = tokio::join!(spawn(x, spec(x)), spawn(y, spec(y)));
+    assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+    let (winner, waiting) = if one.is_ok() { (x, y) } else { (y, x) };
+    wait_session(&st, &winner.id, "codex-session").await;
+    let v = ipc::get_state(&st, json!({"scope":"agent","thread_id":winner.id})).unwrap();
+    assert_eq!(v["agents"][0]["confirmed_effort"], "high");
+    assert_eq!(v["agents"][0]["confirmed_model"], "fixture-codex");
+    assert!(dispatch::hold(&st, waiting).unwrap().is_none());
+    projects::stop(&st, &winner.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn switch_preview_and_wire_use_destination_even_on_same_provider() {
+    let (st, mut config, p, a, _) = fixture();
+    let b = twin(&st, &a);
+    let t = st
+        .store
+        .create_thread_kind(
+            &p,
+            "seat",
+            "wire objective",
+            "codex",
+            &a.id,
+            Some("source-only"),
+            "read_only",
+            "user",
+            "coordinator",
+        )
+        .unwrap();
+    st.store
+        .set_thread_worktree(&t.id, env!("CARGO_MANIFEST_DIR"), None, None)
+        .unwrap();
+    st.store
+        .set_thread_session(&t.id, Some("source-session"))
+        .unwrap();
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"primary":{"usedPercent":100,"windowDurationMins":300}}),
+    )
+    .unwrap();
+    ipc::set_state(
+        &st,
+        json!({"scope":"agent","thread_id":t.id,"provider":"codex","policy":{"effort":"high"}}),
+    )
+    .unwrap();
+    let mut input = json!({"scope":"agent","thread_id":t.id,"provider":"codex","account_id":b.id,"policy":{"model":"fixture-codex"}});
+    let route = ipc::preview_state(&st, input.clone()).unwrap();
+    assert_eq!(route["account_id"], b.id, "{route}");
+    assert_eq!(route["effort"], "high");
+    input["account_id"] = json!(a.id);
+    assert_eq!(ipc::preview_state(&st, input).unwrap()["status"], "blocked");
+    // Seat ownership still points to the source. Roll back the runner update on claim failure.
+    assert!(projects::switch(
+        st.clone(),
+        st.sink(),
+        &t.id,
+        &b.id,
+        Some("fixture-codex".into())
+    )
+    .await
+    .is_err());
+    let prior = st.store.thread(&t.id).unwrap();
+    assert_eq!(prior.session_id.as_deref(), Some("source-session"));
+    assert_eq!(prior.account_id, t.account_id);
+    config.coordinator_account_id = Some(b.id.clone());
+    st.store.update_project(&p, &config).unwrap();
+    projects::switch(
+        st.clone(),
+        st.sink(),
+        &t.id,
+        &b.id,
+        Some("fixture-codex".into()),
+    )
+    .await
+    .unwrap();
+    wait_session(&st, &t.id, "codex-session").await;
+    let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":t.id})).unwrap();
+    let sent = &view["agents"][0];
+    for (field, wire) in [
+        ("model", "confirmed_model"),
+        ("effort", "confirmed_effort"),
+        ("speed", "speed"),
+        ("provider", "provider"),
+        ("account_id", "account_id"),
+    ] {
+        assert_eq!(route[field], sent[wire], "{field}");
+    }
+    projects::stop(&st, &t.id).await.unwrap();
+}

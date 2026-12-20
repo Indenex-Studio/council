@@ -21,6 +21,9 @@ export interface Policy {
   preferred?: string[];
   fallbacks?: string[];
   denied?: string[];
+  allowed?: string[];
+  account_id?: string;
+  provider_caps?: Partial<Record<Provider, number>>;
   // Optional extensions, sent only when get advertises these fields.
   role_defaults?: Partial<Record<"coordinator" | "worker" | "reviewer", { model?: string; effort?: string }>>;
   cross_provider_review?: "off" | "prefer" | "require";
@@ -109,6 +112,7 @@ export interface Snapshot {
 }
 
 export interface Decision {
+  account_id?: string | null;
   status: "selected" | "blocked";
   provider: Provider | null;
   model: string | null;
@@ -136,7 +140,7 @@ function snapshot(value: unknown): Snapshot {
   }
   const p = value.policy;
   if (["profile", "model", "effort", "speed"].some(k => k in p && typeof p[k] !== "string") ||
-      ["preferred", "fallbacks", "denied"].some(k => k in p && !strings(p[k])) ||
+      ["preferred", "fallbacks", "denied", "allowed"].some(k => k in p && !strings(p[k])) ||
       ("pinned" in p && typeof p.pinned !== "boolean") || ("provider" in p && !provider(p.provider)) ||
       ("role_defaults" in p && (!record(p.role_defaults) || Object.values(p.role_defaults).some(r => !record(r) ||
         [r.model, r.effort].some(v => v !== undefined && typeof v !== "string"))))) {
@@ -183,6 +187,7 @@ export async function previewRouting(scope: Scope, backend: Provider, policy?: P
   const result = await invoke<Decision>("orchestration_preview", { input });
   if (!result || !["selected", "blocked"].includes(result.status) || typeof result.reason !== "string" ||
       (result.status === "selected" && (result.provider !== backend ||
+        (accountId && result.account_id !== undefined && result.account_id !== accountId) ||
         [result.model, result.effort, result.speed].some(v => v !== null && (typeof v !== "string" || !v.trim()))))) {
     throw new Error("Invalid routing preview. Check the selected provider.");
   }

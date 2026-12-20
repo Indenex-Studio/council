@@ -220,8 +220,8 @@ fn usage(v: &Value) -> Option<Value> {
                 }
                 let weekly = match w["windowDurationMins"].as_i64() {
                     Some(10080) => true,
-                    None => continue,
-                    _ => false,
+                    Some(300) => false,
+                    _ => continue,
                 };
                 window(weekly, w["usedPercent"].as_f64(), w["resetsAt"].as_i64());
             }
@@ -332,7 +332,9 @@ fn insert_usage(c: &rusqlite::Connection, account: &str, u: &Value) -> Result<()
         "INSERT INTO orchestration_usage VALUES(?,?)",
         params![account, u.to_string()],
     )?;
-    c.execute("DELETE FROM orchestration_usage WHERE account=?1 AND rowid NOT IN (SELECT rowid FROM orchestration_usage WHERE account=?1 ORDER BY rowid DESC LIMIT 128)",[account])?;
+    c.execute("DELETE FROM orchestration_usage WHERE account=?1 AND rowid NOT IN (SELECT rowid FROM orchestration_usage WHERE account=?1 ORDER BY rowid DESC LIMIT 128)
+        AND rowid NOT IN (SELECT max(rowid) FROM orchestration_usage WHERE account=?1 AND json_extract(body,'$.remaining_pct') IS NOT NULL GROUP BY json_extract(body,'$.provider'))
+        AND rowid NOT IN (SELECT max(rowid) FROM orchestration_usage WHERE account=?1 AND json_extract(body,'$.weekly_remaining_pct') IS NOT NULL GROUP BY json_extract(body,'$.provider'))",[account])?;
     Ok(())
 }
 

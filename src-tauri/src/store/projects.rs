@@ -345,6 +345,10 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
+        self.create_configured_thread(project_id,title,task,backend,account_id,model,profile,created_by,kind,&serde_json::json!({}),&serde_json::json!({}))
+    }
+
+    pub fn create_configured_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, facts: &serde_json::Value, policy: &serde_json::Value) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -360,14 +364,23 @@ impl Store {
         }
         self.project(project_id)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let c = self.conn();
+        let mut connection = self.conn();
+        let c = connection.transaction()?;
         // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
         let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
             "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
             params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
         )?;
-        drop(c);
+        if facts != &serde_json::json!({}) {
+            c.execute("INSERT INTO orchestration_tasks(id,body) VALUES(?,?)", params![id,facts.to_string()])?;
+        }
+        if policy != &serde_json::json!({}) {
+            let scope=serde_json::json!(["agent",id,""]).to_string();
+            c.execute("INSERT INTO orchestration_policy VALUES(?,?)", params![scope,policy.to_string()])?;
+        }
+        c.commit()?;
+        drop(connection);
         self.thread(&id)
     }
 
@@ -431,8 +444,19 @@ impl Store {
     // Return the pre-start status for notifications. Commit both writes before
     // publishing a sender or issuing any tool grants. Failure rolls back both.
     pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
+        self.begin_prepared_run(id,account,generation,None)
+    }
+
+    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>)->Result<Thread>{
         let mut c = self.conn();
         let tx = c.transaction()?;
+        if let Some(target)=switch {
+            if tx.execute("UPDATE threads SET session_id=CASE WHEN backend=?2 AND account_id=?3 THEN session_id END,
+                backend=?2,account_id=?3,model=?4,plan=NULL WHERE id=?1 AND generation=?5",
+                params![id,target.backend,account,target.model,generation])? != 1 {
+                bail!("Session changed before switch");
+            }
+        }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if tx.execute(
             "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",

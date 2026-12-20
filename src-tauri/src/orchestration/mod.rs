@@ -25,6 +25,8 @@ pub fn init(c: &rusqlite::Connection) -> Result<()> {
  BEGIN
  UPDATE orchestration_tasks SET attempts=attempts+1 WHERE id=NEW.id;
  END;
+ CREATE TRIGGER IF NOT EXISTS orchestration_forget_agent AFTER DELETE ON threads
+ BEGIN DELETE FROM orchestration_policy WHERE json_extract(scope,'$[0]')='agent' AND json_extract(scope,'$[1]')=OLD.id; END;
  CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
     Ok(())
 }
@@ -90,6 +92,16 @@ pub fn model_id(m: &str) -> Result<()> {
 fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
     for (k, x) in v.as_object().context("Expected a policy object")? {
         match k.as_str() {
+            "account_id" => ensure!(
+                x.as_str().is_some_and(|id| !id.trim().is_empty()),
+                "Missing account ID"
+            ),
+            "provider_caps" => {
+                for (p, n) in x.as_object().context("Expected provider caps")? {
+                    BackendKind::parse(p)?;
+                    ensure!(n.as_u64().is_some_and(|v| v <= 64), "Invalid provider cap");
+                }
+            }
             "model" => model_id(x.as_str().context("Expected a model ID")?)?,
             "provider" => {
                 BackendKind::parse(x.as_str().context("Expected provider")?)?;
@@ -137,10 +149,14 @@ fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
                 "Unsupported effort"
             ),
             "pinned" => ensure!(
-                x.is_boolean() && (x == false || v["model"].is_string()),
-                "A pin requires a model"
+                x.is_boolean()
+                    && (x == false
+                        || ["account_id", "provider", "model", "effort", "speed"]
+                            .iter()
+                            .any(|k| v[*k].is_string())),
+                "A pin requires an explicit field"
             ),
-            "preferred" | "fallbacks" | "denied" => {
+            "preferred" | "fallbacks" | "allowed" | "denied" => {
                 for id in x.as_array().context("Expected model list")? {
                     ensure!(id.is_string(), "Expected model ID")
                 }
@@ -326,14 +342,14 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .as_ref()
         .map(|t| t.project_id.as_str())
         .or(input["project_id"].as_str());
-    let explicit = input["policy"]["model"]
-        .as_str()
-        .filter(|_| id.is_some() && input["account_id"].is_string())
-        .or_else(|| {
-            t.as_ref()
-                .filter(|t| t.backend == kind.as_str())
-                .and_then(|t| t.model.as_deref())
-        });
+    let destination = input.get("account_id").is_some();
+    let explicit = if destination {
+        input["policy"]["model"].as_str()
+    } else {
+        t.as_ref()
+            .filter(|t| t.backend == kind.as_str())
+            .and_then(|t| t.model.as_deref())
+    };
     let seat = id.and_then(|id| store.seat(id).ok());
     let chat = seat
         .as_ref()
@@ -345,22 +361,52 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
             .and_then(|t| t.account_id.as_deref())
             .or_else(|| seat.as_ref().map(|s| s.account_id.as_str()))
     });
-    match routing::select(store, s, kind, account, project, id, explicit, Some(input)).and_then(
-        |mut c| {
-            if let Some(thread) = t.as_ref().filter(|t| t.cloud) {
-                let model = events::cloud_model(store, thread, c)?;
-                c = Choice {
-                    model,
-                    effort: None,
-                    scoped_model: false,
-                    reason: "Cloud task selection".into(),
-                };
-            }
-            Ok(c)
-        },
-    ) {
+    // WorkerModel sends a proposal, never permission to replace a stored pin.
+    let mut proposal = input.clone();
+    if destination && matches!(input["scope"].as_str(), Some("agent" | "project")) {
+        proposal.as_object_mut().unwrap().remove("policy");
+        if let Some(policy) = input.get("policy") {
+            validate(policy, Some(kind.as_str()))?;
+            proposal["request"] = policy.clone();
+        }
+    }
+    let decision = (|| -> Result<Choice> {
+        if destination {
+            let a = store.account(
+                input["account_id"]
+                    .as_str()
+                    .context("Expected destination account")?,
+            )?;
+            ensure!(
+                a.kind == kind,
+                "Destination account does not match provider"
+            );
+        }
+        routing::select(
+            store,
+            s,
+            kind,
+            account,
+            project,
+            id,
+            explicit,
+            Some(&proposal),
+        )
+    })();
+    match decision.and_then(|mut c| {
+        if let Some(thread) = t.as_ref().filter(|t| t.cloud) {
+            let model = events::cloud_model(store, thread, c)?;
+            c = Choice {
+                model,
+                effort: None,
+                scoped_model: false,
+                reason: "Cloud task selection".into(),
+            };
+        }
+        Ok(c)
+    }) {
         Ok(c) if c.model.is_some() => Ok(
-            json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":c.reason}),
+            json!({"status":"selected","account_id":account,"provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":c.reason}),
         ),
         Ok(_) => Ok(
             json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),
@@ -416,7 +462,7 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
     Ok(
-        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","denied","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

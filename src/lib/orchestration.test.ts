@@ -40,3 +40,10 @@ it("never silently drops a stale option, denied model or unsupported effort", ()
   expect(decisionProblem(decision, {}, [{ ...model, available: false }])).toBeTruthy();
   expect(decisionProblem(decision, {}, [model])).toBe("");
 });
+
+it("rejects a same-provider switch response for a stale account", async () => {
+  ipc.mockResolvedValueOnce({ status: "selected", account_id: "source", provider: "codex",
+    model: model.id, effort: "medium", speed: "standard", reason: "stale" });
+  await expect(previewRouting({ scope: "agent", thread_id: "worker" }, "codex",
+    { model: model.id }, "destination")).rejects.toThrow("Invalid");
+});

@@ -51,21 +51,54 @@ impl Registration {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
+#[cfg(test)]
 async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+    register_prepared(st,sink,id,account,expected_generation,local,tx,None,None).await
+}
+
+struct Prepared<'a>{
+    account:&'a crate::backends::Account,
+    model:Option<&'a str>,
+    effort:Option<&'a str>,
+}
+
+async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>, prepared:Option<Prepared<'_>>,switch:Option<&Thread>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
     }
-    let candidate = st.store.thread(id)?;
+    let mut candidate = st.store.thread(id)?;
+    if let Some(target)=switch {
+        if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
+            bail!("The session changed before dispatch");
+        }
+        candidate.account_id=target.account_id.clone();
+        candidate.backend=target.backend.clone();
+        candidate.model=target.model.clone();
+    }
     let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
     if let Some(plan) = &planned {
         crate::orchestration::dispatch::check(plan, &candidate)?;
+    }
+    if let Some(spec)=prepared {
+        if candidate.backend!=spec.account.kind.as_str() || candidate.account_id.as_deref()!=Some(account) {
+            bail!("Adapter does not match assigned provider and account");
+        }
+        // Recheck after asynchronous discovery under the same lock as capacity
+        // reservation. A denied or stale route consumes no generation or slot.
+        let route=crate::orchestration::launch(&st.store,&st.settings(),spec.account,Some(&candidate.project_id),Some(id),candidate.model.as_deref(),None)?;
+        let (model,effort)=if local {(route.model,route.effort)} else {(events::cloud_model(&st.store,&candidate,route)?,None)};
+        if spec.model!=model.as_deref() || spec.effort!=effort.as_deref(){
+            bail!("Route changed before dispatch");
+        }
+    }
+    if planned.is_some(){
         st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
     }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
     let thread = if local || planned.is_some() || candidate.status == "queued" {
-        st.store.begin_local_run(id, account, expected_generation)?
+        st.store.begin_prepared_run(id, account, expected_generation,switch)?
     } else {
         st.store.begin_run(id, account, expected_generation)?
     };
@@ -116,10 +149,14 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 }
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>) -> Result<()> {
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, spec: LaunchSpec, first: Option<String>) -> Result<()> {
+    spawn_prepared(st,sink,thread_id,expected_generation,spec,first,None).await
+}
+
+pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>,switch:Option<&Thread>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, true, tx.clone()).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, true, tx.clone(),Some(Prepared{account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()}),switch).await?;
     super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
@@ -815,7 +852,7 @@ impl CloudLaunch {
 /// follow-up when resuming.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, false, tx).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, false, tx,Some(Prepared{account:&launch.account,model:launch.model.as_deref(),effort:None}),None).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {

@@ -28,11 +28,7 @@ pub(super) fn layers(
             read(&c, &k)?
         };
         if value["provider"].as_str().is_some_and(|p| p != provider) {
-            ensure!(
-                value["pinned"] != true,
-                "Pinned provider conflicts with account"
-            );
-            continue;
+            bail!("Provider restriction conflicts with account");
         }
         validate(&value, Some(provider))?;
         layers.push(value);
@@ -46,11 +42,13 @@ fn evidence(
     account: Option<&str>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let c = store.conn();
-    let mut query=c.prepare("SELECT body FROM orchestration_models WHERE account=?1 OR ?1 IS NULL ORDER BY account,model")?;
+    let account = account.context("Select an account to verify model and allowance")?;
+    let mut query =
+        c.prepare("SELECT body FROM orchestration_models WHERE account=?1 ORDER BY model")?;
     let mut models = vec![];
     for s in query.query_map([account], |r| r.get::<_, String>(0))? {
         let mut m: Value = serde_json::from_str(&s?)?;
-        if m["provider"] != provider {
+        if m["provider"] != provider || m["account_id"] != account {
             continue;
         }
         if m["billing"] != "subscription" {
@@ -62,20 +60,24 @@ fn evidence(
         models.push(m);
     }
     let mut usage = vec![];
-    if let Some(account) = account {
+    {
         // Token-only events and partial updates must not hide a fresh
         // exhausted window. Never extend an observation's freshness.
         let now = crate::store::now_ms();
-        let mut balance = json!({"provider":provider,"observed_at_ms":now});
+        let mut balance = json!({"account_id":account,"provider":provider,"observed_at_ms":now});
         let mut q = c.prepare(
-            "SELECT body FROM orchestration_usage WHERE account=? ORDER BY rowid DESC LIMIT 128",
+            "SELECT body FROM orchestration_usage WHERE account=? ORDER BY json_extract(body,'$.observed_at_ms') DESC,rowid DESC",
         )?;
         for s in q.query_map([account], |r| r.get::<_, String>(0))? {
             let u: Value = serde_json::from_str(&s?)?;
             let Some(at) = u["observed_at_ms"].as_i64() else {
                 continue;
             };
-            if u["provider"] != provider || at > now || now - at > 900_000 {
+            if u["account_id"] != account
+                || u["provider"] != provider
+                || at > now
+                || at < now - 900_000
+            {
                 continue;
             }
             for (pct, reset) in [
@@ -97,6 +99,21 @@ fn evidence(
         }
     }
     Ok((models, usage))
+}
+
+// Ask the planner to apply its task-kind and visual risk floors before
+// translating its vocabulary. Never reinterpret unknown levels as routine.
+fn risk(facts: &Value, visual: bool) -> Result<Value> {
+    let p = planner::plan(
+        &json!({"tasks":[{"id":"candidate","task_kind":facts["task_kind"],"risk":facts["risk"],"visual":visual}]}),
+    );
+    Ok(json!(match p["briefs"]["candidate"]["risk"].as_str() {
+        Some("routine") => "low",
+        Some("standard") => "medium",
+        Some("high") => "high",
+        Some("critical") => "critical",
+        _ => bail!("Invalid planner risk: {}", p["reason"]),
+    }))
 }
 
 pub(super) fn select(
@@ -123,12 +140,30 @@ pub(super) fn select(
     } else {
         thread.as_ref().map_or("worker", |t| t.kind.as_str())
     };
-    let policies = layers(store, provider, project, id, options)?;
+    let mut policies = layers(store, provider, project, id, options)?;
+    if let Some(request) = options.and_then(|o| o.get("request")) {
+        validate(request, Some(provider))?;
+        policies.push(request.clone());
+    }
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
     let mut denied = Vec::new();
     let mut pin = json!({});
-    let mut enabled = facts["task_kind"].is_string() || review;
+    let mut enabled = facts["task_kind"].is_string()
+        || facts["risk"].is_string()
+        || review
+        || explicit.is_some() && !thread.as_ref().is_some_and(|t| t.cloud);
+    let mut allowed: Option<Vec<Value>> = None;
     for p in &policies {
+        if let Some(want) = p["account_id"].as_str() {
+            ensure!(Some(want) == account, "Account conflicts with pin");
+        }
+        if let Some(ids) = p["allowed"].as_array() {
+            allowed
+                .get_or_insert_with(|| ids.clone())
+                .retain(|v| ids.contains(v));
+        }
+        enabled |=
+            p.get("allowed").is_some() || p.get("denied").is_some() || p["effort"].is_string();
         for layer in [p, &p["role_defaults"][role]] {
             for k in [
                 "profile",
@@ -156,14 +191,16 @@ pub(super) fn select(
                         pin[k] = layer[k].clone();
                     }
                 }
-                pin["pinned"] = json!(true);
+                if pin["model"].is_string() || pin["effort"].is_string() || pin["speed"].is_string()
+                {
+                    pin["pinned"] = json!(true);
+                }
             }
         }
         denied.extend(p["denied"].as_array().into_iter().flatten().cloned());
     }
-    let legacy = legacy_choice(s, kind, explicit, options, &policies)?;
     if !enabled {
-        return legacy.check(store, account, kind);
+        return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);
     }
     if let Some(author) = facts["review_of"].as_str() {
         let target = store.thread(author)?;
@@ -198,17 +235,26 @@ pub(super) fn select(
             input["session_model"] = json!(model);
         }
     }
+    input["risk"] = risk(&facts, input["visual"] == true)?;
+    if let Some(ids) = allowed {
+        input["allowed"] = json!(ids);
+    }
     input["denied"] = json!(denied);
     input["scopes"] = json!({"global":pin});
+    let mut hard = json!({"provider":provider,"pinned":true});
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
-        input["scopes"]["task"] = json!({"model":m,"pinned":true});
+        model_id(m)?;
+        hard["model"] = json!(m);
     }
-    if let Some(e) = facts["effort"]
-        .as_str()
-        .or_else(|| policies.iter().rev().find_map(|p| p["effort"].as_str()))
-    {
-        input["scopes"]["stage"] = json!({"effort":e,"pinned":true});
+    for field in ["effort", "speed"] {
+        if let Some(v) = options
+            .and_then(|o| o["request"].get(field))
+            .or_else(|| facts.get(field))
+        {
+            hard[field] = v.clone();
+        }
     }
+    input["scopes"]["task"] = hard.clone();
     let (models, usage) = evidence(store, provider, account)?;
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
@@ -222,6 +268,12 @@ pub(super) fn select(
         out["provider"] == provider && out["speed"] == "standard",
         "Unsupported route"
     );
+    for field in ["provider", "model", "effort", "speed"] {
+        ensure!(
+            hard[field].is_null() || hard[field] == out[field],
+            "Route changed explicit {field}"
+        );
+    }
     let model = out["model"].as_str().context("Missing model")?;
     model_id(model)?;
     validate(&json!({"effort":out["effort"]}), Some(provider))?;
@@ -249,14 +301,26 @@ pub fn delegate(
         .get("account")
         .map(|v| v.as_str().context("Expected account"))
         .transpose()?;
-    if let Some(backend) = args.get("backend") {
-        return pick_account(
-            st,
-            project,
-            backend.as_str().context("Expected backend")?,
-            named,
-        );
+    let backend = args
+        .get("backend")
+        .map(|v| v.as_str().context("Expected backend"))
+        .transpose()?;
+    if let Some(p) = backend {
+        BackendKind::parse(p)?;
     }
+    let all = st.store.accounts()?;
+    let named = if let Some(n) = named {
+        ensure!(!n.trim().is_empty(), "Expected account");
+        let mut matches = all.iter().filter(|a| {
+            backend.is_none_or(|p| p == a.kind.as_str())
+                && (a.id == n || a.name.eq_ignore_ascii_case(n))
+        });
+        let a = matches.next().context("No matching account")?;
+        ensure!(matches.next().is_none(), "Ambiguous account name");
+        Some(a)
+    } else {
+        None
+    };
     let mut common = json!({});
     for k in [
         json!(["global", "", ""]),
@@ -268,32 +332,35 @@ pub fn delegate(
             .unwrap()
             .extend(p.as_object().context("Invalid policy")?.clone());
     }
-    if let Some(p) = common["provider"].as_str() {
-        return pick_account(st, project, p, named);
-    }
+    let fixed = backend
+        .or_else(|| named.map(|a| a.kind.as_str()))
+        .or(common["provider"].as_str());
     let review = args["review_of"].is_string() || args["task_kind"] == "review";
-    if !review
+    let legacy = !review
         && !args["task_kind"].is_string()
         && !args["model"].is_string()
+        && !args["risk"].is_string()
+        && !args["effort"].is_string()
         && ![
             "profile",
             "preferred",
             "fallbacks",
             "model",
             "role_defaults",
+            "allowed",
+            "denied",
+            "account_id",
+            "effort",
         ]
         .iter()
-        .any(|k| common.get(*k).is_some())
-    {
-        return pick_account(st, project, "claude", named);
-    }
+        .any(|k| common.get(*k).is_some());
+    let fixed = fixed.or(legacy.then_some("claude"));
     let mut request = json!({"role":if review{"reviewer"}else{"worker"},"speed":"standard","now_ms":crate::store::now_ms()});
     for k in [
         "profile",
         "preferred",
         "fallbacks",
         "model",
-        "pinned",
         "cross_provider_review",
     ] {
         if let Some(value) = common.get(k) {
@@ -313,8 +380,9 @@ pub fn delegate(
             request[k] = value.clone()
         }
     }
+    request["risk"] = risk(args, args["visual"] == true)?;
     if args["model"].is_string() {
-        request["pinned"] = json!(true)
+        request["scopes"] = json!({"task":{"model":args["model"],"pinned":true}});
     }
     if let Some(id) = args["review_of"].as_str() {
         let t = st.store.thread(id)?;
@@ -327,42 +395,76 @@ pub fn delegate(
     let mut accounts = vec![];
     let mut models = vec![];
     let mut usage = vec![];
+    let mut last_error = None;
+    let limits = crate::chats::limits(st);
     for provider in ["claude", "codex"] {
+        if fixed.is_some_and(|p| p != provider) {
+            continue;
+        }
         if args["cloud"] == true && provider != "codex" {
             continue;
         }
-        let Ok(account) = pick_account(st, project, provider, named) else {
-            continue;
-        };
-        let mut opt = options.clone();
-        let task = opt
-            .as_object_mut()
-            .context("Invalid launch")?
-            .remove("task")
-            .unwrap_or_else(|| json!({}));
-        let input = json!({"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
-        let Ok(c) = select(
-            &st.store,
-            &st.settings(),
-            account.kind,
-            Some(&account.id),
-            Some(&project.id),
-            Some("candidate"),
-            args["model"].as_str(),
-            Some(&input),
-        ) else {
-            continue;
-        };
-        let (catalog, obs) = evidence(&st.store, provider, Some(&account.id))?;
-        if let Some(mut model) = catalog
-            .into_iter()
-            .find(|m| m["id"].as_str() == c.model.as_deref())
-        {
-            model["efforts"] = json!([c.effort]);
-            models.push(model);
-            usage.extend(obs);
-            accounts.push(account);
+        let first = pick_account(st, project, provider, named.map(|a| a.id.as_str())).ok();
+        let mut candidates: Vec<_> = all
+            .iter()
+            .filter(|a| a.kind.as_str() == provider && named.is_none_or(|n| a.id == n.id))
+            .collect();
+        candidates.sort_by_key(|a| first.as_ref().is_none_or(|f| f.id != a.id));
+        for account in candidates {
+            if named.is_none()
+                && limits
+                    .iter()
+                    .any(|l| l.account_id == account.id && l.limited)
+            {
+                continue;
+            }
+            let mut opt = options.clone();
+            let mut task = opt
+                .as_object_mut()
+                .context("Invalid launch")?
+                .remove("task")
+                .unwrap_or_else(|| json!({}));
+            task["visual"] = json!(args["visual"] == true);
+            for k in ["effort", "speed"] {
+                if let Some(v) = args.get(k) {
+                    task[k] = v.clone();
+                }
+            }
+            let input = json!({"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
+            let c = match select(
+                &st.store,
+                &st.settings(),
+                account.kind,
+                Some(&account.id),
+                Some(&project.id),
+                Some("candidate"),
+                args["model"].as_str(),
+                Some(&input),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            if fixed.is_some() {
+                return Ok(account.clone());
+            }
+            let (catalog, obs) = evidence(&st.store, provider, Some(&account.id))?;
+            if let Some(mut model) = catalog
+                .into_iter()
+                .find(|m| m["id"].as_str() == c.model.as_deref())
+            {
+                model["efforts"] = json!([c.effort]);
+                models.push(model);
+                usage.extend(obs);
+                accounts.push(account.clone());
+                break;
+            }
         }
+    }
+    if accounts.is_empty() {
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No eligible delegation account")));
     }
     request["models"] = Value::Array(models);
     request["usage"] = Value::Array(usage);
