@@ -1,7 +1,7 @@
 <script lang="ts">
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
-  import { projects, statusInfo } from "../lib/projects.svelte";
+  import { projects, workerStatus } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Issue, type Project } from "../lib/api.svelte";
   import Markdown from "../lib/Markdown.svelte";
 
@@ -70,7 +70,7 @@
   {#if threads.length}
     <div class="small">
       {#each threads as t (t.id)}
-        <button class="ghost link" onclick={() => (app.view = { kind: "thread", id: t.id, projectId: project.id })}><span class="dot {statusInfo[t.status]?.dot}"></span> Council thread {t.number}: {t.title} ({statusInfo[t.status]?.label})</button>
+        <button class="ghost link" onclick={() => (app.view = { kind: "thread", id: t.id, projectId: project.id })}><span class="dot {workerStatus(t)?.dot}"></span> Council thread {t.number}: {t.title} ({workerStatus(t)?.label})</button>
       {/each}
     </div>
   {/if}

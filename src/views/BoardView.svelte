@@ -1,7 +1,7 @@
 <script lang="ts">
   import { autoClear } from "../lib/flash.svelte";
   import { app } from "../lib/state.svelte";
-  import { projects, statusInfo } from "../lib/projects.svelte";
+  import { projects, workerStatus } from "../lib/projects.svelte";
   import { api, type Board, type Card, type Project } from "../lib/api.svelte";
   import IssuePanel from "./IssuePanel.svelte";
 
@@ -135,7 +135,7 @@
               {#each cards as c (c.id)}
                 {@const th = c.number ? threadsByIssue.get(c.number) : undefined}
                 <button class="cardbtn" class:sel={open?.id === c.id} draggable="true" ondragstart={() => (dragging = c.id)} onclick={() => (open = c)}>
-                  <div class="small muted row"><span>{c.kind === "pull_request" ? "PR" : c.kind === "draft" ? "Draft" : "#"}{c.number ?? ""}</span><span class="grow"></span>{#if th}<span class="dot {statusInfo[th.status]?.dot}" title="Council: {statusInfo[th.status]?.label}"></span>{/if}</div>
+                  <div class="small muted row"><span>{c.kind === "pull_request" ? "PR" : c.kind === "draft" ? "Draft" : "#"}{c.number ?? ""}</span><span class="grow"></span>{#if th}<span class="dot {workerStatus(th)?.dot}" title="Council: {workerStatus(th)?.label}"></span>{/if}</div>
                   <div class="ctitle">{c.title}</div>
                   {#if c.labels.length || c.assignees.length}
                     <div class="meta small">{#each c.labels.slice(0, 3) as l (l)}<span class="chip">{l}</span>{/each}{#if c.assignees.length}<span class="muted">@{c.assignees.join(" @")}</span>{/if}</div>

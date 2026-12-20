@@ -28,6 +28,21 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
                 "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done"},
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
+                "provider": {"type": "string", "enum": ["claude", "codex"], "description": "Alias for backend. If both are supplied they must agree."},
+                "dependencies": {"type":"array","items":{"type":"string"},"description":"Worker IDs in this project. Each must be marked done before dispatch."},
+                "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths"},
+                "task_kind": {"type":"string"},
+                "review_of": {"type":"string","description":"Worker ID being reviewed. Requires local read_only."},
+                "risk": {"type":"string","enum":["routine","standard","low","medium","high","critical"]},
+                "complexity": {"type":"string","enum":["low","medium","high","critical"]},
+                "acceptance": {"type":"string"},
+                "context_tokens": {"type":"integer","minimum":0},
+                "blocking": {"type":"boolean"},
+                "max_retries": {"type":"integer","minimum":0},
+                "model": {"type":"string", "description":"Exact model ID for the selected backend. No fallback."},
+                "effort": {"type":"string", "enum":["low","medium","high","xhigh","max"]},
+                "speed": {"type":"string", "enum":["standard"]},
+                "pinned": {"type":"boolean", "description":"Pins only supplied fields. Explicit selections are always exact."},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only requires cloud=false for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
@@ -50,7 +65,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
-        t.push(tool("list_workers", "List this project's workers: id, number, title, status, last activity, branch, issue.", json!({}), &[]));
+        t.push(tool("list_workers", "List project workers and recorded progress. For Codex cloud, local_status describes Council. Check connectivity and provider_progress_age_minutes separately.", json!({}), &[]));
         t.push(tool(
             "read_worker",
             "Read a worker's recent messages, a short summary of its tool calls, and the files it changed.",
@@ -59,8 +74,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     if owner == Owner::Coordinator {
-        t.push(tool("message_worker", "Send a message to a worker (it is labelled as coming from the coordinator).", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
-        t.push(tool("stop_worker", "Stop a worker's process. It can be resumed later.", json!({"id": id}), &["id"]));
+        t.push(tool("message_worker", "Send a coordinator message. This starts a new cloud turn. Never use it to check status.", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
+        t.push(tool("stop_worker", "Stop a local worker process. For Codex cloud this only stops local monitoring.", json!({"id": id}), &["id"]));
         t.push(tool(
             "schedule_followup",
             "Have Council remind you about something later (e.g. check a CI run, look at a long task again). Council sends you the note when it's due, even after a restart. Returns its id and your other pending follow-ups.",
@@ -253,41 +268,85 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
-pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
-    let allowed = list(g.owner).iter().any(|t| t["name"] == name);
-    if !allowed {
-        bail!("The tool {name:?} isn't available to this session");
+// The thread lifecycle describes Council's local process. A running
+// monitor alone is no evidence that the remote task is still working.
+fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
+    if let Some(status) = &t.cloud_status {
+        let monitor = t.cloud_monitor.as_ref();
+        row["local_status"] = json!(t.status);
+        row["history_only"] = json!(t.codex_history_only());
+        row["generation"] = json!(t.generation);
+        row["last_recorded_turn"] = json!(match monitor.map(|m| m.state.as_str()) {
+            Some("completed") => "completed",
+            Some("failed") => "failed",
+            _ => "unknown",
+        });
+        if t.codex_history_only() || !matches!(t.status.as_str(), "queued" | "done") {
+            row["status"] = json!(status.provider_status);
+        }
+        row["connectivity"] = json!(status.connectivity);
+        row["provider_status"] = json!(status.provider_status);
+        row["passive_reconciliation"] = json!(status.passive_reconciliation);
+        row["inactivity_age_minutes"] = json!(status.inactivity_age_minutes);
+        row["busy_age_minutes"] = json!(status.busy_age_minutes);
+        row["cloud_task"] = json!(t.session_id);
+        row["provider_progress_age_minutes"] = json!(status.provider_progress_age_minutes);
+        row["last_activity"] = json!(status.provider_progress_age_minutes.map(|mins| {
+            let label = monitor.and_then(|m| m.activity.as_deref()).unwrap_or("Codex progress");
+            format!("{label} ({mins} min ago)")
+        }));
     }
+    row
+}
+
+pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
+    let Some(tool) = list(g.owner).into_iter().find(|t| t["name"] == name) else {
+        bail!("The tool {name:?} isn't available to this session");
+    };
     let sink = st.sink();
     match name {
         "spawn_worker" => {
-            let backend = args["backend"].as_str().unwrap_or("claude");
-            if !["claude", "codex"].contains(&backend) {
-                bail!("backend must be claude or codex");
+            // The line protocol doesn't apply JSON Schema. Never silently
+            // discard a misspelled override or choose between two providers.
+            for key in args.as_object().context("Expected worker arguments")?.keys() {
+                if tool["inputSchema"]["properties"].get(key).is_none() {
+                    bail!("Unknown spawn_worker field {key}");
+                }
             }
             let project = st.store.project(&g.project_id)?;
+            let profile = match args.get("permission_profile") {
+                Some(value) => value.as_str().context("permission_profile must be a string")?,
+                None => "edit_in_worktree",
+            }.to_string();
+            let issue = args["issue"].as_i64();
+            let mut task = json!({});
+            for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
+                if let Some(v) = args.get(key) { task[key] = v.clone(); }
+            }
+            let mut options = json!({"task":task});
+            for key in ["effort","speed","pinned","model"] {
+                if let Some(v) = args.get(key) { options[key] = v.clone(); }
+            }
+            let account = crate::orchestration::delegate(st,&project,args,&options)?;
+            let backend = account.kind.as_str();
+            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(backend); }
+            if args.get("account").is_some() { options["account_id"]=json!(account.id); }
             let cloud = match args.get("cloud") {
                 Some(value) => value.as_bool().context("cloud must be a boolean")?,
                 None if backend == "claude" => project.worker_tools.claude_cloud_default,
                 None => project.worker_tools.cloud_default,
             };
-            let profile = match args.get("permission_profile") {
-                Some(value) => value.as_str().context("permission_profile must be a string")?,
-                None => "edit_in_worktree",
-            }.to_string();
-            if cloud { projects::cloud::check_profile(&profile)?; }
             if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                 bail!("Claude cloud starts only from the configured base");
             }
-            let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
-            let issue = args["issue"].as_i64();
-            let t = projects::start_thread(
+            let t = projects::start_configured(
                 st.clone(),
                 sink,
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: None, created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                options,
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud": t.cloud, "cloud_task": if t.cloud { t.session_id } else { None }}).to_string())
+            Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend})).to_string())
         }
         "list_workers" => {
             let rows: Vec<Value> = st
@@ -297,8 +356,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
-                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))})
+                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
             Ok(serde_json::to_string_pretty(&rows)?)
@@ -324,13 +383,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent}))?)
+            Ok(serde_json::to_string_pretty(&with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent})))?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
-            if t.cloud && t.status == "working" {
-                return Ok(format!("Queued for thread {} ({}): its cloud task is mid-turn, and Council can't reach a running cloud turn, so it gets this when that turn ends.", t.number, t.title));
+            if t.cloud && t.backend == "codex" {
+                return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
             }
             Ok(format!("Sent to thread {} ({}).", t.number, t.title))
         }
@@ -418,6 +477,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::stop(st, &t.id).await?;
+            if t.cloud && t.backend == "codex" {
+                return Ok(format!("Requested local monitor stop for thread {}. Remote task status unknown. Check chatgpt.com/codex to stop a cloud turn.", t.number));
+            }
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
@@ -525,13 +587,25 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Only read-only workers can record reviews");
                 }
             }
+            let reviewer = st.store.thread(&g.thread_id)?;
+            let facts = crate::orchestration::dispatch::facts(&st.store,&reviewer.id)?;
+            if facts["review_of"].as_str().is_some_and(|id| id != t.id) {
+                bail!("This reviewer was assigned to another worker");
+            }
+            if reviewer.backend == t.backend && (crate::orchestration::dispatch::review_mode(&st.store,&t)? == "require" ||
+                crate::orchestration::dispatch::review_mode(&st.store,&reviewer)? == "require") {
+                bail!("This review requires an independent provider");
+            }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let head = projects::current_head(st, &t).await?;
             projects::verify_review_sha(Some(expected), &head)?;
+            if crate::orchestration::dispatch::critical(&st.store,&t)? {
+                crate::orchestration::dispatch::eligible_reviewer(&st.store,&t,&reviewer)?;
+            }
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": g.thread_id, "by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": g.thread_id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, expected);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;

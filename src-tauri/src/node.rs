@@ -3,7 +3,8 @@
 //! The SSH command is always the fixed `council node`; the request comes as one JSON line on stdin,
 //! and nothing is ever run through a shell:
 //! * `{"op": "hello"}` → this computer's name, home folder and the programs Council can start here;
-//! * `{"op": "run", "program": "claude", "args": [...], "cwd": "~/…", "env_set": [[k, v]], "env_remove": [k]}`
+//! * Worker worktrees are added, prepared and removed against the mapped checkout here.
+//! * `{"op": "run_worker", "program": "claude", "checkout": {...}, "args": [...], "cwd": "/…", "env_set": [[k, v]], "env_remove": [k]}`
 //!   → becomes that program (exec), so its stdin/stdout/stderr are the SSH session's. Only `claude`,
 //!   `codex`, `git` and `gh` can be started, found on this computer's PATH (and ~/.local/bin);
 //!   (`systemctl` too, but only to list, start or stop services: the CI runners);
@@ -12,6 +13,7 @@
 //!
 //! `~/` at the start of a path means this computer's home folder.
 
+use crate::projects::workspace::{self, Checkout, DeviceWorktree};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::io::Write;
@@ -24,7 +26,12 @@ const MAX_READ: u64 = 500 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Hello,
+    AddWorkerWorktree { target: DeviceWorktree, base: String },
+    PrepareWorker { target: DeviceWorktree },
+    RemoveWorkerWorktree { target: DeviceWorktree, force: bool },
+    #[serde(alias = "run_worker")]
     Run {
+        checkout: Option<Box<Checkout>>,
         program: String,
         #[serde(default)]
         args: Vec<String>,
@@ -72,6 +79,10 @@ pub fn run() -> i32 {
     }
 }
 
+fn device_home() -> Result<PathBuf> {
+    dirs::home_dir().context("device home unavailable")?.canonicalize().context("resolving device home")
+}
+
 fn serve() -> Result<()> {
     // Read exactly the request line, one byte at a time: a buffered read would swallow the start of
     // what follows (the CLI's input) before `run` hands stdin to the program.
@@ -92,6 +103,26 @@ fn serve() -> Result<()> {
     std::mem::forget(fd0); // stdin stays open for the program
     let req: Request = serde_json::from_slice(&raw).context("not a request")?;
     match req {
+        Request::AddWorkerWorktree { target, base } => {
+            let (cwd, repo) = target.paths(&device_home()?)?;
+            workspace::check_branch(&base)?;
+            workspace::add_from_commit(&repo, &cwd, &target.branch, |root| {
+                let _ = workspace::git(root, &["--git-dir=.git", "fetch", "-q", "origin", &base]);
+                let remote = format!("origin/{base}");
+                Ok(if workspace::git(root, &["rev-parse", "-q", "--verify", &remote]).is_ok() { remote } else { base })
+            })
+        }
+        Request::PrepareWorker { target } => {
+            let home = device_home()?;
+            let (cwd, repo) = target.paths(&home)?;
+            let checkout = workspace::inspect(&cwd, &repo, &target.branch)?;
+            println!("{}", serde_json::json!({"home":home, "checkout":checkout}));
+            Ok(())
+        }
+        Request::RemoveWorkerWorktree { target, force } => {
+            let (cwd, repo) = target.paths(&device_home()?)?;
+            workspace::remove_worktree(&repo, &cwd, &target.branch, force)
+        }
         Request::Hello => {
             let progs: serde_json::Map<String, serde_json::Value> = PROGRAMS.iter().map(|p| (p.to_string(), serde_json::json!(find(p).map(|x| x.to_string_lossy().into_owned())))).collect();
             let name = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
@@ -114,7 +145,7 @@ fn serve() -> Result<()> {
             out.flush()?;
             Ok(())
         }
-        Request::Run { program, args, cwd, env_set, env_remove } => {
+        Request::Run { program, args, cwd, checkout, env_set, env_remove } => {
             let exe = find(&program).with_context(|| format!("`{program}` isn't installed on this computer (or isn't one Council may start)"))?;
             // systemctl only lists, starts and stops services (the CI runners).
             if program == "systemctl" {
@@ -135,10 +166,19 @@ fn serve() -> Result<()> {
             } else {
                 c.args(&args);
             }
-            if let Some(d) = cwd {
-                let d = expand(&d);
-                std::fs::create_dir_all(&d).ok();
-                c.current_dir(d);
+            // A missing worktree must never be recreated by a probe or a resume.
+            let _pin;
+            if matches!(program.as_str(), "claude" | "codex") {
+                let checkout = checkout.context("worker launch requires a verified checkout")?;
+                let cwd = cwd.context("worker launch requires a working directory")?;
+                _pin = checkout.pin_for_exec(Path::new(&cwd))?;
+                checkout.recheck()?;
+                c.current_dir(&_pin.1);
+            } else if let Some(d) = cwd {
+                let home = device_home()?;
+                let dir = if d == "~" { home } else { workspace::target_path(&d, &home)? };
+                workspace::check_dir(&dir)?;
+                c.current_dir(dir);
             }
             for k in &env_remove {
                 c.env_remove(k);

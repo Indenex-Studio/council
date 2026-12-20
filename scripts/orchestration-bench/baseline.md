@@ -1,0 +1,17 @@
+| config | phase | injection | verified | failed | abandoned | startup_ms | coordination_ms | first_useful_ms | verified_ms | elapsed_ms | defects | escapes | passed | tests | retries | reviews | human_actions | context_bytes | input_tokens | output_tokens | usage_pct | parallel_efficiency |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline | cold | none | 30 | 0 | 0 | 64.5185 | 0.019038 | 64.7062 | 64.7277 | 64.729 | 0 | unknown | 1.5 | 1.5 | 0 | 1 | 0 | 192 | unknown | unknown | unknown | unknown |
+| baseline | warm | abandoned | 0 | 0 | 1 | 0 | 0.003198 | unknown | unknown | 0.015426 | 0 | unknown | 0 | 0 | 0 | 0 | 0 | 158 | unknown | unknown | unknown | unknown |
+| baseline | warm | correction | 1 | 0 | 0 | 0 | 0.015273 | 0.138925 | 0.154663 | 0.155748 | 1 | unknown | 1 | 1 | 1 | 2 | 0 | 316 | unknown | unknown | unknown | unknown |
+| baseline | warm | failed | 0 | 1 | 0 | 0 | 0.008098 | unknown | unknown | 0.038946 | 2 | unknown | 0 | 1 | 1 | 2 | 0 | 316 | unknown | unknown | unknown | unknown |
+| baseline | warm | none | 30 | 0 | 0 | 0 | 0.007117 | 0.036427 | 0.0473875 | 0.048137 | 0 | unknown | 1.5 | 1.5 | 0 | 1 | 0 | 192 | unknown | unknown | unknown | unknown |
+| single_sonnet | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| single_sol | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| single_astra_medium | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| single_astra_high | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| single_opus | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| parallel_sonnet | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| mixed_sonnet_sol | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| astra_led | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| opus_led | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |
+| automatic | - | - | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown | unknown |

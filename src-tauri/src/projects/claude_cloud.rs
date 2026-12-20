@@ -245,6 +245,8 @@ pub async fn create(
         before_dispatch: &|| {
             clean(cwd, repo, base, &expected)?;
             st.store.check_worker_target(t, Some(repo))?;
+            crate::orchestration::dispatch::require_ready(st,t)?;
+            crate::orchestration::launch(&st.store,&st.settings(),account,Some(&t.project_id),Some(&t.id),t.model.as_deref(),None)?;
             st.store.begin_cloud_dispatch(&t.id)
         },
     }
@@ -274,7 +276,11 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         program: &program,
         account: &account,
         cwd: dir.path(),
-        before_dispatch: &|| st.store.require_cloud_session(t),
+        before_dispatch: &|| {
+            crate::orchestration::dispatch::require_ready(st,t)?;
+            crate::orchestration::launch(&st.store,&st.settings(),&account,Some(&t.project_id),Some(&t.id),t.model.as_deref(),None)?;
+            st.store.require_cloud_session(t)
+        },
     }
     .send(session(t)?, message)
     .await?;

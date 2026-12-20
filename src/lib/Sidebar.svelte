@@ -2,7 +2,7 @@
   import { app } from "./state.svelte";
   import AccountStrip from "./AccountStrip.svelte";
   import { chat } from "./chat.svelte";
-  import { projects, statusInfo } from "./projects.svelte";
+  import { projects, workerStatus, cloudListDetail } from "./projects.svelte";
   import { groupThreads } from "./threadGroups";
   import type { Thread } from "./api.svelte";
 
@@ -67,8 +67,11 @@
         <button class="item sub" class:active={sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}><span class="icon small">💬</span> Project chat</button>
         <div class="subhead row small muted"><span class="grow">Threads</span><button class="ghost tiny" onclick={() => (app.view = { kind: "project", id: p.id, section: "new_thread" })} title="New thread">+</button></div>
         {#snippet thr(t: Thread, inner: boolean, prefix = "")}
-          <button class="item sub thr" class:inner class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {statusInfo[t.status]?.label}">
-            <span class="dot {statusInfo[t.status]?.dot}"></span><span class="t">{prefix && t.title.toLowerCase().startsWith(prefix.toLowerCase() + " ") ? t.title.slice(prefix.length + 1) : t.title}</span>
+          {@const status = workerStatus(t, chat.now)}
+          {@const codexCloud = t.cloud && t.backend === "codex"}
+          {@const summary = `${t.title}: ${status?.label}` + (codexCloud ? " · " + cloudListDetail(t, chat.now) : "")}
+          <button class="item sub thr" class:inner class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title={summary} aria-label={codexCloud ? summary : undefined}>
+            <span class="dot {status?.dot}"></span><span class="t">{prefix && t.title.toLowerCase().startsWith(prefix.toLowerCase() + " ") ? t.title.slice(prefix.length + 1) : t.title}</span>
           </button>
         {/snippet}
         {#each [groupThreads(projects.threads[p.id] ?? [])] as tg}
