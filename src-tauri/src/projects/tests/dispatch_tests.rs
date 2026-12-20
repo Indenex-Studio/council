@@ -203,6 +203,8 @@ async fn codex_recovery_two_reopens_keep_seven_silent_workers_and_one_recent_ite
             let summary = list.as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap();
             for result in [summary, &detail] {
                 assert_eq!(result["local_status"], "working");
+                assert_eq!(result["recovery"], "pending");
+                assert_eq!(result["recovery_deadline_ms"], json!(m.deadline()));
                 assert_eq!(result["connectivity"], "unknown");
                 assert_eq!(result["status"], if n == 0 { "unknown" } else { "stale" });
                 assert_eq!(result["inactivity_age_minutes"], if n == 0 { 0 } else { 65 });
@@ -219,8 +221,7 @@ async fn codex_recovery_two_reopens_keep_seven_silent_workers_and_one_recent_ite
         assert!(st.store.save_codex_observation(&old.id, generation, &account.id, Some("other"), None, &Default::default()).is_err());
         assert!(st.store.save_codex_observation(&old.id, generation, &account.id, Some("saved-1"), Some("other"), &Default::default()).is_err());
         assert!(st.store.require_cloud_session(&st.store.thread(&old.id).unwrap()).is_ok());
-        assert!(st.pending_notes.lock().unwrap()[&project.id].iter().any(|note|
-            note.contains("restored local monitoring only") && note.contains("current task status unknown")));
+        assert!(st.pending_notes.lock().unwrap().is_empty(), "recovery must not prompt the coordinator");
         // Snapshot before graceful teardown to model a second process loss.
         if generation == 8 {
             db = dir.path().join("after.sqlite");

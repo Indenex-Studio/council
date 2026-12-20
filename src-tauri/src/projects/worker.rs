@@ -57,6 +57,15 @@ impl Registration {
         Ok(())
     }
 
+    pub(super) fn expire_recovery(&self, st: &AppState, pin: &Thread, now: i64) -> Result<Option<(Thread, Vec<Item>)>> {
+        if self.generation != pin.generation { return Ok(None); }
+        let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped { return Ok(None); }
+        let result = st.store.expire_codex_recovery(pin, now)?;
+        if result.is_some() { *stopped = true; }
+        Ok(result)
+    }
+
     pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
         self.check_generation(generation)?;
         self.send(cmd)
@@ -85,7 +94,7 @@ async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_
 enum Run<'a> {
     Local(Option<&'a Thread>),
     CreateCloud,
-    Monitor(&'a Thread),
+    Monitor(&'a Thread, bool),
 }
 
 struct Prepared<'a>{
@@ -123,7 +132,7 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         candidate.backend=target.backend.clone();
         candidate.model=target.model.clone();
     }
-    if let Run::Monitor(expected) = run {
+    if let Run::Monitor(expected, _) = run {
         // Repeat the original session check under the registration lock.
         // This claims a generation only. Even an immediate follow-up must
         // obtain a turn reservation when it reaches the front of the FIFO.
@@ -148,7 +157,8 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     let thread = match run {
         Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch)?,
         Run::CreateCloud => st.store.begin_codex_run(id, account, expected_generation, true)?,
-        Run::Monitor(_) => st.store.begin_codex_run(id, account, expected_generation, false)?,
+        Run::Monitor(expected, true) => st.store.begin_codex_recovery(expected, now_ms())?,
+        Run::Monitor(_, false) => st.store.begin_codex_run(id, account, expected_generation, false)?,
     };
     let generation = thread.generation;
     entries.insert(id.to_owned(), Registration::new(generation, tx));
@@ -904,6 +914,8 @@ enum CloudTurn {
     Busy,
     /// No terminal event. Remote progress and delivery are unknown.
     Dropped,
+    /// The deadline passed inside the final synchronous pre-spawn checks.
+    Expired,
     Stopped,
     Failed(String),
 }
@@ -931,24 +943,64 @@ impl CloudLaunch {
     }
 }
 
-/// Create a task once, restore a local observer, or queue an explicit follow-up.
+pub(super) enum CloudStart {
+    Create,
+    Monitor,
+    Recovery(mpsc::UnboundedSender<Thread>),
+}
+
+#[cfg(test)]
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
+    if thread.generation != expected_generation { bail!("Stale cloud launch"); }
+    let start = if create { CloudStart::Create } else { CloudStart::Monitor };
+    spawn_bound_cloud(st, sink, &thread, launch, first, start).await
+}
+
+pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, launch: CloudLaunch, first: Option<String>, start: CloudStart) -> Result<()> {
+    let thread_id = thread.id.clone();
+    let expected_generation = thread.generation;
     super::cloud::check_profile(&thread.profile)?;
     if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
         || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
         bail!("Expected the configured Codex cloud worker");
     }
-    if create && first.as_deref().is_none_or(|m| m.trim().is_empty()) {
+    if matches!(start, CloudStart::Create) && first.as_deref().is_none_or(|m| m.trim().is_empty()) {
         bail!("A new Codex cloud task needs a brief");
     }
-    let run = if create { Run::CreateCloud } else { Run::Monitor(&thread) };
+    let run = match &start {
+        CloudStart::Create => Run::CreateCloud,
+        CloudStart::Monitor => Run::Monitor(thread, false),
+        CloudStart::Recovery(_) => {
+            if first.is_some() { bail!("Automatic recovery cannot send a prompt"); }
+            Run::Monitor(thread, true)
+        }
+    };
     let (tx, rx) = mpsc::unbounded_channel();
     let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, tx, Some(Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None }), run).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
+        let r = if let CloudStart::Recovery(report) = start {
+            let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first);
+            tokio::pin!(running);
+            // The timer and stream have one owner. Expiry cannot race a
+            // later write from a separately spawned monitor or its teardown.
+            tokio::select! {
+                biased;
+                stopped = super::recovery::watch(&st, &sink, &thread) => {
+                    if let Some(stopped) = stopped {
+                        let _ = report.send(stopped);
+                        return;
+                    }
+                    drop(report);
+                    running.await
+                }
+                result = &mut running => result,
+            }
+        } else {
+            run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await
+        };
         let paused = pause_cloud(&st, &sink, &thread_id, generation);
         finish(&st, &sink, &thread_id, generation, r.and(paused), false).await;
     });
@@ -1102,6 +1154,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             let next = match &result {
                 CloudTurn::Done => "cloud_sent",
                 CloudTurn::Failed(_) => "cloud_failed",
+                CloudTurn::Expired => "cloud_pending",
                 CloudTurn::Busy if retries < 3 => "cloud_retry",
                 CloudTurn::Busy => "cloud_rejected",
                 CloudTurn::Dropped | CloudTurn::Stopped => "cloud_uncertain",
@@ -1135,6 +1188,12 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 detached(&ctx, &mut monitor, true)?;
             }
+            CloudTurn::Expired => {
+                // No spawn. Pause here in case the timeout is waiting for
+                // the registry lock, then yield to the owning timer.
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                tokio::task::yield_now().await;
+            }
             CloudTurn::Stopped => break,
             CloudTurn::Failed(m) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
@@ -1146,6 +1205,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
     }
     if ctx.status != "failed" {
         if ctx.status == "working" {
+            monitor.stop_recovery();
             monitor.detach(now_ms());
             publish(&ctx, &monitor)?;
         }
@@ -1194,6 +1254,7 @@ async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
     let status = monitor.status(ctx.generation, now);
     ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": status.inactivity_age_minutes,
         "provider_progress_age_minutes": status.provider_progress_age_minutes})), None, None);
+    if monitor.recovery.is_some() { return Ok(()); }
     if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
         if t.generation != ctx.generation { return Ok(()); }
         super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker {}. {text}", t.number)).await;
@@ -1251,7 +1312,7 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
 /// One signed-in exec invocation. The CLI can reuse item IDs on a new
 /// explicit turn. Within a stream a duplicate phase never renews evidence.
 #[derive(Default)]
-struct CloudStream {
+pub(super) struct CloudStream {
     matched: bool,
     started: bool,
     seen: std::collections::HashSet<(String, bool)>,
@@ -1259,7 +1320,7 @@ struct CloudStream {
 
 impl CloudStream {
     // The caller verifies every receipt against the pinned session first.
-    fn observe(&mut self, m: &mut CloudMonitor, v: &Value, generation: i64, now: i64) -> bool {
+    pub(super) fn observe(&mut self, m: &mut CloudMonitor, v: &Value, generation: i64, now: i64) -> bool {
         let kind = v["type"].as_str().unwrap_or_default();
         match kind {
             "thread.started" if !self.matched => {
@@ -1298,6 +1359,9 @@ impl CloudStream {
                 m.stream_generation = None;
             }
             _ => return false,
+        }
+        if kind != "thread.started" {
+            m.provider_evidence(generation, now, kind == "turn.completed");
         }
         if !m.disconnected { m.stream_generation = Some(generation); }
         m.last_event = Some(now);
@@ -1382,11 +1446,17 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         // launcher, route and FIFO checks above can run while Stop arrives.
         let guard = stop_guard();
         if *guard { bail!("Stopped before cloud dispatch"); }
+        if monitor.deadline().is_some_and(|deadline| now_ms() >= deadline) {
+            bail!("Cloud recovery expired before dispatch");
+        }
         Ok(guard)
     }).await {
         Ok(child) => child,
         Err(error) => {
             let cancelled = *stop_guard();
+            if !cancelled && monitor.deadline().is_some_and(|deadline| now_ms() >= deadline) {
+                return Ok(Some(CloudTurn::Expired));
+            }
             if let Some(it) = item {
                 let next = if cancelled && it.status.as_deref() == Some("cloud_retry") {
                     "cloud_rejected"
@@ -1524,7 +1594,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         return Ok(Some(CloudTurn::Busy));
     }
     if failed && !ambiguous && !stream_error(&err) {
-        monitor.last_event = Some(now_ms());
+        let now = now_ms();
+        monitor.provider_evidence(ctx.generation, now, true);
+        monitor.last_event = Some(now);
         monitor.state = "failed".into();
         monitor.disconnected = true;
         monitor.stream_generation = None;

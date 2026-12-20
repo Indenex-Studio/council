@@ -111,6 +111,7 @@ pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
 // counting actual launches, including live turns with a dropped stream.
 fn holds_slot(t: &Thread) -> bool {
     if t.codex_history_only() { return false; }
+    if t.codex_recovery_held() { return true; }
     if t.cloud && t.backend == "codex" && t.status == "working"
         && t.cloud_monitor.as_ref().is_some_and(|m| m.passive)
     {
@@ -147,7 +148,12 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
                     && r.kind == "worker"
                     && holds_slot(r)
             }) {
-                if store.conn().query_row(
+                // A stopped monitor cannot certify that a remote writer
+                // released its files, even on a pre-planner project.
+                let followup = t.cloud && t.backend == "codex" && t.session_id.is_some();
+                let held = peer.codex_recovery_held() && (!followup || peer.status == "stopped"
+                    || peer.cloud_status.as_ref().is_some_and(|s| s.recovery == "timed_out"));
+                if held || store.conn().query_row(
                     "SELECT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?)",
                     [&peer.id],
                     |r| r.get::<_, bool>(0),
