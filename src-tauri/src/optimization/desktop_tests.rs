@@ -1,3 +1,6 @@
+#[path = "desktop_binding_tests.rs"]
+mod binding_tests;
+
 use super::*;
 use serde_json::json;
 use std::cell::Cell;

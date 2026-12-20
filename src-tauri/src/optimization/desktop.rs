@@ -1,5 +1,8 @@
 //! One read-only observation of the main desktop's project catalog. No
 //! renderer-supplied identifiers, repository access, dispatch or remote IPC.
+#[path = "desktop_routing.rs"]
+mod bindings;
+
 use super::bridge::{snapshot_since, MAX_KEY, MAX_PROJECTS};
 use super::{Host, OptimizationSnapshot, Project};
 use rusqlite::{params, Connection};
@@ -17,12 +20,29 @@ pub(crate) struct Counts {
     queued: Option<u32>,
 }
 
-type Catalog = BTreeMap<String, Counts>;
+pub(crate) struct Catalog {
+    projects: BTreeMap<String, Counts>,
+    routes: Option<bindings::Routes>,
+}
 
-/// Same project scope as projects_list, with one consistent SELECT. The
-/// desktop catalog is authoritative, never an orphan thread's project_id.
+/// Same project scope as projects_list. Keep the counts, current worker
+/// generations, account identities and T208 records in one read snapshot.
 /// The thread status set comes from projects::status::RUNNING.
 pub(crate) fn metadata(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> {
+    // Also support callers already holding a transaction, without ever
+    // committing or rolling back their work.
+    let transaction = db
+        .is_autocommit()
+        .then(|| db.unchecked_transaction())
+        .transpose()?;
+    let catalog = read_catalog(db, running)?;
+    if let Some(read) = transaction {
+        read.commit()?;
+    }
+    Ok(catalog)
+}
+
+fn read_catalog(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> {
     let mut query = db.prepare(
         "WITH catalog AS MATERIALIZED (
              SELECT id FROM projects ORDER BY id LIMIT ?1
@@ -36,12 +56,13 @@ pub(crate) fn metadata(db: &Connection, running: &[&str]) -> rusqlite::Result<Ca
          GROUP BY p.id, t.status",
     )?;
     let mut rows = query.query(params![MAX_PROJECTS + 1, MAX_THREADS + 1, MAX_KEY])?;
-    let mut projects = Catalog::new();
+    let mut projects = BTreeMap::new();
+    let mut complete = true;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let status: Option<String> = row.get(1)?;
         let n: u32 = row.get(2)?;
-        let complete = row.get::<_, usize>(3)? <= MAX_THREADS;
+        complete = row.get::<_, usize>(3)? <= MAX_THREADS;
         let counts = projects.entry(id).or_insert(Counts {
             running: complete.then_some(0),
             queued: complete.then_some(0),
@@ -58,7 +79,12 @@ pub(crate) fn metadata(db: &Connection, running: &[&str]) -> rusqlite::Result<Ca
             }
         }
     }
-    Ok(projects)
+    let routes = if complete && !projects.is_empty() && projects.len() <= MAX_PROJECTS {
+        bindings::read(db, running).ok()
+    } else {
+        None
+    };
+    Ok(Catalog { projects, routes })
 }
 
 // Stable across refreshes, renames and project insertion. The bridge rejects
@@ -81,10 +107,13 @@ pub(crate) fn capture(
     }
     let started_at_ms = u64::try_from(clock()).ok();
     let rows = read().map_err(|_| "Project observations unavailable.".to_string())?;
-    if rows.len() > MAX_PROJECTS {
+    if rows.projects.len() > MAX_PROJECTS {
         return Ok(None);
     }
+    // A future database observation cannot become valid while sampling the device.
+    let read_at_ms = u64::try_from(clock()).ok();
     let projects: Vec<_> = rows
+        .projects
         .iter()
         .map(|(key, counts)| Project {
             key,
@@ -108,7 +137,12 @@ pub(crate) fn capture(
         job_observations: None,
         simulation: None,
     };
-    Ok(snapshot_since(&host, started_at_ms))
+    Ok(match (rows.routes, started_at_ms, read_at_ms) {
+        (Some(routes), Some(start), Some(end)) if start <= end && end <= now_ms => {
+            routes.snapshot(host, start, end)
+        }
+        _ => snapshot_since(&host, started_at_ms),
+    })
 }
 
 #[cfg(test)]

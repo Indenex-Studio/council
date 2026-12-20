@@ -1,8 +1,9 @@
-//! Offline adapter for T208 b0e71c48ea7da903ec8c363cd1afb5ce482511ef.
+//! Observation adapter for T208 b0e71c48ea7da903ec8c363cd1afb5ce482511ef.
+//! Store bindings verified against a9df37bc431aa19351099d81f505859add44f72c.
 //! Input is a bounded projection of orchestration_runs.body (agents) and
 //! orchestration_usage.body (usage, newest rowid first) from events.rs.
-//! The desktop still needs a consistent authorized read, current thread
-//! bindings, aliases and an independent provider-specific public model list.
+//! desktop_routing supplies current worker bindings, scoped account aliases
+//! and independently listed IDs from the same authorized read.
 //! The T208 TypeScript interface omits agent project_id and the optional
 //! usage thread_id/generation. Preserve those fields from the store bodies.
 //! Do not call orchestration_get or trust its project filter for usage.
@@ -187,8 +188,9 @@ fn read<'a>(
 
 // T206 has one quota column. Use only five-hour account observations tied
 // to an authorized run. Weekly, token-only and unscoped limits cannot fill it.
-// Select the newest reading before testing expiry so an old balance cannot
-// reappear after reset. Preserve descending rowid order for equal timestamps.
+// Select the newest short-window event before requiring a percentage. A
+// reset-only event invalidates the older balance. Preserve descending rowid
+// order for equal timestamps.
 fn short_window(
     usage: &[Usage<'_>],
     provider: &str,
@@ -206,7 +208,7 @@ fn short_window(
                 && matched.get(u.thread_id?)? == &u.generation?
                 && at > 0
                 && at <= captured
-                && u.remaining_pct.is_some())
+                && (u.remaining_pct.is_some() || u.reset_at_ms.is_some()))
             .then_some((at, u))
         })
         .max_by_key(|(at, _)| *at)?;
