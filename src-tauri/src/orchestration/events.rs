@@ -105,7 +105,7 @@ pub fn cloud_model(
 }
 
 fn row(account: &str, provider: &str, id: &str) -> Value {
-    json!({"account_id":account,"provider":provider,"id":id,"verified":true,"account_available":true,"billing":"unknown","auto":false,"available":false,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
+    json!({"source":if provider=="claude" {"claude:init"} else {"codex:thread"},"observed_at_ms":now_ms(),"account_id":account,"provider":provider,"id":id,"verified":true,"account_available":true,"billing":"unknown","auto":false,"available":false,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
 }
 
 pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
@@ -120,17 +120,20 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
         )?;
     }
     for entry in entries {
-        let Some(id) = entry["model"]
-            .as_str()
-            .or(entry["id"].as_str())
-            .filter(|m| model_id(m).is_ok())
-        else {
+        let Some(id) = entry["model"].as_str().filter(|m| model_id(m).is_ok()) else {
             continue;
         };
         let mut v = row(account, "codex", id);
+        v["source"] = json!("codex:model/list");
+        v["superseded"] = json!(!entry["upgrade"].is_null());
         v["account_available"] = json!(entry["hidden"] != true && entry["available"] != false);
         // Visibility alone (including successful init) is not a billing attestation.
-        v["billing"] = json!(entry["billing"].as_str().unwrap_or("unknown"));
+        if entry["billing"]
+            .as_str()
+            .is_some_and(|b| !matches!(b, "unknown" | "subscription"))
+        {
+            v["billing"] = entry["billing"].clone();
+        }
         for (src, dst) in [
             ("paid", "paid"),
             ("requiresCredits", "requires_credits"),
@@ -138,46 +141,54 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
             ("requiresExtraUsage", "requires_extra_usage"),
             ("subscriptionIncluded", "subscription_included"),
             ("legacy", "legacy"),
-            ("current", "current"),
             ("fable", "fable"),
         ] {
             if let Some(flag) = entry.get(src) {
                 v[dst] = flag.clone();
             }
         }
-        v["available"] = json!(
-            v["account_available"] == true
-                && v["billing"] == "subscription"
-                && entry["subscriptionIncluded"] != false
-                && [
-                    "paid",
-                    "requires_credits",
-                    "extra_usage",
-                    "requires_extra_usage",
-                    "fable"
-                ]
-                .iter()
-                .all(|key| v.get(*key).map_or(true, |x| x == false))
-        );
-        v["auto"] =
-            json!(entry["current"] == true && entry["legacy"] != true && entry["auto"] != false);
         v["efforts"] = json!(entry["supportedReasoningEfforts"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|e| e["reasoningEffort"].as_str())
             .collect::<Vec<_>>());
-        v["context_window"] = json!(entry["contextWindow"].as_u64());
-        v["capabilities"] = json!([&entry["inputModalities"], &entry["capabilities"]]
+        // model/list does not attest billing, context size or task specialties.
+        v["capabilities"] = json!(entry["inputModalities"]
+            .as_array()
             .into_iter()
-            .filter_map(|x| x.as_array())
             .flatten()
-            .filter_map(Value::as_str)
+            .filter_map(|v| match v.as_str() {
+                Some("image") => Some("vision"),
+                Some("text") => Some("text"),
+                _ => None,
+            })
             .collect::<Vec<_>>());
+        if v["account_available"] != true
+            || v["billing"] != "unknown"
+            || v["subscription_included"] == false
+            || [
+                "paid",
+                "requires_credits",
+                "extra_usage",
+                "requires_extra_usage",
+                "fable",
+            ]
+            .iter()
+            .any(|k| v[*k] == true)
+        {
+            tx.execute(
+                "DELETE FROM orchestration_subscription WHERE account=? AND model=?",
+                params![account, id],
+            )?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO orchestration_models VALUES(?,?,?)",
             params![account, id, v.to_string()],
         )?;
+    }
+    if result["nextCursor"].is_null() {
+        tx.execute("DELETE FROM orchestration_subscription WHERE account=?1 AND model NOT IN (SELECT model FROM orchestration_models WHERE account=?1)",[account])?;
     }
     tx.commit()?;
     Ok(())

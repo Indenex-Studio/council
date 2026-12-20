@@ -8,6 +8,16 @@ use crate::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
+fn fake_proof(st: &AppState, a: &Account, id: &str) {
+    st.store
+        .conn()
+        .execute(
+            "INSERT INTO orchestration_subscription VALUES(?,?,?,'local',0,?,1)",
+            params![a.id, a.kind.as_str(), id, i64::MAX],
+        )
+        .unwrap();
+}
+
 fn fixture() -> (Arc<AppState>, ProjectInput, String, Account, Account) {
     let store = Store::in_memory().unwrap();
     let a = store
@@ -38,7 +48,8 @@ fn fixture() -> (Arc<AppState>, ProjectInput, String, Account, Account) {
     for account in [&a, &b] {
         let provider = account.kind.as_str();
         let id = format!("fixture-{provider}");
-        let row = json!({"id":id,"account_id":account.id,"provider":provider,"available":true,"current":true,"verified":true,"billing":"subscription","efforts":["medium","high"],"speeds":["standard"],"capabilities":["review","coding","leadership"]});
+        fake_proof(&state, account, &id);
+        let row = json!({"id":id,"account_id":account.id,"provider":provider,"source":"offline_fixture","account_available":true,"verified":true,"billing":"unknown","efforts":["medium","high"],"speeds":["standard"],"capabilities":["review","coding","leadership"]});
         state
             .store
             .conn()
@@ -307,6 +318,10 @@ async fn mcp_refuses_missing_pin_and_wrong_owner_before_thread_creation() {
 #[test]
 fn account_listing_is_not_a_subscription_attestation() {
     let (st, _, p, a, _) = fixture();
+    st.store
+        .conn()
+        .execute("DELETE FROM orchestration_subscription", [])
+        .unwrap();
     events::catalog(&st.store,&a.id,&json!({"data":[{"model":"fixture-codex","current":true,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]})).unwrap();
     let input = json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id,
     "policy":{"model":"fixture-codex","pinned":true},"models":[{"id":"fixture-codex","available":true,"billing":"subscription"}]});
@@ -325,6 +340,7 @@ fn twin(st: &AppState, a: &Account) -> Account {
         )
         .unwrap();
     st.store.conn().execute("INSERT INTO orchestration_models SELECT ?1,model,json_set(body,'$.account_id',?1) FROM orchestration_models WHERE account=?2",params![b.id,a.id]).unwrap();
+    fake_proof(st, &b, "fixture-codex");
     b
 }
 
@@ -664,6 +680,7 @@ async fn switch_preview_and_wire_use_destination_even_on_same_provider() {
 #[test]
 fn visual_preview_and_creation_agree_on_preferences_and_hard_requests() {
     let (st, _, p, a, _) = fixture();
+    fake_proof(&st, &a, "fixture-visual");
     st.store
         .conn()
         .execute(
@@ -958,4 +975,165 @@ fn t197_failed_save_leaves_original_after_reopen() {
         good["policy"]
     );
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
+    let (st, _, p, a, _) = fixture();
+    st.store
+        .conn()
+        .execute("DELETE FROM orchestration_subscription", [])
+        .unwrap();
+    let mut page = json!({"data":[{"model":"fixture-codex","id":"display-id","hidden":false,"isDefault":true,"inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"high","description":"More reasoning"}]}],"nextCursor":null});
+    events::catalog(&st.store, &a.id, &page).unwrap();
+    let mut q = json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id,"cloud":true,"policy":{"model":"fixture-codex"}});
+    let preview = |q: &Value| ipc::preview_state(&st, q.clone()).unwrap();
+    assert_eq!(preview(&q)["status"], "blocked");
+    let mut proof = json!({"account_id":a.id,"provider":"codex","transport":"local","action":"confirm","model":"fixture-codex","expires_at_ms":crate::store::now_ms()+60000});
+    let confirm = |v: &Value| subscription::set(&st.store, v);
+    assert!(confirm(&proof).is_err());
+    proof["subscription_only"] = json!(true);
+    confirm(&proof).unwrap();
+    assert_eq!(preview(&q)["status"], "blocked");
+    q["cloud"] = json!(false);
+    assert_eq!(preview(&q)["effort"], "high");
+    let spec = crate::chats::seat_spec(&st, &a, Path::new(env!("CARGO_MANIFEST_DIR")).to_owned())
+        .await
+        .unwrap();
+    assert!(spec.model.is_none());
+    ipc::set_state(&st,json!({"scope":"provider","provider":"codex","policy":{"model":"fixture-codex","pinned":true}})).unwrap();
+    let spec = crate::chats::seat_spec(&st, &a, Path::new(env!("CARGO_MANIFEST_DIR")).to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        turn::run(
+            &spec,
+            "exec probe",
+            Default::default(),
+            Duration::from_secs(5),
+            |_, _| {}
+        )
+        .await
+        .unwrap()
+        .session_id
+        .as_deref(),
+        Some("exec-session")
+    );
+    ipc::set_state(
+        &st,
+        json!({"scope":"provider","provider":"codex","policy":{}}),
+    )
+    .unwrap();
+    proof["transport"] = json!("cloud");
+    confirm(&proof).unwrap();
+    q["cloud"] = json!(true);
+    let decision = preview(&q);
+    assert_eq!(decision["status"], "selected", "{decision}");
+    assert!(
+        decision["effort"].is_null()
+            && decision["reason"]
+                .as_str()
+                .unwrap()
+                .contains("provider-managed")
+    );
+    q["policy"] = json!({"profile":"balanced"});
+    assert_eq!(preview(&q)["status"], "blocked");
+    proof["current_generation"] = json!(true);
+    confirm(&proof).unwrap();
+    assert_eq!(preview(&q)["status"], "selected");
+    let n = projects::NewThread {
+        project_id: p.clone(),
+        title: "cloud".into(),
+        task: "probe".into(),
+        account_id: a.id.clone(),
+        profile: "read_only".into(),
+        model: Some("fixture-codex".into()),
+        created_by: "user".into(),
+        issue: None,
+        visual: false,
+        cloud: true,
+        device: None,
+        start_from: None,
+    };
+    assert!(projects::prepare_thread(&st, &n, json!({"effort":"high"})).is_err());
+    ipc::set_state(
+        &st,
+        json!({"scope":"global","policy":{"role_defaults":{"worker":{"effort":"high"}}}}),
+    )
+    .unwrap();
+    assert!(projects::prepare_thread(&st, &n, json!({})).is_err());
+    assert_eq!(preview(&q)["status"], "blocked");
+    ipc::set_state(&st, json!({"scope":"global","policy":{}})).unwrap();
+    let t = projects::prepare_thread(&st, &n, json!({})).unwrap();
+    st.store
+        .set_thread_cloud(&t.id, Some("fake-env"), "fake", "main")
+        .unwrap();
+    let route = || {
+        launch(
+            &st.store,
+            &st.settings(),
+            &a,
+            Some(&p),
+            Some(&t.id),
+            n.model.as_deref(),
+            None,
+        )
+    };
+    let model = route().unwrap().model;
+    worker::spawn_cloud(
+        st.clone(),
+        st.sink(),
+        t.id.clone(),
+        t.generation,
+        worker::CloudLaunch {
+            program: st.settings().codex_path.into(),
+            account: a.clone(),
+            cwd: env!("CARGO_MANIFEST_DIR").into(),
+            env: Some("fake-env".into()),
+            model,
+        },
+        Some("cloud probe".into()),
+    )
+    .await
+    .unwrap();
+    wait_session(&st, &t.id, "cloud-session").await;
+    st.store
+        .conn()
+        .execute(
+            "UPDATE orchestration_subscription SET expires=1 WHERE transport='cloud'",
+            [],
+        )
+        .unwrap();
+    assert!(route().is_err());
+    confirm(&proof).unwrap();
+    proof["action"] = json!("revoke");
+    confirm(&proof).unwrap();
+    assert!(route().is_err());
+    page["data"][0]["requiresCredits"] = json!(true);
+    events::catalog(&st.store, &a.id, &page).unwrap();
+    proof["action"] = json!("confirm");
+    assert!(confirm(&proof).is_err());
+}
+
+#[test]
+fn t197_complexity_or_context_alone_requires_routing() {
+    let (st, _, p, a, _) = fixture();
+    st.store
+        .conn()
+        .execute("DELETE FROM orchestration_subscription", [])
+        .unwrap();
+    for task in [json!({"complexity":"medium"}), json!({"context_tokens":1})] {
+        let input = json!({"task":task});
+        assert!(launch(
+            &st.store,
+            &st.settings(),
+            &a,
+            Some(&p),
+            None,
+            None,
+            Some(&input)
+        )
+        .is_err());
+        assert!(routing::delegate(&st, &st.store.project(&p).unwrap(), &task, &input).is_err());
+    }
 }

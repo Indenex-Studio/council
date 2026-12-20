@@ -43,7 +43,7 @@ mod orchestration_commands {
  impl<T> std::ops::Deref for State<'_,T>{type Target=T;fn deref(&self)->&T{self.0}}
 """
 for marker in ("fn err(", "pub struct NewThreadReq {", "pub async fn thread_create(",
-               "pub async fn thread_switch(", "pub fn orchestration_get(",
+               "pub async fn thread_switch(", "pub fn orchestration_get(", "pub fn orchestration_subscription(",
                "pub fn orchestration_set(", "pub fn orchestration_preview("):
     start = source.index("\n" + marker) + 1
     if marker.startswith("pub struct"):
@@ -60,6 +60,7 @@ code += """
     let envelope=json!({"input":{"scope":"project","project_id":project.id,"provider":"codex",
         "policy":{"model":"unverified","pinned":true,"max_parallel":0}}});
     let input=envelope["input"].clone();
+    assert!(orchestration_subscription(State(&state),json!({"action":"confirm"})).is_err());
     let set=orchestration_set(State(&state),input.clone()).unwrap();
     let get=orchestration_get(State(&state),input.clone()).unwrap();
     assert_eq!(get["policy"],set["policy"]);

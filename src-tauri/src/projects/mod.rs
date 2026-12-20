@@ -503,7 +503,7 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
         options["pinned"]=json!(true);
     }
     let pending = uuid::Uuid::new_v4().to_string();
-    let mut input = json!({"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options,"task":task});
+    let mut input = json!({"cloud":n.cloud,"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options,"task":task});
     input["task"]["visual"] = json!(n.visual);
 
     let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&pending), model.as_deref(), Some(&input))?;

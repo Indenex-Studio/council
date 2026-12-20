@@ -5,6 +5,7 @@ pub mod events;
 mod integration;
 pub mod ipc;
 mod routing;
+pub mod subscription;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 pub use routing::delegate;
@@ -18,6 +19,7 @@ pub mod policy;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS orchestration_subscription(account TEXT REFERENCES accounts(id) ON DELETE CASCADE,provider TEXT,model TEXT,transport TEXT,confirmed INTEGER,expires INTEGER,current_generation INTEGER,PRIMARY KEY(account,provider,model,transport));
  CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
  CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
  CREATE TABLE IF NOT EXISTS orchestration_tasks (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
@@ -417,7 +419,7 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
                 model,
                 effort: None,
                 scoped_model: false,
-                reason: "Cloud task selection".into(),
+                reason: "Codex cloud, provider-managed effort".into(),
             };
         }
         Ok(c)
@@ -493,15 +495,7 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
     };
     let mut models = rows("SELECT body FROM orchestration_models ORDER BY account,model")?;
     for m in &mut models {
-        if m["billing"].is_null() {
-            m["billing"] = json!("unknown");
-        }
-        if m["billing"] != "subscription" {
-            m["available"] = json!(false);
-        }
-        if m["current"] != true {
-            m["auto"] = json!(false);
-        }
+        subscription::apply(c, m, input["cloud"] == true)?;
     }
     let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;
     agents.retain(|v| {

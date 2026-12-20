@@ -49,6 +49,7 @@ fn evidence(
     store: &Store,
     provider: &str,
     account: Option<&str>,
+    cloud: bool,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let c = store.conn();
     let account = account.context("Select an account to verify model and allowance")?;
@@ -60,12 +61,7 @@ fn evidence(
         if m["provider"] != provider || m["account_id"] != account {
             continue;
         }
-        if m["billing"] != "subscription" {
-            m["available"] = json!(false)
-        }
-        if m["current"] != true {
-            m["auto"] = json!(false)
-        }
+        subscription::apply(&c, &mut m, cloud)?;
         models.push(m);
     }
     Ok((models, balances(&c, provider, account)?))
@@ -193,6 +189,10 @@ pub(super) fn select(
 ) -> Result<Choice> {
     let provider = kind.as_str();
     let thread = id.and_then(|i| store.thread(i).ok());
+    let cloud = thread
+        .as_ref()
+        .map_or_else(|| options.is_some_and(|o| o["cloud"] == true), |t| t.cloud);
+    ensure!(!cloud || provider == "codex", "Cloud requires Codex");
     let facts = if let Some(t) = thread.as_ref() {
         dispatch::facts(store, &t.id)?
     } else {
@@ -221,10 +221,15 @@ pub(super) fn select(
             && !t.cloud
             && (t.session_id.is_some() || t.generation > 0 || t.status != "starting")
     });
-    let mut enabled = facts["task_kind"].is_string()
+    let previously_routed = existing && explicit.is_some() && store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=? AND account=? AND json_extract(body,'$.requested_model')=? AND json_extract(body,'$.effort') IS NOT NULL)",
+        params![id,account,explicit],|r|r.get::<_,bool>(0))?;
+    let mut enabled = facts.get("complexity").is_some()
+        || facts.get("context_tokens").is_some()
+        || facts["task_kind"].is_string()
         || facts["risk"].is_string()
         || review
-        || explicit.is_some() && !existing && !thread.as_ref().is_some_and(|t| t.cloud);
+        || explicit.is_some() && (!existing || previously_routed);
     for p in &policies {
         enabled |=
             p.get("allowed").is_some() || p.get("denied").is_some() || p["effort"].is_string();
@@ -249,6 +254,12 @@ pub(super) fn select(
                 }
             }
         }
+    }
+    if cloud {
+        ensure!(
+            input["effort"].is_null() && pin["effort"].is_null() && facts["effort"].is_null(),
+            "Codex cloud cannot enforce requested or inherited effort"
+        );
     }
     if !enabled {
         return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);
@@ -302,7 +313,7 @@ pub(super) fn select(
         }
     }
     input["scopes"]["task"] = hard.clone();
-    let (models, usage) = evidence(store, provider, account)?;
+    let (models, usage) = evidence(store, provider, account, cloud)?;
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
     input["now_ms"] = json!(crate::store::now_ms());
@@ -327,12 +338,20 @@ pub(super) fn select(
     validate(&json!({"effort":out["effort"]}), Some(provider))?;
     Ok(Choice {
         model: Some(model.to_string()),
-        effort: out["effort"].as_str().map(String::from),
+        effort: if cloud {
+            None
+        } else {
+            out["effort"].as_str().map(String::from)
+        },
         scoped_model: true,
-        reason: out["reason"]
-            .as_str()
-            .unwrap_or("Selected by policy")
-            .to_owned(),
+        reason: if cloud {
+            "Codex cloud, provider-managed effort".into()
+        } else {
+            out["reason"]
+                .as_str()
+                .unwrap_or("Selected by policy")
+                .to_owned()
+        },
     })
 }
 
@@ -390,6 +409,8 @@ pub fn delegate(
         .or_else(|| restricted.as_ref().map(|a| a.kind.as_str()));
     let review = args["review_of"].is_string() || args["task_kind"] == "review";
     let legacy = !review
+        && args.get("complexity").is_none()
+        && args.get("context_tokens").is_none()
         && !args["task_kind"].is_string()
         && !args["model"].is_string()
         && !args["risk"].is_string()
@@ -407,7 +428,9 @@ pub fn delegate(
         ]
         .iter()
         .any(|k| common.get(*k).is_some());
-    let fixed = fixed.or(legacy.then_some("claude"));
+    let fixed = fixed
+        .or((args["cloud"] == true).then_some("codex"))
+        .or(legacy.then_some("claude"));
     let mut request = json!({"role":if review{"reviewer"}else{"worker"},"speed":"standard","now_ms":crate::store::now_ms()});
     for k in [
         "profile",
@@ -482,7 +505,16 @@ pub fn delegate(
                     task[k] = v.clone();
                 }
             }
-            let input = json!({"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
+            let cloud = provider == "codex"
+                && args["cloud"]
+                    .as_bool()
+                    .unwrap_or(project.worker_tools.cloud_default);
+            for k in ["complexity", "context_tokens"] {
+                if let Some(v) = args.get(k) {
+                    task[k] = v.clone();
+                }
+            }
+            let input = json!({"cloud":cloud,"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
             let c = match select(
                 &st.store,
                 &st.settings(),
@@ -502,12 +534,14 @@ pub fn delegate(
             if fixed.is_some() {
                 return Ok(account.clone());
             }
-            let (catalog, obs) = evidence(&st.store, provider, Some(&account.id))?;
+            let (catalog, obs) = evidence(&st.store, provider, Some(&account.id), cloud)?;
             if let Some(mut model) = catalog
                 .into_iter()
                 .find(|m| m["id"].as_str() == c.model.as_deref())
             {
-                model["efforts"] = json!([c.effort]);
+                if c.effort.is_some() {
+                    model["efforts"] = json!([c.effort]);
+                }
                 models.push(model);
                 usage.extend(obs);
                 accounts.push(account.clone());

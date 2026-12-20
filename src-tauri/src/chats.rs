@@ -801,6 +801,8 @@ mod tests {
         let mut input = json!({"scope":"provider","provider":"codex","account_id":account.id,
             "policy":{"pinned":true,"model":"fixture-model","effort":"medium"}});
         let status = |v: &serde_json::Value| preview(&store, &Settings::default(), v).unwrap()["status"].clone();
+        assert_eq!(status(&input), "blocked");
+        crate::orchestration::subscription::set(&store,&json!({"action":"confirm","account_id":account.id,"provider":"codex","model":"fixture-model","transport":"local","subscription_only":true,"expires_at_ms":crate::store::now_ms()+60000})).unwrap();
         assert_eq!(status(&input), "selected");
         input["policy"]["effort"] = json!("high");
         assert_eq!(status(&input), "blocked");

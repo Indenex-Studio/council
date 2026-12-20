@@ -702,7 +702,8 @@ export interface OrchestrationTask {
 }
 export interface OrchestrationInput {
   preview_kind?: "policy";
-  task?: { visual: boolean };
+  cloud?: boolean;
+  task?: OrchestrationTask & { visual?: boolean };
   account_id?: string;
   scope: "global" | "provider" | "project" | "agent";
   provider?: Provider;
@@ -716,7 +717,7 @@ export interface OrchestrationState {
   supported_policy_fields?: string[];
   benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
   policy: OrchestrationPolicy;
-  models: (Runner & { id: string; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
+  models: (Runner & { id: string; source?: string; observed_at_ms?: number; billing_source?: string; generation_source?: string; expires_at_ms?: number; transport?: "local" | "cloud"; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
   usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
   agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
 }
@@ -731,6 +732,9 @@ export interface OrchestrationPreview {
 }
 
 export const api = {
+  orchestrationSubscription: (input: { account_id: string; provider: "codex"; model: string; transport: "local" | "cloud" } &
+    ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean } | { action: "revoke" })) =>
+    invoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }),
   orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
   orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),
   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),

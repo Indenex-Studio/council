@@ -13,7 +13,11 @@ def send(**fields):
     print(json.dumps(fields), flush=True)
 
 
-if args[0] == "exec":
+if args[:2] == ["exec", "--cloud"]:
+    assert args == ["exec", "--cloud", "--json", "--env", "fake-env", "-m", "fixture-codex", "cloud probe"]
+    send(type="thread.started", thread_id="cloud-session")
+    send(type="turn.completed")
+elif args[0] == "exec":
     assert args[args.index("-m") + 1] == "fixture-codex"
     assert 'model_reasoning_effort="high"' in args
     assert sys.stdin.read().strip() == "exec probe"

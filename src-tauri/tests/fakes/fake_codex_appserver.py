@@ -32,7 +32,7 @@ while True:
     elif meth == "account/rateLimits/read":
         send({"id": mid, "result": {"rateLimits": {"primary": {"usedPercent": 15, "windowDurationMins": 300, "resetsAt": 42}}}})
     elif meth == "model/list":
-        send({"id": mid, "result": {"data": [{"model": "fixture-model", "billing": "subscription", "current": True, "capabilities": ["coding", "review"], "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}], "nextCursor": None}})
+        send({"id": mid, "result": {"data": [{"model": "fixture-model", "id": "fixture-model", "displayName": "Fake", "hidden": False, "isDefault": True, "inputModalities": ["text", "image"], "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}], "nextCursor": None}})
     elif meth in ("thread/start", "thread/resume"):
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
     elif meth == "turn/interrupt":
