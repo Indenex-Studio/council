@@ -71,14 +71,15 @@ fn dirs_stay_inside_the_checkout() {
 
 #[test]
 fn keys_bind_tree_folder_command_and_toolchain() {
-    let a = key("t1", "", &words("cargo test"), "rustc 1");
-    assert_eq!(a, key("t1", "", &words("cargo test"), "rustc 1"));
-    assert_ne!(a, key("t2", "", &words("cargo test"), "rustc 1"));
-    assert_ne!(a, key("t1", "src", &words("cargo test"), "rustc 1"));
-    assert_ne!(a, key("t1", "", &words("cargo test --lib"), "rustc 1"));
-    assert_ne!(a, key("t1", "", &words("cargo test"), "rustc 2"));
+    let a = key("p", "t1", "", &words("cargo test"), "rustc 1");
+    assert_eq!(a, key("p", "t1", "", &words("cargo test"), "rustc 1"));
+    assert_ne!(a, key("p", "t2", "", &words("cargo test"), "rustc 1"));
+    assert_ne!(a, key("p", "t1", "src", &words("cargo test"), "rustc 1"));
+    assert_ne!(a, key("p", "t1", "", &words("cargo test --lib"), "rustc 1"));
+    assert_ne!(a, key("p", "t1", "", &words("cargo test"), "rustc 2"));
+    assert_ne!(a, key("q", "t1", "", &words("cargo test"), "rustc 1"));
     // Argument boundaries matter.
-    assert_ne!(key("t", "", &words("cargo 'test x'"), ""), key("t", "", &words("cargo test x"), ""));
+    assert_ne!(key("p", "t", "", &words("cargo 'test x'"), ""), key("p", "t", "", &words("cargo test x"), ""));
 }
 
 #[tokio::test]
@@ -382,4 +383,21 @@ async fn the_tools_check_who_asks_what_and_where() {
     assert_eq!(status["recent"][0]["id"].as_str(), Some(id));
     assert_eq!(status["lanes"]["heavy"]["slots"], 1);
     assert_eq!(status["totals"]["runs_started"], 1);
+}
+
+#[tokio::test]
+async fn another_project_with_the_same_files_never_shares_a_run_or_result() {
+    let f = fixture(1);
+    let mine = f.svc.submit(f.req("cargo test slow", f.wt())).await.unwrap();
+    let mut theirs = f.req("cargo test slow", f.wt());
+    theirs.project_id = "p2".into();
+    let theirs = f.svc.submit(theirs).await.unwrap();
+    assert_eq!(theirs.served, Served::Started);
+    assert_ne!(mine.id, theirs.id);
+    f.done(&mine).await;
+    let mut again = f.req("cargo test slow", f.wt());
+    again.project_id = "p2".into();
+    f.done(&theirs).await;
+    assert_eq!(f.svc.submit(again).await.unwrap().id, theirs.id);
+    assert_eq!(f.starts().len(), 2);
 }

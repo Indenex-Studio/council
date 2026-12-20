@@ -230,9 +230,38 @@ fn toolchain(argv: &[String], cwd: &Path) -> String {
         .unwrap_or_else(|_| format!("{prog} unavailable"))
 }
 
-pub fn key(tree: &str, dir: &str, argv: &[String], toolchain: &str) -> String {
+/// The toolchain a pinned commit selects, probed before its checkout exists:
+/// only the commit's toolchain files are laid out (at the top and along `dir`),
+/// so rustup resolves them as it will in the checkout. The run probes again in
+/// the real checkout and refuses reuse if they differ.
+fn commit_toolchain(repo: &Path, sha: &str, dir: &str, argv: &[String]) -> Result<String> {
+    if command::toolchain_probe(argv).is_none() {
+        return Ok(String::new());
+    }
+    let tmp = tempfile::Builder::new().prefix("council-verify-probe").tempdir().context("temp folder")?;
+    let mut prefix = PathBuf::new();
+    let parts: Vec<&str> = if dir.is_empty() { vec![] } else { dir.split('/').collect() };
+    for i in 0..=parts.len() {
+        if i > 0 {
+            prefix.push(parts[i - 1]);
+        }
+        std::fs::create_dir_all(tmp.path().join(&prefix))?;
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let rel = prefix.join(name);
+            let spec = format!("{sha}:{}", rel.display());
+            if git(repo, &["cat-file", "-e", &spec], None).is_ok() {
+                let out = std::process::Command::new("git").arg("-C").arg(repo).args(["show", &spec]).stdin(Stdio::null()).output()?;
+                std::fs::write(tmp.path().join(&rel), out.stdout)?;
+            }
+        }
+    }
+    Ok(toolchain(argv, &tmp.path().join(dir)))
+}
+
+pub fn key(project: &str, tree: &str, dir: &str, argv: &[String], toolchain: &str) -> String {
     let mut h = Sha256::new();
-    for part in [KEY_VERSION, std::env::consts::OS, std::env::consts::ARCH, tree, dir, toolchain] {
+    // Per project: results, logs and build folders never cross projects.
+    for part in [KEY_VERSION, std::env::consts::OS, std::env::consts::ARCH, project, tree, dir, toolchain] {
         h.update(part.as_bytes());
         h.update([0]);
     }
@@ -335,25 +364,17 @@ impl Service {
         let argv = command::parse(&req.command)?;
         let lane = command::classify(&argv)?;
         let dir = clean_dir(&req.dir)?;
-        let (tree, probe_dir, source) = {
-            let source = req.source.clone();
-            let dir = dir.clone();
-            tokio::task::spawn_blocking(move || -> Result<(String, PathBuf, String)> {
+        let (tree, probe, source) = {
+            let (source, dir, argv) = (req.source.clone(), dir.clone(), argv.clone());
+            tokio::task::spawn_blocking(move || -> Result<(String, String, String)> {
                 Ok(match &source {
-                    Source::Worktree(wt) => (worktree_tree(wt)?, wt.join(&dir), "worktree".to_string()),
-                    Source::Commit { repo, sha } => {
-                        let here = repo.join(&dir);
-                        (commit_tree(repo, sha)?, if here.is_dir() { here } else { repo.clone() }, format!("commit {sha}"))
-                    }
+                    Source::Worktree(wt) => (worktree_tree(wt)?, toolchain(&argv, &wt.join(&dir)), "worktree".to_string()),
+                    Source::Commit { repo, sha } => (commit_tree(repo, sha)?, commit_toolchain(repo, sha, &dir, &argv)?, format!("commit {sha}")),
                 })
             })
             .await??
         };
-        let probe = {
-            let argv = argv.clone();
-            tokio::task::spawn_blocking(move || toolchain(&argv, &probe_dir)).await?
-        };
-        let key = key(&tree, &dir, &argv, &probe);
+        let key = key(&req.project_id, &tree, &dir, &argv, &probe);
         if !req.fresh {
             if let Some(hit) = self.reusable(&key)? {
                 self.used(&hit, &req, Served::Reused)?;
@@ -401,7 +422,7 @@ impl Service {
         let me = self.clone();
         let source = req.source.clone();
         tokio::spawn(async move {
-            let done = me.run(record, argv, lane, source).await;
+            let done = me.run(record, argv, lane, source, probe).await;
             me.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
             me.by_id.lock().unwrap_or_else(|p| p.into_inner()).remove(&done.id);
             let _ = tx.send(Some(done));
@@ -432,7 +453,7 @@ impl Service {
         self.record(id)?.with_context(|| format!("No verification run {id}"))
     }
 
-    async fn run(&self, mut r: Record, argv: Vec<String>, lane: Lane, source: Source) -> Record {
+    async fn run(&self, mut r: Record, argv: Vec<String>, lane: Lane, source: Source, probe: String) -> Record {
         let permit = self.lanes.acquire(lane, lanes::Group { project: r.project_id.clone(), tree: r.tree.clone() }).await;
         let checkout_lock = match &source {
             Source::Commit { .. } => {
@@ -444,12 +465,12 @@ impl Service {
         r.state = "running".into();
         r.started_ms = Some(now_ms());
         let _ = self.write(&r);
-        let outcome = self.execute(&r, &argv, lane, &source).await;
+        let outcome = self.execute(&r, &argv, lane, &source, &probe).await;
         drop(checkout_lock);
         drop(permit);
         r.finished_ms = Some(now_ms());
         match outcome {
-            Ok((code, timed_out, stable)) => {
+            Ok((code, timed_out, unstable)) => {
                 r.exit_code = code;
                 r.state = if timed_out {
                     "timed_out"
@@ -459,9 +480,9 @@ impl Service {
                     "failed"
                 }
                 .into();
-                r.reusable = r.state == "passed" && stable;
-                if r.state == "passed" && !stable {
-                    r.note = Some("Files changed while it ran, so this result isn't reused".into());
+                r.reusable = r.state == "passed" && unstable.is_none();
+                if r.state == "passed" {
+                    r.note = unstable;
                 }
             }
             Err(e) => {
@@ -475,8 +496,9 @@ impl Service {
     }
 
     /// Prepare the folder, run the command with its output in the log, and
-    /// say whether the tree stayed the same. Returns (exit code, timed out, stable).
-    async fn execute(&self, r: &Record, argv: &[String], lane: Lane, source: &Source) -> Result<(Option<i32>, bool, bool)> {
+    /// check that the tree and toolchain still match the key. Returns (exit
+    /// code, timed out, why the result can't be reused).
+    async fn execute(&self, r: &Record, argv: &[String], lane: Lane, source: &Source, probe: &str) -> Result<(Option<i32>, bool, Option<String>)> {
         let base = match source {
             Source::Worktree(wt) => wt.clone(),
             Source::Commit { repo, sha } => {
@@ -530,13 +552,19 @@ impl Service {
                 (None, true)
             }
         };
-        let stable = match source {
-            Source::Commit { .. } => true,
-            Source::Worktree(wt) => {
-                let wt = wt.clone();
-                let tree = r.tree.clone();
-                tokio::task::spawn_blocking(move || worktree_tree(&wt).map(|t| t == tree).unwrap_or(false)).await.unwrap_or(false)
-            }
+        let unstable = {
+            let (source, tree, argv, cwd, probe) = (source.clone(), r.tree.clone(), argv.to_vec(), cwd.clone(), probe.to_string());
+            tokio::task::spawn_blocking(move || {
+                if let Source::Worktree(wt) = &source {
+                    if worktree_tree(wt).map(|t| t != tree).unwrap_or(true) {
+                        return Some("Files changed while it ran, so this result isn't reused".to_string());
+                    }
+                }
+                // The compiler that ran must be the one the key names (directory overrides, toolchain files).
+                (toolchain(&argv, &cwd) != probe).then(|| "The toolchain in the checkout differs from the one this result was keyed by, so it isn't reused".to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Some("Could not recheck the tree".into()))
         };
         let end = match (timed_out, code) {
             (true, _) => format!("\n[council] stopped after {} minutes\n", limit.as_secs() / 60),
@@ -544,7 +572,7 @@ impl Service {
             (false, None) => "\n[council] ended by a signal\n".into(),
         };
         let _ = append(Path::new(&r.log_path), &end);
-        Ok((code, timed_out, stable))
+        Ok((code, timed_out, unstable))
     }
 
     /// Queued and running runs, all projects (the lanes are shared).

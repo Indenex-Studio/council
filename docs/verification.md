@@ -18,8 +18,11 @@ coordinator verify pinned commits only, never a session's folder.
 
 ## Rules
 
-- **Key.** sha256 over the key version, platform, git tree id, folder, argument
-  list and toolchain version output (`rustc -vV`, `node --version`, …). The tree
+- **Key.** sha256 over the key version, platform, project, git tree id, folder,
+  argument list and toolchain version output (`rustc -vV`, `node --version`, …).
+  Projects never share runs or results. For a pinned commit the toolchain is
+  probed with only the commit's `rust-toolchain(.toml)` files laid out, and
+  every run probes again where it actually ran; a mismatch makes it non-reusable. The tree
   id of a worktree includes uncommitted and untracked, non-ignored files (taken
   through a throwaway index). A clean worktree and its commit share a key, so a
   reviewer reuses the implementer's passing run of the same commit.
