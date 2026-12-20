@@ -1,9 +1,10 @@
 //! Observation-only verification v1. No repository operations, execution or persistent storage.
 //! The integrator supplies authenticated policy, runs and approvals separately from the wire.
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
@@ -180,6 +181,582 @@ impl<S: BlobStore> BlobCache<S> {
     }
 }
 
+/// Expected current inputs, measured independently of the result. The dependencies
+/// digest includes external dependencies (e.g. lockfiles) in addition to graph edges.
+#[derive(Clone, Copy)]
+pub struct Inputs<'a> {
+    pub source_tree: &'a str,
+    pub dependencies: &'a str,
+    pub environment: &'a str,
+    pub toolchain: &'a str,
+    pub flags: &'a str,
+    pub recipe: &'a str,
+}
+
+impl<'a> Inputs<'a> {
+    fn fields(self) -> [(&'static str, &'a str); 6] {
+        [
+            ("source_tree", self.source_tree),
+            ("dependencies", self.dependencies),
+            ("environment", self.environment),
+            ("toolchain", self.toolchain),
+            ("flags", self.flags),
+            ("recipe", self.recipe),
+        ]
+    }
+
+    fn matches(self, actual: &Value) -> bool {
+        let expected = self.fields();
+        actual
+            .as_object()
+            .is_some_and(|obj| obj.len() == expected.len())
+            && expected
+                .iter()
+                .all(|&(name, value)| digest(value) && actual[name] == value)
+    }
+}
+
+/// Latest authenticated execution for a check. The verifier must authenticate the
+/// whole result and the direct dependency component keys observed at execution time.
+pub struct Attestation<'a> {
+    pub executor: &'a str,
+    pub run_id: &'a str,
+    pub result_binding: String,
+    pub dependencies: BTreeMap<String, String>,
+}
+
+/// Only the external authority can supply an approval. Never infer it from passes.
+pub struct Approval {
+    pub aggregate: String,
+    pub valid_until: SystemTime,
+}
+
+/// Caller-only trust boundary. Never populate these fields from submitted JSON.
+/// current_plan is Scope::binding of the independently selected current plan,
+/// including all heads, policy, requirements and exclusions. Maps use check IDs.
+pub struct Trust<'a> {
+    pub scope: Scope<'a>,
+    pub now: SystemTime,
+    pub current_plan: Option<String>,
+    /// Advance on every head movement, including a rollback to a previously seen ID.
+    pub head_generation: u64,
+    pub inputs: BTreeMap<&'a str, Inputs<'a>>,
+    pub runs: BTreeMap<&'a str, Attestation<'a>>,
+    pub costs: BTreeMap<&'a str, Cost>,
+    pub approval: Option<Approval>,
+}
+
+/// Emit only decision on the wire. Component keys describe reusable evidence.
+/// aggregate identifies a complete exact plan and run set for independent review.
+#[derive(Debug)]
+pub struct Evaluation {
+    pub decision: Value,
+    pub components: BTreeMap<String, String>,
+    pub aggregate: Option<String>,
+}
+
+const MAX_DOCUMENT: usize = 1024 * 1024;
+const MAX_CHECKS: usize = 4096;
+
+fn document(raw: &[u8]) -> Option<Value> {
+    if raw.len() > MAX_DOCUMENT {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    // Value silently folds duplicate members. In valid JSON each unquoted colon
+    // corresponds to exactly one member, including those in nested objects.
+    fn members(v: &Value) -> usize {
+        match v {
+            Value::Object(o) => o.len() + o.values().map(members).sum::<usize>(),
+            Value::Array(a) => a.iter().map(members).sum(),
+            _ => 0,
+        }
+    }
+    let mut quoted = false;
+    let mut bytes = raw.iter();
+    let mut count = 0;
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => count += 1,
+            _ => {}
+        }
+    }
+    (value.is_object() && count == members(&value)).then_some(value)
+}
+
+fn shape(v: &Value, keys: &str) -> bool {
+    v.as_object().is_some_and(|obj| {
+        obj.len() == keys.split_ascii_whitespace().count()
+            && keys
+                .split_ascii_whitespace()
+                .all(|key| obj.contains_key(key))
+    })
+}
+
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| nonempty(s))
+}
+
+fn identity(v: &Value) -> bool {
+    let width = v["source_revision"].as_str().map(str::len);
+    v["schema_version"].as_u64() == Some(1)
+        && text(&v["repository"]).is_some()
+        && v["policy_revision"].as_str().is_some_and(digest)
+        && matches!(width, Some(40 | 64))
+        && ["source_revision", "base_revision", "integration_candidate"]
+            .iter()
+            .all(|key| {
+                v[key].as_str().is_some_and(|id| {
+                    Some(id.len()) == width && hex(id) && !id.bytes().all(|b| b == b'0')
+                })
+            })
+}
+
+// UTC RFC 3339, at most nanoseconds. Reject impossible dates instead of normalizing them.
+fn utc(v: &Value) -> Option<SystemTime> {
+    let s = v.as_str()?;
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
+    let (s, fraction) = match s.split_once('.') {
+        Some((s, f)) if (1..=9).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) => {
+            (s, f.parse::<u32>().ok()? * 10u32.pow(9 - f.len() as u32))
+        }
+        Some(_) => return None,
+        None => (s, 0),
+    };
+    if s.len() != 19
+        || !s.bytes().zip(b"0000-00-00T00:00:00").all(|(b, &mask)| {
+            if mask == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == mask
+            }
+        })
+    {
+        return None;
+    }
+    let year = s[..4].parse::<u64>().ok()?;
+    let month = s[5..7].parse::<usize>().ok()?;
+    let day = s[8..10].parse::<u64>().ok()?;
+    let hour = s[11..13].parse::<u64>().ok()?;
+    let minute = s[14..16].parse::<u64>().ok()?;
+    let second = s[17..].parse::<u64>().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if year < 1970
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > lengths[month - 1]
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let days = 365 * (year - 1970) + leaps(year - 1) - leaps(1969)
+        + lengths[..month - 1].iter().sum::<u64>()
+        + day
+        - 1;
+    UNIX_EPOCH.checked_add(Duration::new(
+        days * 86400 + hour * 3600 + minute * 60 + second,
+        fraction,
+    ))
+}
+
+fn ids(v: &Value) -> Option<BTreeSet<&str>> {
+    let array = v.as_array()?;
+    let ids: BTreeSet<_> = array.iter().map(text).collect::<Option<_>>()?;
+    (ids.len() == array.len()).then_some(ids)
+}
+
+struct Check<'a> {
+    spec: &'a Value,
+    dependencies: BTreeSet<&'a str>,
+    artifacts: BTreeSet<&'a str>,
+}
+
+fn checks(plan: &Value) -> Option<BTreeMap<&str, Check<'_>>> {
+    if !shape(plan, "schema_version repository source_revision base_revision integration_candidate policy_revision required_checks exclusions") {
+        return None;
+    }
+    let required = plan["required_checks"].as_array()?;
+    if required.is_empty() || required.len() > MAX_CHECKS {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    for exclusion in plan["exclusions"].as_array()? {
+        if !shape(exclusion, "check_id reason") || !seen.insert(text(&exclusion["check_id"])?) {
+            return None;
+        }
+        text(&exclusion["reason"])?;
+    }
+    let mut checks = BTreeMap::new();
+    for spec in required {
+        let id = text(&spec["check_id"])?;
+        if !shape(spec, "check_id input_fingerprint recipe_version platform dependencies required_artifacts selection_reason")
+            || !seen.insert(id) || !digest(text(&spec["input_fingerprint"])?) {
+            return None;
+        }
+        for field in ["recipe_version", "platform", "selection_reason"] {
+            text(&spec[field])?;
+        }
+        checks.insert(
+            id,
+            Check {
+                spec,
+                dependencies: ids(&spec["dependencies"])?,
+                artifacts: ids(&spec["required_artifacts"])?,
+            },
+        );
+    }
+    Some(checks)
+}
+
+/// Iterative topological order. A missing or excluded prerequisite is never a leaf.
+fn order<'a>(checks: &BTreeMap<&'a str, Check<'a>>) -> Option<Vec<&'a str>> {
+    let mut remaining = BTreeMap::new();
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    let mut sorted = Vec::new();
+    for (&id, check) in checks {
+        remaining.insert(id, check.dependencies.len());
+        if check.dependencies.is_empty() {
+            sorted.push(id);
+        }
+        for &dep in &check.dependencies {
+            if !checks.contains_key(dep) {
+                return None;
+            }
+            children.entry(dep).or_default().push(id);
+        }
+    }
+    let mut i = 0;
+    while i < sorted.len() {
+        if let Some(next) = children.get(sorted[i]) {
+            for &child in next {
+                let n = remaining.get_mut(child)?;
+                *n -= 1;
+                if *n == 0 {
+                    sorted.push(child);
+                }
+            }
+        }
+        i += 1;
+    }
+    (sorted.len() == checks.len()).then_some(sorted)
+}
+
+enum Rejection {
+    Missing(&'static str),
+    Invalid(&'static str),
+    Blocked(&'static str),
+}
+
+struct ResultDoc {
+    value: Value,
+    binding: String,
+}
+
+fn artifacts(result: &Value) -> Option<BTreeMap<&str, (&str, u64)>> {
+    let mut outputs = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    for artifact in result["artifacts"].as_array()? {
+        let key = text(&artifact["digest"])?;
+        let id = text(&artifact["id"])?;
+        let size = artifact["size_bytes"].as_u64()?;
+        if !shape(artifact, "id digest size_bytes")
+            || !digest(key)
+            || sizes.insert(key, size).is_some_and(|prior| size != prior)
+            || outputs.insert(id, (key, size)).is_some()
+        {
+            return None;
+        }
+    }
+    Some(outputs)
+}
+
+impl Check<'_> {
+    fn component(
+        &self,
+        plan: &Value,
+        result: &ResultDoc,
+        trust: &Trust<'_>,
+        components: &BTreeMap<String, String>,
+        cache: &mut BlobCache<impl BlobStore>,
+    ) -> Result<String, Rejection> {
+        use Rejection::*;
+        let r = &result.value;
+        let id = self.spec["check_id"]
+            .as_str()
+            .ok_or(Invalid("Invalid check"))?;
+        let run = trust
+            .runs
+            .get(id)
+            .ok_or(Missing("No independent executor attestation"))?;
+        if run.result_binding != result.binding {
+            return Err(Invalid("Result does not match authenticated execution"));
+        }
+        let provenance = &r["provenance"];
+        if !shape(provenance, "executor run_id")
+            || text(&provenance["executor"]) != Some(run.executor)
+            || text(&provenance["run_id"]) != Some(run.run_id)
+        {
+            return Err(Invalid("Missing or mismatched provenance"));
+        }
+        if !identity(r) || !shape(r, "schema_version repository source_revision base_revision integration_candidate policy_revision check_id input_fingerprint recipe_version platform actual_inputs provenance outcome artifacts duration_ms completed_at valid_until failure")
+            || r["duration_ms"].as_u64().is_none()
+            || !(r["failure"].is_null() || text(&r["failure"]).is_some()) {
+            return Err(Invalid("Malformed result"));
+        }
+        if r["repository"] != plan["repository"] || r["policy_revision"] != plan["policy_revision"]
+        {
+            return Err(Blocked("Repository or policy conflict"));
+        }
+        if !matches!((utc(&r["completed_at"]), utc(&r["valid_until"])),
+            (Some(start), Some(end)) if start <= trust.now && trust.now < end)
+        {
+            return Err(Invalid("Result outside validity window"));
+        }
+        let inputs = trust
+            .inputs
+            .get(id)
+            .ok_or(Missing("No independent recipe inputs"))?;
+        if !inputs.matches(&r["actual_inputs"])
+            || ["input_fingerprint", "recipe_version", "platform"]
+                .iter()
+                .any(|key| self.spec[key] != r[key])
+        {
+            return Err(Invalid("Component inputs changed or incomplete"));
+        }
+        if run.dependencies.len() != self.dependencies.len()
+            || self.dependencies.iter().any(|&dep| {
+                !components.contains_key(dep) || run.dependencies.get(dep) != components.get(dep)
+            })
+        {
+            return Err(Invalid("Prerequisite missing, invalid or changed"));
+        }
+        match r["outcome"].as_str() {
+            Some("passed") if r["failure"].is_null() => {}
+            Some("failed") => return Err(Blocked("Required check failed")),
+            Some("interrupted") => return Err(Invalid("Required check interrupted")),
+            _ => return Err(Invalid("Unknown or inconsistent outcome")),
+        }
+        let outputs = artifacts(r).ok_or(Invalid("Malformed artifact manifest"))?;
+        if !self.artifacts.is_empty() {
+            if !trust.costs.get(id).is_some_and(|cost| cost.worth_reusing()) {
+                cache.stats.skipped += 1;
+                return Err(Invalid("Artifact reuse cost unknown or excessive"));
+            }
+            let mut verified = BTreeSet::new();
+            for &name in &self.artifacts {
+                let &(key, size) = outputs
+                    .get(name)
+                    .ok_or(Invalid("Required artifact missing"))?;
+                if verified.insert(key) && cache.get(trust.scope, key, size).is_none() {
+                    return Err(Invalid("Required artifact unavailable or corrupt"));
+                }
+            }
+        }
+        // Heads and run identity belong to the aggregate. The reusable key includes
+        // the entire input closure and output manifest, even for unchanged wire fingerprints.
+        Ok(trust.scope.binding(
+            json!([
+                "component-v1",
+                plan["repository"],
+                plan["policy_revision"],
+                id,
+                r["input_fingerprint"],
+                r["recipe_version"],
+                r["platform"],
+                inputs.fields(),
+                run.dependencies,
+                self.artifacts,
+                outputs
+            ])
+            .to_string()
+            .as_bytes(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    blocked: bool,
+    reasons: BTreeSet<&'static str>,
+    missing: BTreeSet<String>,
+    invalidated: BTreeSet<String>,
+    components: BTreeMap<String, String>,
+    aggregate: Option<String>,
+}
+
+impl Report {
+    fn reject(&mut self, id: Option<&str>, problem: Rejection) {
+        use Rejection::*;
+        let (dest, reason) = match problem {
+            Missing(s) => (&mut self.missing, s),
+            Invalid(s) => (&mut self.invalidated, s),
+            Blocked(s) => {
+                self.blocked = true;
+                (&mut self.invalidated, s)
+            }
+        };
+        if let Some(id) = id {
+            dest.insert(id.into());
+        }
+        self.reasons.insert(reason);
+    }
+
+    fn finish(self, plan: &Value) -> Evaluation {
+        let status = if self.blocked {
+            "blocked"
+        } else if self.reasons.is_empty() && self.aggregate.is_some() {
+            "ready"
+        } else {
+            "requires_verification"
+        };
+        Evaluation {
+            decision: json!({
+                "schema_version": 1,
+                "repository": plan["repository"],
+                "source_revision": plan["source_revision"],
+                "base_revision": plan["base_revision"],
+                "integration_candidate": plan["integration_candidate"],
+                "policy_revision": plan["policy_revision"],
+                "status": status,
+                "reasons": self.reasons,
+                "reused": self.components.keys().collect::<Vec<_>>(),
+                "invalidated": self.invalidated,
+                "missing": self.missing,
+            }),
+            components: self.components,
+            aggregate: self.aggregate,
+        }
+    }
+}
+
+fn index_results(
+    results: &[&[u8]],
+    checks: &BTreeMap<&str, Check<'_>>,
+    scope: Scope<'_>,
+) -> Option<BTreeMap<String, ResultDoc>> {
+    if results.len() > checks.len() {
+        return None;
+    }
+    let mut docs = BTreeMap::new();
+    let mut remaining = 8 * MAX_DOCUMENT;
+    for raw in results {
+        remaining = remaining.checked_sub(raw.len())?;
+        let value = document(raw)?;
+        let id = text(&value["check_id"])?;
+        if !checks.contains_key(id) || docs.contains_key(id) {
+            return None;
+        }
+        docs.insert(
+            id.to_owned(),
+            ResultDoc {
+                value,
+                binding: scope.binding(raw),
+            },
+        );
+    }
+    Some(docs)
+}
+
+/// One raw JSON plan and at most one raw result per required check. An unreadable
+/// plan identity cannot yield a v1 decision. Other failures yield non-ready decisions.
+/// Bounded to 1 MiB/document, 4096 checks and 8 MiB of results.
+pub fn evaluate(
+    plan: &[u8],
+    results: &[&[u8]],
+    trust: &Trust<'_>,
+    cache: &mut BlobCache<impl BlobStore>,
+) -> Result<Evaluation, &'static str> {
+    use Rejection::*;
+    let plan_value = document(plan)
+        .filter(identity)
+        .ok_or("Invalid v1 plan identity")?;
+    let mut report = Report::default();
+    let Some(checks) = checks(&plan_value) else {
+        report.reject(None, Blocked("Invalid check policy or exclusions"));
+        return Ok(report.finish(&plan_value));
+    };
+    let Some(sorted) = order(&checks) else {
+        report
+            .invalidated
+            .extend(checks.keys().map(|s| s.to_string()));
+        report.reject(None, Blocked("Incomplete or cyclic dependency graph"));
+        return Ok(report.finish(&plan_value));
+    };
+    let binding = trust.scope.binding(plan);
+    let docs = if !trust.scope.valid() || trust.current_plan.is_none() {
+        Err(Missing("No independent current plan or scope"))
+    } else if trust.current_plan.as_ref() != Some(&binding) {
+        Err(Blocked("Current plan or scope conflict"))
+    } else {
+        index_results(results, &checks, trust.scope)
+            .ok_or(Invalid("Ambiguous, unexpected or malformed results"))
+    };
+    let docs = match docs {
+        Ok(docs) => docs,
+        Err(problem) => {
+            report.missing.extend(sorted.into_iter().map(str::to_owned));
+            report.reject(None, problem);
+            return Ok(report.finish(&plan_value));
+        }
+    };
+    for id in sorted {
+        let Some(doc) = docs.get(id) else {
+            report.reject(Some(id), Missing("Required result missing"));
+            continue;
+        };
+        match checks[id].component(&plan_value, doc, trust, &report.components, cache) {
+            Ok(key) => {
+                report.components.insert(id.into(), key);
+            }
+            Err(problem) => report.reject(Some(id), problem),
+        }
+    }
+    if report.components.len() == checks.len() {
+        let runs: BTreeMap<_, _> = docs.iter().map(|(id, doc)| (id, &doc.binding)).collect();
+        let aggregate = sha256(
+            json!([
+                "aggregate-v1",
+                binding,
+                trust.head_generation,
+                runs,
+                report.components
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        if !trust
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.aggregate == aggregate && trust.now < a.valid_until)
+        {
+            report.reject(None, Missing("No current independent aggregate approval"));
+        }
+        report.aggregate = Some(aggregate);
+    }
+    Ok(report.finish(&plan_value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +848,457 @@ mod tests {
 
     fn cache() -> BlobCache<Memory> {
         BlobCache::new(Memory::default(), 2, 5)
+    }
+
+    const D: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const E: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const INPUTS: Inputs<'static> = Inputs {
+        source_tree: D,
+        dependencies: D,
+        environment: D,
+        toolchain: D,
+        flags: D,
+        recipe: D,
+    };
+
+    // Simulated independent authority. Mutations do not update its snapshot by default.
+    struct Fixture {
+        plan: Value,
+        results: Vec<Value>,
+        trust: Trust<'static>,
+        cache: BlobCache<Memory>,
+    }
+
+    fn binding(doc: &Value) -> String {
+        SCOPE.binding(doc.to_string().as_bytes())
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let plan = json!({
+                "schema_version":1,"repository":"example/project",
+                "source_revision":"a".repeat(40),"base_revision":"b".repeat(40),
+                "integration_candidate":"c".repeat(40),"policy_revision":D,
+                "required_checks":[], "exclusions":[]
+            });
+            let mut fixture = Self {
+                plan,
+                results: vec![],
+                trust: Trust {
+                    scope: SCOPE,
+                    now: utc(&json!("2026-12-19T10:30:00Z")).unwrap(),
+                    current_plan: None,
+                    head_generation: 1,
+                    inputs: BTreeMap::new(),
+                    runs: BTreeMap::new(),
+                    approval: None,
+                    costs: BTreeMap::new(),
+                },
+                cache: cache(),
+            };
+            fixture.add("core.test", BTreeMap::new());
+            fixture
+        }
+
+        fn add(&mut self, id: &'static str, deps: BTreeMap<String, String>) {
+            let mut result = self.plan.clone();
+            let obj = result.as_object_mut().unwrap();
+            obj.remove("required_checks");
+            obj.remove("exclusions");
+            let mut check = json!({
+                "check_id":id, "input_fingerprint":D, "recipe_version":"1", "platform":"linux-x86_64"
+            });
+            obj.extend(check.as_object().unwrap().clone());
+            check["dependencies"] = json!(deps.keys().collect::<Vec<_>>());
+            check["selection_reason"] = json!("Source changed");
+            check["required_artifacts"] = json!([]);
+            self.plan["required_checks"]
+                .as_array_mut()
+                .unwrap()
+                .push(check);
+            self.trust.current_plan = Some(binding(&self.plan));
+            obj.extend(json!({
+                "actual_inputs":{"source_tree":D,"dependencies":D,"environment":D,"toolchain":D,"flags":D,"recipe":D},
+                "provenance":{"executor":"fixture","run_id":"run-1"},
+                "outcome":"passed","artifacts":[],"duration_ms":120,
+                "completed_at":"2026-12-19T10:00:00Z","valid_until":"2026-12-19T11:00:00Z","failure":null
+            }).as_object().unwrap().clone());
+            self.trust.inputs.insert(id, INPUTS);
+            self.trust.runs.insert(
+                id,
+                Attestation {
+                    executor: "fixture",
+                    run_id: "run-1",
+                    result_binding: binding(&result),
+                    dependencies: deps,
+                },
+            );
+            self.results.push(result);
+        }
+
+        fn eval(&mut self) -> Evaluation {
+            let results: Vec<_> = self.results.iter().map(Value::to_string).collect();
+            let refs: Vec<_> = results.iter().map(|s| s.as_bytes()).collect();
+            evaluate(
+                self.plan.to_string().as_bytes(),
+                &refs,
+                &self.trust,
+                &mut self.cache,
+            )
+            .unwrap()
+        }
+
+        fn attest_core(&mut self) {
+            self.trust.runs.get_mut("core.test").unwrap().result_binding =
+                binding(&self.results[0]);
+        }
+
+        fn approve(&mut self) {
+            let prior = self.eval();
+            assert_eq!(prior.decision["status"], "requires_verification");
+            self.trust.approval = Some(Approval {
+                aggregate: prior.aggregate.unwrap(),
+                valid_until: self.trust.now + Duration::from_secs(60),
+            });
+            assert_eq!(self.eval().decision["status"], "ready");
+        }
+
+        fn rejected(&mut self, status: &str) {
+            let ev = self.eval();
+            assert_eq!(ev.decision["status"], status, "{:?}", ev.decision);
+            assert!(ev.aggregate.is_none() && ev.components.is_empty());
+        }
+    }
+
+    #[test]
+    fn no_wire_document_can_supply_trust() {
+        let mut f = Fixture::new();
+        f.trust.current_plan = None;
+        f.rejected("requires_verification");
+        f.trust.current_plan = Some(binding(&f.plan));
+        let inputs = f.trust.inputs.remove("core.test").unwrap();
+        f.rejected("requires_verification");
+        f.trust.inputs.insert("core.test", inputs);
+        f.trust.runs.clear();
+        let d = f.eval().decision;
+        assert_eq!(d["missing"], json!(["core.test"]));
+        assert_eq!(d["reused"], json!([]));
+        assert_eq!(d["reasons"], json!(["No independent executor attestation"]));
+        assert_eq!(d["status"], "requires_verification");
+        assert!(shape(&d,"schema_version repository source_revision base_revision integration_candidate policy_revision status reasons reused invalidated missing"));
+        f.results[0]["trusted"] = json!(true);
+        f.results[0]["approval"] = json!(D);
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn moved_heads_reuse_complete_components_but_reset_approval() {
+        for field in ["source_revision", "base_revision", "integration_candidate"] {
+            let mut f = Fixture::new();
+            f.approve();
+            let original = f.eval();
+            f.plan[field] = json!("d".repeat(40));
+            f.rejected("blocked"); // submitted plan differs from trusted current plan
+            f.trust.current_plan = Some(binding(&f.plan));
+            let next = f.eval();
+            assert_eq!(next.components, original.components);
+            assert_eq!(next.decision["reused"], json!(["core.test"]));
+            assert_ne!(original.aggregate, next.aggregate);
+            assert_eq!(next.decision["status"], "requires_verification");
+        }
+    }
+
+    #[test]
+    fn approval_expires_and_is_bound_to_the_exact_run() {
+        let mut f = Fixture::new();
+        f.approve();
+        let original = f.eval();
+        f.trust.now += Duration::from_secs(60);
+        assert_eq!(f.eval().decision["status"], "requires_verification");
+        f.trust.now -= Duration::from_secs(60);
+        f.results[0]["provenance"]["run_id"] = json!("run-2");
+        f.trust.runs.get_mut("core.test").unwrap().run_id = "run-2";
+        f.attest_core();
+        let second = f.eval();
+        assert_eq!(second.components, original.components);
+        assert_ne!(second.aggregate, original.aggregate);
+        assert_eq!(second.decision["status"], "requires_verification");
+    }
+
+    #[test]
+    fn forged_pass_and_superseded_pass_are_rejected() {
+        let mut f = Fixture::new();
+        let pass = f.results[0].clone();
+        f.results[0]["outcome"] = json!("interrupted");
+        f.attest_core();
+        f.rejected("requires_verification");
+        f.results[0] = pass.clone();
+        f.rejected("requires_verification"); // same executor and run ID
+        f.results.push(pass);
+        f.rejected("requires_verification");
+        for provenance in [
+            Value::Null,
+            json!({}),
+            json!({"executor":"fixture"}),
+            json!({"run_id":"run-1","executor":"another"}),
+        ] {
+            let mut f = Fixture::new();
+            f.results[0]["provenance"] = provenance;
+            f.attest_core();
+            f.rejected("requires_verification");
+        }
+        let mut f = Fixture::new();
+        f.results[0].as_object_mut().unwrap().remove("provenance");
+        f.attest_core();
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn failed_unknown_interrupted_and_policy_conflicts_never_reuse_or_leak() {
+        for (outcome, status) in [
+            ("failed", "blocked"),
+            ("interrupted", "requires_verification"),
+            ("unknown", "requires_verification"),
+            ("passed", "requires_verification"),
+        ] {
+            let mut f = Fixture::new();
+            f.results[0]["outcome"] = json!(outcome);
+            f.results[0]["failure"] = json!("sensitive detail");
+            f.attest_core();
+            f.rejected(status);
+            assert!(!f.eval().decision.to_string().contains("sensitive detail"));
+        }
+        for field in ["repository", "policy_revision"] {
+            let mut f = Fixture::new();
+            f.results[0][field] = json!(E);
+            f.attest_core();
+            f.rejected("blocked");
+        }
+    }
+
+    #[test]
+    fn expiry_is_exclusive_and_calendar_validation_is_strict() {
+        assert_eq!(
+            utc(&json!("1970-01-01T00:00:00.1+00:00")),
+            Some(UNIX_EPOCH + Duration::from_millis(100))
+        );
+        assert_eq!(
+            utc(&json!("2000-02-29T00:00:00Z")),
+            Some(UNIX_EPOCH + Duration::from_secs(951782400))
+        );
+        for (field, time) in [
+            ("completed_at", "2026-12-19T10:30:00.000000001Z"),
+            ("completed_at", "2026-02-29T10:00:00Z"),
+            ("valid_until", "2026-12-19T10:30:00Z"),
+            ("valid_until", "2026-12-19T09:00:00Z"),
+            ("valid_until", "2026-12-19T23:00:00-03:00"),
+            ("valid_until", "2026-12-19T24:00:00Z"),
+            ("valid_until", "2026-12-19T11:00:00.Z"),
+        ] {
+            let mut f = Fixture::new();
+            f.results[0][field] = json!(time);
+            f.attest_core();
+            f.rejected("requires_verification");
+        }
+    }
+
+    #[test]
+    fn head_rollback_does_not_restore_an_old_approval() {
+        let mut f = Fixture::new();
+        f.approve();
+        let original = f.plan.clone();
+        for source in [json!("e".repeat(40)), original["source_revision"].clone()] {
+            f.plan["source_revision"] = source;
+            f.trust.head_generation += 1;
+            f.trust.current_plan = Some(binding(&f.plan));
+            let ev = f.eval();
+            assert_eq!(ev.decision["status"], "requires_verification");
+            assert_eq!(ev.decision["reused"], json!(["core.test"]));
+        }
+        assert_eq!(f.plan, original);
+    }
+
+    #[test]
+    fn authenticated_results_still_need_all_independent_recipe_inputs() {
+        for (name, _) in INPUTS.fields() {
+            let mut f = Fixture::new();
+            f.results[0]["actual_inputs"][name] = json!(E);
+            f.attest_core();
+            f.rejected("requires_verification");
+            f.results[0]["actual_inputs"]
+                .as_object_mut()
+                .unwrap()
+                .remove(name);
+            f.attest_core();
+            f.rejected("requires_verification");
+        }
+        for field in ["input_fingerprint", "platform", "recipe_version"] {
+            let mut f = Fixture::new();
+            f.results[0][field] = json!(E);
+            f.attest_core();
+            f.rejected("requires_verification");
+        }
+    }
+
+    #[test]
+    fn graph_must_be_closed_acyclic_and_unambiguous() {
+        for deps in [
+            json!(["absent"]),
+            json!(["docs"]),
+            json!(["core.test"]),
+            json!(["pack"]),
+            json!(["pack", "pack"]),
+        ] {
+            let mut f = Fixture::new();
+            let deps_of_pack = f.eval().components;
+            f.add("pack", deps_of_pack);
+            f.plan["required_checks"][0]["dependencies"] = deps;
+            f.plan["exclusions"] = json!([{"check_id":"docs","reason":"no changes"}]);
+            f.trust.current_plan = Some(binding(&f.plan));
+            f.rejected("blocked");
+        }
+        let mut f = Fixture::new();
+        f.plan["exclusions"] = json!([{"check_id":"core.test","reason":"conflict"}]);
+        f.trust.current_plan = Some(binding(&f.plan));
+        f.rejected("blocked");
+        f.plan["exclusions"] = json!([]);
+        f.add("core.test", BTreeMap::new());
+        f.rejected("blocked");
+        f.plan["required_checks"] = json!([]);
+        f.trust.current_plan = Some(binding(&f.plan));
+        f.rejected("blocked");
+    }
+
+    #[test]
+    fn changed_prerequisites_invalidate_the_transitive_closure() {
+        let mut f = Fixture::new();
+        let deps = f.eval().components;
+        f.add("pack", deps);
+        let pack = f.eval().components["pack"].clone();
+        f.add("deploy", BTreeMap::from([("pack".into(), pack)]));
+        f.plan["required_checks"].as_array_mut().unwrap().reverse();
+        f.trust.current_plan = Some(binding(&f.plan));
+        f.approve();
+        // Even if the wire fingerprint is stale, the new dependency inputs have to
+        // match the closure actually observed by pack and deploy.
+        f.results[0]["actual_inputs"]["dependencies"] = json!(E);
+        f.trust.inputs.get_mut("core.test").unwrap().dependencies = E;
+        f.attest_core();
+        let ev = f.eval();
+        assert_eq!(ev.decision["reused"], json!(["core.test"]));
+        assert_eq!(ev.decision["invalidated"], json!(["deploy", "pack"]));
+        assert!(ev.aggregate.is_none());
+        f.trust.runs.get_mut("pack").unwrap().dependencies = ev.components;
+        let ev = f.eval();
+        assert_eq!(ev.decision["invalidated"], json!(["deploy"]));
+        f.results.remove(0);
+        let ev = f.eval();
+        assert_eq!(ev.decision["missing"], json!(["core.test"]));
+        assert_eq!(ev.decision["invalidated"], json!(["deploy", "pack"]));
+        assert!(ev.components.is_empty());
+    }
+
+    #[test]
+    fn no_replay_into_another_project_or_trust_domain() {
+        for scope in [OTHER, UNTRUSTED] {
+            let mut f = Fixture::new();
+            f.approve();
+            f.trust.scope = scope;
+            f.rejected("blocked");
+            f.trust.current_plan = Some(scope.binding(f.plan.to_string().as_bytes()));
+            f.rejected("requires_verification");
+            f.trust.runs.get_mut("core.test").unwrap().result_binding =
+                scope.binding(f.results[0].to_string().as_bytes());
+            assert_eq!(f.eval().decision["status"], "requires_verification");
+        }
+    }
+
+    #[test]
+    fn required_outputs_must_be_available_intact_and_worth_reusing() {
+        let mut f = Fixture::new();
+        let key = sha256(b"abc");
+        f.plan["required_checks"][0]["required_artifacts"] = json!(["one", "two"]);
+        f.trust.current_plan = Some(binding(&f.plan));
+        f.results[0]["artifacts"] = json!([
+            {"id":"one","digest":key,"size_bytes":3},
+            {"id":"two","digest":key,"size_bytes":3}
+        ]);
+        f.attest_core();
+        f.rejected("requires_verification"); // unknown costs
+        f.trust.costs.insert(
+            "core.test",
+            Cost {
+                read_ms: 1,
+                verify_ms: 1,
+                recompute_ms: 2,
+            },
+        );
+        f.rejected("requires_verification");
+        assert_eq!(f.cache.stats().skipped, 2);
+        assert_eq!(f.cache.stats().misses, 0);
+        f.trust.costs.get_mut("core.test").unwrap().recompute_ms = 3;
+        f.cache.put(OTHER, &key, b"abc").unwrap();
+        f.rejected("requires_verification");
+        assert_eq!(f.cache.stats().misses, 1);
+        f.cache.put(SCOPE, &key, b"abc").unwrap();
+        f.approve();
+        assert_eq!(f.cache.stats().hits, 2); // one read per evaluation for the shared digest
+        f.cache.store.interrupt = true;
+        f.rejected("requires_verification");
+        f.cache.store.interrupt = false;
+        f.cache.store.entries(SCOPE)[0].1[0] ^= 1;
+        f.rejected("requires_verification");
+        assert_eq!(f.cache.stats().corrupt, 1);
+        f.cache.put(SCOPE, &key, b"abc").unwrap();
+        f.results[0]["artifacts"][1]["size_bytes"] = json!(2);
+        f.attest_core();
+        f.rejected("requires_verification");
+        f.results[0]["artifacts"].as_array_mut().unwrap().pop();
+        f.attest_core();
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_wire_is_rejected() {
+        assert!(document(br#"{"a":"a:\"b","b":{"x":1,"\u0078":2}}"#).is_none());
+        assert!(document(br#"{"a":"a:\"b","b":{"x":1}}"#).is_some());
+        assert!(document(br#"{} {}"#).is_none());
+        assert!(document(&vec![b' '; MAX_DOCUMENT + 1]).is_none());
+        for (key, value) in [
+            ("source_revision", json!("deadbee")),
+            ("base_revision", json!("0".repeat(40))),
+            ("integration_candidate", json!("z".repeat(40))),
+            ("policy_revision", json!("sha256:deadbeef")),
+            ("schema_version", json!(2)),
+        ] {
+            let mut f = Fixture::new();
+            f.plan[key] = value;
+            assert!(evaluate(f.plan.to_string().as_bytes(), &[], &f.trust, &mut f.cache).is_err());
+        }
+        let mut f = Fixture::new();
+        f.results[0]["schema_version"] = json!(2);
+        f.attest_core();
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn measure_exact_decisions() {
+        let mut f = Fixture::new();
+        let deps = f.eval().components;
+        f.add("pack", deps);
+        f.approve();
+        let plan = f.plan.to_string();
+        let docs: Vec<_> = f.results.iter().map(Value::to_string).collect();
+        let results: Vec<_> = docs.iter().rev().map(|s| s.as_bytes()).collect();
+        let start = Instant::now();
+        for _ in 0..256 {
+            let ev = evaluate(plan.as_bytes(), &results, &f.trust, &mut f.cache).unwrap();
+            assert_eq!(ev.decision["status"], "ready");
+        }
+        eprintln!(
+            "256 decisions with two dependent checks in {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
