@@ -5,6 +5,7 @@ pub mod claude_cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
+mod launch;
 pub(crate) mod workspace;
 pub mod heartbeat;
 mod publication;
@@ -337,26 +338,21 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let s = st.settings();
     let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
-    let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
-    if remote.is_none() && !cwd.is_dir() {
-        bail!("The worker's folder {} is gone", cwd.display());
-    }
     let profile = profile_of(&thread.profile);
-    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd.clone());
-    // A worker's scratch files go in its own temp folder inside its worktree (writable in its sandbox,
-    // ignored by git), which Council deletes when the worker finishes. Not for remote workers yet.
-    if thread.kind == "worker" && remote.is_none() {
-        if let Ok(tmp) = worker_tmp(&cwd) {
-            let t = tmp.to_string_lossy().into_owned();
-            spec.env_extra = ["TMPDIR", "TMP", "TEMP"].iter().map(|k| (k.to_string(), t.clone())).collect();
-        }
-    }
+    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
     spec.input = InputMode::Streaming;
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
+    let remote = launch::prepare(st, thread, project.repo_path.as_deref(), &mut spec).await.map_err(|e| {
+        // A newly created worker retains its worktree for a safe retry.
+        if thread.status == "starting" && !seat {
+            let _ = st.store.set_run_status(&thread.id, thread.generation, "failed", Some(&format!("{e:#}")));
+        }
+        e
+    })?;
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
@@ -413,34 +409,21 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
-            // A worktree commits into the main repo's .git (objects, refs, its own index).
-            if thread.branch.is_some() {
-                if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-                    spec.writable_roots = vec![PathBuf::from(common.trim())];
-                }
-                // Codex's permission profiles (used with allowed websites) keep the worktree's own git
-                // folder read-only unless it's named. Only there: with the older sandbox settings, naming
-                // it makes the sandbox fail to start at all (bwrap: "Can't create file <git dir>/.git:
-                // Read-only file system"), so every command, even `git status`, asked the user.
-                {
-                if let Ok(own) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
-                    let own = PathBuf::from(own.trim());
-                    if !spec.writable_roots.contains(&own) {
-                        spec.writable_roots.push(own);
-                    }
-                }
-                }
-            }
         }
     }
     if let Some((dev, dir)) = remote {
+        // CLI discovery can yield. Recheck the selected host and mapped directory.
         let d = crate::devices::get(&dev)?;
+        launch::check_mapping(st, thread, &d, false)?;
+        if crate::devices::repo_on(&d, &project.id)? != dir {
+            bail!("Device repository changed before launch");
+        }
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
         spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)
 }
@@ -564,13 +547,14 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         }
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
+            launch::check_mapping(&st, &thread, &d, true)?;
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
-                let dir = worktree_dir(&st, &project.id, &branch);
+                let dir = launch::local_worktree(&st, &project.id, &branch, &worktree_dir(&st, &project.id, &branch))?;
                 if let Some(source) = &n.start_from {
                     workspace::check_branch(source)?;
                     workspace::add_from_commit(Path::new(repo), &dir, &branch, |root| {
@@ -750,34 +734,73 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
 pub const WORKER_TMP: &str = ".council-tmp";
 
 /// `<worktree>/.council-tmp`, created and kept out of git (the repo's shared info/exclude).
-fn worker_tmp(wt: &Path) -> Result<PathBuf> {
+fn worker_tmp(wt: &Path, common: Option<&Path>) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::io::{Read, Write};
+    workspace::check_dir(wt)?;
     let tmp = wt.join(WORKER_TMP);
-    std::fs::create_dir_all(&tmp)?;
-    if let Ok(common) = git::git(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        let ex = PathBuf::from(common.trim()).join("info").join("exclude");
-        let cur = std::fs::read_to_string(&ex).unwrap_or_default();
+    if tmp.try_exists()? {
+        workspace::check_dir(&tmp)?;
+    }
+    if let Some(common) = common {
+        // Never turn repository content into disposable scratch, or follow
+        // an exclude file outside the already verified Git directory.
+        if !workspace::git(wt, &["ls-files", "--", WORKER_TMP])?.is_empty() {
+            bail!("The worker temp folder contains tracked files");
+        }
+        let info = common.join("info");
+        if !info.try_exists()? {
+            std::fs::create_dir(&info)?;
+        }
+        workspace::check_dir(&info)?;
+        let mut ex = std::fs::OpenOptions::new().read(true).append(true).create(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(info.join("exclude"))?;
+        let meta = ex.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            bail!("Unsafe Git exclude file");
+        }
+        let mut cur = String::new();
+        ex.read_to_string(&mut cur)?;
         if !cur.lines().any(|l| l.trim() == "/.council-tmp/") {
-            std::fs::create_dir_all(ex.parent().unwrap())?;
-            std::fs::write(&ex, format!("{cur}{}/.council-tmp/\n", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" }))?;
+            writeln!(ex, "{}/.council-tmp/", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" })?;
         }
     }
+    if !tmp.try_exists()? {
+        std::fs::create_dir(&tmp)?;
+    }
+    workspace::check_dir(&tmp)?;
     Ok(tmp)
 }
 
-/// Empty a worker's temp folder (when it finishes a turn, stops or is done). The folder itself stays:
-/// a session that goes on (its next message) still has TMPDIR pointing at it, and Codex's sandbox
-/// won't start without it.
+/// Only clean a managed local worker directory. Never follow a replacement
+/// symlink or walk scratch through a persisted device locator.
 pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     let Ok(t) = st.store.thread(thread_id) else { return };
-    let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
-    let tmp = Path::new(&wt).join(WORKER_TMP);
-    if tmp.is_dir() {
-        std::thread::spawn(move || empty_dir(&tmp));
-    }
+    if t.kind != "worker" || t.cloud { return; }
+    let Some(raw) = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none()) else { return };
+    let wt = if let Some(branch) = &t.branch {
+        let Ok(wt) = launch::local_worktree(st, &t.project_id, branch, Path::new(raw)) else { return };
+        wt
+    } else {
+        let scratch = scratch_dir(st, &t.project_id, thread_id);
+        if scratch != Path::new(raw) { return; }
+        scratch
+    };
+    let tmp = wt.join(WORKER_TMP);
+    std::thread::spawn(move || {
+        if workspace::check_dir(&tmp).is_err() { return; }
+        if t.branch.is_some() && !matches!(workspace::git(&wt, &["ls-files", "--", WORKER_TMP]), Ok(files) if files.is_empty()) {
+            return;
+        }
+        empty_dir(&tmp);
+    });
 }
 
 fn empty_dir(d: &Path) {
-    let Ok(entries) = std::fs::read_dir(d) else { return };
+    if workspace::check_dir(d).is_err() { return; }
+    let Ok((_guard, pinned)) = workspace::pinned(d) else { return };
+    if pinned.canonicalize().ok().as_deref() != Some(d) { return; }
+    let Ok(entries) = std::fs::read_dir(pinned) else { return };
     for e in entries.flatten() {
         let p = e.path();
         // Codex keeps its sandbox's mount targets here while a session runs.
@@ -786,7 +809,6 @@ fn empty_dir(d: &Path) {
         }
         let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
     }
-    let _ = std::fs::create_dir_all(d);
 }
 
 pub(crate) fn verify_review_sha(expected: Option<&str>, head: &str) -> Result<()> {
@@ -1031,6 +1053,15 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     // A force confirmation covers known changes, never a failed Git lookup.
     if delete_worktree && !thread.cloud && thread.branch.is_some() {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        let branch = thread.branch.as_deref().context("Missing worktree branch")?;
+        if let Some((dev, dir)) = crate::devices::split(path) {
+            let d = crate::devices::get(dev)?;
+            launch::check_mapping(st, &thread, &d, false)?;
+            crate::devices::worktree(&d, &project.id, branch, dir)?;
+        } else {
+            let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
+            workspace::check_dir(&cwd)?;
+        }
         if git::is_dirty(Path::new(path)).context("Cannot verify worktree state")? && !force {
             bail!("The worktree has uncommitted changes");
         }
@@ -1039,15 +1070,20 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
-            let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
-            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+            let d = crate::devices::get(dev)?;
+            launch::check_mapping(st, &thread, &d, false)?;
+            let target = crate::devices::worktree(&d, &project.id, thread.branch.as_deref().unwrap(), dir)?;
+            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&d, target, force)).await??;
         } else {
             let repo = project.repo_path.as_deref().context("Missing project repository")?;
-            git::remove_worktree(Path::new(repo), Path::new(path), force)?;
+            let branch = thread.branch.as_deref().unwrap();
+            let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
+            workspace::remove_worktree(Path::new(repo), &cwd, branch, force)?;
         }
     } else if thread.branch.is_none() && thread.kind == "worker" {
         let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
         if thread.worktree_path.as_deref().map(Path::new) == Some(scratch.as_path()) && scratch.try_exists()? {
+            workspace::check_dir(&scratch)?;
             std::fs::remove_dir_all(scratch)?;
         }
     }
@@ -1301,8 +1337,8 @@ mod tests {
         let repo = d.path();
         let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
         g(&["init", "-q", "-b", "main"]);
-        let tmp = worker_tmp(repo).unwrap();
-        worker_tmp(repo).unwrap();
+        let tmp = worker_tmp(repo, Some(&repo.join(".git"))).unwrap();
+        worker_tmp(repo, Some(&repo.join(".git"))).unwrap();
         std::fs::write(tmp.join("x"), "x").unwrap();
         let ex = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(ex.matches("/.council-tmp/").count(), 1, "{ex}");
@@ -1842,7 +1878,9 @@ mod tests {
         let req = new(&project, &st, BackendKind::Claude, "review");
         let t = st.store.create_thread(&project.id, "Review", "Inspect", "claude", &req.account_id, None, "read_only", "user").unwrap();
         st.store.reserve_branch(&t.id, &project, "review", "main").unwrap();
-        st.store.set_thread_worktree(&t.id, d.path().join("repo").to_str().unwrap(), Some("review"), Some("main")).unwrap();
+        let cwd = worktree_dir(&st, &project.id, "review");
+        git::add_worktree(&d.path().join("repo"), &cwd, "review", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, cwd.to_str().unwrap(), Some("review"), Some("main")).unwrap();
         for session in [None, Some("fixture")] {
             st.store.set_thread_session(&t.id, session).unwrap();
             let t = st.store.thread(&t.id).unwrap();

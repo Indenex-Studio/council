@@ -434,12 +434,35 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     for _attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         let plan = crate::backends::plan(&spec);
+        // SSH itself starts in Council's runtime folder. The device pins its
+        // own directory in council node. Locally hold the fd through spawn.
+        let local = spec.checkout.as_deref().filter(|_| spec.remote.is_none());
+        let pin = local.map(|checkout| checkout.pin_for_exec(&spec.cwd)).transpose()?;
+        let plan = match &pin {
+            Some((_, path)) => crate::backends::CommandPlan { cwd: path.clone(), ..plan },
+            None => plan,
+        };
         let mut child = plan.spawn_checked(|| {
+            if let Some(checkout) = local {
+                checkout.recheck()?;
+            }
+            if let Some(target) = &spec.remote {
+                if crate::devices::get(&target.device.name)? != target.device {
+                    bail!("Device settings changed before launch");
+                }
+            }
+            if let Some((_, tmp)) = spec.env_extra.iter().find(|(key, _)| key == "TMPDIR") {
+                super::workspace::check_dir(std::path::Path::new(tmp))?;
+            }
             let t = st.store.thread(&thread_id)?;
+            if t.worktree_path != thread.worktree_path || t.branch != spec.branch {
+                bail!("Worker worktree changed before launch");
+            }
             if t.cloud || t.generation != generation { bail!("Local worker changed before launch"); }
             if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
             Ok(())
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        drop(pin);
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");

@@ -698,6 +698,28 @@ impl Store {
         Ok(())
     }
 
+    /// Reserve new workers before creating their worktree. Pre-upgrade rows
+    /// can acquire a binding only after their Git identity has been verified.
+    pub(crate) fn check_device_mapping(&self, id: &str, device: &str, host: &str, repo: &str, bind: bool) -> Result<()> {
+        let conn = self.conn();
+        let repo = repo.trim_end_matches('/');
+        if bind {
+            conn.execute(
+                "INSERT INTO worker_devices(thread_id,device,host,repo) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(thread_id) DO NOTHING",
+                params![id, device, host, repo],
+            )?;
+        }
+        let matches: Option<bool> = conn.query_row(
+            "SELECT device=?2 AND host=?3 AND repo=?4 FROM worker_devices WHERE thread_id=?1",
+            params![id, device, host, repo], |r| r.get(0),
+        ).optional()?;
+        if matches == Some(false) || (bind && matches.is_none()) {
+            bail!("This worker's device or repository mapping changed. Restore the original mapping in Settings → Devices.");
+        }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
         let n = self.conn().execute(
             "UPDATE threads SET worktree_path=?2, updated_at=?5 WHERE id=?1 AND cloud=0 AND branch IS ?3 AND base IS ?4",

@@ -129,6 +129,8 @@ pub struct LaunchSpec {
     pub repo_settings: bool,
     /// Runs on another computer (Settings → Devices).
     pub remote: Option<RemoteTarget>,
+    /// Verified on the execution host. Shared by the process and permission builders.
+    pub(crate) checkout: Option<Box<crate::projects::workspace::Checkout>>,
     /// Chat seat in a project group chat: may read (never change) the repo it runs in.
     pub read_repo: bool,
     /// May search the web and read any page (Claude WebSearch + WebFetch; Codex `web_search="live"`, which
@@ -166,6 +168,7 @@ impl LaunchSpec {
             repo_settings: false,
             read_repo: false,
             remote: None,
+            checkout: None,
             web_research: false,
             env_extra: vec![],
         }
@@ -234,10 +237,13 @@ impl CommandPlan {
 }
 
 pub fn plan(spec: &LaunchSpec) -> CommandPlan {
-    let p = match spec.account.kind {
+    let mut p = match spec.account.kind {
         BackendKind::Claude => claude::plan(spec),
         BackendKind::Codex => codex::plan(spec),
     };
+    if spec.role == Role::Worker {
+        p.env_remove.extend(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"].map(String::from));
+    }
     match &spec.remote {
         Some(r) => remote_plan(spec, p, r),
         None => p,
@@ -256,10 +262,11 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
         BackendKind::Codex => "codex",
     };
     let req = serde_json::json!({
-        "op": "run",
+        "op": "run_worker",
+        "checkout": spec.checkout,
         "program": program,
         "args": p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        "cwd": r.cwd,
+        "cwd": spec.cwd,
         "env_set": env_set,
         "env_remove": env_remove,
     });
@@ -270,8 +277,6 @@ fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPl
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
-    /// The working folder there.
-    pub cwd: String,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
 }

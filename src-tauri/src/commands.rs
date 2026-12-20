@@ -1658,15 +1658,12 @@ pub async fn device_clone(st: State<'_, Shared>, device: String, project_id: Str
     let project = st.store.project(&project_id).map_err(err)?;
     let repo = project.github_repo.clone().ok_or("Set the project's GitHub repo first")?;
     crate::github::check_repo(&repo).map_err(err)?;
-    if !(path.starts_with('/') || path.starts_with("~/")) {
-        return Err("Use a full path (or one starting with ~/)".into());
-    }
+    crate::projects::workspace::check_path(&path).map_err(err)?;
     let url = format!("https://github.com/{repo}.git");
     tauri::async_runtime::spawn_blocking(move || {
         let d = crate::devices::get(&device)?;
-        let parent = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
         // `gh` on the device supplies its GitHub sign-in.
-        crate::devices::run_blocking(&d, &serde_json::json!({"op": "run", "program": "git", "args": ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone", "-q", url, path], "cwd": parent, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), std::time::Duration::from_secs(900)).map(|_| ())
+        crate::devices::run_blocking(&d, &serde_json::json!({"op": "run", "program": "git", "args": ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone", "-q", url, path], "cwd": "~", "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), std::time::Duration::from_secs(900)).map(|_| ())
     })
     .await
     .map_err(err)?

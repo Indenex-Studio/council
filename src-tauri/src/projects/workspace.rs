@@ -60,6 +60,7 @@ pub(crate) fn device_dir(project: &str, branch: &str) -> Result<String> {
 impl DeviceWorktree {
     pub fn paths(&self, home: &Path) -> Result<(PathBuf, PathBuf)> {
         ensure!(home.is_absolute() && home.parent().is_some(), "missing device home");
+        check_path(home.to_str().context("invalid device home")?)?;
         let cwd = target_path(&self.cwd, home)?;
         let expected = device_dir(&self.project, &self.branch)?;
         ensure!(cwd == target_path(&expected, home)?, "wrong device worktree for this project and branch");
@@ -92,8 +93,12 @@ impl Checkout {
         let (dir, path) = pinned(cwd)?;
         let meta = dir.metadata()?;
         ensure!((meta.dev(), meta.ino()) == self.directories[0], "worker folder was replaced");
-        ensure!(inspect(cwd, &self.repo, &self.branch)? == *self, "worker workspace changed since preparation");
         Ok((dir, path))
+    }
+
+    pub fn recheck(&self) -> Result<()> {
+        ensure!(inspect(&self.cwd, &self.repo, &self.branch)? == *self, "worker workspace changed since preparation");
+        Ok(())
     }
 }
 
@@ -116,7 +121,7 @@ pub(crate) fn check_destination(dir: &Path) -> Result<()> {
     anyhow::bail!("missing worktree parent")
 }
 
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git").current_dir(dir).args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
@@ -232,7 +237,7 @@ pub(crate) fn inspect(cwd: &Path, repo: &Path, branch: &str) -> Result<Checkout>
     Ok(ws)
 }
 
-fn pinned(directory: &Path) -> Result<(File, PathBuf)> {
+pub(super) fn pinned(directory: &Path) -> Result<(File, PathBuf)> {
     let dir = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(directory)?;
     ensure!(dir.metadata()?.uid() == unsafe { libc::geteuid() }, "directory belongs to a different user");
     let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -328,7 +333,7 @@ pub(super) mod tests {
         symlink(home.path().join("absent"), home.path().join("dangling"))?;
         assert!(check_destination(&home.path().join("dangling")).is_err());
         git(&cwd, &["switch", "-qc", "other"])?;
-        assert!(ws.pin_for_exec(&cwd).is_err());
+        assert!(ws.recheck().is_err());
         git(&cwd, &["switch", "-q", "test/topic"])?;
         let original = home.path().join("original");
         fs::rename(&cwd, &original)?;
