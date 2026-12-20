@@ -145,6 +145,10 @@ def crates(manifest, lock):
         seen.add((name, version))
         yield Archive("sha256", checksum, f"{name}-{version}.crate")
     require(roots == 1, "manifest_mismatch")
+    if root["name"] == "receipt_harness":
+        # The reference Linux build used 23 archives, but that observation
+        # cannot replace the complete, independently pinned reduced lock.
+        require(root["version"] == "0.0.0" and len(seen) == 36, "invalid_receipt_lock")
 
 
 def tarballs(manifest, lock):
@@ -213,6 +217,22 @@ def verify_tool(tool, workspace, archives):
         require(digest.hexdigest() == tool["sha256"], "tool_mismatch")
 
 
+def normalized_flags(kind, flags):
+    """Accept exactly T219's two spellings of two jobs. Never parse a shell string."""
+    require(isinstance(flags, list) and all(isinstance(f, str) for f in flags), "invalid_flags")
+    result = []
+    tokens = iter(flags)
+    for flag in tokens:
+        if kind == "rust" and flag == "-j":
+            require(next(tokens, None) == "2", "invalid_flags")
+            flag = "-j2"
+        result.append(flag)
+    chosen = set(result)
+    require(len(chosen) == len(result) and REQUIRED[kind] <= chosen <= REQUIRED[kind] | OPTIONAL[kind]
+            and not {"--no-default-features", "--all-features"} <= chosen, "invalid_flags")
+    return result
+
+
 def environment(kind, workspace, pins, profile_path):
     require(profile_path is not None, "missing_profile")
     require(not absolute(profile_path).is_relative_to(workspace), "unsafe_profile")
@@ -230,10 +250,7 @@ def environment(kind, workspace, pins, profile_path):
     archives = absolute(profile["archives"])
     require(not archives.is_relative_to(workspace) and not workspace.is_relative_to(archives),
             "unsafe_archives")
-    flags = profile["flags"]
-    require(isinstance(flags, list) and all(isinstance(f, str) for f in flags)
-            and len(flags) == len(set(flags))
-            and REQUIRED[kind] <= set(flags) <= REQUIRED[kind] | OPTIONAL[kind], "invalid_flags")
+    profile["flags"] = normalized_flags(kind, profile["flags"])
     tools = profile["tools"]
     require(isinstance(tools, dict) and tools.keys() <= TOOLS[kind], "invalid_tools")
     for name in sorted(TOOLS[kind]):

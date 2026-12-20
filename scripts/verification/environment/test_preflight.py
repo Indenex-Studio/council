@@ -54,6 +54,36 @@ class PreflightTests(unittest.TestCase):
                 self.batch = preflight.Batch()
                 self.assertEqual(self.prepare(), cold)
 
+    def test_t219_job_tokens(self):
+        self.setup_fixture()
+        prefix = ["--lib", "--no-run", "--frozen"]
+        suffix = ["--message-format=json-render-diagnostics"]
+
+        def jobs(tokens, reason=None):
+            self.spec["flags"] = prefix + tokens + suffix
+            self.profile.write_text(json.dumps(self.spec))
+            return self.prepare(reason)
+
+        split = jobs(["-j", "2"])
+        joined = jobs(["-j2"])
+        self.assertEqual(split["fingerprint"], joined["fingerprint"])
+        self.assertEqual(joined["counts"], {"reused": 2})
+        for bad in (["-j"], ["2"], ["-j 2"], ["-j", "02"], ["-j", 2], ["-j", "3"],
+                    ["--jobs=2"], ["-j=2"], ["-j2", "-j2"], ["-j", "2", "-j2"],
+                    ["-j2", "-j", "2"], ["-j", "2", "-j", "2"], ["-j2", "-j", "1"],
+                    ["--no-default-features", "--all-features"]):
+            with self.subTest(bad=bad):
+                jobs(bad, "invalid_flags")
+        with self.assertRaises(preflight.Blocked):
+            preflight.normalized_flags("npm", ["--offline", "--ignore-scripts", "-j", "2"])
+
+    def test_receipt_root_cannot_opt_into_a_smaller_lock(self):
+        self.setup_fixture()
+        for path in (self.manifest, self.lock):
+            path.write_text(path.read_text().replace('"fixture"', '"receipt_harness"')
+                            .replace('version = "1.0.0"', 'version = "0.0.0"', 1))
+        self.prepare("invalid_receipt_lock")
+
     def test_fingerprint_partitions_all_host_facts(self):
         self.setup_fixture()
         original = self.prepare()
