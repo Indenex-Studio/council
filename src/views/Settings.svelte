@@ -374,25 +374,25 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Coordinator</span>
       <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
-      <label for="aa">Approve by itself<span class="small muted block">Worker requests Council answers without asking you. "Read-only" and "routine" never cover pushing, deleting, the network, sudo, or reading sign-ins and other secrets. "Everything" covers all of it; visual sign-offs and the coordinator's questions still come to you.</span></label>
+      <label for="aa">Approve by itself<span class="small muted block">Requests from a worker's CLI that Council answers without asking you. "Read-only" and "routine" judge the command's text and try to leave pushes, deletions, network use and sudo to you. That is a best-effort check, not a sandbox: it can miss things, including secrets a command reads, and it doesn't look inside the scripts, builds or tests a command runs. What the CLI allows or refuses by itself never comes to Council for approval.</span></label>
       <div class="col">
         <select id="aa" bind:value={draft.auto_approve}>
           <option value="reads">Read-only commands (find, ls, grep, cat, git log…)</option>
           <option value="routine">Also routine work (builds, tests, commits, moving files in the repo)</option>
-          <option value="all">Everything: never ask me about worker requests</option>
-          <option value="off">Nothing: ask me every time</option>
+          <option value="all">Everything: approve every request a worker's CLI raises</option>
+          <option value="off">Nothing: Council approves none by itself</option>
         </select>
-        {#if draft.auto_approve === "all"}<span class="small warn-text">Workers can push, delete, use the network and run anything without asking. Only visual sign-offs and questions reach you.</span>{/if}
+        {#if draft.auto_approve === "all"}<span class="small warn-text">Risky: Council approves every request unchecked, which can include pushing, deleting, using the network, reading secrets and changing files outside the worktree. Requests already waiting are approved when you save. The CLI can still refuse some actions itself. Visual sign-offs, questions and GitHub confirmations (if on) still come to you, and requests you already answered stay as they are.</span>{/if}
       </div>
       <span>Web research</span>
-      <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files still reach only Allowed websites)</label>
+      <label class="check"><input type="checkbox" bind:checked={draft.web_research} /> The coordinator and read-only workers can search the web and read pages (the model's own web search; workers that change files don't get this and use Allowed websites instead)</label>
       <span>Index</span>
       <label class="check"><input type="checkbox" bind:checked={draft.index_auto} /> Index conversations: a one-line summary, category and tags for each question, so you can find it again (a short model call after a conversation turn, shared with the parking lot's)</label>
       <span>Parking lot</span>
       <label class="check"><input type="checkbox" bind:checked={draft.parking_auto} /> Catch side ideas automatically: after a conversation turn, a short model call on the coordinator's account picks out tangents and "later"s for the project's parking lot</label>
-      <label for="al">Allowed commands<span class="small muted block">“Edit in worktree” workers may run these without asking. One per line. Push and network commands always ask.</span></label>
+      <label for="al">Allowed commands<span class="small muted block">Claude workers that can edit may run commands starting with these without asking. One per line. Entries starting with git push, curl, wget, ssh, scp, nc or sudo are refused, but Council doesn't check what an allowed script or build does.</span></label>
       <textarea id="al" rows="8" class="mono" bind:value={allowText}></textarea>
-      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>
+      <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. For other sites the CLI may raise a request (answered as set in Approve by itself) or refuse.</span></label>
       <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
     </div>
     <DispatchHolds />
