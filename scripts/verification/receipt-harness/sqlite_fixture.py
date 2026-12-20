@@ -33,13 +33,23 @@ EXTRA = frozenset({
 })
 
 
-def prepare(repo, work):
-    original, names = interop.prepare(repo, work, GATE)
+def review_source(repo, work, original):
     review = run.local_blob(repo, REVIEW, "src-tauri/src/optimization/cloud_review.rs", REVIEW_BLOB)
     run.local_blob(repo, REVIEW, "src-tauri/Cargo.lock", run.LOCK)
     locked = tomllib.loads(original.decode())["package"]
     if not EXTRA <= {(p["name"], p["version"]) for p in locked if p.get("checksum")}:
         raise run.Stop("invalid_input", "SQLite dependencies missing from pinned lock")
+
+    manifest = work / "Cargo.toml"
+    with manifest.open("a") as out:
+        out.write('\n[dependencies.rusqlite]\nversion = "=0.37.0"\nfeatures = ["bundled"]\n')
+    tomllib.loads(manifest.read_text())
+    return review
+
+
+def prepare(repo, work):
+    original, names = interop.prepare(repo, work, GATE)
+    review = review_source(repo, work, original)
 
     # Include only the new test in T216's private fixture module.
     anchor = b"    #[test]\n    fn journal_restart_retires_preparation_issued_and_received()"
@@ -57,10 +67,6 @@ def prepare(repo, work):
 
     for filename in ("sqlite_schema.sql", "sqlite_session.sql"):
         shutil.copyfile(run.HERE / filename, work / filename)
-    manifest = work / "Cargo.toml"
-    with manifest.open("a") as out:
-        out.write('\n[dependencies.rusqlite]\nversion = "=0.37.0"\nfeatures = ["bundled"]\n')
-    tomllib.loads(manifest.read_text())
     return original, names
 
 

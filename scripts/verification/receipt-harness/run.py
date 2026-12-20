@@ -149,7 +149,7 @@ def tool_environment(work):
     return env
 
 
-def build(work, env, original, extra_pins=frozenset()):
+def build(work, env, original, extra_pins=frozenset(), *, program=False):
     def cargo(args, timeout, failure):
         result = command(["cargo", *args], work, env, timeout)
         if result.returncode:
@@ -162,17 +162,18 @@ def build(work, env, original, extra_pins=frozenset()):
     check_lock(original, (work / "Cargo.lock").read_bytes(), extra_pins)
     cargo(["metadata", "--format-version=1", "--filter-platform", TARGET, "--frozen"],
           30, "missing_input")
-    output = cargo(["test", "--lib", "--no-run", "--frozen", "-j", "2",
+    target = ["build", "--bin", "receipt_harness"] if program else ["test", "--lib", "--no-run"]
+    output = cargo([*target, "--frozen", "-j", "2",
                     "--message-format=json-render-diagnostics"], 90, "build_failed")
     binaries = []
     for line in output.splitlines():
         msg = json.loads(line)
         if (msg["reason"] == "compiler-artifact" and msg["target"]["name"] == "receipt_harness"
-                and msg["profile"]["test"] and msg.get("executable")):
+                and msg["profile"]["test"] == (not program) and msg.get("executable")):
             binaries.append(Path(msg["executable"]).resolve())
     if (len(binaries) != 1 or not binaries[0].is_relative_to(work / "target")
             or not binaries[0].is_file()):
-        raise Stop("build_failed", "expected one fresh receipt test executable")
+        raise Stop("build_failed", "expected one fresh receipt executable")
     return binaries[0]
 
 

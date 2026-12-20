@@ -40,23 +40,11 @@ CASES = {
 FILTERED = interop.CHECKPOINT.filtered
 
 
-def prepare(repo, work):
-    """Stage private siblings for the trusted embedding and test-only includes."""
-    docs = {name: run.local_blob(repo, *pin) for name, pin in ENVELOPES.items()}
-    for name in ("plan", "result"):
-        schema = json.loads(docs[f"{name}_schema"])
-        example = json.loads(docs[name])
-        if (example["schema_version"] != 1 or set(example) != set(schema["required"])
-                or schema["additionalProperties"] is not False):
-            raise run.Stop("invalid_input", "unexpected sample envelope")
-    for name in ("plan", "result", "deferred"):
-        (work / f"{name}.json").write_bytes(docs[name])
-
-    for commit in (T214, T199):
-        run.local_blob(repo, commit, "src-tauri/Cargo.lock", run.LOCK)
+def runtime_sources(repo, execution):
+    """Share the runtime handoff without coupling independent test or commit selections."""
     sources = {}
     for module in ("execution", "evidence"):
-        commit, blob = run.PINS[module]
+        commit, blob = execution if module == "execution" else run.PINS[module]
         sources[module] = run.local_blob(
             repo, commit, f"src-tauri/src/optimization/{module}.rs", blob)
         lock = run.local_blob(repo, commit, "src-tauri/Cargo.lock", run.LOCK)
@@ -73,6 +61,24 @@ pub(crate) fn bridge_window(raw: &[u8], scope: Scope<'_>) -> Option<(SystemTime,
 }
 """
     sources["bridge"] = (run.HERE / "bridge.rs").read_bytes()
+    return sources, lock
+
+
+def prepare(repo, work):
+    """Stage private siblings for the trusted embedding and test-only includes."""
+    docs = {name: run.local_blob(repo, *pin) for name, pin in ENVELOPES.items()}
+    for name in ("plan", "result"):
+        schema = json.loads(docs[f"{name}_schema"])
+        example = json.loads(docs[name])
+        if (example["schema_version"] != 1 or set(example) != set(schema["required"])
+                or schema["additionalProperties"] is not False):
+            raise run.Stop("invalid_input", "unexpected sample envelope")
+    for name in ("plan", "result", "deferred"):
+        (work / f"{name}.json").write_bytes(docs[name])
+
+    for commit in (T214, T199):
+        run.local_blob(repo, commit, "src-tauri/Cargo.lock", run.LOCK)
+    sources, lock = runtime_sources(repo, run.PINS["execution"])
     run.stage(work, sources, lock)
     tests = (run.HERE / "bridge_tests.rs").read_bytes()
     names = re.findall(rb"#\[test\]\s+fn (\w+)\(\)", tests)
