@@ -113,24 +113,22 @@ fn canonical(s: &str) -> bool {
 
 /// Insert a batch atomically. Requiring each edge to point to an existing
 /// immutable row rules out cycles, cross-project edges and missing parents.
-/// The callback checks the project's own registry, never the task's assertion.
-pub fn enqueue(
-    db: &mut Connection,
-    tasks: &[Task],
-    known_owner: impl Fn(&str, &str) -> bool,
-) -> Result<usize> {
+/// The host checks its own registry and runs T193 validation before commit.
+/// Include every implicit T193 integration prerequisite as a durable edge.
+pub fn enqueue(db: &mut Connection, tasks: &[Task], host: &impl Host) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut added = 0;
+    let mut changed = BTreeSet::new();
     for task in tasks {
         ensure!(
             canonical(&task.project) && canonical(&task.id),
             "invalid work key"
         );
         ensure!(
-            canonical(&task.owner) && known_owner(&task.project, &task.owner),
+            canonical(&task.owner) && host.known_owner(&task.project, &task.owner),
             "unknown owner"
         );
-        ensure!(!task.next_action.trim().is_empty(), "missing next action");
+        ensure!(canonical(&task.next_action), "invalid next action");
         let revision = &task.input_revision;
         ensure!(
             matches!(revision.len(), 40 | 64)
@@ -165,10 +163,16 @@ pub fn enqueue(
             ensure!(exists, "unknown prerequisite in project");
         }
 
+        let definition = serde_json::to_string(task)?;
+        // Reject definitions that cannot be read back, including excessive nesting.
+        ensure!(
+            serde_json::from_str::<Task>(&definition)? == *task,
+            "unstable definition"
+        );
         let count = tx.execute(
             "INSERT INTO optimization_work_queue(project,id,definition) VALUES(?,?,?)
              ON CONFLICT(project,id) DO NOTHING",
-            params![task.project, task.id, serde_json::to_string(task)?],
+            params![task.project, task.id, definition],
         )?;
         if count == 0 {
             let previous: String = tx.query_row(
@@ -180,8 +184,46 @@ pub fn enqueue(
                 serde_json::from_str::<Task>(&previous)? == *task,
                 "conflicting task definition"
             );
+        } else {
+            changed.insert(&task.project);
         }
         added += count;
+    }
+
+    for project in changed {
+        let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? ORDER BY seq"))?;
+        let mut rows = stmt.query([project])?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next()? {
+            tasks.push(planner_row(&entry(row)?, false));
+        }
+        let plan = host.plan(project, tasks);
+        ensure!(
+            plan["blocked"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().all(|b| b["reason"] != "invalid_input")),
+            "invalid planner input"
+        );
+        ensure!(
+            plan["cycles"].as_array().is_some_and(Vec::is_empty),
+            "planner cycle"
+        );
+        if let Some(join) = plan["integration_task"].as_str() {
+            // A later append must not silently add inputs to an existing join.
+            let expected: Vec<String> =
+                serde_json::from_value(plan["briefs"][join]["dependencies"].clone())?;
+            let task: String = tx.query_row(
+                "SELECT definition FROM optimization_work_queue WHERE project=? AND id=?",
+                params![project, join],
+                |r| r.get(0),
+            )?;
+            let mut declared = serde_json::from_str::<Task>(&task)?.dependencies;
+            declared.sort();
+            ensure!(
+                declared == expected,
+                "declare integration prerequisites explicitly"
+            );
+        }
     }
     tx.commit()?;
     Ok(added)
@@ -204,7 +246,8 @@ fn entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
 const SELECT: &str =
     "SELECT definition,project,id,generation,phase,starts FROM optimization_work_queue";
 
-/// Durable state in global insertion order, including every live reservation.
+/// Durable state in FIFO order, including every live reservation. Requeued
+/// attempts move to the tail, behind other projects already waiting.
 pub fn entries(db: &Connection) -> Result<Vec<Entry>> {
     let mut stmt = db.prepare(&format!("{SELECT} ORDER BY seq"))?;
     let mut rows = stmt.query([])?;
@@ -216,13 +259,14 @@ pub fn entries(db: &Connection) -> Result<Vec<Entry>> {
 }
 
 /// The caller holds an IMMEDIATE transaction from the read through this write.
-fn save(tx: &Transaction<'_>, work: &mut Entry, phase: Phase, starts: i64) -> Result<()> {
+fn save(tx: &Transaction<'_>, work: &Entry, phase: Phase, starts: i64) -> Result<i64> {
     let generation = work
         .generation
         .checked_add(i64::from(phase == Phase::Unsent))
         .ok_or_else(|| anyhow::anyhow!("generation exhausted"))?;
     let changed = tx.execute(
-        "UPDATE optimization_work_queue SET phase=?,generation=?,starts=?
+        "UPDATE optimization_work_queue SET phase=?1,generation=?2,starts=?3,
+            seq=CASE WHEN ?1='queued' THEN (SELECT max(seq)+1 FROM optimization_work_queue) ELSE seq END
          WHERE project=? AND id=? AND generation=? AND phase=?",
         params![
             json!(phase).as_str(),
@@ -235,10 +279,7 @@ fn save(tx: &Transaction<'_>, work: &mut Entry, phase: Phase, starts: i64) -> Re
         ],
     )?;
     ensure!(changed == 1, "lost work reservation");
-    work.phase = phase;
-    work.generation = generation;
-    work.starts = starts;
-    Ok(())
+    Ok(generation)
 }
 
 /// Fresh, positive host observations for this exact task and provider. The
@@ -256,6 +297,8 @@ pub struct Eligibility {
 /// Include outstanding reservations from *all* projects in resource limits.
 /// At launch, credit the candidate's own reservation exactly once.
 pub trait Host {
+    fn known_owner(&self, project: &str, owner: &str) -> bool;
+
     fn eligibility(&self, candidate: &Entry, queue: &[Entry]) -> Option<Eligibility>;
 
     /// Set `snapshot["tasks"] = Value::Array(tasks)` on this project's
@@ -283,6 +326,9 @@ pub struct Decision {
 }
 
 fn hold(host: &impl Host, work: &Entry, all: &[Entry]) -> Option<&'static str> {
+    if !host.known_owner(&work.task.project, &work.task.owner) {
+        return Some("unknown_owner");
+    }
     match host.eligibility(work, all) {
         None => Some("missing_host_evidence"),
         Some(e) if e.owner != work.task.owner => Some("unknown_owner"),
@@ -296,6 +342,11 @@ fn hold(host: &impl Host, work: &Entry, all: &[Entry]) -> Option<&'static str> {
 
 fn planner_row(work: &Entry, held: bool) -> Value {
     let mut row = work.task.facts.clone();
+    // A finished join is a regular prerequisite for future waves. T193
+    // permits just one integration owner and expands its implicit edges.
+    if work.phase == Phase::Done && row["task_kind"] == "integration" {
+        row["task_kind"] = Value::Null;
+    }
     row["id"] = json!(work.task.id);
     row["dependencies"] = json!(work.task.dependencies);
     row["objective"] = json!(work.task.next_action);
@@ -397,7 +448,7 @@ pub fn inspect(db: &Connection, host: &impl Host) -> Result<Vec<Decision>> {
 }
 
 /// Atomically reserve at most one worker. T193 orders each project's wave.
-/// Among the first eligible entries of those waves the oldest insertion wins.
+/// Among the first eligible entries of those waves the oldest queue position wins.
 /// Hold the host registry lock through accounting for the returned reservation.
 /// A successful claim is still unsent. Persist [Entry::attempt] before calling
 /// [begin_launch]. A duplicate wakeup must call this again with fresh evidence.
@@ -417,8 +468,8 @@ pub fn claim_next(db: &mut Connection, host: &impl Host) -> Result<Option<Entry>
         return Ok(None);
     };
     let mut work = decisions[i].work.clone();
-    let starts = work.starts;
-    save(&tx, &mut work, Phase::Unsent, starts)?;
+    work.generation = save(&tx, &work, Phase::Unsent, work.starts)?;
+    work.phase = Phase::Unsent;
     tx.commit()?;
     Ok(Some(work))
 }
@@ -439,7 +490,24 @@ pub fn begin_launch(db: &mut Connection, attempt: &Attempt, host: &impl Host) ->
     if hold(host, work, &all).is_some() {
         return Ok(false);
     }
-    save(&tx, &mut work.clone(), Phase::Uncertain, work.starts)?;
+    // Repeat T191's single-candidate registration check, crediting our
+    // reservation but retaining all other active or uncertain workers.
+    let rows = all
+        .iter()
+        .filter(|w| w.task.project == attempt.project)
+        .map(|w| {
+            let mut row = planner_row(w, true);
+            if w.task.id == attempt.id {
+                row["status"] = json!("pending");
+            }
+            row
+        })
+        .collect();
+    let plan = host.plan(&attempt.project, rows);
+    if !matches!(proposed(&plan, &work.task), Status::Ready(_)) {
+        return Ok(false);
+    }
+    save(&tx, work, Phase::Uncertain, work.starts)?;
     tx.commit()?;
     Ok(true)
 }
@@ -489,7 +557,7 @@ pub fn reconcile(
 ) -> Result<Change> {
     use Phase::*;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut work = {
+    let work = {
         let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
         let mut rows = stmt.query(params![attempt.project, attempt.id])?;
         let Some(row) = rows.next()? else {
@@ -527,7 +595,7 @@ pub fn reconcile(
     let first_start = matches!(work.phase, Uncertain | LaunchUnknown)
         && matches!(phase, Running | WorkerDied | Done);
     let starts = work.starts + i64::from(first_start);
-    save(&tx, &mut work, phase, starts)?;
+    save(&tx, &work, phase, starts)?;
     tx.commit()?;
     Ok(match phase.remedy() {
         Some(action) => Change::Stalled {
@@ -570,14 +638,10 @@ mod tests {
         }
     }
 
-    fn known(_: &str, owner: &str) -> bool {
-        owner == "reviewer"
-    }
-
     fn setup(tasks: &[Task]) -> Result<Connection> {
         let mut db = Connection::open_in_memory()?;
         init(&db)?;
-        enqueue(&mut db, tasks, known)?;
+        enqueue(&mut db, tasks, &Fake::default())?;
         Ok(db)
     }
 
@@ -593,8 +657,14 @@ mod tests {
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
             71
         );
-        assert_eq!(enqueue(&mut db, std::slice::from_ref(&root), known)?, 1);
-        assert_eq!(enqueue(&mut db, std::slice::from_ref(&root), known)?, 0);
+        assert_eq!(
+            enqueue(&mut db, std::slice::from_ref(&root), &Fake::default())?,
+            1
+        );
+        assert_eq!(
+            enqueue(&mut db, std::slice::from_ref(&root), &Fake::default())?,
+            0
+        );
         for bad in [
             task("b", "consumer", &["root"]),
             task("b", "loop", &["loop"]),
@@ -620,13 +690,18 @@ mod tests {
                 ..task("a", "bad", &[])
             },
         ] {
-            assert!(enqueue(&mut db, &[task("a", "rollback", &[]), bad], known).is_err());
+            assert!(enqueue(
+                &mut db,
+                &[task("a", "rollback", &[]), bad],
+                &Fake::default()
+            )
+            .is_err());
             assert_eq!(entries(&db)?.len(), 1);
         }
         assert!(enqueue(
             &mut db,
             &[task("b", "x", &["y"]), task("b", "y", &["x"])],
-            known
+            &Fake::default()
         )
         .is_err());
         Ok(())
@@ -641,6 +716,10 @@ mod tests {
     }
 
     impl Host for Fake {
+        fn known_owner(&self, _: &str, owner: &str) -> bool {
+            owner == "reviewer"
+        }
+
         fn eligibility(&self, work: &Entry, all: &[Entry]) -> Option<Eligibility> {
             if self.veto == "missing_host_evidence" {
                 return None;
@@ -672,7 +751,7 @@ mod tests {
             if let Some(plan) = &self.plan {
                 return plan.clone();
             }
-            let mut result = json!({"ready":[],"assignments":{},"blocked":[]});
+            let mut result = json!({"ready":[],"assignments":{},"blocked":[],"cycles":[]});
             for row in tasks {
                 let id = row["id"].as_str().unwrap();
                 result["ready"].as_array_mut().unwrap().push(json!(id));
@@ -733,6 +812,11 @@ mod tests {
             assert!(claim_next(&mut db, &host)?.is_none());
         }
         let a = claim(&mut db)?;
+        let paused = Fake {
+            plan: Some(json!({"blocked":[{"id":"unit","reason":"parallel_limit"}]})),
+            ..Default::default()
+        };
+        assert!(!begin_launch(&mut db, &a, &paused)?);
         for veto in vetoes {
             assert!(!begin_launch(
                 &mut db,
@@ -784,6 +868,270 @@ mod tests {
         let join = claim(&mut db)?;
         assert_eq!((join.project.as_str(), join.id.as_str()), ("z", "join"));
         assert!(claim_next(&mut db, &host)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_fences_unsent_and_recovers_a_lost_completion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("queue.sqlite");
+        let host = Fake::default();
+        let tasks = [task("p", "first", &[]), task("p", "after", &["first"])];
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        enqueue(&mut db, &tasks, &host)?;
+        let unsent = claim(&mut db)?;
+        drop(db);
+
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        assert_eq!(enqueue(&mut db, &tasks, &host)?, 0);
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(
+            reconcile(&mut db, &unsent, Observation::AbandonedUnsent)?,
+            Change::Applied
+        );
+        assert_eq!(
+            reconcile(&mut db, &unsent, Observation::AbandonedUnsent)?,
+            Change::Unchanged
+        );
+        let current = claim(&mut db)?;
+        assert_eq!(current.generation, unsent.generation + 1);
+        assert!(!begin_launch(&mut db, &unsent, &host)?);
+        assert!(begin_launch(&mut db, &current, &host)?);
+        drop(db);
+
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        assert_eq!(
+            reconcile(&mut db, &current, Observation::AbandonedUnsent)?,
+            Change::Unchanged
+        );
+        assert_eq!(
+            reconcile(&mut db, &current, Observation::RetryCleared)?,
+            Change::Unchanged
+        );
+        assert!(!begin_launch(&mut db, &current, &host)?);
+        assert!(!matches!(inspect(&db, &host)?[0].status, Status::Ready(_)));
+        assert_eq!(
+            reconcile(&mut db, &current, Observation::Missing)?,
+            Change::Stalled {
+                owner: "reviewer".into(),
+                action: Phase::LaunchUnknown.remedy().unwrap(),
+            }
+        );
+        assert_eq!(
+            reconcile(&mut db, &current, Observation::Missing)?,
+            Change::Unchanged
+        );
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(record_completion(&mut db, &unsent, REV)?, Change::Stale);
+        // Neither the launch acknowledgement nor the completion event arrived.
+        let observed = Observation::Completed {
+            current_revision: REV,
+        };
+        assert_eq!(reconcile(&mut db, &current, observed)?, Change::Applied);
+        drop(db);
+
+        let mut db = Connection::open(&path)?;
+        assert_eq!(reconcile(&mut db, &current, observed)?, Change::Unchanged);
+        assert_eq!(claim(&mut db)?.id, "after");
+        let first = entries(&db)?
+            .into_iter()
+            .find(|w| w.task.id == "first")
+            .unwrap();
+        assert_eq!((first.starts, first.phase), (1, Phase::Done));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_death_keeps_reservation_until_explicit_clearance() -> Result<()> {
+        let mut db = setup(&[task("a", "worker", &[]), task("b", "worker", &[])])?;
+        let host = Fake {
+            veto: "one_slot",
+            ..Default::default()
+        };
+        let failed = claim_next(&mut db, &host)?.unwrap().attempt();
+        assert!(begin_launch(&mut db, &failed, &host)?);
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::Running)?,
+            Change::Applied
+        );
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::Running)?,
+            Change::Unchanged
+        );
+        assert!(matches!(
+            reconcile(&mut db, &failed, Observation::Missing)?,
+            Change::Stalled { .. }
+        ));
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::NeverLaunched)?,
+            Change::Unchanged
+        );
+        assert!(matches!(
+            reconcile(&mut db, &failed, Observation::WorkerDied)?,
+            Change::Stalled { .. }
+        ));
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::WorkerDied)?,
+            Change::Unchanged
+        );
+        let view = inspect(&db, &host)?;
+        assert_eq!(
+            view[0].status,
+            Status::Stalled(Phase::WorkerDied.remedy().unwrap())
+        );
+        assert_eq!(view[1].status, Status::Held("resources"));
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(record_completion(&mut db, &failed, REV)?, Change::Stale);
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::RetryCleared)?,
+            Change::Applied
+        );
+        let next = claim_next(&mut db, &host)?.unwrap().attempt();
+        assert_eq!(next.project, "b");
+        assert!(begin_launch(&mut db, &next, &host)?);
+        record_completion(&mut db, &next, REV)?;
+        let retry = claim_next(&mut db, &host)?.unwrap();
+        assert_eq!(retry.task.project, "a");
+        assert_eq!((retry.generation, retry.starts), (2, 1));
+        assert!(begin_launch(&mut db, &retry.attempt(), &host)?);
+        assert_eq!(
+            reconcile(&mut db, &failed, Observation::WorkerDied)?,
+            Change::Stale
+        );
+        assert_eq!(record_completion(&mut db, &failed, REV)?, Change::Stale);
+        assert_eq!(
+            record_completion(&mut db, &retry.attempt(), REV)?,
+            Change::Applied
+        );
+        assert_eq!(entries(&db)?[1].starts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn proven_non_delivery_requeues_at_tail_without_burning_a_retry() -> Result<()> {
+        let mut db = setup(&[task("z", "same", &[]), task("a", "same", &[])])?;
+        let host = Fake::default();
+        let a = claim(&mut db)?;
+        assert_eq!(a.project, "z");
+        assert!(begin_launch(&mut db, &a, &host)?);
+        reconcile(&mut db, &a, Observation::Missing)?;
+        assert_eq!(
+            reconcile(&mut db, &a, Observation::NeverLaunched)?,
+            Change::Applied
+        );
+        assert_eq!(
+            reconcile(&mut db, &a, Observation::NeverLaunched)?,
+            Change::Unchanged
+        );
+        assert_eq!(claim(&mut db)?.project, "a");
+        let retry = claim_next(&mut db, &host)?.unwrap();
+        assert_eq!(
+            (retry.task.project.as_str(), retry.generation, retry.starts),
+            ("z", 2, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fifo_across_projects_preserves_planner_order_within_each_wave() -> Result<()> {
+        let mut db = setup(&[
+            task("z", "other", &[]),
+            task("b", "preferred", &[]),
+            task("z", "preferred", &[]),
+            task("a", "other", &[]),
+        ])?;
+        let host = Fake {
+            plan: Some(json!({
+                "ready":["preferred","other"],"assignments":{"preferred":"codex","other":"codex"}
+            })),
+            ..Default::default()
+        };
+        for (project, id) in [
+            ("b", "preferred"),
+            ("z", "preferred"),
+            ("z", "other"),
+            ("a", "other"),
+        ] {
+            let w = claim_next(&mut db, &host)?.unwrap();
+            assert_eq!((w.task.project.as_str(), w.task.id.as_str()), (project, id));
+        }
+        assert!(claim_next(&mut db, &host)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_updates_never_publish_a_claim_or_unlock_a_dependency() -> Result<()> {
+        let mut db = setup(&[task("a", "root", &[]), task("a", "child", &["root"])])?;
+        let host = Fake::default();
+        const FAIL: &str = "CREATE TEMP TRIGGER fail_write AFTER UPDATE ON optimization_work_queue
+            BEGIN SELECT RAISE(ABORT, 'injected fault'); END;";
+        db.execute_batch(FAIL)?;
+        assert!(claim_next(&mut db, &host).is_err());
+        db.execute_batch("DROP TRIGGER fail_write")?;
+        let a = claim(&mut db)?;
+        assert_eq!(a.generation, 1);
+        assert!(begin_launch(&mut db, &a, &host)?);
+        db.execute_batch(FAIL)?;
+        assert!(record_completion(&mut db, &a, REV).is_err());
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(entries(&db)?[0].phase, Phase::Uncertain);
+        db.execute_batch("DROP TRIGGER fail_write")?;
+        assert_eq!(record_completion(&mut db, &a, REV)?, Change::Applied);
+        assert_eq!(claim(&mut db)?.id, "child");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_concurrent_wakeups_have_one_winner_per_transition() -> Result<()> {
+        use std::{sync::Barrier, thread, time::Instant};
+        const N: usize = 8;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("race.sqlite");
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        let host = Fake::default();
+        enqueue(
+            &mut db,
+            &[task("p", "root", &[]), task("p", "child", &["root"])],
+            &host,
+        )?;
+        let mut connections = (0..N)
+            .map(|_| Connection::open(&path))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let barrier = Barrier::new(N);
+        let mut race = |op: &(dyn Fn(&mut Connection) -> Result<bool> + Sync)| {
+            thread::scope(|s| {
+                let handles: Vec<_> = connections
+                    .iter_mut()
+                    .map(|db| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            op(db)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap().unwrap() as usize)
+                    .sum::<usize>()
+            })
+        };
+        let start = Instant::now();
+        let claims = race(&|db| Ok(claim_next(db, &host)?.is_some()));
+        let attempt = entries(&db)?[0].attempt();
+        let sends = race(&|db| begin_launch(db, &attempt, &host));
+        let completions = race(&|db| Ok(record_completion(db, &attempt, REV)? == Change::Applied));
+        let children = race(&|db| Ok(claim_next(db, &host)?.is_some()));
+        let winners = [claims, sends, completions, children];
+        eprintln!(
+            "{N} connections, winners {winners:?} in {:?}",
+            start.elapsed()
+        );
+        assert_eq!(winners, [1; 4]);
+        assert_eq!(entries(&db)?[1].generation, 1);
         Ok(())
     }
 }
