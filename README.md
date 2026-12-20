@@ -158,7 +158,30 @@ Find boards).
 * **From issue** in the project chat hands an open, unclaimed issue to the coordinator.
 * The coordinator can list, read, label, assign, comment, create issues and move board cards; each change
   asks you first (Allow/Deny) unless you turn that off.
-* Council never merges a pull request and never adds a `cleared` label: there is no code path for either.
+* Council never issues a direct merge or adds a `cleared` label.
+
+### Optional GitHub auto-merge
+
+In a saved project's desktop settings, **GitHub auto-merge** starts off. Turning it on
+applies only to new Council drafts you confirm. Review the SHA before marking a draft
+ready on GitHub. Council checks every three minutes while running, or you can use
+**Recheck** on the worker. A blocked request shows the reason there.
+
+Council uses [GitHub's native auto-merge](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)
+with squash and [`expectedHeadOid`](https://docs.github.com/en/graphql/reference/input-objects#enablepullrequestautomergeinput).
+It requires write access, repository support, an open conflict-free PR blocked on
+required review and verifiable classic base protection. That protection must apply
+to admins, prohibit force pushes and review bypasses, dismiss stale approvals,
+require last-push approval and enforce named strict status checks. Ruleset-only
+protection, merge queues and immediately mergeable PRs are unsupported.
+
+**The SHA check applies at enrollment.** GitHub can keep auto-merge enabled after a
+writer pushes changes. GitHub can then merge once its requirements pass without
+another Council review or visual sign-off. GitHub has no atomic precondition for
+the base branch or protection settings. Keep protections in place and cancel on
+GitHub before changing the target or pushing again. Turning off the project option
+stops pending requests and leaves existing GitHub enrollments in place. If a
+submission times out, inspect GitHub. Council will not retry the write.
 
 ## Artifacts
 

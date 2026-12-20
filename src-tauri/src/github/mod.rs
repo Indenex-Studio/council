@@ -1,6 +1,6 @@
 //! GitHub through the user's signed-in `gh` (argument lists, no shell). Off unless Settings → GitHub
-//! features is on. Council never merges a PR and never adds a `cleared` label: there is no code path
-//! for either, and a test checks every command built here.
+//! features is on. Council never merges directly or adds a `cleared` label.
+//! Only auto_merge can submit the fixed, owner-authorized enrollment mutation.
 
 pub mod board;
 pub(crate) mod auto_merge;

@@ -312,37 +312,46 @@ pub(crate) async fn auto_merge_status(st: &AppState, id: &str) -> Result<Option<
         base: t.base.as_deref().context("Missing base")?,
         sha: &sha,
     };
+    // Preserve evidence of an existing enrollment even after the worker moves.
     let approval = if attempted {
-        None
+        Err(anyhow::anyhow!(
+            "Enrollment was already attempted. Inspect the PR on GitHub."
+        ))
     } else {
-        Some(review_gate(st, &t).await?)
+        review_gate(st, &t).await
     };
-    let claim = || {
-        github::enabled(st)?;
-        let a = approval
-            .as_ref()
-            .context("Already attempted. Check GitHub before taking further action.")?;
+    let validate = || {
+        let a = approval.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         ensure!(
             a.consent.as_deref() == Some(&epoch) && a.commit == sha && a.repo == repo,
             "Consent or reviewed commit changed"
         );
-        a.check(st, &t, None, true)?;
-        Ok(())
+        Ok(a)
     };
-    match auto_merge::check(st, &target, claim).await? {
-        Status::Pending => Ok(Some(
-            "Pending · Mark the draft ready on GitHub after checking its head.",
-        )),
-        Status::Enrolled => {
-            // Also retire a ticket when we observe a pre-existing enrollment.
-            if !attempted {
-                st.store.conn().execute("UPDATE auto_merge_draft SET attempted=1 WHERE worker=? AND epoch=? AND url=? AND attempted=0",rusqlite::params![id,epoch,url])?;
-            }
-            Ok(Some(
-                "Enrolled · GitHub controls the merge. Later pushes can remain enrolled.",
-            ))
-        }
+    let status = auto_merge::check(st, &target, || {
+        github::enabled(st)?;
+        validate()?.check(st, &t, None, true)?;
+        Ok(())
+    })
+    .await?;
+    if status != Status::Pending && !attempted {
+        crate::store::auto_merge::retire(&st.store.conn(), id, &epoch, url, &sha)?;
     }
+    Ok(match status {
+        Status::Closed => None,
+        Status::EnrolledChanged => Some("Enrolled · The head or destination changed. Check GitHub immediately and cancel there if needed."),
+        Status::Enrolled => Some("Enrolled · GitHub controls the merge. Later pushes can remain enrolled."),
+        Status::Pending => {
+            let a = validate()?;
+            let draft = crate::store::auto_merge::Draft {
+                epoch: &epoch, url, sha: &sha, review: &a.review.id,
+                signoff: a.signoff.as_ref().map(|item| item.id.as_str()),
+            };
+            ensure!(draft.matches_pending(&st.store.conn(), id)?,
+                "Consent, review or visual sign-off changed. Confirm the draft again.");
+            Some("Pending · Check the current head, then mark the draft ready on GitHub.")
+        }
+    })
 }
 
 pub(crate) fn start_auto_merge(st: crate::state::Shared) {

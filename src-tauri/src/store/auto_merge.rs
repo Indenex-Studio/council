@@ -59,6 +59,22 @@ impl Draft<'_> {
         )?;
         Ok(())
     }
+    pub fn matches_pending(&self, c: &Connection, worker: &str) -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auto_merge_draft WHERE worker=? AND epoch=?
+                AND url=? AND sha=? AND review=? AND signoff IS ? AND attempted=0)",
+            params![
+                worker,
+                self.epoch,
+                self.url,
+                self.sha,
+                self.review,
+                self.signoff
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn claim(&self, c: &Connection, worker: &str) -> Result<()> {
         ensure!(c.execute("UPDATE auto_merge_draft SET attempted=1
  WHERE worker=? AND epoch=? AND url=? AND sha=? AND review=? AND signoff IS ? AND attempted=0",
@@ -79,6 +95,21 @@ pub(crate) fn candidate(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()?)
+}
+
+pub(crate) fn retire(
+    c: &Connection,
+    worker: &str,
+    epoch: &str,
+    url: &str,
+    sha: &str,
+) -> Result<()> {
+    c.execute(
+        "UPDATE auto_merge_draft SET attempted=1
+        WHERE worker=? AND epoch=? AND url=? AND sha=? AND attempted=0",
+        params![worker, epoch, url, sha],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn pending(c: &Connection) -> Result<Vec<String>> {
@@ -116,7 +147,9 @@ mod tests {
         assert!(pending(&c).unwrap().is_empty());
         d.record(&c, "w", true).unwrap();
         assert_eq!(pending(&c).unwrap(), ["w"]);
+        assert!(d.matches_pending(&c, "w").unwrap());
         d.signoff = None;
+        assert!(!d.matches_pending(&c, "w").unwrap());
         assert!(d.claim(&c, "w").is_err());
         d.signoff = Some("v");
         d.review = "other";

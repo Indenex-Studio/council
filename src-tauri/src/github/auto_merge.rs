@@ -42,15 +42,24 @@ pub(crate) struct Target<'a> {
 pub(crate) enum Status {
     Pending,
     Enrolled,
+    EnrolledChanged,
+    Closed,
 }
 
 impl Target<'_> {
     fn verify(&self, pr: &Value) -> Result<()> {
-        ensure!(pr["url"]==self.url && pr["state"]=="OPEN" && pr["isCrossRepository"]==false
-     && pr["headRepository"]["nameWithOwner"]==self.repo && pr["baseRepository"]["nameWithOwner"]==self.repo
-     && pr["headRefName"]==self.branch && pr["baseRefName"]==self.base
-     && pr["headRefOid"]==self.sha && pr["headRef"]["target"]["oid"]==self.sha,
-     "PR closed or destination, branch or reviewed head changed. Inspect GitHub before proceeding.");
+        ensure!(
+            pr["url"] == self.url
+                && pr["state"] == "OPEN"
+                && pr["isCrossRepository"] == false
+                && pr["headRepository"]["nameWithOwner"] == self.repo
+                && pr["baseRepository"]["nameWithOwner"] == self.repo
+                && pr["headRefName"] == self.branch
+                && pr["baseRefName"] == self.base
+                && pr["headRefOid"] == self.sha
+                && pr["headRef"]["target"]["oid"] == self.sha,
+            "PR destination, branch or reviewed head changed. Inspect GitHub before proceeding."
+        );
         Ok(())
     }
 }
@@ -69,9 +78,14 @@ fn protections(repo: &Value, pr: &Value) -> Result<()> {
             && pr["isMergeQueueEnabled"] == false,
         "Native enrollment unavailable, admin override or merge queue detected"
     );
-    ensure!(pr["mergeable"]=="MERGEABLE" && pr["mergeStateStatus"]=="BLOCKED"
-   && pr["reviewDecision"]=="REVIEW_REQUIRED",
-   "Requires a conflict-free PR still blocked on required review. Immediately mergeable or uncertain states are excluded.");
+    // MERGEABLE only rules out conflicts. Require a separate, positive
+    // review blocker even if checks are also running.
+    ensure!(
+        pr["mergeable"] == "MERGEABLE"
+            && pr["mergeStateStatus"] == "BLOCKED"
+            && pr["reviewDecision"] == "REVIEW_REQUIRED",
+        "Requires a conflict-free PR still blocked on required review. Immediately mergeable or uncertain states are excluded."
+    );
     let rule = &pr["baseRef"]["branchProtectionRule"];
     ensure!(
         rule["isAdminEnforced"] == true
@@ -148,14 +162,23 @@ async fn run<F: std::future::Future<Output = Result<String>>>(
     );
     let repo = &data["data"]["repository"];
     let pr = &repo["pullRequest"];
+    ensure!(pr["url"] == t.url, "Unexpected GitHub pull request");
+    if matches!(pr["state"].as_str(), Some("CLOSED" | "MERGED")) {
+        return Ok(Status::Closed);
+    }
+    ensure!(pr["state"] == "OPEN", "Unknown pull request state");
+    if enrolled(pr)? {
+        return Ok(if t.verify(pr).is_ok() {
+            Status::Enrolled
+        } else {
+            Status::EnrolledChanged
+        });
+    }
     t.verify(pr)?;
     if pr["isDraft"] == true {
         return Ok(Status::Pending);
     }
     ensure!(pr["isDraft"] == false, "Unknown draft state");
-    if enrolled(pr)? {
-        return Ok(Status::Enrolled);
-    }
     protections(repo, pr)?;
     let id = pr["id"]
         .as_str()
@@ -249,7 +272,14 @@ mod tests {
         let pr = &mut data["data"]["repository"]["pullRequest"];
         pr["isDraft"] = json!(false);
         pr["autoMergeRequest"] = json!({"enabledAt":"2026-01-01T00:00:00Z"});
-        assert_eq!(read_only(data).await.unwrap(), Status::Enrolled);
+        assert_eq!(read_only(data.clone()).await.unwrap(), Status::Enrolled);
+        data["data"]["repository"]["pullRequest"]["headRefOid"] = json!("later");
+        assert_eq!(
+            read_only(data.clone()).await.unwrap(),
+            Status::EnrolledChanged
+        );
+        data["data"]["repository"]["pullRequest"]["state"] = json!("CLOSED");
+        assert_eq!(read_only(data).await.unwrap(), Status::Closed);
     }
     #[tokio::test]
     async fn unsafe_or_incomplete_evidence_never_writes() {
@@ -260,9 +290,17 @@ mod tests {
             ("headRefName", json!("foreign")),
             ("headRepository/nameWithOwner", json!("fork/demo")),
             ("url", json!("other")),
-            ("state", json!("CLOSED")),
+            ("state", json!("UNKNOWN")),
             ("isCrossRepository", json!(true)),
             ("mergeStateStatus", json!("CLEAN")),
+            ("mergeStateStatus", json!("UNSTABLE")),
+            ("mergeable", json!("CONFLICTING")),
+            ("isDraft", Value::Null),
+            ("autoMergeRequest", json!({})),
+            (
+                "baseRef/branchProtectionRule/allowsForcePushes",
+                json!(true),
+            ),
             ("mergeStateStatus", json!("UNKNOWN")),
             ("reviewDecision", json!("APPROVED")),
             ("viewerCanEnableAutoMerge", json!(false)),
@@ -298,6 +336,9 @@ mod tests {
                 json!(false);
             assert!(read_only(data).await.is_err(), "{field}");
         }
+        let mut data = fixture();
+        data["errors"] = json!([{"message":"partial response"}]);
+        assert!(read_only(data).await.is_err());
         let mut data = fixture();
         data["data"]["repository"]["autoMergeAllowed"] = json!(false);
         assert!(read_only(data).await.is_err());
