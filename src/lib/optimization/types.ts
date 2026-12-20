@@ -11,6 +11,8 @@ export interface OptimizationSnapshot {
   // Shared resources and account limits are independent of project selection.
   devices: readonly DeviceResources[] | null;
   providers: readonly ProviderUsage[] | null;
+  /** One T203 aggregate per evidence kind and window. Totals can span projects. */
+  verification?: readonly VerificationAggregate[] | null;
 }
 
 export type Freshness = "fresh" | "stale" | "unknown";
@@ -75,4 +77,27 @@ export interface ProviderUsage {
   confirmed_model: string | null;
   /** Only a reported account usage percentage (0–100) with its observation time. */
   observed_quota: (Observation & { observed_at_ms: number; used_pct: number }) | null;
+}
+
+/**
+ * Displayed subset of metrics::aggregate at 640b6e4. Pass the returned JSON
+ * directly. Pair audits do not establish provider identity or model confirmation.
+ * target_30_pct_met is descriptive even when true for two matched merges.
+ */
+export interface VerificationAggregate {
+  kind: "observed" | "projected" | "simulated";
+  matched_merges: number;
+  baseline: VerificationTotals;
+  candidate: VerificationTotals;
+  insufficient_coverage: boolean;
+  regressions: readonly string[];
+  compute_per_merge_savings_pct: number | null;
+  target_30_pct_met: boolean;
+}
+
+export interface VerificationTotals {
+  accepted_per_hour: number | null;
+  merges_per_hour: number | null;
+  compute_ms_per_merge: number | null;
+  expenditure_usd_micros: number | null;
 }

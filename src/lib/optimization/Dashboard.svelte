@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Freshness, OptimizationSnapshot, ProviderUsage, Throughput, Workload } from "./types";
+  import type { Freshness, OptimizationSnapshot, ProviderUsage, Throughput, VerificationAggregate, Workload } from "./types";
 
   let { snapshot }: { snapshot: OptimizationSnapshot | null } = $props();
 
@@ -37,6 +37,31 @@
 
   function observedQuota(quota: ProviderUsage["observed_quota"]) {
     return quota && dateOf(quota.observed_at_ms) && validPct(quota.used_pct) ? quota : null;
+  }
+
+  function metric(value: number | null) {
+    return value != null && Number.isFinite(value) && value >= 0 ? numbers.format(value) : "Unknown";
+  }
+
+  // A lower compute figure can coexist with a safety regression. The backend's
+  // target flag alone says nothing about sample strength or retiring CI checks.
+  function adaptVerification(report: VerificationAggregate) {
+    const { kind, matched_merges, regressions, compute_per_merge_savings_pct: change } = report;
+    const source = { observed: "Observed", projected: "Projected (estimate)", simulated: "Simulated (synthetic)" }[kind];
+    const notes: string[] = [];
+    if (regressions.length) {
+      notes.push("Safety override · " + regressions.map(reason => reason.replaceAll("_", " ")).join(", "));
+    }
+    if (report.insufficient_coverage || !Number.isSafeInteger(matched_merges) || matched_merges < 2 || !Number.isFinite(change)) {
+      notes.push("Insufficient data");
+    }
+    if (matched_merges === 2) notes.push("Exploratory only");
+    if ([report.baseline, report.candidate].some(side => side.expenditure_usd_micros == null)) {
+      notes.push("Expenditure telemetry missing");
+    }
+    if (notes.length || change == null) return { source, notes, difference: null };
+    const difference = change === 0 ? "No change" : `${numbers.format(Math.abs(change))}% ${change > 0 ? "lower" : "higher"}`;
+    return { source, notes, difference };
   }
 
   function workload(value: Workload | null) {
@@ -149,6 +174,46 @@
       <p class="small muted">No project diagnostics reported.</p>
     {/if}
 
+    {#if snapshot.verification?.length}
+      <h3>Verification comparisons</h3>
+      <p class="small muted">A batch can span projects. These comparisons cannot justify retiring CI checks.</p>
+      <div class="wrap">
+        <table aria-label="Verification comparisons">
+          <thead>
+            <tr>
+              <th scope="col">Evidence</th><th scope="col">Compute change per merge</th>
+              <th scope="col">Window</th><th scope="col">Accepted/h</th><th scope="col">Merges/h</th>
+              <th scope="col">Compute/merge (ms)</th><th scope="col">Spend (USD)</th>
+            </tr>
+          </thead>
+          {#each snapshot.verification as report}
+            {@const view = adaptVerification(report)}
+            <tbody>
+              {#each [report.baseline, report.candidate] as side, i}
+                <tr>
+                  {#if i === 0}
+                    <th scope="rowgroup" rowspan="2">
+                      {view.source}
+                      <div class="small muted">{count(report.matched_merges)} matched {report.matched_merges === 1 ? "merge" : "merges"}</div>
+                    </th>
+                    <td rowspan="2">
+                      {#each view.notes as note}<div class="small warning">{note}</div>{/each}
+                      {#if view.difference}{view.difference}{/if}
+                    </td>
+                  {/if}
+                  <th scope="row">{i === 0 ? "Baseline" : "Candidate"}</th>
+                  <td>{metric(side.accepted_per_hour)}</td>
+                  <td>{metric(side.merges_per_hour)}</td>
+                  <td>{metric(side.compute_ms_per_merge)}</td>
+                  <td>{side.expenditure_usd_micros == null ? "Unknown" : metric(side.expenditure_usd_micros / 1_000_000)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          {/each}
+        </table>
+      </div>
+    {/if}
+
     <h3>Device resources</h3>
     {#if snapshot.devices?.length}
       <p class="small muted">Workloads show active tasks / capacity on each device.</p>
@@ -236,5 +301,5 @@
   strong { display: block; }
   ul { padding-left: 18px; margin: 0; }
   .status { text-transform: capitalize; }
-  .stale { color: var(--warn); font-weight: 600; }
+  .stale, .warning { color: var(--warn); font-weight: 600; }
 </style>
