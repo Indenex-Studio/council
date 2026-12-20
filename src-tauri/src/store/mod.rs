@@ -237,3 +237,16 @@ mod tests {
         assert_eq!(s.accounts().unwrap().len(), 2, "seeding runs only on first start");
     }
 }
+
+impl Store {
+    /// Verify the owner decision and its selected final images together.
+    pub(crate) fn check_visual_signoff(&self, t: &Thread, head: &str, item: Option<&Item>) -> Result<()> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        if t.visual || item.is_some() || signoff::latest(&tx, &t.id)?.is_some() {
+            let item = item.context("The user hasn't signed off the visuals yet")?;
+            signoff::verify_approval(&tx, t, head, item)?;
+        }
+        Ok(())
+    }
+}

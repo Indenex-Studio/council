@@ -12,6 +12,11 @@ pub(crate) use publication::publish_reviewed;
 pub mod routine;
 pub mod status;
 pub mod worker;
+mod review;
+// The publication module's explicit review_gate export takes precedence when present.
+pub use review::*;
+#[cfg(test)]
+mod review_tests;
 
 use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
 use crate::chats::Sink;
@@ -272,6 +277,10 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
     s.push_str(rules);
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
+    }
+    if profile == PermissionProfile::ReadOnly {
+        s.push_str("\n");
+        s.push_str(GITHUB_REVIEW);
     }
     s.push_str("\nHow to work:\n");
     if profile == PermissionProfile::ReadOnly {

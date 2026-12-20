@@ -5,6 +5,8 @@
 pub mod board;
 pub(crate) mod publication;
 
+pub mod review;
+
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -47,7 +49,7 @@ fn check_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+fn gh_command(st: &AppState, args: &[String]) -> Result<tokio::process::Command> {
     check_args(args)?;
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
@@ -58,6 +60,11 @@ pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    Ok(c)
+}
+
+pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+    let mut c = gh_command(st, args)?;
     let out = tokio::time::timeout(Duration::from_secs(90), c.output()).await.context("gh took too long")??;
     if !out.status.success() {
         bail!("gh {}: {}", args.iter().take(3).cloned().collect::<Vec<_>>().join(" "), String::from_utf8_lossy(&out.stderr).trim());
@@ -341,16 +348,7 @@ pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &st
 
 /// The latest commit of a branch on GitHub, if it exists.
 pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
-    enabled(st)?;
-    check_repo(repo)?;
-    if branch.contains("..") || branch.starts_with('-') || branch.contains(char::is_whitespace) {
-        bail!("bad branch name");
-    }
-    match gh(st, &a(&["api", &format!("repos/{repo}/branches/{branch}"), "-q", ".commit.sha"])).await {
-        Ok(s) => Ok(Some(s.trim().to_string()).filter(|s| s.len() >= 7)),
-        Err(e) if e.to_string().contains("Branch not found") || e.to_string().contains("404") => Ok(None),
-        Err(e) => Err(e),
-    }
+    review::branch_head(st, repo, branch).await
 }
 
 // ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----
