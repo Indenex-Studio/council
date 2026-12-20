@@ -15,7 +15,8 @@ Only work that has never run and that the cloud can do the same way:
 - no model chosen for it and no agent-scoped routing policy;
 - not graphical, not a review (reviews stay local and read-only);
 - in a project with a GitHub repo, whose branch reservation matches that repo;
-- an untouched worktree: no uncommitted changes and no commits beyond its base.
+- an untouched worktree: no uncommitted changes and no commits beyond its base, and a start
+  that is already on GitHub (contained in `origin/<base>`), since the cloud task starts from there.
 
 It keeps its id, number, task, dependencies, branch, base and place in the queue. Its runner
 changes to a Codex account (`cloud=1`, `backend='codex'`, no worktree) and its durable queue entry

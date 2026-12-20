@@ -82,6 +82,13 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
     if d.uncommitted || d.commits > 0 {
         return Ok(Some("its worktree already has changes"));
     }
+    // The cloud task starts from the base on GitHub. A local start with commits GitHub doesn't
+    // have (an unpushed base) would silently lose them, so it must be contained in the last
+    // known GitHub base.
+    let pushed = format!("refs/remotes/origin/{base}");
+    if git::git(wt, &["merge-base", "--is-ancestor", "HEAD", &pushed]).is_err() {
+        return Ok(Some("it starts from commits that aren't on GitHub"));
+    }
     Ok(None)
 }
 

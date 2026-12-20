@@ -20,6 +20,8 @@ fn overflow_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
     }
     let repo = PathBuf::from(p.repo_path.clone().unwrap());
     git::git(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+    // As if fetched: GitHub's base is the local base.
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
     fake_launcher(&cloud::launcher_dir(&st, &p.id, "org/demo", "main"));
     st.store.create_thread(&p.id, "Busy", "occupied", "claude", "a", None, "read_only", "user").unwrap();
     (d, st, sink, p)
@@ -93,6 +95,20 @@ async fn unsafe_work_and_full_accounts_stay_local() {
         assert_eq!(saved.worktree_path, t.worktree_path);
     }
     assert!(wt.join("b.txt").exists());
+
+    // A local base with commits GitHub doesn't have stays local too.
+    let repo = PathBuf::from(p.repo_path.clone().unwrap());
+    fs::write(repo.join("c.txt"), "unpushed").unwrap();
+    git::git(&repo, &["add", "."]).unwrap();
+    git::git(&repo, &["commit", "-qm", "unpushed base"]).unwrap();
+    st.settings.write().unwrap().cloud_overflow = false;
+    let unpushed = queued_local(&st, &sink, &p, "Unpushed", "edit_in_worktree").await;
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    let saved = st.store.thread(&unpushed.id).unwrap();
+    assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
+    st.store.delete_thread(&unpushed.id).unwrap();
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
 
     // No account with room: the per-account cap counts cloud work already waiting.
     st.settings.write().unwrap().cloud_overflow_limit = 1;
