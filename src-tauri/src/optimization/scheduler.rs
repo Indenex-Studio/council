@@ -88,6 +88,36 @@ pub struct Lease<'a> {
     pub interrupted: bool,
 }
 
+/// Feed one normalized utilization percentage per scope on each fresh sample.
+/// Retain this state across snapshots. Missing/invalid samples never clear a pause.
+/// Recovery only removes a veto, never increases an owner limit.
+#[derive(Clone, Debug, Default)]
+pub struct Pressure<'a> {
+    paused: Set<Scope<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope<'a> {
+    Builds,
+    DeviceBuilds(&'a str),
+    Provider(&'a str),
+}
+
+impl<'a> Pressure<'a> {
+    /// Pause at 85% or higher, resume at 65% or lower.
+    pub fn observe(&mut self, scope: Scope<'a>, percent: u8) {
+        match percent {
+            85..=100 => {
+                self.paused.insert(scope);
+            }
+            0..=65 => {
+                self.paused.remove(&scope);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot<'a> {
     pub now_ms: u64,
@@ -95,7 +125,13 @@ pub struct Snapshot<'a> {
     pub coalesce: bool,
     /// False while recovering or if the lease inventory is incomplete.
     pub reconciled: bool,
+    /// Global owner ceiling across all projects, devices and providers.
     pub max_workers: usize,
+    /// Additional shared compile-slot ceiling before leases, if configured.
+    /// Charge every costly build at least one compile slot. Reasoning uses zero
+    /// and still pays for its actual resources, worker and provider permit.
+    pub max_compile_slots: Option<u64>,
+    pub pressure: Pressure<'a>,
     pub devices: Map<&'a str, Device>,
     /// Total safe concurrency before leases. Missing or None blocks provider use.
     pub providers: Map<&'a str, Option<usize>>,
@@ -110,6 +146,11 @@ pub enum Block {
     NotReady,
     Outstanding,
     Workers,
+    GlobalCompile,
+    BuildPressure,
+    DeviceBuildPressure,
+    ProviderPressure,
+    AgingReservation,
     Device,
     UnknownProvider,
     Provider,
@@ -134,6 +175,8 @@ pub enum Action<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision<'a> {
+    pub project: &'a str,
+    pub request: Request<'a>,
     pub id: &'a str,
     pub wait_ms: u64,
     pub action: Action<'a>,
@@ -141,6 +184,9 @@ pub struct Decision<'a> {
 
 #[derive(Debug, Default)]
 pub struct Report<'a> {
+    /// Counts of Admit and Defer respectively. WaitFor and Skip are separate.
+    pub ready: usize,
+    pub queued: usize,
     pub decisions: Vec<Decision<'a>>,
     /// First limiting resource per deferred job, in stable check order.
     pub bottlenecks: Map<Block, usize>,
@@ -178,6 +224,10 @@ impl Resources {
 
 struct Budget<'a> {
     workers: usize,
+    compile: Option<u64>,
+    pressure: Pressure<'a>,
+    /// Physical headroom before temporary aging reservations.
+    physical: Map<&'a str, Resources>,
     free: Map<&'a str, Resources>,
     providers: Map<&'a str, Option<usize>>,
     locks: Set<&'a str>,
@@ -185,11 +235,35 @@ struct Budget<'a> {
 
 impl<'a> Budget<'a> {
     fn check(&self, r: Request<'a>) -> Result<(), Block> {
-        let free = self.free.get(r.device).ok_or(Block::Device)?;
-        free.check(r.needs)?;
+        self.physical
+            .get(r.device)
+            .ok_or(Block::Device)?
+            .check(r.needs)?;
+        self.check_shared(r)?;
+        self.free[r.device]
+            .check(r.needs)
+            .map_err(|_| Block::AgingReservation)
+    }
+
+    fn check_shared(&self, r: Request<'a>) -> Result<(), Block> {
+        let paused = &self.pressure.paused;
+        if r.needs.compile_slots > 0 {
+            if self.compile.is_some_and(|n| n < r.needs.compile_slots) {
+                return Err(Block::GlobalCompile);
+            }
+            if paused.contains(&Scope::Builds) {
+                return Err(Block::BuildPressure);
+            }
+            if paused.contains(&Scope::DeviceBuilds(r.device)) {
+                return Err(Block::DeviceBuildPressure);
+            }
+        }
         if let Some(p) = r.provider {
             match self.providers.get(p) {
                 Some(Some(0)) => return Err(Block::Provider),
+                Some(Some(_)) if paused.contains(&Scope::Provider(p)) => {
+                    return Err(Block::ProviderPressure)
+                }
                 Some(Some(_)) => (),
                 _ => return Err(Block::UnknownProvider),
             }
@@ -204,6 +278,12 @@ impl<'a> Budget<'a> {
     }
     fn charge(&mut self, r: Request<'a>) {
         self.workers = self.workers.saturating_sub(1);
+        if let Some(n) = &mut self.compile {
+            *n = n.saturating_sub(r.needs.compile_slots);
+        }
+        if let Some(free) = self.physical.get_mut(r.device) {
+            free.charge(r.needs);
+        }
         if let Some(free) = self.free.get_mut(r.device) {
             free.charge(r.needs)
         }
@@ -245,6 +325,9 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
     let mut report = Report::default();
     let mut budget = Budget {
         workers: s.max_workers,
+        compile: s.max_compile_slots,
+        pressure: s.pressure.clone(),
+        physical: Map::new(),
         providers: s.providers.clone(),
         locks: Set::new(),
         free: s
@@ -259,6 +342,7 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
             .collect(),
     };
     let ceiling = budget.free.clone();
+    budget.physical = ceiling.clone();
     let mut active = Set::new();
     for lease in &s.leases {
         budget.charge(lease.request);
@@ -306,6 +390,8 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
             continue;
         };
         report.decisions.push(Decision {
+            project: j.project,
+            request: j.request,
             id: j.id,
             wait_ms: s.now_ms.saturating_sub(j.ready_ms),
             action: skip,
@@ -351,15 +437,7 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
             let r = j.request;
             if fair
                 && wait_ms >= AGING_MS
-                && !matches!(
-                    reason,
-                    Block::Workers | Block::Provider | Block::UnknownProvider | Block::Exclusive
-                )
-                && r.provider.map_or(
-                    true,
-                    |p| matches!(budget.providers.get(p), Some(Some(n)) if *n > 0),
-                )
-                && !r.exclusive.is_some_and(|k| budget.locks.contains(k))
+                && budget.check_shared(r).is_ok()
                 && ceiling
                     .get(r.device)
                     .is_some_and(|c| c.check(r.needs).is_ok())
@@ -377,14 +455,21 @@ fn plan<'a>(s: &Snapshot<'a>, jobs: &[Job<'a>], fair: bool) -> Report<'a> {
             Action::Admit
         };
         report.decisions.push(Decision {
+            project: j.project,
+            request: j.request,
             id: j.id,
             wait_ms,
             action,
         });
     }
     for d in &report.decisions {
-        if let Action::Defer(reason) = d.action {
-            *report.bottlenecks.entry(reason).or_default() += 1;
+        match d.action {
+            Action::Admit => report.ready += 1,
+            Action::Defer(reason) => {
+                report.queued += 1;
+                *report.bottlenecks.entry(reason).or_default() += 1;
+            }
+            Action::WaitFor(_) | Action::Skip(_) => {}
         }
     }
     report.elapsed_us = start.elapsed().as_micros();
@@ -607,6 +692,8 @@ mod tests {
                 r.decisions[1],
                 Decision {
                     id: pending.id,
+                    project: pending.project,
+                    request: pending.request,
                     wait_ms: 0,
                     action: Action::Admit
                 }
@@ -734,5 +821,140 @@ mod tests {
             assert_eq!(admitted, 17);
             assert_eq!(wide_wait, Some(if fair { 40000 } else { 170000 }));
         }
+    }
+
+    fn build(id: &'static str, project: &'static str, device: &'static str) -> Job<'static> {
+        let mut j = job(id);
+        j.project = project;
+        j.request.device = device;
+        j.request.needs.compile_slots = 1;
+        j
+    }
+
+    #[test]
+    fn independent_devices_and_providers_still_share_owner_ceilings() {
+        let mut s = machine();
+        s.devices.insert("remote", s.devices[""]);
+        s.providers.insert("q", Some(1));
+        let mut a = build("a", "one", "");
+        let mut b = build("b", "two", "remote");
+        a.request.provider = Some("p");
+        b.request.provider = Some("q");
+        let jobs = [a, b];
+        let r = allocate(&s, &jobs);
+        assert_eq!((r.ready, r.queued), (2, 0));
+        s.max_workers = 1;
+        assert_eq!(
+            allocate(&s, &jobs).decisions[1].action,
+            Action::Defer(Block::Workers)
+        );
+        s.max_workers = 2;
+        s.max_compile_slots = Some(1);
+        let r = allocate(&s, &jobs);
+        assert_eq!((r.ready, r.queued), (1, 1));
+        assert_eq!(r.decisions[1].project, "two");
+        assert_eq!(r.decisions[1].request, b.request);
+        assert_eq!(r.decisions[1].action, Action::Defer(Block::GlobalCompile));
+        s.leases.push(Lease {
+            id: a.id,
+            request: a.request,
+            expires_ms: 1,
+            interrupted: false,
+        });
+        assert_eq!(action(&s, b), Action::Defer(Block::GlobalCompile));
+        s.max_compile_slots = None;
+        assert_eq!(action(&s, b), Action::Admit);
+        b.request.device = "";
+        assert_eq!(action(&s, b), Action::Defer(Block::Compile));
+        b.request.device = "remote";
+        b.request.provider = Some("p");
+        assert_eq!(action(&s, b), Action::Defer(Block::Provider));
+    }
+
+    #[test]
+    fn pressure_is_scoped_and_hysteretic_and_never_lifts_a_cap() {
+        let mut s = machine();
+        s.devices.insert("remote", s.devices[""]);
+        let local = build("a", "one", "");
+        let remote = build("b", "two", "remote");
+        let mut reasoning = job("c");
+        reasoning.request.provider = Some("p");
+        let scope = Scope::DeviceBuilds("");
+        for (sample, paused) in [
+            (84, false),
+            (85, true),
+            (80, true),
+            (66, true),
+            (255, true),
+            (65, false),
+            (75, false),
+        ] {
+            s.pressure.observe(scope, sample);
+            assert_eq!(
+                action(&s, local),
+                if paused {
+                    Action::Defer(Block::DeviceBuildPressure)
+                } else {
+                    Action::Admit
+                }
+            );
+        }
+        s.pressure.observe(scope, 90);
+        let r = allocate(&s, &[local, remote, reasoning]);
+        assert_eq!((r.ready, r.queued), (2, 1));
+        assert_eq!(r.bottlenecks[&Block::DeviceBuildPressure], 1);
+        s.pressure.observe(Scope::Builds, 100);
+        assert_eq!(action(&s, remote), Action::Defer(Block::BuildPressure));
+        assert_eq!(action(&s, reasoning), Action::Admit);
+        s.pressure.observe(Scope::Provider("p"), 95);
+        assert_eq!(
+            action(&s, reasoning),
+            Action::Defer(Block::ProviderPressure)
+        );
+        s.max_compile_slots = Some(0);
+        s.providers.insert("p", Some(0));
+        s.pressure.observe(Scope::Builds, 10);
+        s.pressure.observe(Scope::Provider("p"), 10);
+        assert_eq!(action(&s, remote), Action::Defer(Block::GlobalCompile));
+        assert_eq!(action(&s, reasoning), Action::Defer(Block::Provider));
+    }
+
+    #[test]
+    fn blocked_old_build_does_not_reserve_reasoning_capacity() {
+        let mut s = machine();
+        s.now_ms = AGING_MS;
+        s.leases.push(Lease {
+            id: "existing",
+            request: job("existing").request,
+            expires_ms: AGING_MS + 1,
+            interrupted: false,
+        });
+        let mut wide = build("old", "build", "");
+        wide.request.needs.cpu_millis = 2000;
+        let fresh = Job {
+            ready_ms: s.now_ms,
+            ..job("reason")
+        };
+        let jobs = [wide, fresh];
+        assert_eq!(
+            allocate(&s, &jobs).decisions[1].action,
+            Action::Defer(Block::AgingReservation)
+        );
+        s.pressure.observe(Scope::Builds, 90);
+        let r = allocate(&s, &jobs);
+        assert_eq!(r.decisions[1].action, Action::Admit);
+        assert_eq!((r.ready, r.queued), (1, 1));
+        let r = allocate(
+            &machine(),
+            &[
+                verify("a"),
+                verify("b"),
+                Job {
+                    state: State::Held,
+                    ..job("held")
+                },
+            ],
+        );
+        assert_eq!((r.ready, r.queued), (1, 0));
     }
 }
