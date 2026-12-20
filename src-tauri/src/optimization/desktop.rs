@@ -1,5 +1,7 @@
 //! One read-only observation of the main desktop's project catalog. No
 //! renderer-supplied identifiers, repository access, dispatch or remote IPC.
+#[path = "desktop_attempts.rs"]
+pub(crate) mod attempts;
 #[path = "desktop_routing.rs"]
 mod bindings;
 
@@ -18,6 +20,7 @@ const FRESH_MS: u64 = 30_000;
 pub(crate) struct Counts {
     running: Option<u32>,
     queued: Option<u32>,
+    comparison: Option<attempts::Comparison>,
 }
 
 pub(crate) struct Catalog {
@@ -29,20 +32,36 @@ pub(crate) struct Catalog {
 /// generations, account identities and T208 records in one read snapshot.
 /// The thread status set comes from projects::status::RUNNING.
 pub(crate) fn metadata(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> {
+    // This store has no durable benchmark grants or historical meters.
+    // A project listing alone never authorizes a benchmark comparison.
+    metadata_with_attempts(db, running, &[])
+}
+
+/// For a trusted host with separately committed, explicitly authorized facts.
+/// Keep roster validation inside the same read as counts and routing.
+pub(crate) fn metadata_with_attempts(
+    db: &Connection,
+    running: &[&str],
+    batches: &[attempts::Measurements<'_>],
+) -> rusqlite::Result<Catalog> {
     // Also support callers already holding a transaction, without ever
     // committing or rolling back their work.
     let transaction = db
         .is_autocommit()
         .then(|| db.unchecked_transaction())
         .transpose()?;
-    let catalog = read_catalog(db, running)?;
+    let catalog = read_catalog(db, running, batches)?;
     if let Some(read) = transaction {
         read.commit()?;
     }
     Ok(catalog)
 }
 
-fn read_catalog(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> {
+fn read_catalog(
+    db: &Connection,
+    running: &[&str],
+    batches: &[attempts::Measurements<'_>],
+) -> rusqlite::Result<Catalog> {
     let mut query = db.prepare(
         "WITH catalog AS MATERIALIZED (
              SELECT id FROM projects ORDER BY id LIMIT ?1
@@ -66,6 +85,7 @@ fn read_catalog(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> 
         let counts = projects.entry(id).or_insert(Counts {
             running: complete.then_some(0),
             queued: complete.then_some(0),
+            comparison: None,
         });
         match status.as_deref() {
             Some(s) if running.contains(&s) => counts.running = counts.running.map(|x| x + n),
@@ -80,6 +100,22 @@ fn read_catalog(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> 
         }
     }
     let routes = if complete && !projects.is_empty() && projects.len() <= MAX_PROJECTS {
+        if batches.len() <= MAX_PROJECTS {
+            for (id, counts) in &mut projects {
+                let mut matching = batches.iter().filter(|b| b.project == id);
+                if let (Some(batch), None) = (matching.next(), matching.next()) {
+                    // A single opaque project token cannot authorize two
+                    // different hosts to claim the same benchmark events.
+                    if !batches.iter().any(|other| {
+                        other.authorized
+                            && other.project != id
+                            && other.project_token == batch.project_token
+                    }) {
+                        counts.comparison = attempts::compare(db, batch);
+                    }
+                }
+            }
+        }
         bindings::read(db, running).ok()
     } else {
         None
@@ -137,12 +173,24 @@ pub(crate) fn capture(
         job_observations: None,
         simulation: None,
     };
-    Ok(match (rows.routes, started_at_ms, read_at_ms) {
-        (Some(routes), Some(start), Some(end)) if start <= end && end <= now_ms => {
-            routes.snapshot(host, start, end)
+    let Some((start, end)) = started_at_ms
+        .zip(read_at_ms)
+        .filter(|(a, b)| a <= b && *b <= now_ms)
+    else {
+        return Ok(snapshot_since(&host, started_at_ms));
+    };
+    let mut snapshot = match rows.routes {
+        Some(routes) => routes.snapshot(host, start, end),
+        None => snapshot_since(&host, started_at_ms),
+    };
+    if let Some(view) = &mut snapshot {
+        for (key, counts) in &rows.projects {
+            if let Some(pair) = &counts.comparison {
+                view.measured_attempts(alias(key), &pair.baseline, &pair.candidate);
+            }
         }
-        _ => snapshot_since(&host, started_at_ms),
-    })
+    }
+    Ok(snapshot)
 }
 
 #[cfg(test)]

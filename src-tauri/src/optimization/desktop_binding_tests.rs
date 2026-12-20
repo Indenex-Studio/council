@@ -3,7 +3,7 @@
 //! Keep the T191 host tables minimal so reads of private columns fail.
 use super::*;
 
-fn database() -> Connection {
+pub(super) fn database() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE projects(id TEXT PRIMARY KEY);

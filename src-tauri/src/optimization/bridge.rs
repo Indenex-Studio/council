@@ -133,6 +133,55 @@ struct ProjectDiagnostics {
     recommendations: Option<Vec<Recommendation>>,
 }
 
+/// A full independent observation window, including unsuccessful work.
+pub(super) struct MeasuredWindow {
+    pub(super) ms: u64,
+    pub(super) accepted: u64,
+}
+
+impl MeasuredWindow {
+    pub(super) fn new(ms: u64) -> Option<Self> {
+        (1..=100_000_000_000)
+            .contains(&ms)
+            .then_some(Self { ms, accepted: 0 })
+    }
+
+    fn present(&self, label: &str) -> Throughput {
+        Throughput {
+            label: throughput_label(label, self.ms),
+            completed: self.accepted,
+            tasks_per_hour: self.accepted as f64 * 3_600_000.0 / self.ms as f64,
+        }
+    }
+}
+
+impl OptimizationSnapshot {
+    pub(super) fn measured_attempts(
+        &mut self,
+        alias: u32,
+        baseline: &MeasuredWindow,
+        candidate: &MeasuredWindow,
+    ) {
+        if self.freshness != "fresh" {
+            return;
+        }
+        let id = format!("project-{alias}");
+        if let Some(project) = self.projects.iter_mut().find(|p| p.project_id == id) {
+            project.recent = Some(candidate.present("recent"));
+            project.cohort = Some(baseline.present("baseline"));
+        }
+    }
+}
+
+fn throughput_label(label: &str, window: u64) -> String {
+    let duration = if window % 60_000 == 0 {
+        format!("{} min", window / 60_000)
+    } else {
+        format!("{window} ms")
+    };
+    format!("Observed acceptances · {label} ({duration})")
+}
+
 #[derive(Serialize)]
 struct Throughput {
     label: String,
@@ -407,13 +456,8 @@ fn throughput(project: &Project<'_>) -> Option<(Throughput, Throughput)> {
         if stats["tasks"].as_u64()? * 2 != rows.len() as u64 {
             return None;
         }
-        let duration = if window % 60_000 == 0 {
-            format!("{} min", window / 60_000)
-        } else {
-            format!("{window} ms")
-        };
         Some(Throughput {
-            label: format!("Observed acceptances · {label} ({duration})"),
+            label: throughput_label(label, window),
             completed: stats["accepted"].as_u64()?,
             tasks_per_hour: stats["accepted_per_hour"].as_f64()?,
         })

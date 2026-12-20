@@ -1,3 +1,5 @@
+#[path = "desktop_attempt_tests.rs"]
+mod attempt_tests;
 #[path = "desktop_binding_tests.rs"]
 mod binding_tests;
 
