@@ -534,6 +534,8 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     // Older backups hold the other computer's approval choices; they never apply here.
     s.auto_approve = here.auto_approve.clone();
     s.github_confirm_writes = here.github_confirm_writes;
+    // Handing work off without anyone is a per-computer choice too.
+    s.autonomous_handoffs = here.autonomous_handoffs;
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.

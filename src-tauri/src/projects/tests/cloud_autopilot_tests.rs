@@ -28,6 +28,15 @@ fn push(root: &Path, work: &Path, file: &str) -> String {
     sha
 }
 
+/// Handoffs only drive workers started after the setting was turned on; the fixture starts its
+/// worker first, so turn the setting on and count the worker as started afterwards.
+fn enable_handoffs(st: &AppState, t: &Thread) {
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(st);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", rusqlite::params![t.id, now_ms()]).unwrap();
+}
+
 fn reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
     st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|r| autopilot::review_target(st, r).as_deref() == Some(t.id.as_str())).collect()
 }
@@ -59,7 +68,6 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&quiet, fs::Permissions::from_mode(0o700)).unwrap();
         let mut s = st.settings.write().unwrap();
-        s.autonomous_handoffs = true;
         s.notifications = false;
         s.claude_path = quiet.display().to_string();
     }
@@ -72,6 +80,7 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
     let work = root.join("cloud");
     git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
     fs::write(root.join("comparison"), "1").unwrap();
+    enable_handoffs(&st, &t);
 
     // Still working remotely: nothing happens even with a pushed checkpoint.
     let first = push(root, &work, "checkpoint");
@@ -124,20 +133,35 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
     autopilot::advance(&st, &sink, &t.id).await;
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
     let history = autopilot::history(&st, &t.id).unwrap();
-    assert_eq!(history.iter().filter(|(_, a, _)| a == "correct").count(), 1);
-    assert!(history.iter().any(|(sha, a, _)| sha == &second && a == "done"));
+    assert_eq!(history.iter().filter(|c| c.action == "correct").count(), 1);
+    assert!(history.iter().any(|c| c.sha == second && c.action == "done"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_cloud_worker_gets_one_manual_handoff_note() {
     let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
-    st.settings.write().unwrap().autonomous_handoffs = true;
+    enable_handoffs(&st, &t);
     for _ in 0..3 {
         autopilot::advance(&st, &sink, &t.id).await;
     }
     let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
     assert_eq!(notes, 1);
     assert!(reviewers(&st, &t).is_empty());
+    // The note's claim is complete, so a later pass never takes it over as a cut-off launch.
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=0 WHERE thread_id=?1 AND action='cloud-manual'", [&t.id]).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
+    assert_eq!(notes, 1, "the note is never repeated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_cloud_worker_started_before_handoffs_gets_no_note() {
+    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
+    st.store.conn().execute("UPDATE threads SET started_at=1 WHERE id=?1", [&t.id]).unwrap();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::advance(&st, &sink, &t.id).await;
+    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
+    assert_eq!(notes, 0, "turning handoffs on never sweeps existing work");
 }
 
 #[tokio::test(flavor = "multi_thread")]
