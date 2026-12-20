@@ -3,6 +3,49 @@
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// Strip device-local authority from a staged database before exporting it
+/// or replacing the live DB. Older snapshots can contain unused tickets even
+/// after the user has submitted or cancelled them on another timeline.
+pub(crate) fn sanitize_snapshot(path: &std::path::Path) -> Result<()> {
+    use rusqlite::OpenFlags;
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    // Only the main file is renamed. Never leave the invalidation in a WAL.
+    let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    ensure!(
+        mode == "delete",
+        "Cannot safely sanitize the backup database"
+    );
+    clear_authorizations(&mut db)
+}
+
+fn clear_authorizations(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    // Backups may predate the feature. Do not run migrations on the copy.
+    for table in ["auto_merge_draft", "auto_merge_consent"] {
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+            ensure!(
+                tx.query_row(
+                    &format!("SELECT NOT EXISTS(SELECT 1 FROM {table})"),
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )?,
+                "Backup contains auto-merge authority"
+            );
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn consent(c: &Connection, project: &str) -> Result<Option<String>> {
     Ok(c.query_row(
         "SELECT epoch FROM auto_merge_consent WHERE project=?",
@@ -121,8 +164,7 @@ pub(crate) fn pending(c: &Connection) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn future_only_revocable_and_one_shot() {
+    fn worker_db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         super::super::schema::migrate(&c).unwrap();
@@ -132,6 +174,60 @@ mod tests {
  VALUES('w','p','Worker','Test','codex','read_only','working','user','url');",
         )
         .unwrap();
+        c
+    }
+
+    #[test]
+    fn old_pending_snapshot_cannot_replay_after_submission_or_cancellation() {
+        for submitted in [false, true] {
+            let mut c = worker_db();
+            configure(&c, "p", "org/demo", "main", true).unwrap();
+            let epoch = consent(&c, "p").unwrap().unwrap();
+            let d = Draft {
+                epoch: &epoch,
+                url: "url",
+                sha: "a",
+                review: "r",
+                signoff: None,
+            };
+            d.record(&c, "w", true).unwrap();
+            c.execute_batch("SAVEPOINT pending_snapshot").unwrap();
+            if submitted {
+                d.claim(&c, "w").unwrap();
+            } else {
+                configure(&c, "p", "", "", false).unwrap();
+            }
+            assert!(pending(&c).unwrap().is_empty());
+            c.execute_batch("ROLLBACK TO pending_snapshot; RELEASE pending_snapshot")
+                .unwrap();
+            assert!(d.matches_pending(&c, "w").unwrap());
+            clear_authorizations(&mut c).unwrap();
+            clear_authorizations(&mut c).unwrap();
+            assert!(pending(&c).unwrap().is_empty());
+            assert!(consent(&c, "p").unwrap().is_none());
+            configure(&c, "p", "org/demo", "main", true).unwrap();
+            d.record(&c, "w", true).unwrap();
+            assert!(d.claim(&c, "w").is_err());
+            assert!(candidate(&c, "w", "url").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_cleanup_accepts_legacy_and_fails_closed_on_refused_deletion() {
+        clear_authorizations(&mut Connection::open_in_memory().unwrap()).unwrap();
+        let mut c = worker_db();
+        configure(&c, "p", "org/demo", "main", true).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER deny BEFORE DELETE ON auto_merge_consent
+            BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        assert!(clear_authorizations(&mut c).is_err());
+    }
+
+    #[test]
+    fn future_only_revocable_and_one_shot() {
+        let c = worker_db();
         assert!(consent(&c, "p").unwrap().is_none());
         assert!(configure(&c, "p", "other/demo", "main", true).is_err());
         configure(&c, "p", "org/demo", "main", true).unwrap();

@@ -183,6 +183,10 @@ GitHub before changing the target or pushing again. Turning off the project opti
 stops pending requests and leaves existing GitHub enrollments in place. If a
 submission times out, inspect GitHub. Council will not retry the write.
 
+Backups exclude auto-merge consent and pending requests. Restoring a backup or pulling
+a synced database also clears them, including from older backups. Opt in again on
+the desktop for future drafts. Check existing enrollments on GitHub.
+
 ## Artifacts
 
 Pages, documents, code, SVG, Mermaid diagrams and CSV tables, each with every version kept. Use

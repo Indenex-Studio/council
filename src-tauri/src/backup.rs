@@ -435,6 +435,9 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     if !pending.join("council.db").exists() {
         return Ok(None);
     }
+    // Also sanitize pre-fix backups. A failure must leave the live database
+    // untouched, for both manual restore and automatic startup sync.
+    crate::store::auto_merge::sanitize_snapshot(&pending.join("council.db"))?;
     // A sync pull replaces data that is already on GitHub (unchanged since its last sync), so only the
     // latest copy is kept; a restore the user chose keeps each previous state.
     let is_sync = pending.join(".sync").exists();
@@ -707,6 +710,23 @@ mod tests {
         assert!(!toml::to_string(&r).unwrap().contains("secret"));
     }
 
+    fn write_snapshot(path: &Path, marker: &str) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS marker(value TEXT); DELETE FROM marker;
+            CREATE TABLE IF NOT EXISTS auto_merge_consent(epoch TEXT);
+            CREATE TABLE IF NOT EXISTS auto_merge_draft(attempted INTEGER);
+            INSERT INTO auto_merge_consent VALUES('old');
+            INSERT INTO auto_merge_draft VALUES(0);").unwrap();
+        db.execute("INSERT INTO marker VALUES(?)", [marker]).unwrap();
+    }
+
+    fn assert_sanitized(path: &Path, marker: &str) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert!(db.query_row("SELECT value=? AND NOT EXISTS(SELECT 1 FROM auto_merge_draft)
+            AND NOT EXISTS(SELECT 1 FROM auto_merge_consent) FROM marker", [marker],
+            |r| r.get::<_, bool>(0)).unwrap());
+    }
+
     #[test]
     fn restore_swaps_data_and_keeps_secrets() {
         let t = tempfile::tempdir().unwrap();
@@ -722,14 +742,14 @@ mod tests {
 
         let pend = pending_dir(&p);
         fs::create_dir_all(pend.join("data/projects/p1/files")).unwrap();
-        fs::write(pend.join("council.db"), b"new").unwrap();
+        write_snapshot(&pend.join("council.db"), "new");
         fs::write(pend.join("data/projects/p1/files/b.txt"), b"new file").unwrap();
         let mut bs = redacted_settings(&cur);
         bs.user_name = "Restored".into();
         fs::write(pend.join("settings.toml"), toml::to_string(&bs).unwrap()).unwrap();
 
         let keep = apply_pending(&p).unwrap().unwrap();
-        assert_eq!(fs::read(p.db()).unwrap(), b"new");
+        assert_sanitized(&p.db(), "new");
         assert_eq!(fs::read(keep.join("council.db")).unwrap(), b"old");
         assert!(p.projects().join("p1/files/b.txt").exists());
         assert!(!p.projects().join("p1/files/a.txt").exists());
@@ -763,7 +783,7 @@ mod tests {
         sh(&other, &["init", "-q", "-b", "main"]);
         sh(&other, &["remote", "add", "origin", bare.to_str().unwrap()]);
         let commit = |text: &str, msg: &str| {
-            std::fs::write(other.join("council.db"), text).unwrap();
+            write_snapshot(&other.join("council.db"), text);
             let mut ls = Settings::default();
             ls.user_name = "From laptop".into();
             ls.device_name = "laptop".into();
@@ -796,7 +816,7 @@ mod tests {
 
         let second = commit("db v2", "Backup from laptop, 2");
         sync_on_start(&p, &here).unwrap();
-        assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2", "newer data pulled in");
+        assert_sanitized(&p.db(), "db v2");
         let s = load_state(&p);
         assert_eq!(s.base.as_deref(), Some(second.as_str()));
         assert_eq!(s.pulled.as_deref(), Some("Backup from laptop, 2"));
@@ -811,7 +831,7 @@ mod tests {
         save_state(&p, &s);
         let third = commit("db v3", "Backup from laptop, 3");
         sync_on_start(&p, &here).unwrap();
-        assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2");
+        assert_sanitized(&p.db(), "db v2");
         let c = load_state(&p).conflict.unwrap();
         assert_eq!((c.commit.as_str(), c.message.as_str(), c.first), (third.as_str(), "Backup from laptop, 3", false));
     }

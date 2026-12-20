@@ -65,11 +65,11 @@ impl Store {
         self.conn.lock().unwrap_or_else(|e| e.into_inner()).total_changes()
     }
 
-    /// A consistent copy of the whole database (for backups), written to a new file.
+    /// A consistent backup without local auto-merge consent or submission tickets.
     pub fn snapshot_to(&self, path: &std::path::Path) -> Result<()> {
         let p = path.to_str().context("backup path is not UTF-8")?;
         self.conn.lock().unwrap_or_else(|e| e.into_inner()).execute("VACUUM INTO ?1", [p])?;
-        Ok(())
+        auto_merge::sanitize_snapshot(path)
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -192,14 +192,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_is_a_full_copy() {
+    fn snapshot_preserves_data_but_excludes_local_auto_merge_authority() {
         let t = tempfile::tempdir().unwrap();
         let s = Store::open(&t.path().join("a.db")).unwrap();
         s.add_account(BackendKind::Claude, "Claude", None).unwrap();
+        s.conn().execute_batch("
+            INSERT INTO projects(id,name,github_repo,created_at) VALUES('p','Project','org/demo',1);
+            INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by)
+                VALUES('t','p','Worker','Task','codex','edit_in_worktree','idle','user');
+            INSERT INTO auto_merge_consent VALUES('p','local');
+            INSERT INTO auto_merge_draft VALUES('t','local','url','sha','review',NULL,0);
+        ").unwrap();
         let out = t.path().join("snap.db");
         s.snapshot_to(&out).unwrap();
         let c = Store::open(&out).unwrap();
         assert_eq!(c.accounts().unwrap().len(), s.accounts().unwrap().len());
+        assert_eq!(c.thread("t").unwrap(), s.thread("t").unwrap());
+        assert!(auto_merge::consent(&c.conn(), "p").unwrap().is_none());
+        assert!(auto_merge::pending(&c.conn()).unwrap().is_empty());
+        assert_eq!(auto_merge::pending(&s.conn()).unwrap(), ["t"]);
     }
 
     #[test]
