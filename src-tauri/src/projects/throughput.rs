@@ -47,6 +47,9 @@ pub(crate) enum Kind {
     Free,
     /// Marked done. Releases dependents.
     Done,
+    /// Council started. Startup recovery stops every local worker without a
+    /// status change, so no slot stays busy across it.
+    Restart,
 }
 
 impl Kind {
@@ -57,6 +60,7 @@ impl Kind {
             Kind::Busy => "busy",
             Kind::Free => "free",
             Kind::Done => "done",
+            Kind::Restart => "restart",
         }
     }
     fn parse(s: &str) -> Option<Self> {
@@ -66,6 +70,7 @@ impl Kind {
             "busy" => Kind::Busy,
             "free" => Kind::Free,
             "done" => Kind::Done,
+            "restart" => Kind::Restart,
             _ => return None,
         })
     }
@@ -146,6 +151,17 @@ pub(crate) fn observe(st: &AppState, t: &Thread, old: &str, new: &str) {
             return;
         }
     }
+}
+
+/// Call once at startup, alongside marking interrupted threads.
+pub(crate) fn restarted(c: &Connection, capacity: u32) -> Result<()> {
+    init(c)?;
+    c.execute(
+        "INSERT INTO throughput_events(at,project,thread,generation,kind,local,capacity)
+         VALUES (?,'','',0,'restart',1,?)",
+        params![crate::store::now_ms(), capacity],
+    )?;
+    Ok(())
 }
 
 /// A new queue entry has no status change of its own.
@@ -280,7 +296,7 @@ pub(crate) fn report(events: &[Event], from: i64, until: i64) -> Report {
                     }
                 }
             }
-            Kind::Busy | Kind::Free => {}
+            Kind::Busy | Kind::Free | Kind::Restart => {}
         }
     }
     r.ready_to_launch = Latency::of(ready_samples);
@@ -325,6 +341,7 @@ pub(crate) fn report(events: &[Event], from: i64, until: i64) -> Report {
             Kind::Free | Kind::Done => {
                 busy.remove(e.thread.as_str());
             }
+            Kind::Restart => busy.clear(),
             Kind::Queued => {}
         }
         if (from..=until).contains(&e.at) {
@@ -457,6 +474,15 @@ mod tests {
         assert_eq!((r.launches, r.cloud_launches), (0, 0));
         let r = report(&events, 0, 200);
         assert_eq!((r.launches, r.cloud_launches), (1, 1));
+    }
+
+    #[test]
+    fn restart_frees_every_local_slot() {
+        let events = vec![launch(0, "a", &[]), ev(0, "b", Kind::Busy), ev(40, "", Kind::Restart)];
+        let r = report(&events, 0, 100);
+        assert_eq!(r.busy_slot_ms, 80);
+        assert_eq!(r.busy_slots_now, 0);
+        assert_eq!(r.peak_busy_slots, 2);
     }
 
     #[test]

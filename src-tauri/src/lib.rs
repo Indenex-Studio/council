@@ -62,6 +62,9 @@ pub fn run() {
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
     let interrupted = store.mark_threads_interrupted().unwrap_or_default();
+    if let Err(e) = projects::throughput::restarted(&store.conn(), settings.max_workers) {
+        eprintln!("council: couldn't record a throughput restart: {e:#}");
+    }
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }

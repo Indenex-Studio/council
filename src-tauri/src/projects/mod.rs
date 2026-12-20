@@ -812,6 +812,8 @@ async fn dispatch_cloud_queue(st: &Arc<AppState>, sink: &Sink, queued: &Thread) 
     // checking capacity. Never repeat that external write on upgrade.
     let claim_issue = queued.started_at.is_none();
     let Some(thread) = st.store.claim_cloud_queue(id)? else { return Ok(()) };
+    // The claim moves the row to starting without a status change report.
+    throughput::observe(st, &thread, "queued", "starting");
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
     if let Err(e) = &result {
         let msg = format!("Cloud launch failed: {e:#}");
