@@ -264,8 +264,7 @@ async fn project_review_reads() {
     }
 }
 
-#[tokio::test]
-async fn persisted_owner_visual_signoff_gates_publication() {
+fn review_fixture(facts: Value) -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, mcp::Grant) {
     let (dir, st, sink, _, project) = super::tests::setup(true);
     {
         let mut settings = st.settings.write().unwrap();
@@ -280,20 +279,111 @@ async fn persisted_owner_visual_signoff_gates_publication() {
     let branch = "codex/art";
     git::git(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
     git::add_worktree(&repo, &wt, branch, "main").unwrap();
+    let accounts = st.store.accounts().unwrap();
+    let author = accounts.iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let reviewer = accounts.iter().find(|a| a.kind == BackendKind::Claude).unwrap();
     let t = st
         .store
-        .create_thread(&project.id, "Art", "Draw", "codex", "a", None, "edit_in_worktree", "user")
+        .create_configured_thread(
+            &project.id, "Art", "Draw", "codex", &author.id, None, "edit_in_worktree",
+            "user", "worker", &facts, &json!({}), false, false,
+        )
         .unwrap();
     st.store.reserve_branch(&t.id, &project, branch, "main").unwrap();
     st.store
         .set_thread_worktree(&t.id, wt.to_str().unwrap(), Some(branch), Some("main"))
         .unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    let seat = st.store.create_thread_kind(
+        &project.id, "Reviewer", "Review work", "claude", &reviewer.id,
+        None, "read_only", "user", "reviewer",
+    ).unwrap();
+    let grant = mcp::Grant {
+        owner: mcp::Owner::Reviewer,
+        project_id: project.id,
+        thread_id: seat.id,
+    };
+    (dir, st, sink, t, grant)
+}
+
+fn passing_review(t: &Thread, sha: &str) -> Value {
+    json!({"id":t.id, "passed":true, "summary":"Checked", "expected_sha":sha})
+}
+
+#[tokio::test]
+async fn missing_reviewer_cannot_record_a_verdict() {
+    let (_dir, st, _, t, reviewer) = review_fixture(json!({}));
+    let head = current_head(&st, &t).await.unwrap();
+    // A still-valid MCP grant cannot substitute for a deleted reviewer.
+    let token = st.grants.issue(reviewer.clone());
+    st.store.delete_thread(&reviewer.thread_id).unwrap();
+    let error = call(&st, &token, "record_review", passing_review(&t, &head), true).await;
+    assert!(error.contains("no thread with id") && error.contains(reviewer.thread_id.as_str()), "{error}");
+    assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"));
+    let blocked = review_gate(&st, &t).await.err().expect("missing reviewer passed the gate");
+    assert!(blocked.to_string().contains("No review yet"), "{blocked}");
+}
+
+#[tokio::test]
+async fn critical_publication_requires_two_distinct_reviewers_on_the_current_sha() {
+    let (dir, st, _, t, reviewer) = review_fixture(json!({"risk":"critical"}));
+    let expect_insufficient_reviews = || async {
+        let error = review_gate(&st, &t).await.err().expect("insufficient reviews accepted");
+        assert!(error.to_string().contains("two independent"), "{error}");
+    };
+    let first = st.grants.issue(reviewer.clone());
+    let seat = st.store.thread(&reviewer.thread_id).unwrap();
+    let worker_token = |account: &str| {
+        let worker = st.store.create_thread(
+            &t.project_id, "Review", "Inspect", "claude", account, None, "read_only", "user",
+        ).unwrap();
+        st.grants.issue(mcp::Grant {
+            owner: mcp::Owner::Worker,
+            project_id: t.project_id.clone(),
+            thread_id: worker.id,
+        })
+    };
+    let same_account = worker_token(seat.account_id.as_deref().unwrap());
+    let other = st.store.add_account(BackendKind::Claude, "Independent", Some(dir.path())).unwrap();
+    let second = worker_token(&other.id);
+    let old = current_head(&st, &t).await.unwrap();
+    for token in [&first, &same_account] {
+        call(&st, token, "record_review", passing_review(&t, &old), false).await;
+    }
+    expect_insufficient_reviews().await;
+    call(&st, &second, "record_review", passing_review(&t, &old), false).await;
+    assert_eq!(review_gate(&st, &t).await.unwrap().commit, old);
+
+    let wt = Path::new(t.worktree_path.as_deref().unwrap());
+    git::git(wt, &["commit", "--allow-empty", "-qm", "new revision"]).unwrap();
+    let head = current_head(&st, &t).await.unwrap();
+    assert_ne!(head, old);
+    expect_insufficient_reviews().await;
+    let before = st.store.items(&t.id, None).unwrap();
+    let stale = call(&st, &first, "record_review", passing_review(&t, &old), true).await;
+    assert!(stale.contains("branch moved"), "{stale}");
+    assert_eq!(st.store.items(&t.id, None).unwrap(), before);
+    call(&st, &first, "record_review", passing_review(&t, &head), false).await;
+    expect_insufficient_reviews().await;
+    call(&st, &second, "record_review", passing_review(&t, &head), false).await;
+    assert_eq!(review_gate(&st, &t).await.unwrap().commit, head);
+
+    // The latest pass is still valid, but its independent peer has disappeared.
+    st.store.delete_thread(&reviewer.thread_id).unwrap();
+    expect_insufficient_reviews().await;
+}
+
+#[tokio::test]
+async fn persisted_owner_visual_signoff_gates_publication() {
+    let (_dir, st, sink, t, reviewer) = review_fixture(json!({}));
+    let reviewer_account = st.store.thread(&reviewer.thread_id).unwrap().account_id.unwrap();
     st.store.set_thread_visual(&t.id, true).unwrap();
     let t = st.store.thread(&t.id).unwrap();
+    let wt = PathBuf::from(t.worktree_path.as_deref().unwrap());
     st.store
         .add_visual(crate::store::NewVisual {
             id: "preview",
-            project_id: &project.id,
+            project_id: &t.project_id,
             thread_id: Some(&t.id),
             kind: "final",
             caption: "Final",
@@ -305,30 +395,12 @@ async fn persisted_owner_visual_signoff_gates_publication() {
         .unwrap();
     let worker = mcp::Grant {
         owner: mcp::Owner::Worker,
-        project_id: project.id.clone(),
+        project_id: t.project_id.clone(),
         thread_id: t.id.clone(),
-    };
-    let reviewer_account = st.store.accounts().unwrap().into_iter()
-        .find(|a| a.kind == BackendKind::Claude).unwrap();
-    let seat = st.store.create_thread_kind(
-        &project.id, "Reviewer", "Review visuals", "claude", &reviewer_account.id,
-        None, "read_only", "user", "reviewer",
-    ).unwrap();
-    let reviewer = mcp::Grant {
-        owner: mcp::Owner::Reviewer,
-        project_id: project.id.clone(),
-        thread_id: seat.id,
     };
     let record = || async {
         let sha = current_head(&st, &t).await.unwrap();
-        mcp::tools::call(
-            &st,
-            &reviewer,
-            "record_review",
-            &json!({"id": t.id, "passed": true, "summary": "Checked", "expected_sha": sha}),
-        )
-        .await
-        .unwrap();
+        mcp::tools::call(&st, &reviewer, "record_review", &passing_review(&t, &sha)).await.unwrap();
     };
     let args = json!({"question":"Approve this final?", "images":["preview"]});
     let answer = |choice: &'static str, move_before_answer: bool| {
@@ -358,7 +430,7 @@ async fn persisted_owner_visual_signoff_gates_publication() {
     assert_eq!(approved.answer.as_deref(), Some("Approve"));
     assert_eq!(st.store.visual("preview").unwrap().status, "approved");
     let approval = review_gate(&st, &t).await.unwrap();
-    assert_eq!(approval.review.data.unwrap()["by_account"], reviewer_account.id);
+    assert_eq!(approval.review.data.unwrap()["by_account"], reviewer_account);
 
     let rejected = answer("Request changes", false).await;
     assert_eq!(rejected.answer.as_deref(), Some("Request changes"));
