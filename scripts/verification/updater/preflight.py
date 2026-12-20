@@ -36,26 +36,31 @@ class Release:
     public_key: bytes
 
 
-def read_release(root=ROOT):
+def source(name):
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def read_release(read=source):
     """Read the five files staged by scripts/release.sh, including both lockfiles."""
-    tauri = root / "src-tauri"
-    config = json.loads((tauri / "tauri.conf.json").read_bytes())
-    npm = json.loads((root / "package-lock.json").read_bytes())
-    cargo = tomllib.loads((tauri / "Cargo.toml").read_text())["package"]
-    packages = tomllib.loads((tauri / "Cargo.lock").read_text())["package"]
+    config = json.loads(read("src-tauri/tauri.conf.json"))
+    npm = json.loads(read("package-lock.json"))
+    cargo = tomllib.loads(read("src-tauri/Cargo.toml"))
+    packages = tomllib.loads(read("src-tauri/Cargo.lock"))["package"]
+    if cargo["package"]["name"] != "council" or not any(b["name"] == "council" for b in cargo["bin"]):
+        raise ValueError("expected the council package and executable")
     expected = config["version"]
     version(expected)
     versions = {
-        "package.json": json.loads((root / "package.json").read_bytes())["version"],
+        "package.json": json.loads(read("package.json"))["version"],
         "package-lock.json": npm["version"],
         "package-lock.json packages['']": npm["packages"][""]["version"],
-        "Cargo.toml": cargo["version"],
+        "Cargo.toml": cargo["package"]["version"],
     }
     for source, actual in versions.items():
         if actual != expected:
             raise ValueError(f"{source} has {actual!r}, tauri.conf.json has {expected!r}")
     locked = [p["version"] for p in packages if p["name"] == "council"]
-    if cargo["name"] != "council" or locked != [expected]:
+    if locked != [expected]:
         raise ValueError(f"expected one council {expected} in Cargo.lock, found {locked}")
 
     updater = config["plugins"]["updater"]
@@ -63,8 +68,10 @@ def read_release(root=ROOT):
         raise ValueError("updater endpoint differs from the Council release channel")
     key = base64.b64decode(updater["pubkey"], validate=True)
     lines = key.splitlines()
-    if len(lines) != 2 or not lines[0].startswith(b"untrusted comment:") or not lines[1]:
+    if len(lines) != 2 or not lines[0].startswith(b"untrusted comment:"):
         raise ValueError("missing Minisign public key")
+    if len(base64.b64decode(lines[1], validate=True)) != 42:
+        raise ValueError("invalid Minisign public key length")
     return Release(expected, key)
 
 
@@ -88,13 +95,21 @@ def verify_signature(public_key, signature, binary):
     return "verified" if result.returncode == 0 else "rejected"
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous manifest field")
+    return fields
+
+
 def preflight(release, tag, assets, *, current, ready=None):
     """Compare a synthetic workflow out/ tree with running and pending-restart versions."""
     installed = ready if ready is not None else current
-    if version(installed) < version(current):
+    floor = version(installed)
+    if floor < version(current):
         raise ValueError("ready version precedes the running version")
     report = {
-        "current": current, "ready": ready, "tag": tag,
+        "current": current, "ready": ready, "tag": tag, "retain": installed,
         "rollback": {"automatic": False, "manual_tag": f"v{current}"},
         "signature": "not_checked",
     }
@@ -104,7 +119,7 @@ def preflight(release, tag, assets, *, current, ready=None):
         if not assets.get(name):
             return dict(report, error=f"missing_asset:{name}")
     try:
-        manifest = json.loads(assets["latest.json"])
+        manifest = json.loads(assets["latest.json"], object_pairs_hook=unique_fields)
     except ValueError:
         return dict(report, error="invalid_manifest")
     if not isinstance(manifest, dict) or manifest.get("version") != release.version:
@@ -116,11 +131,11 @@ def preflight(release, tag, assets, *, current, ready=None):
     if not isinstance(platform, dict) or platform.get("url") != f"{RELEASES}/download/{tag}/{BINARY}":
         return dict(report, error="asset_url_mismatch")
 
-    candidate, floor = version(release.version), version(installed)
+    candidate = version(release.version)
     if candidate < floor:
-        return dict(report, error="rollback_candidate", retain=installed)
+        return dict(report, error="rollback_candidate")
     if candidate == floor:
-        return dict(report, error="already_ready" if ready == release.version else "stale", retain=installed)
+        return dict(report, error="already_ready" if ready == release.version else "stale")
 
     signature = platform.get("signature")
     if not isinstance(signature, str) or not signature.strip():
@@ -131,5 +146,8 @@ def preflight(release, tag, assets, *, current, ready=None):
         decoded = base64.b64decode(signature, validate=True)
     except ValueError:
         return dict(report, error="invalid_signature_encoding")
-    status = verify_signature(release.public_key, decoded, assets[BINARY])
+    try:
+        status = verify_signature(release.public_key, decoded, assets[BINARY])
+    except (OSError, subprocess.TimeoutExpired):
+        status = "verifier_error"
     return dict(report, signature=status, error=None if status == "verified" else f"signature_{status}")
