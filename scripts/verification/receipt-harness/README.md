@@ -77,3 +77,47 @@ timeout 30s python3 -B scripts/verification/receipt-harness/test_run.py -v
 
 These tests create a tiny local Git tree and simulate Cargo and libtest.
 They check cleanup, failure and zero-test handling without compiling Rust.
+
+## Isolated eligibility interoperability fixture
+
+Run only the four T217 → T202 → T225 cases from a checkout containing the pinned
+Git objects and the offline prerequisites above.
+
+```sh
+python3 -B scripts/verification/receipt-harness/interop.py
+```
+
+For a separate local Git object store, append `--repo /path/to/council.git`.
+With no Rust installation, append `--check-only` to verify the pins, stage the
+crate, compare the mock inputs against T217's golden result and reject five
+deliberately mismatched inputs. A `fixture_consistent` result leaves
+`execution_seconds` null. Only the Rust command can report four tests passed.
+
+This entry point uses the exact execution and evidence commits and lock above.
+It omits T216. The frozen T225 module is
+`src-tauri/src/optimization/eligibility.rs` at
+`469a6f05e791464e929877cc6455165084c5ef75`, blob
+`ce96a86deebbd99f52a50dd8cb1dc6bd562766b8`. Its application lock blob
+`ff5bf64ff8acae75d7ca167daeb8c24dbf7bd85c` is checked separately.
+Eligibility uses only the standard library. The original dependency pins and
+the original `run.py` test selection remain unchanged.
+
+* `interop.json` supplies a mock repository, revisions, protected policy bytes,
+  expected output, clock and distinct actors. The mock executor principal is
+  assigned before launch independently of the result's executor label.
+* Inside T217's single-use handoff, a test-only accessor in scratch reads the
+  completion and expiry parsed by T202 from the original bytes. They must match
+  the receipt completion and the pre-execution grant expiry. T225 receives the
+  derived Unix millisecond deadline.
+* T202 first evaluates with no approval. The aggregate alone leaves T225
+  requiring existing CI. The second evaluation uses a separate synthetic
+  approval with the same aggregate and deadline supplied to T225. Only a
+  complete ready result projects to T225's ready evidence.
+* The matched fixture expects `ShadowReady` with an in-memory mock journal.
+  Controls change the repository, policy, receipt binding, principal, timing,
+  approval and artifact. Each negative observation must leave the journal empty.
+
+The runner selects four exact test names and requires 52 filtered tests.
+No previous unit or handoff suite runs. Mock review records, CI availability,
+identity, approval and storage exercise the interfaces only. They establish
+no authenticated production identity, durable decision or publication right.
