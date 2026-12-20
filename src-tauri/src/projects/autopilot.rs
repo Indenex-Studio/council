@@ -20,8 +20,15 @@
 //! cannot skip or repeat a handoff.
 //!
 //! The setting changes nothing else: approval answers (`auto_approve`, including Everything),
-//! permission profiles, publication gates and visual sign-offs are unchanged. Cloud workers,
-//! visual work and the explicit single-use review handoff stay with the coordinator and the user.
+//! permission profiles, publication gates and visual sign-offs are unchanged. Visual work and the
+//! explicit single-use review handoff stay with the coordinator and the user.
+//!
+//! Codex cloud workers follow the same lifecycle once their remote turn has completed. Their
+//! head is the branch on GitHub (the same evidence `record_review` and publication check). Council
+//! fetches that exact commit into the project's local repository and starts a *local* read-only
+//! reviewer on it, because a read-only sandbox can't be verified remotely. Corrections go back to
+//! the same cloud session. Claude Code cloud sessions report no reliable end of turn, so Council
+//! tells the user once that their review and completion stay manual.
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
@@ -193,16 +200,26 @@ pub(crate) fn decide(f: &Facts) -> Step {
     Step::Review { count: f.required - accounts.len() }
 }
 
-/// Workers this module drives: local edit workers with their own branch.
+/// Workers this module drives: edit workers with their own branch, either local (with their
+/// worktree) or a Codex cloud task with a confirmed session.
 fn eligible(t: &Thread) -> bool {
     t.kind == "worker"
-        && !t.cloud
         && !t.visual
         && t.created_by != ORIGIN
         && t.created_by != crate::orchestration::review_host::OWNER_REVIEW
         && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push")
         && t.branch.is_some()
-        && t.worktree_path.is_some()
+        && if t.cloud { codex_cloud(t) } else { t.worktree_path.is_some() }
+}
+
+fn codex_cloud(t: &Thread) -> bool {
+    t.cloud && t.backend == "codex" && t.session_id.is_some()
+}
+
+/// A Codex cloud task's remote turn has finished. An idle thread whose stream merely ended (or
+/// that was restored without a completed turn) may still be working remotely.
+fn cloud_turn_completed(t: &Thread) -> bool {
+    t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && m.recovery.is_none())
 }
 
 /// The worker a reviewer started by this module reviews: from its task facts, or from the step
@@ -230,6 +247,30 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let head = git::git(wt, &["rev-parse", "HEAD"])?.trim().to_string();
     let ahead = git::git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse::<u64>().unwrap_or(0) > 0;
     let dirty = git::is_dirty(wt)?;
+    facts_at(st, t, t.status == "idle", head, ahead, dirty)
+}
+
+/// A Codex cloud worker's facts: its pushed branch on GitHub. It counts as idle only once its
+/// remote turn has completed; uncommitted remote work is invisible, so it is never "dirty".
+async fn cloud_facts(st: &AppState, t: &Thread) -> Result<Facts> {
+    let idle = t.status == "idle" && cloud_turn_completed(t);
+    if !idle {
+        return facts_at(st, t, false, String::new(), false, false);
+    }
+    let project = st.store.project(&t.project_id)?;
+    let Some(head) = super::cloud::remote_head(st, &project, t).await? else {
+        return facts_at(st, t, true, String::new(), false, false);
+    };
+    anyhow::ensure!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid cloud branch head");
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    let base = t.base.as_deref().context("Missing cloud base")?;
+    let path = format!("repos/{repo}/compare/{base}...{head}");
+    let ahead_by = crate::github::gh(st, &["api", &path, "-q", ".ahead_by"].map(String::from)).await?;
+    let ahead = ahead_by.trim().parse::<u64>().context("Unexpected GitHub comparison")? > 0;
+    facts_at(st, t, true, head, ahead, false)
+}
+
+fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, dirty: bool) -> Result<Facts> {
     let items = st.store.items(&t.id, None)?;
     // A reviewer claim whose launch never saved its thread (Council exited mid-launch) is given
     // back, so it neither blocks the worker forever nor counts as a started reviewer.
@@ -259,7 +300,7 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
     Ok(Facts {
-        idle: t.status == "idle",
+        idle,
         head: head.clone(),
         ahead,
         dirty,
@@ -282,6 +323,12 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
     }
+    if super::claude_cloud::applies(&t) && t.kind == "worker" && t.status != "done" && t.created_by != ORIGIN {
+        if claim(st, &t.id, "", "cloud-manual", None).unwrap_or(false) {
+            super::note(st, sink, &t.id, "Council can't tell when a Claude Code cloud session has finished, so it won't review or complete this worker by itself. Confirm completion in Claude, then start a review and mark it done as usual.");
+        }
+        return;
+    }
     if !eligible(&t) || t.status == "done" {
         return;
     }
@@ -291,11 +338,15 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
 }
 
 async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
-    // Marked done (and its files moved) by a concurrent pass since this thread was read.
-    if !t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
-        return Ok(());
-    }
-    let f = tokio::task::block_in_place(|| local_facts(st, t))?;
+    let f = if t.cloud {
+        cloud_facts(st, t).await?
+    } else {
+        // Marked done (and its files moved) by a concurrent pass since this thread was read.
+        if !t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
+            return Ok(());
+        }
+        tokio::task::block_in_place(|| local_facts(st, t))?
+    };
     let head = f.head.clone();
     match decide(&f) {
         Step::Wait => {}
@@ -340,10 +391,18 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
-                let mut text = format!(
-                    "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, and commit. Council will send the new commit for review again.\n",
-                    &head[..8]
-                );
+                let mut text = if t.cloud {
+                    format!(
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
+                        &head[..8],
+                        t.branch.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, and commit. Council will send the new commit for review again.\n",
+                        &head[..8]
+                    )
+                };
                 for finding in &findings {
                     text.push_str(&format!("\n- {finding}"));
                 }
@@ -453,9 +512,13 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
 }
 
 async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account) -> Result<Thread> {
-    let base = t.base.clone().unwrap_or_else(|| "main".into());
+    let mut base = t.base.clone().unwrap_or_else(|| "main".into());
     let branch = t.branch.clone().unwrap_or_default();
     let repo = project.repo_path.clone().unwrap_or_default();
+    if t.cloud {
+        let repo = project.repo_path.as_deref().context("A cloud worker's review runs on this computer, so the project needs its local repository (Project → Settings)")?;
+        base = tokio::task::block_in_place(|| fetch_cloud_commit(Path::new(repo), t, head))?;
+    }
     let task = format!(
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
@@ -497,6 +560,20 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
     }
 }
 
+/// Bring a cloud worker's pushed commit (and its base) into the project's local repository, under
+/// Council's own refs, so a local read-only reviewer can inspect that exact commit. Returns the
+/// base commit to diff against. The commit is content-addressed, so the source remote doesn't
+/// matter as long as the fetched SHA is the one GitHub reported.
+fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
+    let branch = t.branch.as_deref().context("Missing cloud branch")?;
+    let base = t.base.as_deref().context("Missing cloud base")?;
+    let refs = format!("refs/council/review/{}", t.id);
+    git::git(repo, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{refs}/head"), &format!("+refs/heads/{base}:{refs}/base")])
+        .context("Council could not fetch the cloud worker's branch into the local repository")?;
+    git::git(repo, &["cat-file", "-e", &format!("{head}^{{commit}}")]).context("The fetched branch doesn't contain the commit GitHub reported; it may have moved")?;
+    Ok(git::git(repo, &["rev-parse", "--verify", &format!("{refs}/base^{{commit}}")])?.trim().to_string())
+}
+
 /// One pass over every non-done worker. Runs on each heartbeat tick, so the lifecycle continues
 /// after a restart or a missed status event.
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
@@ -506,7 +583,9 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
-        for t in threads.into_iter().filter(|t| t.kind == "worker" && t.status == "idle") {
+        // Claude cloud workers are visited only for their one-time manual-handoff note.
+        let visit = |t: &Thread| t.status == "idle" || (super::claude_cloud::applies(t) && t.status == "cloud_pending");
+        for t in threads.into_iter().filter(|t| t.kind == "worker" && visit(t)) {
             advance(st, sink, &t.id).await;
         }
     }

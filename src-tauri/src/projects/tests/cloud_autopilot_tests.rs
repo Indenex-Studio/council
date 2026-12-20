@@ -1,0 +1,144 @@
+//! Autonomous handoffs for cloud workers: a Codex cloud worker's pushed commit is reviewed
+//! locally, a failure goes back to the same cloud session, the corrected push is reviewed again,
+//! and a pass marks it done. Claude Code cloud sessions are left to the user with one note.
+use super::*;
+use crate::store::CloudMonitor;
+use std::fs;
+
+fn completed_turn(st: &AppState, t: &Thread) {
+    let monitor = CloudMonitor { state: "completed".into(), ..Default::default() };
+    st.store
+        .conn()
+        .execute(
+            "UPDATE threads SET status='idle', cloud_monitor=?2 WHERE id=?1",
+            rusqlite::params![t.id, serde_json::to_string(&monitor).unwrap()],
+        )
+        .unwrap();
+}
+
+/// Push a new commit to the worker's branch on the fake "GitHub" (a bare origin) and report it as
+/// the branch head.
+fn push(root: &Path, work: &Path, file: &str) -> String {
+    fs::write(work.join(file), file).unwrap();
+    git::git(work, &["add", "."]).unwrap();
+    git::git(work, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", file]).unwrap();
+    git::git(work, &["push", "-q", "origin", "HEAD:refs/heads/codex/work"]).unwrap();
+    let sha = git::git(work, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    fs::write(root.join("head"), &sha).unwrap();
+    sha
+}
+
+fn reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
+    st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|r| autopilot::review_target(st, r).as_deref() == Some(t.id.as_str())).collect()
+}
+
+/// `record_review` also hands the verdict on in the background, so a step may finish just after
+/// the test's own pass returns.
+async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn verdict(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, sha: &str, passed: bool, summary: &str) {
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id.clone(), project_id: t.project_id.clone() };
+    let args = json!({"id":t.id, "passed":passed, "summary":summary, "expected_sha":sha});
+    crate::mcp::tools::call(st, &grant, "record_review", &args).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    // Local reviewers stay in their turn until the test records their verdicts.
+    let quiet = root.join("quiet-reviewer");
+    fs::write(&quiet, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&quiet, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut s = st.settings.write().unwrap();
+        s.autonomous_handoffs = true;
+        s.notifications = false;
+        s.claude_path = quiet.display().to_string();
+    }
+    // The project's local clone and the fake GitHub it fetches from.
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+    let work = root.join("cloud");
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    fs::write(root.join("comparison"), "1").unwrap();
+
+    // Still working remotely: nothing happens even with a pushed checkpoint.
+    let first = push(root, &work, "checkpoint");
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty(), "a running cloud turn is never reviewed");
+
+    // The remote turn completes: one local read-only reviewer on the exact pushed commit.
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    let started = reviewers(&st, &t);
+    assert_eq!(started.len(), 1, "exactly one reviewer: {:?} {:?}", started.iter().map(|r| (&r.status, &r.error)).collect::<Vec<_>>(), autopilot::history(&st, &t.id));
+    let r1 = &started[0];
+    assert!(!r1.cloud && r1.profile == "read_only", "the reviewer runs locally and read-only");
+    assert!(r1.task.contains(&first), "{}", r1.task);
+    let fetched = git::git(&repo, &["rev-parse", &format!("refs/council/review/{}/head", t.id)]).unwrap();
+    assert_eq!(fetched.trim(), first, "the reviewed commit is in the local repository");
+
+    // A failure goes back to the same cloud session as a queued follow-up.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+    verdict(&st, r1, &t, &first, false, "The parser drops trailing input.").await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    let asked = || st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("independent review of your commit"));
+    eventually("the correction request", asked).await;
+    let followups: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("independent review of your commit")).collect();
+    assert_eq!(followups.len(), 1, "one correction request");
+    assert!(followups[0].text.contains("drops trailing input") && followups[0].text.contains("push to `codex/work`"), "{}", followups[0].text);
+    assert!(followups[0].status.as_deref().is_some_and(|s| s.starts_with("cloud_")), "{:?}", followups[0].status);
+    st.workers.lock().await.remove(&t.id);
+
+    // The corrected push is reviewed again by a fresh reviewer and its pass completes the worker.
+    let second = push(root, &work, "fix");
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let started = reviewers(&st, &t);
+    assert_eq!(started.len(), 2, "a fresh reviewer for the corrected commit");
+    let r2 = started.iter().find(|r| r.id != r1.id).unwrap();
+    assert!(r2.task.contains(&second));
+    verdict(&st, r2, &t, &second, true, "Checked the parser and its tests.").await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    let history = autopilot::history(&st, &t.id).unwrap();
+    assert_eq!(history.iter().filter(|(_, a, _)| a == "correct").count(), 1);
+    assert!(history.iter().any(|(sha, a, _)| sha == &second && a == "done"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_cloud_worker_gets_one_manual_handoff_note() {
+    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    for _ in 0..3 {
+        autopilot::advance(&st, &sink, &t.id).await;
+    }
+    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
+    assert_eq!(notes, 1);
+    assert!(reviewers(&st, &t).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_handoffs_stay_off_with_the_setting() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
+    fs::write(d.path().join("comparison"), "1").unwrap();
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty());
+    assert!(autopilot::history(&st, &t.id).unwrap().is_empty());
+}
