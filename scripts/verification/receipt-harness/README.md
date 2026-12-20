@@ -78,6 +78,79 @@ timeout 30s python3 -B scripts/verification/receipt-harness/test_run.py -v
 These tests create a tiny local Git tree and simulate Cargo and libtest.
 They check cleanup, failure and zero-test handling without compiling Rust.
 
+## T229 outer handoff
+
+For this target use the reviewed `council.shadow.v1` adapter from T214
+`beab3dc043bea1876646ff53ac607a363ee48b2e`. The harness verifies the
+`SHADOW.md`, script, local imports and example blobs in `shadow_handoff.py`.
+It stages the scripts in a private directory outside the candidate. Never
+run a candidate copy or give a worker access to this directory.
+
+| Request pin | Value |
+| --- | --- |
+| Repository | `Indenex-Studio/council` |
+| Base and sole parent | `c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34` |
+| Source and fast-forward integration commit | `f0182ad1004d7389a40914137f0d1154fd5c6a6a` |
+| Expected tree | `385db68ae4b73be71bec5010d9935b480f521e1c` |
+| Fixture revision and synthetic reports | `null` and `[]` |
+
+The published T208 example shares this tree but has different source and
+integration pins. Never reuse its response. The default command below
+inspects local Git metadata and blob identity once. It withholds all control
+digests, launches no recipe and prints only a redacted diagnostic. Exit 2
+means a verified deferral. Exit 1 means no verified observation. The target
+repository must have complete history. Omit `--target-repo` if both Git
+stores are the same.
+
+```sh
+python3 -I -B scripts/verification/receipt-harness/shadow_handoff.py --repo /path/to/pins.git --target-repo /path/to/studio.git
+```
+
+### Host integration
+
+Use `shadow_handoff.prepare(repo, work)` for the trusted scratch crate,
+keeping its private directory intact until the observation ends. The
+outer adapter retains the earlier v1 and lock pins. It uses Linux
+`/usr/bin/python3` in isolated mode. No JSON field supplies host authority.
+
+1. Call `shadow::inspect` with the trusted absolute repository path and
+   independent protected policy, environment, toolchain and dependency
+   digests. Pass `None` when any is unavailable. The reviewed command
+   receives the fixed request over stdin. Its response must match every
+   target pin, exit status, control diagnostic, gate and fallback field.
+2. The T214 revision leaves CodeQL applicability unknown for T229. This
+   requires existing CI and review even with four digests. A different
+   response alone cannot change this rule. Establishing applicability and
+   authenticating the exact CodeQL context remain host work.
+3. For an eligible inspection, `Inspection::plan()` borrows the exact UTF-8
+   object token inside the response. Preserve that byte sequence including
+   indentation and escapes. Never reconstruct the standalone plan by
+   formatting JSON or appending a newline. The envelope carries no results.
+4. After the wait, independently refresh controls and the locked host
+   snapshot. Consume the inspection once with `Inspection::evaluate`, the
+   submitted bare plan, separate original result slices and the trusted
+   inputs described below. A deferral or mismatch invalidates the proposed
+   plan while still delivering independent failures to the existing bridge.
+   Never substitute a cached plan or infer authority from synthetic reports.
+
+### Isolated selectors
+
+These commands use pinned local sources. Neither inspects or tests T229.
+
+```sh
+python3 -I -B scripts/verification/receipt-harness/test_shadow_handoff.py --repo /path/to/pins.git
+python3 -I -B scripts/verification/receipt-harness/shadow_handoff.py --tests --repo /path/to/pins.git --scratch /dev/shm
+```
+
+The first runs eight Python response fixtures. The positive byte extraction
+case uses a distinct mock target and profile. The second requires cached Rust
+tools, an executable RAM mount and the earlier bridge pins. It selects only
+`shadow::tests::exact_plan_and_separate_results` and
+`shadow::tests::missing_profile_preserves_authenticated_failure`, with
+66 earlier tests filtered. These fixtures exercise data transport and
+failure handling only. The harness supplies no live executor, authenticated
+review or approval, protected registry or production journal.
+
 ## T214 runtime evidence bridge
 
 The offline host calls one Rust entrypoint in the staged crate. Only the two
