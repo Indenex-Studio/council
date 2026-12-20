@@ -238,7 +238,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
     }
 
     let mut review_stmt = db.prepare(
-        "SELECT data,status,created_at FROM thread_items WHERE thread_id=? AND kind='review' ORDER BY rowid",
+        "SELECT data,status,created_at,text FROM thread_items WHERE thread_id=? AND kind='review' ORDER BY rowid",
     )?;
     let mut edges = Vec::new();
     let mut summary = Summary { max_workers, local_running_all, ..Default::default() };
@@ -260,9 +260,9 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
 
         let (mut passed, mut failed, mut latest) = (0, 0, None);
         for v in review_stmt.query_map([&r.id], |x| {
-            Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<String>>(1)?, x.get::<_, i64>(2)?))
+            Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<String>>(1)?, x.get::<_, i64>(2)?, x.get::<_, String>(3)?))
         })? {
-            let (data, status, at) = v?;
+            let (data, status, at, text) = v?;
             let d: Value = data.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
             if d["invalidated"] == true {
                 continue;
@@ -272,7 +272,8 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
             latest = Some(Verdict {
                 passed: ok,
                 commit: d["commit"].as_str().map(str::to_owned),
-                summary: d["summary"].as_str().unwrap_or_default().to_owned(),
+                // record_review stores the summary as the item text.
+                summary: text,
                 by_thread: d["by_thread"].as_str().map(str::to_owned),
                 at,
             });
@@ -281,13 +282,14 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         let mine = reviewers.get(r.id.as_str()).map(Vec::as_slice).unwrap_or_default();
         let reviewers_active = mine.iter().any(|x| matches!(x.status.as_str(), "queued" | "starting" | "working" | "waiting_for_you"));
         let st = stage(&r.status, !blocked_by.is_empty(), review_of.is_some(), reviewers_active, latest.as_ref());
-        // When the last prerequisite finished, or when the task was made.
+        // The later of when the last prerequisite finished and when the task
+        // itself was queued: a task made after its prerequisites waits from then.
         let ready_since = (st == "ready").then(|| {
             dependencies
                 .iter()
                 .filter_map(|d| by_id.get(d.as_str()).and_then(|t| t.updated_at))
+                .chain(r.updated_at)
                 .max()
-                .or(r.updated_at)
                 .unwrap_or(now)
         });
 
@@ -412,7 +414,7 @@ mod tests {
         status(&store, &free, "queued");
         status(&store, &review, "working");
         status(&store, &elsewhere, "working");
-        store.add_item(&base, "review", "", "", Some(&json!({"passed":false,"commit":"abc","summary":"Missing test","by_thread":review})), Some("failed"), None).unwrap();
+        store.add_item(&base, "review", "Reviewer", "Missing test", Some(&json!({"passed":false,"commit":"abc","by_thread":review})), Some("failed"), None).unwrap();
 
         let s = snapshot(&store.conn(), &p.id, 3, "all", 1_000).unwrap();
         let stage_of = |id: &str| s.tasks.iter().find(|t| t.id == id).unwrap().stage;
@@ -434,7 +436,7 @@ mod tests {
         assert_eq!(s.summary.awaiting_correction, 1);
 
         // Correction passes review, the base is marked done, and its dependent is released.
-        store.add_item(&base, "review", "", "", Some(&json!({"passed":true,"commit":"def","summary":"Good","by_thread":review})), Some("passed"), None).unwrap();
+        store.add_item(&base, "review", "Reviewer", "Good", Some(&json!({"passed":true,"commit":"def","by_thread":review})), Some("passed"), None).unwrap();
         status(&store, &review, "idle");
         let s = snapshot(&store.conn(), &p.id, 3, "all", 2_000).unwrap();
         assert_eq!(s.tasks.iter().find(|t| t.id == base).unwrap().stage, "verified");
@@ -443,6 +445,14 @@ mod tests {
         let n = s.tasks.iter().find(|t| t.id == next).unwrap();
         assert_eq!((n.stage, n.blocked_by.len()), ("ready", 0));
         assert!(n.ready_since.is_some());
+
+        // Queued long after its prerequisite finished: it waits from its own queueing.
+        let late = task(&store, &p.id, &a, "Late", "edit_in_worktree");
+        facts(&store, &late, json!({"dependencies":[base]}));
+        store.conn().execute("UPDATE threads SET updated_at=10 WHERE id=?", [&base]).unwrap();
+        store.conn().execute("UPDATE threads SET status='queued', updated_at=2500 WHERE id=?", [&late]).unwrap();
+        let s4 = snapshot(&store.conn(), &p.id, 3, "all", 3_000).unwrap();
+        assert_eq!(s4.tasks.iter().find(|t| t.id == late).unwrap().ready_since, Some(2_500));
         assert_eq!(s.summary.stages.get("ready"), Some(&2));
     }
 
