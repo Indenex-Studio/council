@@ -552,6 +552,33 @@ async fn a_stalled_worker_holds_only_its_own_dependents() {
     r.assert_everything_kept();
 }
 
+/// A correction that finds every worker slot taken is sent on the next slot release, not left
+/// for the 30-second heartbeat. Heartbeat reconcile stays off here, so only status events can
+/// carry it; before the fix the Parser stayed idle and its dependent queued until the heartbeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees() {
+    let mut r = rig(2, 1);
+    // One slot stays busy the whole time.
+    let stalled = r.spawn("Indexer", "Build the index. [hang]", &[]).await;
+    let parser = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let cli = r.spawn("CLI", "Wire the parser into the CLI.", &[&parser]).await;
+    until("the Parser's reviewer to start", LIMIT, || r.reviewers_of(&parser).iter().any(|t| t.status == "working").then_some(())).await;
+    // The pool is full (the stalled Indexer and the reviewer), so this waits in the queue and
+    // takes the reviewer's slot the moment it frees: the correction finds no slot either time.
+    let late = r.spawn("Docs", "Write the docs.", &[]).await;
+    assert_eq!(r.status(&late), "queued");
+    let log = Mutex::new(vec![]);
+    let mut policy = |t: &Thread, n: usize| if t.title == "Parser" && n == 0 { Act::Fail } else { Act::Pass };
+    r.drive("the corrected Parser and its dependent", false, &mut policy, &log, |r| r.status(&cli) == "done").await;
+    let actions = r.actions(&parser);
+    assert_eq!(actions.iter().filter(|a| *a == "correct").count(), 1, "one correction: {actions:?}");
+    assert_eq!(r.reviewers_of(&parser).len(), 2, "reviewed before and after the correction");
+    assert_eq!(r.status(&late), "done");
+    assert_eq!(r.status(&stalled), "working", "the busy slot never freed");
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    r.assert_everything_kept();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_failures_escalate_once_and_keep_dependents_held() {
     let mut r = rig(3, 1);
