@@ -86,3 +86,49 @@ async fn failed_or_idle_is_not_dependency_approval() {
         assert_eq!(st.store.thread(&id).unwrap().status, "queued");
     }
 }
+
+#[tokio::test]
+async fn stale_local_claim_and_failure_preserve_the_owner_decision() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    let id = dependent(&st, &parent).await;
+    let selected = st.store.thread(&id).unwrap();
+    st.store.mark_worker_done(&id, selected.generation).unwrap();
+    assert!(st
+        .store
+        .begin_prepared_run(&id, &account.id, 0, None, true)
+        .is_err());
+    assert!(!st.store.fail_local_start(&selected, "stale").unwrap());
+    let current = st.store.thread(&id).unwrap();
+    assert_eq!(current.status, "done");
+    assert_eq!(current.generation, 0);
+    assert!(current.error.is_none());
+}
+
+#[tokio::test]
+async fn failed_queue_admission_signals_after_commit_and_never_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    let id = dependent(&st, &parent).await;
+    st.store
+        .mark_worker_done(&parent.id, parent.generation)
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    *st.status_tx.lock().unwrap() = Some(tx);
+    subscription::set(
+        &st.store,
+        &json!({"account_id":account.id,"provider":"claude",
+        "model":"fixture-claude","action":"revoke","transport":"local"}),
+    )
+    .unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    let event = rx.try_recv().unwrap();
+    assert_eq!(event.thread_id, id);
+    assert_eq!(event.new, "failed");
+    assert_eq!(st.store.thread(&id).unwrap().status, "failed");
+    coordinator::on_status(&st, &st.sink(), &event).await;
+    assert_eq!(st.store.thread(&id).unwrap().generation, 0);
+    assert!(rx.try_recv().is_err());
+}

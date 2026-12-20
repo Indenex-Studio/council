@@ -770,10 +770,10 @@ impl Store {
     // Return the pre-start status for notifications. Commit both writes before
     // publishing a sender or issuing any tool grants. Failure rolls back both.
     pub fn begin_local_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
-        self.begin_prepared_run(id,account,generation,None)
+        self.begin_prepared_run(id,account,generation,None,false)
     }
 
-    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>)->Result<Thread>{
+    pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>,queued:bool)->Result<Thread>{
         let mut c = self.conn();
         let tx = c.transaction()?;
         if let Some(target)=switch {
@@ -789,6 +789,13 @@ impl Store {
         }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if thread.cloud { bail!("Cloud workers cannot run locally"); }
+        // claim_run returns the old status under the write lock. Discovery may
+        // have raced a same-generation owner action. Roll back the whole claim.
+        if queued && (thread.status != "queued" || thread.kind != "worker" || generation != 0
+            || thread.session_id.is_some() || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)", [id], |r| r.get::<_,bool>(0))?) {
+            bail!("Local queue entry changed or already ran");
+        }
         if tx.execute(
             "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",
             params![id, thread.generation, now_ms()],
@@ -797,6 +804,15 @@ impl Store {
         }
         tx.commit()?;
         Ok(thread)
+    }
+
+    pub(crate) fn fail_local_start(&self, t: &Thread, message: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='failed',error=?4,last_activity=NULL,updated_at=?5
+             WHERE id=?1 AND generation=?2 AND status=?3 AND status IN ('queued','starting')
+               AND kind='worker' AND cloud=0 AND session_id IS NULL",
+            params![t.id, t.generation, t.status, message, now_ms()],
+        )? == 1)
     }
 
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
@@ -1004,7 +1020,10 @@ impl Store {
     /// Workers waiting for a free slot, oldest first.
     pub fn queued_threads(&self) -> Result<Vec<Thread>> {
         let c = self.conn();
-        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE status = 'queued' AND kind = 'worker' ORDER BY updated_at, rowid"))?;
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE status = 'queued' AND kind = 'worker'
+            AND (cloud=1 OR (generation=0 AND session_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=threads.id)))
+            ORDER BY updated_at, rowid"))?;
         let rows = st.query_map([], thread_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

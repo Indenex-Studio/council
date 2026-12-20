@@ -330,7 +330,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
         "worker" => {
             let released = (was_running || ch.old == "cloud_pending")
                 && !is_running && ch.new != "cloud_pending";
-            if released || ch.new == "done" {
+            if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
             let what = match ch.new.as_str() {
@@ -406,13 +406,16 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
         }
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone())).await
+            super::worker::spawn_queued(st.clone(), sink.clone(), &t, spec).await
         }
         .await;
         if let Err(e) = started {
             let msg = format!("Couldn't start from the queue: {e:#}");
-            if st.store.set_run_status(&t.id, t.generation, "failed", Some(&msg)).unwrap_or(false) {
+            if st.store.fail_local_start(&t, &msg).unwrap_or(false) {
+                super::status_changed(st, &t.id, "queued", "failed");
                 emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
+            } else {
+                return;
             }
         }
     }

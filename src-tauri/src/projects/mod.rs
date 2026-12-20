@@ -666,7 +666,9 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
         worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await
     }.await;
     if let Err(e)=result {
-        st.store.set_run_status(&thread.id,thread.generation,"failed",Some(&e.to_string()))?;
+        if st.store.fail_local_start(&thread, &e.to_string())? {
+            status_changed(&st, &thread.id, &thread.status, "failed");
+        }
         return Err(e);
     }
     st.store.thread(&thread.id)

@@ -83,6 +83,7 @@ async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_
 #[derive(Clone, Copy)]
 enum Run<'a> {
     Local(Option<&'a Thread>),
+    Queued,
     CreateCloud,
     Monitor(&'a Thread),
 }
@@ -136,7 +137,7 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
             crate::orchestration::dispatch::check(plan, &candidate)?;
         }
         if let Some(spec) = prepared {
-            verify_route(st, &candidate, &spec, matches!(run, Run::Local(_)))?;
+            verify_route(st, &candidate, &spec, matches!(run, Run::Local(_) | Run::Queued))?;
         }
         if planned.is_some() {
             st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
@@ -145,7 +146,8 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
     let thread = match run {
-        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch)?,
+        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch, false)?,
+        Run::Queued => st.store.begin_prepared_run(id, account, expected_generation, None, true)?,
         Run::CreateCloud => st.store.begin_codex_run(id, account, expected_generation, true)?,
         Run::Monitor(_) => st.store.begin_codex_run(id, account, expected_generation, false)?,
     };
@@ -200,10 +202,18 @@ pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_ge
     spawn_prepared(st,sink,thread_id,expected_generation,spec,first,None).await
 }
 
-pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>,switch:Option<&Thread>) -> Result<()> {
+pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, spec: LaunchSpec, first: Option<String>,switch:Option<&Thread>) -> Result<()> {
+    spawn_local(st, sink, thread_id, expected_generation, spec, first, Run::Local(switch)).await
+}
+
+pub(super) async fn spawn_queued(st: Arc<AppState>, sink: Sink, t: &Thread, spec: LaunchSpec) -> Result<()> {
+    spawn_local(st, sink, t.id.clone(), t.generation, spec, Some(t.task.clone()), Run::Queued).await
+}
+
+async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>, admission: Run<'_>) -> Result<()> {
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), Run::Local(switch)).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), admission).await?;
     super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
