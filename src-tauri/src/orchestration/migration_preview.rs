@@ -26,7 +26,8 @@ const OVERRIDES: &str = r#"
     JOIN orchestration_policy p ON p.scope = json_array(o.scope, o.id, q.provider)
     WHERE (o.scope != 'global' OR q.provider = '')
       AND (o.scope != 'provider' OR q.provider != '')
-    ORDER BY p.scope
+    ORDER BY CASE o.scope WHEN 'global' THEN 0 WHEN 'provider' THEN 1
+                          WHEN 'project' THEN 2 ELSE 3 END, o.id, q.provider
 "#;
 
 fn overrides(store: &Store, project: &str) -> Result<Vec<Value>> {
@@ -89,7 +90,10 @@ pub fn preview(store: &Store, settings: &Settings, project_id: &str) -> Result<V
     // Preferences are per backend. Show other providers' inherited candidates
     // separately, without replacing a disconnected preference.
     for account in &accounts {
-        if !accounts.iter().any(|a| a.kind == account.kind && defaults.contains(&a.id)) {
+        if !accounts
+            .iter()
+            .any(|a| a.kind == account.kind && defaults.contains(&a.id))
+        {
             routes.push(view.route("worker", Some(&account.id), None, None));
         }
     }
@@ -184,7 +188,11 @@ impl View<'_> {
             "seat"
         } else if thread.is_some() {
             "thread"
-        } else if p.default_worker_accounts.iter().any(|a| Some(a.as_str()) == account_id) {
+        } else if p
+            .default_worker_accounts
+            .iter()
+            .any(|a| Some(a.as_str()) == account_id)
+        {
             "default_worker_accounts"
         } else {
             "inherited"
@@ -205,9 +213,17 @@ impl View<'_> {
             return unresolved(row, "unknown", "Saved account is disconnected");
         };
         let provider = account.kind.as_str();
-        let (legacy, default_cloud) = match account.kind {
-            BackendKind::Claude => (&self.settings.claude_model, p.worker_tools.claude_cloud_default),
-            BackendKind::Codex => (&self.settings.codex_model, p.worker_tools.cloud_default),
+        let (setting, legacy, default_cloud) = match account.kind {
+            BackendKind::Claude => (
+                "claude_model",
+                &self.settings.claude_model,
+                p.worker_tools.claude_cloud_default,
+            ),
+            BackendKind::Codex => (
+                "codex_model",
+                &self.settings.codex_model,
+                p.worker_tools.cloud_default,
+            ),
         };
         let cloud = thread.map_or(role == "worker" && default_cloud, |t| t.cloud);
         row["provider"] = json!(provider);
@@ -219,10 +235,13 @@ impl View<'_> {
             return unresolved(row, "incompatible", "Saved runner and account disagree");
         }
         if cloud && thread.is_some_and(|t| t.profile == "read_only" || t.visual) {
-            return unresolved(row, "incompatible", "Read-only and visual work require local execution");
+            return unresolved(row, "incompatible", "Read-only and visual work must run locally");
         }
-        if cloud && thread.is_none() && p.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) {
-            return unresolved(row, "incompatible", "The cloud default requires a GitHub repository");
+        if cloud
+            && thread.is_none()
+            && p.github_repo.as_deref().is_none_or(|r| r.trim().is_empty())
+        {
+            return unresolved(row, "incompatible", "Cloud workers need a GitHub repository");
         }
         if cloud && account.kind == BackendKind::Claude && !self.settings.github_enabled {
             return unresolved(row, "blocked", "Claude cloud requires GitHub features");
@@ -243,7 +262,10 @@ impl View<'_> {
             Err(e) => return unresolved(row, "unknown", e),
         };
         row["policy_role"] = json!(policy_role);
-        let local_override = layers.iter().skip(2).any(|v| overrides_route(v, policy_role));
+        let local_override = layers
+            .iter()
+            .skip(2)
+            .any(|v| overrides_route(v, policy_role));
         let origin = if explicit.is_some() || local_override {
             "explicit"
         } else {
@@ -286,14 +308,224 @@ impl View<'_> {
         row["status"] = json!(origin);
         row["model"] = json!(model);
         row["effort"] = json!(effort);
-        row["reason"] = if scoped {
+        let (source, explanation) = if model.is_none() {
+            ("cli_default", "Inherit the CLI default. The actual model is unknown")
+        } else if scoped {
             row["coverage"] = json!("subscription");
-            json!(reason)
-        } else if model.is_some() {
-            json!("Preserve the existing CLI selection. It does not establish coverage")
+            let source = if explicit.is_some() { "thread.model" } else { "routing" };
+            (source, reason.as_str())
+        } else if explicit.is_some() {
+            ("thread.model", "Keep the existing session selection. Coverage is unknown")
         } else {
-            json!("Inherit the CLI default. The actual model is unknown")
+            (setting, "Inherit the CLI setting verbatim. Coverage is unknown")
         };
+        row["model_source"] = json!(source);
+        row["reason"] = json!(explanation);
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        orchestration::{save, subscription},
+        store::ProjectInput,
+    };
+
+    fn project(short: &str) -> ProjectInput {
+        ProjectInput {
+            name: short.into(),
+            short: short.into(),
+            ..Default::default()
+        }
+    }
+
+    fn inspect(store: &Store, settings: &Settings, project: &str) -> Result<Value> {
+        store.conn().execute_batch("PRAGMA query_only = ON")?;
+        let before = store.change_count();
+        let report = preview(store, settings, project)?;
+        assert_eq!(report, preview(store, settings, project)?);
+        assert_eq!(before, store.change_count());
+        Ok(report)
+    }
+
+    #[test]
+    fn customized_project_keeps_aliases_and_explicit_session_choices() -> Result<()> {
+        let store = Store::in_memory()?;
+        let settings: Settings = toml::from_str(
+            "claude_model = 'Opus[1m]'\ncodex_model = 'old-default'\nmax_workers = 7",
+        )?;
+        let cl = store.add_account(BackendKind::Claude, "A", None)?;
+        let cx = store.add_account(BackendKind::Codex, "B", None)?;
+        let mut input = project("custom");
+        input.coordinator_account_id = Some(cx.id.clone());
+        input.default_worker_accounts = vec![cx.id.clone(), cl.id.clone()];
+        let p = store.create_project(&input)?;
+        let worker = |name| {
+            store.create_thread(
+                &p.id, name, "private task", "claude", &cl.id, Some("sonnet"), "read_only", "user",
+            )
+        };
+        let old = worker("existing")?;
+        store.set_thread_session(&old.id, Some("private-session"))?;
+        let new = worker("new")?;
+        save(&store, &json!({
+            "scope": "project", "project_id": p.id,
+            "policy": {"max_parallel": 2, "role_defaults": {"reviewer": {"effort": "high"}}}
+        }))?;
+
+        let report = inspect(&store, &settings, &p.id)?;
+        let routes = &report["routes"];
+        assert_eq!(report["legacy"]["max_workers"], 7);
+        assert_eq!(report["overrides"][0]["policy"]["max_parallel"], 2);
+        assert_eq!(routes[0]["provider"], "codex");
+        assert_eq!(routes[0]["status"], "unknown"); // no seat created
+        assert_eq!(routes[2]["account_id"], cx.id);
+        assert_eq!(routes[2]["model"], "old-default");
+        assert_eq!(routes[3]["status"], "inherited");
+        assert_eq!(routes[3]["model_source"], "claude_model");
+        assert_eq!(routes[3]["model"], "Opus[1m]");
+        assert_eq!(routes[3]["coverage"], "unknown");
+        assert_eq!(routes[4]["thread_id"], old.id);
+        assert_eq!(routes[4]["status"], "explicit");
+        assert_eq!(routes[4]["model_source"], "thread.model");
+        assert_eq!(routes[4]["model"], "sonnet");
+        assert_eq!(routes[4]["coverage"], "unknown");
+        assert_eq!(routes[5]["thread_id"], new.id);
+        assert_eq!(routes[5]["stored_model"], "sonnet");
+        assert_eq!(routes[5]["status"], "blocked");
+        assert!(routes[5]["model"].is_null());
+        assert!(!report.to_string().contains("private-"));
+        assert!(!report.to_string().contains("private task"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_project_does_not_recover_orphaned_policy() -> Result<()> {
+        let store = Store::in_memory()?;
+        save(&store, &json!({
+            "scope": "project", "project_id": "gone", "policy": {"model": "orphan"}
+        }))?;
+        let report = inspect(&store, &Settings::default(), "gone")?;
+        assert_eq!(report["status"], "unknown");
+        assert_eq!(report["routes"], json!([]));
+        assert_eq!(report["overrides"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_references_never_rebind_to_another_account() -> Result<()> {
+        let store = Store::in_memory()?;
+        let cx = store.add_account(BackendKind::Codex, "Remaining", None)?;
+        let mut input = project("offline");
+        input.coordinator_account_id = Some("missing".into());
+        input.default_worker_accounts = vec!["gone".into(), cx.id.clone()];
+        input.worker_tools.cloud_default = true;
+        let p = store.create_project(&input)?;
+        let report = inspect(&store, &Settings::default(), &p.id)?;
+        let routes = &report["routes"];
+        assert_eq!(routes[0]["account_id"], "missing");
+        assert_eq!(routes[0]["status"], "unknown");
+        assert_eq!(routes[2]["account_id"], "gone");
+        assert_eq!(routes[2]["status"], "unknown");
+        assert_eq!(routes[3]["account_id"], cx.id);
+        assert_eq!(routes[3]["status"], "incompatible");
+        assert!(routes[3]["reason"].as_str().unwrap().contains("GitHub"));
+        Ok(())
+    }
+
+    #[test]
+    fn local_confirmation_does_not_cover_cloud_or_override_a_conflicting_pin() -> Result<()> {
+        let store = Store::in_memory()?;
+        let cx = store.add_account(BackendKind::Codex, "Fixture", None)?;
+        let mut input = project("mixed");
+        input.github_repo = Some("fixture/repo".into());
+        input.worker_tools.cloud_default = true;
+        let p = store.create_project(&input)?;
+        let worker = |name| {
+            store.create_thread(
+                &p.id, name, "task", "codex", &cx.id, None, "read_only", "user",
+            )
+        };
+        let local = worker("local")?;
+        let conflict = worker("conflict")?;
+        events::catalog(&store, &cx.id, &json!({
+            "data": [{"model": "fixture", "hidden": false,
+                      "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}]
+        }))?;
+        subscription::set(&store, &json!({
+            "action": "confirm", "provider": "codex", "account_id": cx.id,
+            "model": "fixture", "transport": "local", "subscription_only": true,
+            "expires_at_ms": crate::store::now_ms() + 60_000
+        }))?;
+        save(&store, &json!({
+            "scope": "project", "project_id": p.id, "provider": "codex",
+            "policy": {"model": "fixture", "pinned": true}
+        }))?;
+        save(&store, &json!({
+            "scope": "agent", "thread_id": conflict.id,
+            "policy": {"model": "different", "pinned": true}
+        }))?;
+
+        let report = inspect(&store, &Settings::default(), &p.id)?;
+        let routes = &report["routes"];
+        assert_eq!(routes[2]["transport"], "cloud");
+        assert_eq!(routes[2]["status"], "blocked");
+        assert_eq!(routes[3]["thread_id"], local.id);
+        assert_eq!(routes[3]["transport"], "local");
+        assert_eq!(routes[3]["status"], "explicit");
+        assert_eq!(routes[3]["model"], "fixture");
+        assert_eq!(routes[3]["coverage"], "subscription");
+        assert_eq!(routes[4]["status"], "incompatible");
+        assert_eq!(report["overrides"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_settings_cannot_bypass_disabled_or_paid_model_guards() -> Result<()> {
+        let store = Store::in_memory()?;
+        store.add_account(BackendKind::Claude, "Claude fixture", None)?;
+        let cx = store.add_account(BackendKind::Codex, "Codex fixture", None)?;
+        let p = store.create_project(&project("guard"))?;
+        let settings: Settings = toml::from_str("claude_model='Fable'\ncodex_model='extra'")?;
+        events::catalog(&store, &cx.id, &json!({
+            "data": [{"model": "extra", "requiresCredits": true}]
+        }))?;
+        let report = inspect(&store, &settings, &p.id)?;
+        for index in [2, 3] {
+            let route = &report["routes"][index];
+            assert_eq!(route["status"], "blocked");
+            assert!(route["model"].is_null());
+            assert_eq!(route["coverage"], "unknown");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_group_inherits_worker_role_but_never_another_projects_policy() -> Result<()> {
+        let store = Store::in_memory()?;
+        let cl = store.add_account(BackendKind::Claude, "Offline", None)?;
+        let p = store.create_project(&project("one"))?;
+        let other = store.create_project(&project("two"))?;
+        let chat = store.create_chat("group", "group")?;
+        store.set_chat_project(&chat.id, &p.id)?;
+        let seat = store.add_seat(&chat.id, &cl.id, "claude", "group", "group")?;
+        save(&store, &json!({
+            "scope": "agent", "thread_id": seat.id, "provider": "claude",
+            "policy": {"role_defaults": {"worker": {"model": "unconfirmed"}}}
+        }))?;
+        save(&store, &json!({
+            "scope": "project", "project_id": other.id, "policy": {"model": "unrelated"}
+        }))?;
+        let report = inspect(&store, &Settings::default(), &p.id)?;
+        let routes = &report["routes"];
+        assert_eq!(routes[2]["status"], "inherited");
+        assert!(routes[2]["model"].is_null());
+        assert_eq!(routes[3]["origin"], "explicit");
+        assert_eq!(routes[3]["status"], "blocked");
+        assert_eq!(report["overrides"][0]["id"], seat.id);
+        assert!(!report.to_string().contains("unrelated"));
+        Ok(())
     }
 }
