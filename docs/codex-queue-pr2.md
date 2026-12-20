@@ -1,68 +1,69 @@
-# Codex queue integration with Studio PR #2
+# Cloud launch and recovery compatibility
 
-Integrated Studio main `7c9a3479147d88c45d78f40d99be3422bbfe44b5` (PR #2)
-with the standalone monitor and persistent queue. Passive Codex restore does
-not require a launcher clone. The first explicit follow-up prepares the new
-repository/base-specific path if missing. Each dispatch verifies its origin.
+T191 `799ae651` and T186 `90d40cb9` share migrations 1–22 from Studio
+`7c9a347`. Version 23 has two meanings. Use the combined build to open
+either database. It preserves T191's launch migration at 23 and reconciles
+the two layouts at 24. Opening a migrated database with either earlier build
+is outside the tested upgrade path.
 
-## Upgrade paths
+## Synthetic database matrix
 
-Keep PR #2 migrations 20–22 intact. Append `ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;`
-as migration 23. The queue uses existing user timeline rows and needs no additional migration.
-Version 20 alone cannot identify the installed schema. The combined fixture used this migration loop
-after reading `current` from `PRAGMA user_version`.
+The store tests open each file twice and check the saved rows after both opens.
 
-```rust
-let has = |name: &str| conn.query_row(
-    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
-    [name], |r| r.get::<_, bool>(0),
-);
-let monitor = has("cloud_monitor")?;
-let start = if current == 20 && monitor && !has("reserved_repo")? {
-    19 // first missing entry is PR #2 migration 20
-} else {
-    current as usize
-};
-for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
-    let tx = conn.unchecked_transaction()?;
-    if i != 22 || !monitor {
-        tx.execute_batch(sql)?;
-    }
-    tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-    tx.commit()?;
-}
-```
+| Input | Expected result at version 24 |
+| --- | --- |
+| Studio v22 | Add `cloud_monitor`. Convert only proven unsent Codex launches. Quarantine ambiguous history. |
+| T191 v23 | Add the monitor column. Preserve pending Claude and Codex reservations, environments, briefs, task attempts, subscription and run evidence. |
+| T186 v23 | Keep existing monitor JSON and timeline order. Apply the missing launch conversion and veto prior runs. |
+| Standalone v20 | A monitor without `reserved_repo` identifies the missing ownership migration. Apply migrations from 20 and keep the monitor. |
+| Interrupted v21 or v22 | Retain the existing monitor and complete the remaining sign-off and launch migrations. |
+| Interrupted v24 | An injected SQLite error rolls back the column or queue changes and leaves version 23 intact. The next open retries safely. |
 
-The fixture migrated 19, standalone 20, PR #2 versions 20–22, and interrupted upgrades at
-21 and 22 with the monitor column already present. Each case ran twice, checked version 23
-and the ownership, sign-off and monitor columns, and preserved existing monitor data.
+A legacy launch requires generation zero, an existing start stamp and a
+complete reservation. A receipt, provider event, assistant or tool output,
+prior orchestration run, monitor or cloud follow-up contradicts an unsent
+launch. A native T191 reservation can still be pending without a start stamp.
 
 ## Dispatch and recovery
 
-- Keep PR #2's `RunKind::CodexCloud { create }`, `begin_codex_run`, profile, destination and
-  reservation checks. Use `create=true` only for the initial brief. Route existing-task prompts
-  through the persisted queue and wake the registered generation with `send_for_generation`.
-- Keep Claude web refresh and send paths intact. For Codex without a message, restore the local
-  monitor with `create=false`. Compute `launcher_dir` with project ID, reserved repository and
-  base. Remove the synthetic check-in fallback.
-- In `cloud_turn`, after the local help check and the queue claim, use PR #2's
-  `plan.spawn_checked` closure on every attempt. Re-read generation, profile, backend, account,
-  environment and pinned session, then run `check_cloud_turn`. A pre-spawn rejection returns the
-  row to pending and preserves the guard error. Never retry ambiguous delivery.
-- On every thread receipt call `pin_codex_session` before setting the in-memory ID. Preserve
-  quarantine on conflicting receipts. Never use the generic session field setter for cloud.
-- Keep both providers' UI and MCP fields. Add the Codex monitor and oldest-message controls,
-  retain Claude refresh and delivery actions, and regenerate Remote dispatch from the combined commands.
+- `queue_cloud_launch` saves the reservation and initial brief together.
+  Only the winner of `claim_cloud_queue` may dispatch. The first Codex
+  registration consumes creation permission in the generation transaction.
+- `enqueue_codex_followup` saves a user timeline row for the pinned session,
+  account and environment. Recovery checks the current registered generation
+  and the oldest unresolved row. A replacement monitor pauses unsent rows
+  and marks an in-flight row uncertain. Acknowledging uncertainty sends nothing.
+- Passive restore keeps the original model evidence and needs no launcher
+  clone. An explicit follow-up can prepare the repository and base-specific
+  launcher. Each attempt rechecks the planner and verifies routing, origin,
+  reservation, generation, session and queue claim before spawning.
+- The worker retries only an explicit busy rejection, up to three times.
+  A lost stream leaves delivery uncertain. A conflicting receipt disables
+  reconnect. Claude web refresh and delivery remain separate.
+- Remote exposes `thread_cloud_recover` with the item ID, expected state
+  and generation. Orchestration controls remain desktop-only.
 
-## Regression fixtures
+## Offline regression checks
 
-The Codex fake keeps PR #2's conflicting receipt cases and the queue fake's busy, drop and
-transport cases. Handle `exec resume --help` in the shared fake before logging or pausing calls.
-Reserve the test branch and pin its environment before creation. Test capability failure before
-session conflict because quarantine intentionally prevents subsequent registration.
+Use a temporary directory on RAM or the approved Council scratch volume
+for `TMPDIR`. With Rust dependencies cached, run from the repository root.
 
-For the retarget race, start a passive monitor and send the first message through the queue.
-After the fake reaches its barrier, retarget the project. A queued turn and a busy retry must
-fail the reservation guard. A dropped stream must remain uncertain with exactly one invocation.
-The fixture also exercised stale generations, session pinning, Claude refresh, SQLite reopening,
-FIFO recovery and duplicate recovery clicks. No provider task was used.
+```sh
+python3 -B scripts/orchestration-offline.py
+cargo test --offline --manifest-path src-tauri/target/core/Cargo.toml --lib -- \
+  store::schema store::projects projects::tests::dispatch_tests projects::tests::cloud_ \
+  projects::tests::five_cloud projects::tests::codex_conflict projects::tests::codex_generation \
+  projects::tests::interrupted_cloud projects::tests::confirmed_codex projects::tests::read_only_cloud \
+  projects::tests::combined_cloud projects::tests::claude_cloud projects::tests::branch_ownership \
+  projects::tests::delayed_conflicting projects::tests::failed_launcher projects::worker projects::heartbeat \
+  orchestration backends::claude backends::codex mcp::tools::tests::tool_sets_per_owner --test-threads=3
+python3 -B scripts/gen-remote-dispatch.py --check
+npx svelte-check --threshold error
+npm test
+npm run build
+```
+
+The fake executables record invocations. Tests race independent SQLite
+connections, interrupt a claimed message, change a route after a claim,
+retarget a repository during a turn, and restore five monitors twice
+without a check-in. The headless harness excludes the native desktop runtime.
