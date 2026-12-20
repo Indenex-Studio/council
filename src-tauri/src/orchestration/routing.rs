@@ -392,9 +392,13 @@ pub fn delegate(
         .get("account")
         .map(|v| v.as_str().context("Expected account"))
         .transpose()?;
+    if let (Some(backend), Some(provider)) = (args.get("backend"), args.get("provider")) {
+        ensure!(backend == provider, "Conflicting backend and provider");
+    }
     let backend = args
         .get("backend")
-        .map(|v| v.as_str().context("Expected backend"))
+        .or_else(|| args.get("provider"))
+        .map(|v| v.as_str().context("Expected backend or provider"))
         .transpose()?;
     if let Some(p) = backend {
         BackendKind::parse(p)?;
@@ -521,6 +525,14 @@ pub fn delegate(
                 .context("Invalid launch")?
                 .remove("task")
                 .unwrap_or_else(|| json!({}));
+            // Validate exactly the supplied constraints during candidate
+            // selection, including provider-only and account-only pins.
+            if backend.is_some() {
+                opt["provider"] = json!(provider);
+            }
+            if named.is_some() {
+                opt["account_id"] = json!(account.id);
+            }
             task["visual"] = json!(args["visual"] == true);
             for k in ["effort", "speed"] {
                 if let Some(v) = args.get(k) {

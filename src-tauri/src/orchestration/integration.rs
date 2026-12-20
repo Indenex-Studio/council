@@ -1285,3 +1285,219 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
         .unwrap();
     assert!(check().is_err());
 }
+
+async fn spawn_via_mcp(st: &Arc<AppState>, grant: &crate::mcp::Grant, args: Value) -> Result<Value> {
+    let token = st.grants.issue(grant.clone());
+    let line = json!({"token":token,"msg":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn_worker","arguments":args}}});
+    let response = crate::mcp::handle_line(st, &line.to_string()).await;
+    let result = &response["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("Missing tool result")?;
+    ensure!(result["isError"] == false, "{text}");
+    Ok(serde_json::from_str(text)?)
+}
+
+#[tokio::test]
+async fn mcp_spawn_explicit_and_automatic_wire() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, a, b) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+    st.paths.ensure().unwrap();
+    let grant = Grant {
+        owner: Owner::Coordinator,
+        project_id: p.clone(),
+        thread_id: "caller".into(),
+    };
+    let token = st.grants.issue(grant.clone());
+    let list = crate::mcp::handle_line(
+        &st,
+        &json!({"token":token,"msg":{"id":1,"method":"tools/list"}}).to_string(),
+    )
+    .await;
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "spawn_worker")
+        .unwrap();
+    let schema = &tool["inputSchema"];
+    for field in [
+        "backend", "provider", "model", "account", "pinned", "effort", "speed",
+    ] {
+        assert!(schema["properties"][field].is_object(), "{field}");
+    }
+    assert_eq!(schema["properties"]["speed"]["enum"], json!(["standard"]));
+    let policy = json!({"profile":"balanced","preferred":["fixture-codex"],"effort":"high"});
+    ipc::set_state(&st, json!({"scope":"project","project_id":p,"policy":policy})).unwrap();
+    for (args, account, model, effort, session) in [
+        (
+            json!({"title":"explicit","task":"probe","backend":"claude","account":b.name,"model":"fixture-claude","effort":"medium","pinned":true,"speed":"standard"}),
+            &b,
+            "fixture-claude",
+            "medium",
+            "claude-session",
+        ),
+        (
+            json!({"title":"automatic","task":"probe"}),
+            &a,
+            "fixture-codex",
+            "high",
+            "codex-session",
+        ),
+    ] {
+        let reply = spawn_via_mcp(&st, &grant, args.clone()).await.unwrap();
+        assert_eq!(reply["provider"], account.kind.as_str(), "{reply}");
+        let id = reply["id"].as_str().unwrap();
+        wait_session(&st, id, session).await;
+        let t = st.store.thread(id).unwrap();
+        assert_eq!(t.model.as_deref(), args["model"].as_str());
+        let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":id})).unwrap();
+        let run = &view["agents"][0];
+        assert_eq!(run["account_id"], account.id);
+        assert_eq!(run["requested_model"], model);
+        assert_eq!(run["confirmed_model"], model);
+        assert_eq!(run["effort"], effort);
+        if account.kind == BackendKind::Claude {
+            assert!(run["confirmed_effort"].is_null());
+            assert_eq!(
+                view["policy"],
+                json!({"provider":"claude","account_id":b.id,"model":model,"effort":effort,"speed":"standard","pinned":true})
+            );
+        } else {
+            assert_eq!(run["confirmed_effort"], effort);
+            assert_eq!(view["policy"], json!({}));
+        }
+        projects::stop(&st, id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mcp_spawn_provider_and_account_pins() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, a, _) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+    st.paths.ensure().unwrap();
+    let grant = Grant {
+        owner: Owner::Coordinator,
+        project_id: p.clone(),
+        thread_id: "caller".into(),
+    };
+    ipc::set_state(&st,json!({"scope":"project","project_id":p,"policy":{"profile":"balanced","preferred":["fixture-claude"],"effort":"high"}})).unwrap();
+    for (n, mut args) in [
+        json!({"backend":"codex","pinned":true}),
+        json!({"account":a.name,"pinned":true}),
+        json!({"provider":"codex"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        args["title"] = json!("hard");
+        args["task"] = json!("probe");
+        let reply = spawn_via_mcp(&st, &grant, args.clone()).await.unwrap();
+        assert_eq!(reply["provider"], "codex");
+        let id = reply["id"].as_str().unwrap();
+        wait_session(&st, id, "codex-session").await;
+        let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":id})).unwrap();
+        let saved = &view["policy"];
+        if n == 1 {
+            assert_eq!(saved["account_id"], a.id);
+        } else {
+            assert_eq!(saved["provider"], "codex");
+        }
+        assert!(saved["model"].is_null() && saved["effort"].is_null());
+        projects::stop(&st, id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mcp_spawn_refuses_conflicts_uncovered_and_unsupported() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, a, _) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+    let grant = Grant {
+        owner: Owner::Coordinator,
+        project_id: p.clone(),
+        thread_id: "caller".into(),
+    };
+    for mut args in [
+        json!({"backend":"claude","provider":"codex"}),
+        json!({"provider":"claude","account":a.id}),
+        json!({"backend":"codex","pin":true}),
+        json!({"pinned":true}),
+        json!({"model":"fixture-codex","provider":"claude"}),
+        json!({"model":"fixture-codex","effort":"xhigh"}),
+        json!({"model":"fixture-codex","speed":"fast"}),
+        json!({"backend":"codex","cloud":true,"effort":"medium"}),
+        json!({"backend":"claude","cloud":true,"model":"fixture-claude"}),
+    ] {
+        args["title"] = json!("refused");
+        args["task"] = json!("probe");
+        assert!(spawn_via_mcp(&st, &grant, args.clone()).await.is_err(), "{args}");
+    }
+    let args = json!({"title":"refused","task":"probe","provider":"codex","model":"fixture-codex","effort":"high","pinned":true});
+    ipc::set_state(
+        &st,
+        json!({"scope":"global","policy":{"effort":"medium","pinned":true}}),
+    )
+    .unwrap();
+    assert!(spawn_via_mcp(&st, &grant, args.clone()).await.is_err());
+    ipc::set_state(&st, json!({"scope":"global","policy":{}})).unwrap();
+    subscription::set(&st.store,&json!({"account_id":a.id,"provider":"codex","model":"fixture-codex","action":"revoke","transport":"local"})).unwrap();
+    assert!(spawn_via_mcp(&st, &grant, args).await.is_err());
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_spawn_local_cap_and_cloud_argv() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, mut project, p, a, b) = fixture();
+    let state = Arc::get_mut(&mut st).unwrap();
+    state.paths = Paths::under(dir.path());
+    state.paths.ensure().unwrap();
+    state.selftest = Some("offline-cloud-queue".into());
+    state.settings.get_mut().unwrap().max_workers = 1;
+    project.github_repo = Some("fixture/repo".into());
+    project.repo_path = Some(dir.path().display().to_string());
+    project.worker_tools.codex_cloud_env = "fake-env".into();
+    st.store.update_project(&p, &project).unwrap();
+    let grant = Grant {
+        owner: Owner::Coordinator,
+        project_id: p.clone(),
+        thread_id: "caller".into(),
+    };
+    let busy = worker_row(&st, &p, &b);
+    assert_eq!(projects::coordinator::running_workers(&st, None), 1);
+    let local=spawn_via_mcp(&st,&grant,json!({"title":"local","task":"probe","provider":"claude","model":"fixture-claude","effort":"medium","cloud":false})).await.unwrap();
+    assert_eq!(local["status"], "queued");
+    let local_id = local["id"].as_str().unwrap();
+    assert_eq!(st.store.thread(local_id).unwrap().generation, 0);
+    events::catalog(&st.store,&a.id,&json!({"data":[{"model":"fixture-codex","hidden":false,"inputModalities":["text"],"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}],"nextCursor":null})).unwrap();
+    let cloud = json!({"title":"cloud","task":"MCP cloud probe","provider":"codex","model":"fixture-codex","pinned":true,"cloud":true});
+    assert!(
+        spawn_via_mcp(&st, &grant, cloud.clone()).await.is_err(),
+        "local proof cannot cover cloud"
+    );
+    subscription::set(&st.store,&json!({"account_id":a.id,"provider":"codex","model":"fixture-codex","action":"confirm","transport":"cloud","subscription_only":true,"expires_at_ms":crate::store::now_ms()+60000})).unwrap();
+    let mut unsupported = cloud.clone();
+    unsupported["effort"] = json!("high");
+    assert!(spawn_via_mcp(&st, &grant, unsupported).await.is_err());
+    let reply = spawn_via_mcp(&st, &grant, cloud).await.unwrap();
+    let id = reply["id"].as_str().unwrap();
+    wait_session(&st, id, "cloud-session").await;
+    let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":id})).unwrap();
+    let run = &view["agents"][0];
+    assert_eq!(run["requested_model"], "fixture-codex");
+    assert!(run["confirmed_model"].is_null() && run["effort"].is_null() && run["confirmed_effort"].is_null());
+    assert_eq!(st.store.thread(local_id).unwrap().status, "queued");
+    st.store.mark_worker_done(&busy.id, busy.generation).unwrap();
+    projects::coordinator::start_queued(&st, &st.sink()).await;
+    wait_session(&st, local_id, "claude-session").await;
+    for worker in [id, local_id] {
+        projects::stop(&st, worker).await.unwrap();
+    }
+}

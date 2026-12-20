@@ -28,6 +28,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
                 "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done"},
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
+                "provider": {"type": "string", "enum": ["claude", "codex"], "description": "Alias for backend. If both are supplied they must agree."},
                 "dependencies": {"type":"array","items":{"type":"string"},"description":"Worker IDs in this project. Each must be marked done before dispatch."},
                 "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths"},
                 "task_kind": {"type":"string"},
@@ -264,13 +265,19 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
 }
 
 pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
-    let allowed = list(g.owner).iter().any(|t| t["name"] == name);
-    if !allowed {
+    let Some(tool) = list(g.owner).into_iter().find(|t| t["name"] == name) else {
         bail!("The tool {name:?} isn't available to this session");
-    }
+    };
     let sink = st.sink();
     match name {
         "spawn_worker" => {
+            // The line protocol doesn't apply JSON Schema. Never silently
+            // discard a misspelled override or choose between two providers.
+            for key in args.as_object().context("Expected worker arguments")?.keys() {
+                if tool["inputSchema"]["properties"].get(key).is_none() {
+                    bail!("Unknown spawn_worker field {key}");
+                }
+            }
             let project = st.store.project(&g.project_id)?;
             let profile = match args.get("permission_profile") {
                 Some(value) => value.as_str().context("permission_profile must be a string")?,
@@ -287,7 +294,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let account = crate::orchestration::delegate(st,&project,args,&options)?;
             let backend = account.kind.as_str();
-            if args.get("backend").is_some() { options["provider"]=json!(backend); }
+            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(backend); }
             if args.get("account").is_some() { options["account_id"]=json!(account.id); }
             let cloud = match args.get("cloud") {
                 Some(value) => value.as_bool().context("cloud must be a boolean")?,
