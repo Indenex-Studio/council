@@ -1465,10 +1465,12 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Result<()> {
     stop_and_wait(st, thread_id).await;
     // Launches register under this lock, so none can start before the cleanup has moved the old files.
-    let _workers = st.workers.lock().await;
+    let workers = st.workers.lock().await;
     let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
     let proof = crate::optimization::completion::verify(st, &t).await;
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
+    // Released before anything below can start a worker (which takes the same lock).
+    drop(workers);
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
     if applied {
         if t.status == "done" {
