@@ -2,7 +2,7 @@
   import { app } from "./state.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
   import {
-    available, decisionProblem, getRouting, nativeRouting, previewRouting,
+    available, decisionProblem, getRouting, nativeRouting, onCoverageExpiry, previewRouting,
     type Decision, type Model, type Policy, type Scope, type Snapshot,
   } from "./orchestration";
 
@@ -63,6 +63,8 @@
     return decision ? decisionProblem(decision, { model: model || fixedModel, effort: effort || fixedEffort }, models.filter(eligible)) : "";
   });
   $effect(() => { blocked = (!legacy && !data) || !!problem || previewing; });
+
+  $effect(() => onCoverageExpiry(models, () => reload++));
 
   // Never carry a selection between two accounts, even on the same backend.
   $effect(() => {

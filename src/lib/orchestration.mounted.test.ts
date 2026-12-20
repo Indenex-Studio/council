@@ -599,3 +599,28 @@ it("uses local routing for visual work and Claude despite cloud default, and blo
   await settle();
   expect(ipc).toHaveBeenLastCalledWith("orchestration_get", { input: expect.objectContaining({ cloud: false, provider: "claude", account_id: "second" }) });
 });
+
+it("previews the project default and retains draft settings when switching preview transport", async () => {
+  ipc.mockResolvedValue({ ...data, cloud: true });
+  component = mount(RoutingPanel, { target, props: { projectId: "project" } });
+  await settle();
+  change("Scope", "codex");
+  await settle();
+  change("Profile", "quality");
+  change("Preview account", "first");
+  expect(select("Preview transport").value).toBe("cloud");
+  ipc.mockResolvedValueOnce({ ...selected, model: model.id, effort: null, effort_source: "provider_managed" });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ cloud: true, account_id: "first" }) });
+  expect(target.textContent).toContain("effort managed by provider");
+  ipc.mockResolvedValueOnce(data);
+  change("Preview transport", "local");
+  await settle();
+  expect(select("Profile").value).toBe("quality");
+  expect(target.textContent).not.toContain("effort managed by provider");
+  ipc.mockResolvedValueOnce({ ...selected, model: model.id });
+  button("Preview route").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_preview", { input: expect.objectContaining({ cloud: false, account_id: "first" }) });
+});

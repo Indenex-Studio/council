@@ -202,8 +202,8 @@ export function workerApi(base: Pick<typeof api, "threadCreate">, effort: string
     },
   };
 }
-export async function setRouting(scope: Scope, policy: Policy) {
-  return snapshot(await invoke("orchestration_set", { input: { ...scope, policy } }));
+export async function setRouting(scope: Scope, policy: Policy, cloud?: boolean) {
+  return snapshot(await invoke("orchestration_set", { input: { ...scope, policy, ...(cloud !== undefined && { cloud }) } }));
 }
 export async function previewRouting(scope: Scope, backend: Provider, policy?: Policy, accountId?: string, context: { cloud?: boolean; preview_kind?: "policy"; task?: { visual: boolean } } = {}): Promise<Decision> {
   const input = { ...scope, ...context, provider: backend, ...(accountId && { account_id: accountId }), ...(policy && { policy }) };
@@ -217,10 +217,19 @@ export async function previewRouting(scope: Scope, backend: Provider, policy?: P
   return result;
 }
 
+// Refresh cached eligibility at its earliest expiry, including a preview
+// that is still waiting on the desktop. Timers have a signed 32-bit limit.
+export function onCoverageExpiry(models: Model[], refresh: () => void) {
+  const until = Math.min(...models.map(m => m.expires_at_ms ?? Infinity));
+  if (!Number.isFinite(until)) return;
+  const timer = setTimeout(refresh, Math.min(2147483647, Math.max(1, until - Date.now())));
+  return () => clearTimeout(timer);
+}
+
 // No CLI aliases or built-in model catalogue. Only use positive availability
 // evidence for the relevant account, even when two accounts share a provider.
 export function available(model: Model) {
-  return model.available === true && /^[a-z0-9][a-z0-9._\[\]:-]{0,159}$/i.test(model.id) &&
+  return model.available === true && (model.expires_at_ms == null || model.expires_at_ms > Date.now()) && /^[a-z0-9][a-z0-9._\[\]:-]{0,159}$/i.test(model.id) &&
     !/fable|^auto$/i.test(model.id) && model.speeds.includes("standard") &&
     [model.verified, model.account_available, model.subscription_included].every(v => v === undefined || v === true) &&
     [model.paid, model.requires_credits, model.extra_usage, model.requires_extra_usage, model.fable].every(v => v === undefined || v === false) &&

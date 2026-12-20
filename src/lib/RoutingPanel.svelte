@@ -1,9 +1,11 @@
 <script lang="ts">
   import { app } from "./state.svelte";
+  import SubscriptionEvidence from "./SubscriptionEvidence.svelte";
   import RoutingEditor from "./RoutingEditor.svelte";
   import { nativeRouting, type Provider, type RoutingTarget, type Scope } from "./orchestration";
 
-  let { projectId, targets }: { projectId?: string | null; targets?: RoutingTarget[] } = $props();
+  let { projectId, targets, settings = false }: { settings?: boolean; projectId?: string | null; targets?: RoutingTarget[] } = $props();
+  let revision = $state(0);
   let qualifier = $state<Provider | "">("");
   let seat = $state("");
   const target = $derived(targets?.find(t => t.id === seat) ?? targets?.[0]);
@@ -21,6 +23,9 @@
 {:else if targets && !target}
   <p class="small muted">No active seats to configure.</p>
 {:else}
+  {#if settings}
+    <SubscriptionEvidence changed={() => revision++} />
+  {/if}
   <div class="scope row">
     {#if target}
       <label class="row">Agent
@@ -44,7 +49,7 @@
     <p role="status">This agent’s account is unavailable.</p>
   {:else}
     {#key identity}
-      <RoutingEditor {scope} {target} />
+      <RoutingEditor {scope} {target} {revision} />
     {/key}
   {/if}
 {/if}

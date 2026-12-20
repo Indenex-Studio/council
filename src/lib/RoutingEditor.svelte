@@ -1,18 +1,18 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { app } from "./state.svelte";
   import ModelPolicy from "./ModelPolicy.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
   import RoutingEvidence from "./RoutingEvidence.svelte";
   import RoutingDefaults from "./RoutingDefaults.svelte";
   import {
-    decisionProblem, getRouting, policyProblem, previewRouting, setRouting,
+    decisionProblem, getRouting, onCoverageExpiry, policyProblem, previewRouting, setRouting,
     type Decision, type Policy, type Provider, type RoutingTarget, type Scope, type Snapshot,
   } from "./orchestration";
 
   // RoutingPanel keys this component by the full scope and account identity.
   // An outstanding read, preview or save can only update its own instance.
-  let { scope, target }: { scope: Scope; target?: RoutingTarget } = $props();
+  let { scope, target, revision = 0 }: { revision?: number; scope: Scope; target?: RoutingTarget } = $props();
   let data = $state.raw<Snapshot>();
   let policy = $state.raw<Policy>({});
   let busy = $state("");
@@ -21,8 +21,11 @@
   let decision = $state.raw<Decision>();
   let previewProvider = $state<Provider>("claude");
   let previewAccount = $state("");
+  let transport = $state<boolean>();
+  let request = 0;
   const provider = $derived(scope.scope !== "global" ? scope.provider : undefined);
   const backend = $derived(provider ?? policy.provider ?? previewProvider);
+  const cloud = $derived(backend === "codex" && (transport ?? data?.cloud ?? false));
   const accounts = $derived(app.accounts.filter(a => a.kind === backend && app.accountHealth(a.id) !== "signed_out"));
   const accountId = $derived(target?.account_id ?? accounts.find(a => a.id === previewAccount)?.id);
   const models = $derived((data?.models ?? []).filter(m =>
@@ -55,38 +58,48 @@
     saved = false;
     error = "";
   }
-  async function refresh(save = false) {
-    if (busy || (save && (!dirty || problem || mismatch))) return;
+  async function refresh(save = false, evidenceOnly = false) {
+    if ((busy && !evidenceOnly) || (save && (!dirty || problem || mismatch))) return;
+    const token = ++request;
+    decision = undefined;
     busy = save ? "Saving…" : "Loading…";
     error = "";
     saved = false;
     try {
-      const result = save ? await setRouting(scope, policy) : await getRouting(scope);
+      const result = save ? await setRouting(scope, policy, transport) : await getRouting(scope, undefined, transport);
+      if (token !== request) return;
       if (save && serialize(policy) !== serialize(result.policy)) {
         throw new Error("The returned policy differs from your changes. Refresh to check the stored values.");
       }
+      if (!evidenceOnly || !dirty) edit(result.policy);
       data = result;
-      edit(result.policy);
       saved = save;
     } catch (e) {
-      error = String(e);
+      if (token === request) {
+        error = String(e);
+        if (evidenceOnly && data) data = { ...data, models: [] };
+      }
     } finally {
-      busy = "";
+      if (token === request) busy = "";
     }
   }
   async function preview() {
     if (busy || problem) return;
     edit(policy);
+    const token = ++request;
     busy = "Previewing…";
     try {
       const destination = accountId;
-      const context = scope.scope === "agent" || scope.scope === "project" ? { preview_kind: "policy" as const } : {};
+      const context = {
+        ...((scope.scope === "agent" || scope.scope === "project") && { preview_kind: "policy" as const }),
+        ...(backend === "codex" && !target && (transport !== undefined || data?.cloud) && { cloud }),
+      };
       const result = await previewRouting(scope, backend, dirty ? policy : undefined, destination, context);
-      if (destination === accountId) decision = result;
+      if (token === request && destination === accountId) decision = result;
     } catch (e) {
-      error = String(e);
+      if (token === request) error = String(e);
     } finally {
-      busy = "";
+      if (token === request) busy = "";
     }
   }
   $effect(() => {
@@ -96,7 +109,19 @@
       decision = undefined;
     }
   });
-  onMount(() => { void refresh(); });
+  // A coverage change invalidates evidence and in-flight previews, while
+  // the user's draft belongs to the same policy scope.
+  $effect(() => onCoverageExpiry(models, () => {
+    if (busy !== "Saving…") void refresh(false, true);
+  }));
+  let lastRevision = 0;
+  $effect(() => {
+    if (revision !== lastRevision && busy !== "Saving…") {
+      lastRevision = revision;
+      untrack(() => void refresh(false, true));
+    }
+  });
+  onMount(() => { lastRevision = revision; void refresh(); });
 </script>
 
 <div class="editor">
@@ -134,6 +159,13 @@
           <select aria-label="Preview account" value={accountId ?? ""} onchange={e => { previewAccount = e.currentTarget.value; edit(policy); }}>
             <option value="">Provider only</option>
             {#each accounts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+          </select>
+        {/if}
+        {#if !target && backend === "codex"}
+          <select aria-label="Preview transport" value={cloud ? "cloud" : "local"}
+            onchange={e => { transport = e.currentTarget.value === "cloud"; void refresh(false, true); }}>
+            <option value="local">Local</option>
+            <option value="cloud">Codex cloud</option>
           </select>
         {/if}
         <button onclick={preview} disabled={!!problem || sharedProjectDraft}>Preview route</button>

@@ -275,7 +275,7 @@
   {/if}
 
       {:else if tab === "routing"}
-        <RoutingPanel />
+        <RoutingPanel settings={!isRemote} />
       {:else if tab === "voice"}
         <VoiceSettings />
       {:else if tab === "backup"}
