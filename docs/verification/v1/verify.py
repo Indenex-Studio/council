@@ -197,7 +197,11 @@ def evaluate(plan: dict, results: list[dict], *, now: datetime,
     blocked = False
     for cid in order:
         check = checks[cid]
-        bucket, reason = _assess(plan, check, by_id.get(cid), now, evidence, outputs)
+        try:
+            bucket, reason = _assess(plan, check, by_id.get(cid), now, evidence, outputs)
+        except (LookupError, OSError):
+            # A provider may be offline or lack this record. Never copy its error text.
+            bucket, reason = "missing", "Independent evidence unavailable"
         if bucket == "blocked":
             blocked = True
             bucket = "invalidated"
@@ -208,7 +212,7 @@ def evaluate(plan: dict, results: list[dict], *, now: datetime,
         if reason and reason not in reasons:
             reasons.append(reason)
 
-    status = "requires_verification" if reasons else "ready"
+    status = "ready" if len(outputs) == len(checks) else "requires_verification"
     return {
         **identity,
         "status": "blocked" if blocked else status,

@@ -125,6 +125,7 @@ Return false for unavailable authentication. The adapter's
 artifact bytes of each direct prerequisite, keyed by check ID then artifact
 ID. Derive the complete input map against those exact outputs and the
 trusted recipe. Return `None` if any input or binding cannot be verified.
+A provider lookup or I/O error leaves the check unverified.
 There is no file or flag to set trust. The simulation in `test_mock.py` builds
 its own expectations, runs the two toy operations in memory and records the
 executions separately. It compares the files with the simulation only in a test.
@@ -135,3 +136,19 @@ evidence, interrupted or unknown outcomes, empty selections and missing
 inputs require verification. Time comparisons support up to microseconds.
 These are candidate observation semantics. No production attestation provider,
 cache, scheduling, bypass or integration with Council or Hearthwood is included.
+
+## Bounded baseline
+
+Run `timeout 15s python3 -B baseline.py` from this directory. The script has a
+10-second internal budget. It evaluates the same in-memory two-check plan
+and two results five times to warm up, then measures 100 evaluations per case.
+One cloud run used Python 3.12.14 and jsonschema 4.26.0.
+
+| Evidence | Expected status | Median | p95 |
+| --- | --- | ---: | ---: |
+| None | `requires_verification` | 2.554 ms | 6.013 ms |
+| Simulated complete evidence | `ready` | 3.985 ms | 6.925 ms |
+
+These timings cover schema checks and evaluation. They exclude interpreter
+startup, file I/O, execution of the checks and real attestation. They cannot
+predict CI savings or production latency.

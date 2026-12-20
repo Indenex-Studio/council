@@ -1,0 +1,211 @@
+"""Wire, CLI and aggregate regression tests. No scratch files or live checks."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+from io import StringIO
+import json
+import unittest
+from unittest.mock import patch
+
+from test_mock import BUILD, TEST, NOW, digest, encode, simulate
+from verify import ROOT, VALIDATORS, Invalid, decode, evaluate, main, validate
+
+
+def example(kind):
+    return decode((ROOT / "examples" / f"{kind}.json").read_bytes())
+
+
+class Wire(unittest.TestCase):
+    def test_standalone_schemas_and_supplied_examples(self):
+        for kind, validator in VALIDATORS.items():
+            validator.check_schema(validator.schema)
+            doc = example(kind)
+            validate(kind, doc)
+            for field in doc:
+                incomplete = doc.copy()
+                del incomplete[field]
+                with self.subTest(kind=kind, omitted=field), self.assertRaises(Invalid):
+                    validate(kind, incomplete)
+            for extra in ({"trusted": True}, {"schema_version": 2}, {"schema_version": True}):
+                with self.assertRaises(Invalid):
+                    validate(kind, doc | extra)
+        decision = evaluate(example("plan"), [example("result")], now=NOW)
+        self.assertEqual(decision, example("decision"))
+
+    def test_malformed_json(self):
+        for raw in (b"{", b"{}{}", b'{"a":{"x":0,"x":1}}', b'"\xff"', b'"\\ud800"',
+                    b"NaN", b"Infinity", b"-1e-9999", b"1.00000000000000001"):
+            with self.subTest(raw=raw), self.assertRaises(Invalid):
+                decode(raw)
+
+    def test_result_field_types_and_syntax(self):
+        result = example("result")
+        validate("result", result | {"source_revision": "f" * 64})
+        for field, invalid in {
+            "source_revision": ["abcd123", "sha1:" + "f" * 40, "g" * 40, "f" * 40 + "\n"],
+            "input_fingerprint": ["1" * 64, "sha256:abcd", "sha256:" + "z" * 64],
+            "check_id": ["", "core test"],
+            "provenance": [{"executor": "test"}, dict(result["provenance"], trusted=True)],
+            "outcome": ["success", None],
+            "duration_ms": [-1, True, 1.5],
+            "artifacts": [["binary"], [{"id": "x", "digest": digest(b""), "size_bytes": -1}]],
+            "failure": [True, {"message": "logs"}],
+            "completed_at": ["2026-02-30T01:00:00Z", "2026-12-19T09:00:00",
+                             "2026-12-19T09:00:00+01:00", result["valid_until"]],
+        }.items():
+            for value in invalid:
+                with self.subTest(field=field, value=value), self.assertRaises(Invalid):
+                    validate("result", result | {field: value})
+        for field in result["actual_inputs"]:
+            incomplete = deepcopy(result)
+            del incomplete["actual_inputs"][field]
+            with self.assertRaises(Invalid):
+                validate("result", incomplete)
+
+    def test_plan_and_decision_shapes(self):
+        plan, _, _ = simulate()
+        build = plan["required_checks"][0]
+        for override in ({"dependencies": [TEST, TEST]}, {"required_artifacts": [{"id": "x"}]},
+                         {"selection_reason": " "}, {"check_id": ""}):
+            with self.assertRaises(Invalid):
+                validate("plan", plan | {"required_checks": [build | override]})
+        with self.assertRaises(Invalid):
+            validate("plan", plan | {"exclusions": ["docs.lint"]})
+        for override in ({"status": "passed"}, {"status": "ready"}, {"reasons": [{}]},
+                         {"reused": ["core.test"]}, {"missing": [{"check_id": "core.test"}]}):
+            with self.assertRaises(Invalid):
+                validate("decision", example("decision") | override)
+
+    def test_cli_corruption_does_not_leak_content_or_create_approval(self):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with patch("pathlib.Path.read_bytes", return_value=b'{"private":'):
+                self.assertEqual(main(["decide", "bad-plan"]), 2)
+            self.assertEqual(out.getvalue(), "")
+            with patch("pathlib.Path.read_bytes",
+                       side_effect=[encode(example("plan")), b'{"private":', OSError("private")]):
+                self.assertEqual(main(["decide", "plan", "broken", "unreadable"]), 0)
+        self.assertNotIn("private", out.getvalue() + err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["status"], "requires_verification")
+
+
+class Aggregate(unittest.TestCase):
+    def setUp(self):
+        self.plan, self.results, self.evidence = simulate()
+
+    def observe(self, status="requires_verification", now=NOW):
+        decision = evaluate(self.plan, self.results, now=now, evidence=self.evidence)
+        validate("decision", decision)
+        self.assertEqual(decision["status"], status)
+        self.assertCountEqual(decision["reused"] + decision["invalidated"] + decision["missing"],
+                              {c["check_id"] for c in self.plan["required_checks"]})
+        return decision
+
+    def record_synthetic_run(self):
+        # Simulate an authenticated fixture with a deliberately varied outcome or record.
+        ledger = frozenset(map(encode, self.results))
+        self.evidence = replace(self.evidence, authenticates=lambda r: encode(r) in ledger)
+
+    def test_movement_resets_aggregate_even_with_identical_fingerprints(self):
+        self.observe("ready")
+        for field in ("source_revision", "base_revision", "integration_candidate"):
+            with self.subTest(field=field):
+                current = self.evidence.expected_plan
+                original = current[field]
+                current[field] = "d" * 40
+                self.assertEqual(self.observe()["reused"], [])  # Old plan.
+                self.plan[field] = current[field]
+                self.assertEqual(self.observe()["reused"], [])  # New plan with old results.
+                self.plan[field] = current[field] = original
+
+    def test_conflicting_policy_and_selection_block(self):
+        for field, value in (("policy_revision", digest(b"new policy")),
+                             ("repository", "other/repo"), ("exclusions", []),
+                             ("required_checks", self.plan["required_checks"][:1])):
+            with self.subTest(field=field), patch.dict(self.plan, {field: value}):
+                self.assertEqual(self.observe("blocked")["reused"], [])
+
+    def test_invalid_graphs_block_even_without_trust(self):
+        checks, excluded = self.plan["required_checks"], self.plan["exclusions"]
+        conflict = {"check_id": BUILD, "reason": "exclude a required check"}
+        cases = [{"required_checks": checks * 2}, {"exclusions": excluded * 2},
+                 {"exclusions": [conflict]}]
+        for dep in (BUILD, TEST, "absent", "docs.lint"):
+            cases.append({"required_checks": [checks[0] | {"dependencies": [dep]}, checks[1]]})
+        self.evidence = None
+        for case in cases:
+            with self.subTest(case=case), patch.dict(self.plan, case):
+                with self.assertRaises(Invalid):
+                    validate("plan", self.plan)
+                self.assertEqual(self.observe("blocked")["reused"], [])
+
+    def test_empty_plan_and_missing_results_never_approve(self):
+        self.results.clear()
+        self.assertEqual(self.observe()["missing"], [BUILD, TEST])
+        self.plan["required_checks"] = []
+        self.evidence.expected_plan["required_checks"] = []
+        self.observe()
+
+    def test_inconclusive_and_failed_executions(self):
+        for outcome in ("interrupted", "unknown", "failed"):
+            self.results[0].update(outcome=outcome, failure="redacted detail")
+            self.record_synthetic_run()
+            decision = self.observe("blocked" if outcome == "failed" else "requires_verification")
+            self.assertNotIn("redacted detail", json.dumps(decision))
+            self.assertEqual(decision["reused"], [])
+        self.evidence = None
+        self.observe()  # An unauthenticated failure cannot assert a policy block.
+
+    def test_unavailable_provider_requires_verification(self):
+        def unavailable(*args):
+            raise TimeoutError("private diagnostic")
+
+        for provider in ("authenticates", "expected_inputs"):
+            _, _, independent = simulate()
+            self.evidence = replace(independent, **{provider: unavailable})
+            decision = self.observe()
+            self.assertEqual(decision["reused"], [])
+            self.assertNotIn("private", json.dumps(decision))
+
+    def test_invalid_result_batches(self):
+        build, test = self.results
+        for bad in (None, build, dict(build, check_id="extra"), dict(build, trusted=True),
+                    dict(build, artifacts=build["artifacts"] * 2)):
+            self.results = [build, test, bad]
+            self.assertEqual(self.observe()["reused"], [])
+
+    def test_different_check_context_prevents_reuse(self):
+        for field, value in (("platform", "other"), ("recipe_version", "2"),
+                             ("input_fingerprint", digest(b"other")),
+                             ("repository", "other/repo"), ("policy_revision", digest(b"old"))):
+            with self.subTest(field=field), patch.dict(self.results[0], {field: value}):
+                self.record_synthetic_run()
+                self.assertEqual(self.observe()["invalidated"], [BUILD, TEST])
+
+    def test_validity_window_is_half_open(self):
+        start, end = NOW - timedelta(minutes=30), NOW + timedelta(minutes=30)
+        tick = timedelta(microseconds=1)
+        self.observe(now=start - tick)
+        self.observe("ready", now=start)
+        self.observe("ready", now=end - tick)
+        self.observe(now=end)
+        self.observe(now=NOW.replace(tzinfo=None))
+
+    def test_missing_artifact_and_size_mismatch(self):
+        artifact = self.results[0]["artifacts"][0]
+        for records in ([], [dict(artifact, size_bytes=999)]):
+            self.results[0]["artifacts"] = records
+            self.record_synthetic_run()
+            self.assertEqual(self.observe()["invalidated"], [BUILD, TEST])
+
+    def test_missing_prerequisite_propagates_transitively(self):
+        last = dict(self.plan["required_checks"][1], check_id="last", dependencies=[TEST])
+        for plan in (self.plan, self.evidence.expected_plan):
+            plan["required_checks"].insert(0, last)
+        self.results = [dict(self.results[1], check_id="last"), self.results[1]]
+        self.record_synthetic_run()
+        decision = self.observe()
+        self.assertEqual(decision["missing"], [BUILD])
+        self.assertEqual(decision["invalidated"], ["last", TEST])
