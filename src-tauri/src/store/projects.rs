@@ -96,6 +96,9 @@ pub struct ProjectInput {
 #[serde(default)]
 pub struct CloudMonitor {
     pub state: String,
+    /// Only a matching receipt from the current exec stream sets this.
+    /// A saved session ID or a new registration cannot renew the binding.
+    pub stream_generation: Option<i64>,
     /// A restored observer has no turn reservation. Older monitor snapshots
     /// default to false so an interrupted live turn is never assumed passive.
     pub passive: bool,
@@ -110,17 +113,86 @@ pub struct CloudMonitor {
     pub disconnected: bool,
 }
 
+/// Derived on read. Never persist a relative age or a connectivity verdict.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CloudStatus {
+    pub connectivity: &'static str,
+    pub provider_status: &'static str,
+    pub passive_reconciliation: &'static str,
+    pub provider_progress_age_minutes: Option<i64>,
+    pub inactivity_age_minutes: Option<i64>,
+    pub busy_age_minutes: Option<i64>,
+}
+
 impl CloudMonitor {
+    pub(crate) const QUIET_MS: i64 = 45 * 60_000;
+
+    fn age_ms(at: Option<i64>, now: i64) -> Option<i64> {
+        at.filter(|&at| at > 0 && at <= now).map(|at| now - at)
+    }
+
     /// Only an observed provider item counts. Neither a local check nor an
     /// active-turn rejection establishes when the task last made progress.
     pub fn progress_age_minutes(&self, now: i64) -> Option<i64> {
-        self.last_activity.filter(|&at| at > 0 && at <= now).map(|at| (now - at) / 60_000)
+        Self::age_ms(self.last_activity, now).map(|ms| ms / 60_000)
+    }
+
+    // T186 could move since forward on a local send or turn.started. A
+    // retained provider item takes precedence. Without one, measure the
+    // observation window from launch, never from updated_at or a busy note.
+    pub(crate) fn restore_clock(&mut self, started_at: Option<i64>, now: i64) {
+        self.last_activity = self.last_activity.filter(|&at| at > 0 && at <= now);
+        if self.last_activity.is_none() { self.activity = None; }
+        self.since = self.last_activity.or_else(|| {
+            started_at.into_iter().chain([self.since]).filter(|&at| at > 0 && at <= now).min()
+        }).unwrap_or(0);
+    }
+
+    pub(crate) fn inactivity_ms(&self, now: i64) -> Option<i64> {
+        Self::age_ms(self.last_activity, now).or_else(|| Self::age_ms(Some(self.since), now))
+    }
+
+    pub(crate) fn quiet(&self, now: i64) -> bool {
+        self.inactivity_ms(now).is_some_and(|ms| ms >= Self::QUIET_MS)
+    }
+
+    pub(crate) fn status(&self, generation: i64, now: i64) -> CloudStatus {
+        let connected = !self.passive && !self.disconnected
+            && self.stream_generation == Some(generation)
+            && matches!(self.state.as_str(), "live" | "stale")
+            && Self::age_ms(self.last_event, now).is_some_and(|ms| ms < Self::QUIET_MS);
+        let busy = Self::age_ms(self.last_busy, now);
+        let provider_status = if self.quiet(now) && !matches!(self.state.as_str(), "completed" | "failed") {
+            "stale"
+        } else if connected {
+            "live"
+        } else if self.state == "busy" && !self.passive && busy.is_some_and(|ms| ms < Self::QUIET_MS) {
+            "busy_at_last_attempt"
+        } else {
+            "unknown"
+        };
+        CloudStatus {
+            connectivity: if connected { "confirmed" } else { "unknown" },
+            provider_status,
+            passive_reconciliation: "unsupported",
+            provider_progress_age_minutes: self.progress_age_minutes(now),
+            inactivity_age_minutes: self.inactivity_ms(now).map(|ms| ms / 60_000),
+            busy_age_minutes: busy.map(|ms| ms / 60_000),
+        }
+    }
+
+    pub(crate) fn detach(&mut self, now: i64) {
+        self.disconnected = true;
+        self.stream_generation = None;
+        self.state = if self.quiet(now) { "stale" } else { "unknown" }.into();
     }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
     pub cloud_monitor: Option<CloudMonitor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_status: Option<CloudStatus>,
     pub id: String,
     pub project_id: String,
     pub number: i64,
@@ -329,26 +401,59 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud_env: r.get(26)?,
         generation: r.get(27)?,
         cloud_monitor: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
+        cloud_status: None,
     })
 }
 const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";
 
-// Display a local observer for historical Codex reviews. Never write a
-// reconstructed observation back over the original snapshot or raw events.
+// Project cloud evidence even when auto-resume is off or the CLI is
+// unavailable. Reading a thread must never change its snapshot or history.
 fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Thread> {
-    use crate::backends::codex::{rejected_busy, stream_error};
     let mut t = thread_row(r)?;
-    if !t.codex_history_only() { return Ok(t); }
+    if !t.cloud || t.backend != "codex" || t.kind != "worker" { return Ok(t); }
+    let now = now_ms();
     t.last_activity = None; // pre-monitor builds also stored local busy messages here
     if t.error.as_deref() == Some("Council was closed while this worker was running. Resume to continue.") {
         t.error = None;
     }
+    let history = t.codex_history_only();
+    let sent = r.get::<_, String>("cloud_phase")? == "sent";
+    let pinned = sent && t.session_id.as_deref().is_some_and(valid_codex_id) && t.generation >= 0;
     let saved = t.cloud_monitor.take();
-    if r.get::<_, String>("cloud_phase")? != "sent"
-        || !t.session_id.as_deref().is_some_and(valid_codex_id) || t.generation < 0
-    {
-        return Ok(t);
+    t.cloud_monitor = if !sent || (history && !pinned) {
+        None
+    } else if pinned && (history || saved.is_none()) {
+        retained_monitor(c, &t, saved, now)?
+    } else {
+        saved
+    };
+    if let Some(m) = &mut t.cloud_monitor {
+        m.restore_clock(t.started_at, now);
+        if !pinned || t.status != "working" || m.passive || m.stream_generation != Some(t.generation) {
+            m.stream_generation = None;
+            m.disconnected = true;
+        }
+        if !history && !matches!(m.state.as_str(), "completed" | "failed" | "unsupported" | "unavailable") {
+            let status = m.status(t.generation, now);
+            if status.provider_status == "stale" {
+                m.state = "stale".into();
+            } else if (m.state == "live" && status.connectivity != "confirmed")
+                || ((m.passive || t.status != "working") && matches!(m.state.as_str(), "busy" | "connecting"))
+            {
+                m.detach(now);
+            }
+        }
     }
+    let mut status = t.cloud_monitor.as_ref().unwrap_or(&CloudMonitor::default()).status(t.generation, now);
+    if history { status.provider_status = "unknown"; }
+    t.cloud_status = Some(status);
+    Ok(t)
+}
+
+// T208 read-only history stays inert. Writable pre-monitor workers may
+// recover historical items only with a matching provider receipt.
+fn retained_monitor(c: &rusqlite::Connection, t: &Thread, saved: Option<CloudMonitor>, now: i64) -> rusqlite::Result<Option<CloudMonitor>> {
+    use crate::backends::codex::{rejected_busy, stream_error};
     let receipt: Option<Option<String>> = c.query_row(
         "SELECT CASE WHEN json_type(raw,'$.thread_id')='text' THEN json_extract(raw,'$.thread_id') END
          FROM events WHERE owner_kind='thread' AND owner_id=?1
@@ -359,9 +464,8 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
     if receipt.as_ref().is_some_and(|id| id != &t.session_id) {
         // Preserve the timeline, but do not attribute it to a conflicting
         // session or enable acknowledgement for that session.
-        return Ok(t);
+        return Ok(None);
     }
-    let now = now_ms();
     let mut monitor = saved.unwrap_or_default();
     if receipt.is_some() {
         // v0.1.47 stored exec events. Only a terminal record at the end
@@ -388,7 +492,7 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
         }
     }
     monitor.last_activity = monitor.last_activity.filter(|at| *at > 0 && *at <= now);
-    if monitor.last_activity.is_none() {
+    if monitor.last_activity.is_none() && (receipt.is_some() || t.codex_history_only()) {
         // Use the whole local timeline, independent of the visible page.
         // System notes, busy checks and user prompts are not progress.
         monitor.last_activity = c.query_row(
@@ -402,10 +506,9 @@ fn thread_with_history(c: &rusqlite::Connection, r: &Row) -> rusqlite::Result<Th
     {
         monitor.state = "unknown".into();
     }
-    monitor.passive = true;
+    monitor.passive = t.codex_history_only();
     monitor.disconnected = true;
-    t.cloud_monitor = Some(monitor);
-    Ok(t)
+    Ok(Some(monitor))
 }
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
@@ -813,7 +916,7 @@ impl Store {
         if generation < 0 || generation == i64::MAX { bail!("Invalid Codex cloud generation"); }
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let t = Self::claim_run(&tx, id, account, generation)?;
+        let mut t = Self::claim_run(&tx, id, account, generation)?;
         if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
         if t.codex_history_only() { bail!("Read-only Codex history cannot start a worker"); }
         let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)",
@@ -821,7 +924,8 @@ impl Store {
         if create {
             if generation != 0 || prior { bail!("A Codex cloud launch was already attempted"); }
             Self::consume_dispatch(&tx, id)?;
-        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(trim(coalesce(session_id,'')))>0 FROM threads WHERE id=?1",
+        } else if !t.session_id.as_deref().is_some_and(valid_codex_id)
+            || !tx.query_row("SELECT cloud_phase='sent' FROM threads WHERE id=?1",
             [id], |r| r.get::<_, bool>(0))? {
             bail!("Unconfirmed Codex cloud session");
         } else if prior {
@@ -851,6 +955,25 @@ impl Store {
             // A second connection may replace a generation without going
             // through startup recovery. Never drain its in-flight rows.
             Self::pause_cloud_rows(&tx, Some((id, t.generation)))?;
+            // Invalidate the old stream and save the baseline in the same
+            // transaction as the generation change, before publishing a sender.
+            let now = now_ms();
+            let mut monitor = match t.cloud_monitor.take() {
+                Some(saved) => saved,
+                None => retained_monitor(&tx, &t, None, now)?.context("Conflicting Codex history")?,
+            };
+            monitor.restore_clock(t.started_at, now);
+            monitor.passive = true;
+            if monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
+                monitor.stream_generation = None;
+                monitor.disconnected = true;
+            } else {
+                monitor.detach(now);
+            }
+            tx.execute("UPDATE threads SET cloud_monitor=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&monitor)?])?;
+            t.cloud_status = Some(monitor.status(t.generation, now));
+            t.cloud_monitor = Some(monitor);
         }
         tx.commit()?;
         Ok(t)
@@ -1132,6 +1255,7 @@ impl Store {
         c.execute(
             "UPDATE threads SET status = 'stopped', error = CASE
                WHEN cloud=1 AND backend='codex' AND profile='read_only' THEN NULL
+               WHEN cloud=1 AND backend='codex' THEN 'Local monitoring stopped. Codex task status unknown. Resume restores only the local monitor.'
                ELSE 'Council was closed while this worker was running. Resume to continue.' END
              WHERE status IN ('starting', 'working', 'waiting_for_you')",
             [],
@@ -1408,6 +1532,54 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_clock_survives_local_reconciliation_without_inventing_progress() {
+        let start = 1_000_000;
+        let now = start + 65 * 60_000;
+        for progress in [None, Some(start)] {
+            let mut m = CloudMonitor {
+                last_activity: progress, since: now, last_check: Some(now),
+                last_busy: Some(now), state: "live".into(), ..Default::default()
+            };
+            for generation in 1..=2 {
+                m.restore_clock(Some(start), now);
+                m.detach(now);
+                let status = m.status(generation, now);
+                assert_eq!(status.connectivity, "unknown");
+                assert_eq!(status.provider_status, "stale");
+                assert_eq!(status.inactivity_age_minutes, Some(65));
+                assert_eq!(status.provider_progress_age_minutes, progress.map(|_| 65));
+                assert_eq!(status.busy_age_minutes, Some(0));
+                m = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            }
+        }
+        let mut invalid = CloudMonitor {
+            last_activity: Some(now + 1), since: -1, ..Default::default()
+        };
+        invalid.restore_clock(None, now);
+        assert_eq!(invalid.inactivity_ms(now), None);
+        assert_eq!(invalid.progress_age_minutes(now), None);
+    }
+
+    #[test]
+    fn cloud_connectivity_needs_fresh_current_stream_evidence() {
+        let now = 10_000_000;
+        let mut m = CloudMonitor {
+            state: "live".into(), last_event: Some(now), last_activity: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+        m.stream_generation = Some(3);
+        assert_eq!(m.status(3, now).connectivity, "confirmed");
+        assert_eq!(m.status(4, now).connectivity, "unknown");
+        assert_eq!(m.status(3, now + CloudMonitor::QUIET_MS).connectivity, "unknown");
+        m.passive = true;
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+        m.passive = false;
+        m.detach(now);
+        assert_eq!(m.status(3, now).connectivity, "unknown");
+    }
 
     fn input(name: &str) -> ProjectInput {
         ProjectInput {
