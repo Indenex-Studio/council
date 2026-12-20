@@ -124,6 +124,16 @@ impl Checkout {
         ensure!(current == *self, "worker workspace changed since preparation");
         Ok(())
     }
+
+    /// Remove a worktree verified by inspect_local, which also accepts a linked
+    /// project checkout. `force` only discards changes, never an identity check.
+    pub(super) fn remove_local(&self, force: bool) -> Result<()> {
+        let project = self.local_project.as_ref().context("expected a local worktree")?;
+        let (_guard, root) = pinned(&self.repo)?;
+        ensure!(local_project(&root, &self.repo)? == *project, "project repository changed since verification");
+        self.recheck()?;
+        remove_at(&root, &self.cwd, force)
+    }
 }
 
 /// The last existing ancestor must be a real directory. In particular an
@@ -301,13 +311,19 @@ fn add_checked<T: PartialEq>(
     Ok(())
 }
 
+/// Device side only: the mapped repository must be an ordinary main checkout.
+/// Local workers use Checkout::remove_local.
 pub(crate) fn remove_worktree(repo: &Path, dir: &Path, branch: &str, force: bool) -> Result<()> {
     let (_guard, root) = verified_repo(repo)?;
     inspect(dir, repo, branch)?;
+    remove_at(&root, dir, force)
+}
+
+fn remove_at(root: &Path, dir: &Path, force: bool) -> Result<()> {
     let mut args = vec!["--git-dir=.git", "worktree", "remove"];
     if force { args.push("--force"); }
     args.push(dir.to_str().context("invalid worktree path")?);
-    git(&root, &args)?;
+    git(root, &args)?;
     Ok(())
 }
 
@@ -495,6 +511,92 @@ pub(super) mod tests {
         assert!(!dest.exists());
         inspect_local(&worker, &project, "second")?;
         assert!(prepared.recheck().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_local_workers_of_main_and_linked_projects() -> Result<()> {
+        let (home, main, linked) = fixture()?;
+        for (project, branch) in [(&main, "from-main"), (&linked, "from-linked")] {
+            let worker = home.path().join(branch);
+            add_local_from_commit(project, &worker, branch, |_| Ok("main".into()))?;
+            let checkout = inspect_local(&worker, project, branch)?;
+            fs::write(worker.join("new.txt"), "unsaved")?;
+            assert!(checkout.remove_local(false).is_err(), "dirty worktree is kept");
+            assert_eq!(fs::read(worker.join("new.txt"))?, b"unsaved");
+            checkout.remove_local(true)?;
+            assert!(!worker.exists());
+            git(&main, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+            assert!(checkout.remove_local(true).is_err(), "already removed");
+            assert!(main.join(".git").is_dir() && linked.join(".git").is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forced_removal_refuses_devices_and_changed_identities() -> Result<()> {
+        let (home, main, project) = fixture()?;
+        let (_other, _, foreign) = fixture()?;
+        let worker = home.path().join("second worker");
+        add_local_from_commit(&main, &worker, "second", |_| Ok("main".into()))?;
+        let checkout = inspect_local(&worker, &project, "second")?;
+        let refused = || {
+            assert!(checkout.remove_local(true).is_err());
+            assert!(worker.join(".git").symlink_metadata().is_ok(), "worker is kept");
+        };
+        // Devices still require the mapped main checkout.
+        assert!(remove_worktree(&project, &worker, "second", true).is_err());
+        assert!(inspect(&worker, &main, "second")?.remove_local(true).is_err());
+        assert!(worker.join(".git").is_file());
+
+        git(&worker, &["switch", "-qc", "other"])?;
+        refused();
+        git(&worker, &["switch", "-q", "second"])?;
+
+        // Both the worker and the project must keep their own exact links.
+        let alias = home.path().join("alias");
+        for (dir, own) in [(&worker, &checkout.own), (&project, &metadata_at(&project, &project)?.1)] {
+            let marker = dir.join(".git");
+            let original = fs::read(&marker)?;
+            fs::copy(foreign.join(".git"), &marker)?;
+            refused();
+            symlink(own, &alias)?;
+            fs::write(&marker, format!("gitdir: {}\n", alias.display()))?;
+            refused();
+            fs::remove_file(&alias)?;
+            fs::write(&marker, original)?;
+
+            let backlink = own.join("gitdir");
+            let original = fs::read(&backlink)?;
+            fs::write(&backlink, format!("{}/missing/.git\n", home.path().display()))?;
+            refused();
+            fs::write(&backlink, original)?;
+
+            let duplicate = checkout.common.join("worktrees/duplicate");
+            fs::create_dir(&duplicate)?;
+            for file in ["HEAD", "gitdir", "commondir"] {
+                fs::copy(own.join(file), duplicate.join(file))?;
+            }
+            refused();
+            fs::remove_dir_all(duplicate)?;
+        }
+
+        // A replacement at the same path is a different project.
+        let moved = home.path().join("moved");
+        fs::rename(&project, &moved)?;
+        refused();
+        symlink(&moved, &project)?;
+        refused();
+        fs::remove_file(&project)?;
+        fs::create_dir(&project)?;
+        fs::copy(moved.join(".git"), project.join(".git"))?;
+        inspect_local(&worker, &project, "second")?;
+        refused();
+        fs::remove_dir_all(&project)?;
+        fs::rename(&moved, &project)?;
+
+        checkout.remove_local(true)?;
+        assert!(!worker.exists());
         Ok(())
     }
 

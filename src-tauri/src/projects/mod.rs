@@ -1473,6 +1473,8 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     }
     let project = st.store.project(&thread.project_id)?;
     // A force confirmation covers known changes, never a failed Git lookup.
+    // Verify the whole local mapping before stopping the worker.
+    let mut local = None;
     if delete_worktree && !thread.cloud && thread.branch.is_some() {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         let branch = thread.branch.as_deref().context("Missing worktree branch")?;
@@ -1481,8 +1483,9 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
             launch::check_mapping(st, &thread, &d, false)?;
             crate::devices::worktree(&d, &project.id, branch, dir)?;
         } else {
+            let repo = project.repo_path.as_deref().context("Missing project repository")?;
             let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
-            workspace::check_dir(&cwd)?;
+            local = Some(workspace::inspect_local(&cwd, Path::new(repo), branch)?);
         }
         if git::is_dirty(Path::new(path)).context("Cannot verify worktree state")? && !force {
             bail!("The worktree has uncommitted changes");
@@ -1497,10 +1500,8 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
             let target = crate::devices::worktree(&d, &project.id, thread.branch.as_deref().unwrap(), dir)?;
             tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&d, target, force)).await??;
         } else {
-            let repo = project.repo_path.as_deref().context("Missing project repository")?;
-            let branch = thread.branch.as_deref().unwrap();
-            let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
-            workspace::remove_worktree(Path::new(repo), &cwd, branch, force)?;
+            // Rechecks the same identity now that the worker has stopped.
+            local.context("Worktree was not verified")?.remove_local(force)?;
         }
     } else if thread.branch.is_none() && thread.kind == "worker" {
         let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
@@ -1747,6 +1748,46 @@ mod tests {
         assert_eq!(std::fs::read(wt.join("sentinel")).unwrap(), b"retained");
         assert_eq!(std::fs::read(root.join("unknown")).unwrap(), b"unrecognized");
         assert!(!root.join("files").exists());
+    }
+
+    #[tokio::test]
+    async fn linked_project_worker_is_verified_before_stop_then_removed() -> Result<()> {
+        // Disposable repositories only. The registration below never starts a CLI.
+        let (home, main, linked) = workspace::tests::fixture()?;
+        let (_other, foreign, _) = workspace::tests::fixture()?;
+        let paths = Paths::under(home.path());
+        paths.ensure()?;
+        let st = AppState::new(paths, Store::in_memory()?, Settings::default());
+        let input = ProjectInput {
+            name: "Linked".into(), short: "ln".into(),
+            repo_path: Some(linked.to_string_lossy().into_owned()), base_branch: Some("main".into()), ..Default::default()
+        };
+        let project = st.store.create_project(&input)?;
+        let branch = "fixture/task";
+        let thread = st.store.create_thread(&project.id, "Test", "test", "claude", "fixture", None, "edit_in_worktree", "user")?;
+        let wt = worktree_dir(&st, &project.id, branch);
+        git::add_worktree(&linked, &wt, branch, "main")?;
+        st.store.reserve_branch(&thread.id, &project, branch, "main")?;
+        st.store.set_thread_worktree(&thread.id, wt.to_str().unwrap(), Some(branch), Some("main"))?;
+
+        // A project that doesn't own the worktree is refused without stopping the worker.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(thread.id.clone(), worker::Registration::fixture(thread.generation, tx));
+        st.store.update_project(&project.id, &ProjectInput { repo_path: Some(foreign.to_string_lossy().into_owned()), ..input.clone() })?;
+        assert!(remove_thread(&st, &thread.id, true, true).await.is_err());
+        assert!(rx.try_recv().is_err(), "the worker was not stopped");
+        assert!(wt.join(".git").is_file() && st.store.thread(&thread.id).is_ok());
+        st.workers.lock().await.remove(&thread.id);
+
+        st.store.update_project(&project.id, &input)?;
+        std::fs::write(wt.join("new.txt"), "unsaved")?;
+        assert!(remove_thread(&st, &thread.id, true, false).await.is_err());
+        assert!(wt.join("new.txt").is_file());
+        remove_thread(&st, &thread.id, true, true).await?;
+        assert!(!wt.exists() && st.store.thread(&thread.id).is_err());
+        assert!(linked.join(".git").is_file());
+        workspace::git(&main, &["rev-parse", "--verify", "refs/heads/fixture/task"])?;
+        Ok(())
     }
 
     #[tokio::test]
