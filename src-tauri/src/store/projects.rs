@@ -2029,6 +2029,40 @@ impl Store {
         Ok(item)
     }
 
+    /// `publication_checkpoint` for a local worker in a project with no GitHub repository: the
+    /// same reservation, base, thread and visual sign-off checks, with no destination.
+    pub(crate) fn local_completion_checkpoint(&self, t: &Thread, review: &Item, signoff: Option<&Item>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
+        let branch = t.branch.as_deref().context("Missing worker branch")?;
+        let unique: bool = tx.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND reserved_repo IS NULL AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, t.id], |r| r.get(0),
+        )?;
+        let now = tx.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&t.id], thread_row)?;
+        if !unique || project.github_repo.is_some() || t.cloud || t.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main"))
+            || now.generation != t.generation || now.account_id != t.account_id || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
+            || now.issue != t.issue || now.visual != t.visual || now.profile != t.profile || now.worktree_path != t.worktree_path
+            || now.backend != t.backend || now.cloud != t.cloud || now.session_id != t.session_id || now.cloud_env != t.cloud_env {
+            bail!("The worker destination or branch reservation changed. Review again.");
+        }
+        let latest = |kind: &str| tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
+            params![t.id, kind], item_row).optional();
+        if latest("review")?.as_ref() != Some(review) || latest("signoff")?.as_ref() != signoff
+            || (signoff.is_none() && (now.visual || super::signoff::latest(&tx, &t.id)?.is_some())) {
+            bail!("Review or visual sign-off changed. Check again.");
+        }
+        if let Some(item) = signoff {
+            let head = review.data.as_ref().and_then(|d| d["commit"].as_str()).context("Missing reviewed commit")?;
+            super::signoff::verify_approval(&tx, t, head, item)?;
+        }
+        Ok(())
+    }
+
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn().execute(

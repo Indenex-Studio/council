@@ -77,9 +77,9 @@ pub(crate) async fn completion_gate(st: &AppState, t: &Thread) -> Result<String>
 }
 
 /// Completion evidence for a local worker in a project with no GitHub repository, where nothing
-/// is ever published. The same review, independence, critical and sign-off rules as
-/// `review_gate` apply to the current head; only the publication destination checks are left
-/// out, because there is no destination. Returns the reviewed commit.
+/// is ever published. The same review, independence, critical, reservation and visual sign-off
+/// rules as `review_gate` apply to the current head; only the publication destination checks
+/// are left out, because there is no destination. Returns the reviewed commit.
 pub(crate) async fn local_completion_gate(st: &AppState, t: &Thread) -> Result<String> {
     ensure!(!t.cloud, "Cloud work completes through its GitHub repository");
     let project = st.store.project(&t.project_id)?;
@@ -96,7 +96,9 @@ pub(crate) async fn local_completion_gate(st: &AppState, t: &Thread) -> Result<S
         git::git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
         "The worktree has uncommitted changes"
     );
-    completion_gate(st, t).await
+    let (commit, review, signoff) = evidence(st, &st.sink(), t).await?;
+    st.store.local_completion_checkpoint(t, &review, signoff.as_ref())?;
+    Ok(commit)
 }
 
 async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Item, Option<Item>)> {
