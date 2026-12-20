@@ -13,16 +13,27 @@
 //!   Take the actual candidate, policy and required artifacts from an independent
 //!   v1 observation. Defer on missing evidence. This separate challenge neither
 //!   changes v1 documents nor decides check reuse.
-//! * Authenticate outside the lock. Re-read both refs, runs and evidence after
-//!   async work, then recheck the reservation under the lock at receipt and
-//!   proposal. Call stop at Stop request (even if remote cancellation fails),
-//!   observe on every change and revoke on loss of tracking or a newer review.
-//!   A rewind between observations needs an authoritative change notification.
+//! * Reserve both live runs under the registry lock BEFORE asynchronous work.
+//!   Use the earliest evidence or assignment deadline. Bound and hash independent
+//!   artifact bytes outside the lock. Re-read both refs, runs and evidence after
+//!   waits, then recheck the reservation under the lock at issue, receipt and
+//!   proposal. Never reserve in response to a provider message.
+//! * Call stop at Stop request (even if remote cancellation fails). Revoke on
+//!   branch changes, loss of tracking, a newer formal review or a changed
+//!   assignment, including during preparation. Observations alone cannot detect
+//!   a rewind between reads. Reliable change notifications and authenticated
+//!   read-only events are prerequisites for any future integration.
 //! * Only a separately eligible local reviewer may use mcp::tools::call's
 //!   record_review path after its own review. The coordinator has no such
 //!   grant. Preserve verify_review_sha, T191 eligible_reviewer / critical_verdicts
 //!   (including outstanding failures), publication::review_gate, visual signoff
 //!   and CI. A proposal counts as zero formal reviews.
+//!
+//! Limits are 256 bytes per identity token, 256 artifact records, 4 KiB per
+//! summary and one in-memory review per slot. No retry, persistence or fallback
+//! authority. Roll back by dropping the slot and leaving this module unlinked.
+//! Standalone tests need only Council's sha2 0.10 and uuid 1 (v4) in a Rust
+//! 2021 test target. They do not need Tauri, GitHub or a running provider.
 
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -145,19 +156,22 @@ fn branch(s: &str) -> bool {
         })
 }
 
+fn independent(worker: &Run, reviewer: &Run) -> bool {
+    worker.valid()
+        && reviewer.valid()
+        && worker.project_id == reviewer.project_id
+        && worker.thread_id != reviewer.thread_id
+        && worker.account_id != reviewer.account_id
+        && worker.principal != reviewer.principal
+        && worker.session_id != reviewer.session_id
+}
+
 impl Assignment {
     fn validate(&self) -> Result<(), Reject> {
-        let (w, r) = (&self.worker, &self.reviewer);
-        if !w.valid()
-            || !r.valid()
-            || w.project_id != r.project_id
-            || self.review_of != w.thread_id
+        if !independent(&self.worker, &self.reviewer)
+            || self.review_of != self.worker.thread_id
             || self.reviewer_profile != "read_only"
-            || w.thread_id == r.thread_id
-            || w.account_id == r.account_id
-            || w.principal == r.principal
-            || w.session_id == r.session_id
-            || (self.require_cross_provider && w.provider == r.provider)
+            || (self.require_cross_provider && self.worker.provider == self.reviewer.provider)
         {
             return Err(Reject::Ineligible);
         }
@@ -243,81 +257,148 @@ pub enum Reject {
     Pending,
 }
 
+struct Preparation {
+    request: Uuid,
+    worker: Run,
+    reviewer: Run,
+    expires_at: Instant,
+}
+
 struct Active {
     handoff: Handoff,
     expires_at: Instant,
     verdict: Option<Verdict>,
 }
 
-/// Serialize transitions with the host's worker registry. No replay cache is
-/// needed. At most one challenge and one verified result survive per slot.
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Preparing(Box<Preparation>),
+    Active(Box<Active>),
+}
+
+/// Serialize all transitions with the host's worker registry.
 #[derive(Default)]
 pub struct ReviewSlot {
-    active: Option<Active>,
+    state: State,
 }
 
 impl ReviewSlot {
-    /// Retire the previous result even if the replacement is invalid or is
-    /// for the very same commit. Only the host starts a new assignment.
-    pub fn replace(
+    /// Retire any previous result before waiting for fresh evidence, even
+    /// when the replacement is invalid or is for the very same commit.
+    pub fn reserve(
         &mut self,
-        assignment: Assignment,
+        worker: &Run,
+        reviewer: &Run,
         expires_at: Instant,
-    ) -> Result<Handoff, Reject> {
+    ) -> Result<Uuid, Reject> {
         self.revoke();
-        assignment.validate()?;
+        if !independent(worker, reviewer) {
+            return Err(Reject::Ineligible);
+        }
         if expires_at <= Instant::now() {
             return Err(Reject::Revoked);
         }
+        let request = Uuid::new_v4();
+        self.state = State::Preparing(Box::new(Preparation {
+            request,
+            worker: worker.clone(),
+            reviewer: reviewer.clone(),
+            expires_at,
+        }));
+        Ok(request)
+    }
+
+    /// Complete only the current reservation. Pass None on a failed lookup.
+    /// A delayed callback cannot reopen a stopped run or displace a newer one.
+    pub fn issue(
+        &mut self,
+        request: Uuid,
+        live: Option<Assignment>,
+    ) -> Result<Handoff, Reject> {
+        let State::Preparing(pending) = &self.state else {
+            return Err(Reject::Revoked);
+        };
+        if request != pending.request {
+            return Err(Reject::WrongHandoff);
+        }
+        let expires_at = pending.expires_at;
+        let current = live.filter(|a| {
+            a.worker == pending.worker
+                && a.reviewer == pending.reviewer
+                && Instant::now() < expires_at
+        });
+        self.revoke();
+        let assignment = current.ok_or(Reject::Revoked)?;
+        assignment.validate()?;
         let handoff = Handoff {
             assignment,
             nonce: Uuid::new_v4(),
         };
-        self.active = Some(Active {
+        self.state = State::Active(Box::new(Active {
             handoff: handoff.clone(),
             expires_at,
             verdict: None,
-        });
+        }));
         Ok(handoff)
     }
 
     pub fn revoke(&mut self) {
-        self.active = None;
+        self.state = State::Idle;
     }
 
     /// Ignore late notifications for a different run of this thread.
     pub fn stop(&mut self, thread_id: Uuid, generation: i64) {
-        if let Some(active) = &self.active {
-            let a = &active.handoff.assignment;
-            if [&a.worker, &a.reviewer]
-                .iter()
-                .any(|run| run.thread_id == thread_id && run.generation == generation)
-            {
-                self.revoke();
+        let runs = match &self.state {
+            State::Idle => return,
+            State::Preparing(p) => [&p.worker, &p.reviewer],
+            State::Active(active) => {
+                let a = &active.handoff.assignment;
+                [&a.worker, &a.reviewer]
             }
+        };
+        if runs.iter().any(|r| r.thread_id == thread_id && r.generation == generation) {
+            self.revoke();
         }
     }
 
-    /// Supply None on an unavailable or incomplete observation. An observed
-    /// head change consumes the challenge permanently, even after a rewind.
+    /// Host notification independent of event delivery. Supply None if the
+    /// observation is incomplete. Changes during preparation also cancel it.
     pub fn observe(&mut self, live: Option<&Assignment>) -> Result<(), Reject> {
-        let active = self.active.as_ref().ok_or(Reject::Revoked)?;
-        if live != Some(&active.handoff.assignment) || Instant::now() >= active.expires_at {
-            self.revoke();
-            return Err(Reject::Revoked);
+        if let State::Active(active) = &self.state {
+            if live == Some(&active.handoff.assignment) && Instant::now() < active.expires_at {
+                return Ok(());
+            }
         }
-        Ok(())
+        self.revoke();
+        Err(Reject::Revoked)
+    }
+
+    fn current(&mut self, live: Option<&Assignment>, nonce: Uuid) -> Result<&mut Active, Reject> {
+        // An old callback may still carry its old snapshot. It cannot cancel
+        // a newer reservation or challenge.
+        let State::Active(active) = &self.state else {
+            return Err(Reject::Revoked);
+        };
+        if nonce != active.handoff.nonce {
+            return Err(Reject::WrongHandoff);
+        }
+        self.observe(live)?;
+        match &mut self.state {
+            State::Active(active) => Ok(active.as_mut()),
+            _ => Err(Reject::Revoked),
+        }
     }
 
     pub fn receive(&mut self, live: Option<&Assignment>, event: Event<'_>) -> Result<(), Reject> {
-        self.observe(live)?;
         let Event::Authenticated(review) = event else {
+            if matches!(&self.state, State::Active(_)) {
+                self.observe(live)?;
+            }
             return Err(Reject::FormalReviewRequired);
         };
-        let active = self.active.as_mut().ok_or(Reject::Revoked)?;
-        if review.echo.nonce != active.handoff.nonce {
-            return Err(Reject::WrongHandoff);
-        }
+        let active = self.current(live, review.echo.nonce)?;
         let summary = &review.verdict.summary;
         if review.sender != active.handoff.assignment.reviewer
             || review.echo != active.handoff
@@ -348,8 +429,7 @@ impl ReviewSlot {
         handoff: &Handoff,
         inspect: impl FnOnce(Proposal<'_>),
     ) -> Result<(), Reject> {
-        self.observe(live)?;
-        let active = self.active.as_mut().ok_or(Reject::Revoked)?;
+        let active = self.current(live, handoff.nonce)?;
         if &active.handoff != handoff {
             return Err(Reject::WrongHandoff);
         }
@@ -409,11 +489,16 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
+    fn replace(slot: &mut ReviewSlot, live: &Assignment) -> Result<Handoff, Reject> {
+        let request = slot.reserve(&live.worker, &live.reviewer, deadline())?;
+        slot.issue(request, Some(live.clone()))
+    }
+
     // Only the test fixture can produce a simulated authenticated response.
     fn fixture() -> (ReviewSlot, Assignment, AuthenticatedReview) {
         let mut slot = ReviewSlot::default();
         let live = assignment();
-        let echo = slot.replace(live.clone(), deadline()).unwrap();
+        let echo = replace(&mut slot, &live).unwrap();
         let event = AuthenticatedReview {
             sender: live.reviewer.clone(),
             echo,
@@ -603,7 +688,7 @@ mod tests {
         let (mut slot, live, mut event) = fixture();
         slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
         let old = event.echo.clone();
-        let next = slot.replace(live.clone(), deadline()).unwrap();
+        let next = replace(&mut slot, &live).unwrap();
         assert_ne!(old.nonce, next.nonce);
         assert_eq!(
             slot.receive(Some(&live), Event::Authenticated(&event)),
@@ -626,11 +711,14 @@ mod tests {
             slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
             match case {
                 0 => assert_eq!(slot.observe(None), Err(Reject::Revoked)),
-                1 => slot.active.as_mut().unwrap().expires_at = Instant::now(),
+                1 => {
+                    let State::Active(active) = &mut slot.state else { panic!() };
+                    active.expires_at = Instant::now();
+                }
                 _ => {
                     let mut bad = live.clone();
                     bad.reviewer_profile.clear();
-                    assert_eq!(slot.replace(bad, deadline()).err(), Some(Reject::Ineligible));
+                    assert_eq!(replace(&mut slot, &bad).err(), Some(Reject::Ineligible));
                 }
             }
             assert_eq!(
@@ -638,6 +726,34 @@ mod tests {
                 Err(Reject::Revoked)
             );
         }
+    }
+
+    #[test]
+    fn delayed_evidence_cannot_restart_or_replace_a_run() {
+        let mut slot = ReviewSlot::default();
+        let live = assignment();
+        let reserve = |s: &mut ReviewSlot| {
+            s.reserve(&live.worker, &live.reviewer, deadline()).unwrap()
+        };
+        let stopped = reserve(&mut slot);
+        slot.stop(live.reviewer.thread_id, live.reviewer.generation);
+        assert_eq!(slot.issue(stopped, Some(live.clone())).err(), Some(Reject::Revoked));
+
+        let moved = reserve(&mut slot);
+        slot.observe(None).unwrap_err();
+        assert_eq!(slot.issue(moved, Some(live.clone())).err(), Some(Reject::Revoked));
+
+        let changed = reserve(&mut slot);
+        let mut resumed = live.clone();
+        resumed.worker.generation += 1;
+        assert_eq!(slot.issue(changed, Some(resumed)).err(), Some(Reject::Revoked));
+
+        let old = reserve(&mut slot);
+        let latest = reserve(&mut slot);
+        assert_eq!(slot.issue(old, None).err(), Some(Reject::WrongHandoff));
+        slot.issue(latest, Some(live.clone())).unwrap();
+        assert_eq!(slot.issue(latest, None).err(), Some(Reject::Revoked));
+        slot.observe(Some(&live)).unwrap();
     }
 
     #[test]
@@ -660,6 +776,26 @@ mod tests {
                 Err(Reject::Revoked)
             );
         }
+    }
+
+    #[test]
+    fn concurrent_replay_has_only_one_winner() {
+        let (slot, live, event) = fixture();
+        let slot = Mutex::new(slot);
+        let barrier = Barrier::new(2);
+        let deliver = || {
+            barrier.wait();
+            slot.lock().unwrap().receive(Some(&live), Event::Authenticated(&event))
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(&deliver);
+            let first = deliver();
+            let second = other.join().unwrap();
+            assert!(matches!(
+                (first, second),
+                (Ok(()), Err(Reject::Replay)) | (Err(Reject::Replay), Ok(()))
+            ));
+        });
     }
 
     #[test]
