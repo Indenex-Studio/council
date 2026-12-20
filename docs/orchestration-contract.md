@@ -123,9 +123,10 @@ Settings → Workers → **Approve by itself** (`auto_approve`) applies to every
 | --- | --- |
 | `off` | Nothing |
 | `reads` (default) | Read-only worker commands and routine input to a terminal the worker already started |
-| `routine` | Also routine worker commands such as builds, tests and commits. Never pushes, deletions, network, sudo or secrets |
+| `routine` | Also worker shell commands that pass the routine check, such as builds, tests and commits. See the limits below |
 | `all` (Everything, v0.1.48) | Every worker permission request, including file changes, network, deletions and pushes |
 
+- **Limits of the routine check:** it matches the text of a shell command against known programs, subcommands and patterns. It refuses recognized forms of pushing, deleting, network access and privilege changes, such as `git push`, `rm`, `curl` and `sudo`, and Codex command requests whose stated reason mentions the network. A program it does not list passes by default. It does not inspect what a build, test or script does, and can miss other spellings such as `git -C DIR push`. It has no secret-path check. Only the read-only check has one, so `routine` can allow a command such as `cat` on a sign-in file that `reads` leaves for the user. Treat it as a filter, not a security boundary. The same check covers terminal input in `reads` and `routine`, and `approve_worker_request`.
 - **Coordinator:** while it delegates (`coordinator_delegates`, the default), its own requests are declined in every mode. With delegation off, Everything allows them too. The other modes leave them for the user.
 - **Still for the user:** Everything does not answer decision cards. These include visual sign-offs, `ask_user` questions, proposed settings or project changes and GitHub write confirmations while `github_confirm_writes` is on.
 - **Review still applies:** Everything records no verdict and does not relax `open_pr`. A worker's own `git push`, once allowed, does not pass through that gate.
