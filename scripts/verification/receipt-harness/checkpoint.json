@@ -1,0 +1,23 @@
+{
+  "host": {
+    "project": "one",
+    "trust_domain": "fixture",
+    "repository": "example/project",
+    "epoch": 17,
+    "revision": 1
+  },
+  "journal": {
+    "project": "one",
+    "trust_domain": "fixture",
+    "repository": "example/project",
+    "epoch": 17,
+    "revision": 1
+  },
+  "ack": {
+    "project": "one",
+    "trust_domain": "fixture",
+    "repository": "example/project",
+    "epoch": 17,
+    "revision": 2
+  }
+}
