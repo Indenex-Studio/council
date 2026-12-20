@@ -98,21 +98,23 @@ async fn missed_wakeup_without_a_coordinator() {
     }
     let initial = st.store.change_count();
     st.settings.write().unwrap().heartbeat_minutes = 0;
-    for _ in 0..3 {
-        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    for full in [false, true, false] {
+        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), full).await;
     }
     assert_eq!(st.store.queued_threads().unwrap().len(), 2);
     assert_eq!(st.store.change_count(), initial);
     assert!(starts.try_recv().is_err());
-    st.settings.write().unwrap().heartbeat_minutes = 1;
+    st.settings.write().unwrap().heartbeat_minutes = 5;
+    assert!(st.pending_notes.lock().unwrap().is_empty());
     let start = Instant::now();
-    for _ in 0..3 {
-        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
-    }
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     for id in &children {
         let (dispatched, at) = starts.try_recv().unwrap();
         assert_eq!(&dispatched, id, "global FIFO");
         eprintln!("heartbeat to registration {:?}", at.duration_since(start));
+    }
+    for _ in 0..2 {
+        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     }
     assert!(starts.try_recv().is_err(), "duplicate registration");
     eprintln!(
@@ -295,6 +297,16 @@ async fn proof_guard_rolls_back_result_and_rejects_changed_input() {
 async fn heartbeat_continues_past_held_page() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
+    let quiet = seat(&st, &projects[0]);
+    st.store
+        .set_thread_session(&quiet.id, Some("codex-session"))
+        .unwrap();
+    st.store
+        .set_thread_worktree(&quiet.id, root.path().to_str().unwrap(), None, None)
+        .unwrap();
+    st.store
+        .set_run_status(&quiet.id, quiet.generation, "stopped", None)
+        .unwrap();
     let blocked = worker_row(&st, &projects[0], &account);
     for _ in 0..64 {
         dependent(&st, &blocked).await;
@@ -304,15 +316,28 @@ async fn heartbeat_continues_past_held_page() {
     st.store
         .mark_worker_done(&parent.id, parent.generation)
         .unwrap();
-    coordinator::start_queued(&st, &st.sink()).await;
-    assert_eq!(st.store.thread(&id).unwrap().status, "queued");
-    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    // No notifications. Each tick should visit only one page, even though
+    // two projects exist and the first has a resumable coordinator.
+    assert!(st.pending_notes.lock().unwrap().is_empty());
+    assert!(!notices::pending(&st, &quiet.project_id));
+    let initial = st.store.change_count();
+    for _ in 0..2 {
+        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
+        assert_eq!(st.store.thread(&id).unwrap().status, "queued");
+        assert_eq!(st.store.change_count(), initial);
+        assert!(
+            st.codex_worker_env.lock().await.is_none(),
+            "idle provider probe"
+        );
+        assert!(st.workers.lock().await.is_empty());
+    }
     // An ordinary release always checks the oldest waiters first.
     coordinator::start_queued(&st, &st.sink()).await;
     assert_eq!(st.store.thread(&id).unwrap().status, "queued");
-    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.queued_threads().unwrap().len(), 64);
+    assert!(st.codex_worker_env.lock().await.is_none());
     projects::stop(&st, &id).await.unwrap();
 }
 
@@ -702,6 +727,7 @@ async fn disabled_from_start_is_inert() {
     ));
     admission::recover(&st).unwrap();
     notices::startup(&st).unwrap();
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
     assert_eq!(st.store.change_count(), initial);
     assert_eq!(

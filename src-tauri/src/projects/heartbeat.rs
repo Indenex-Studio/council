@@ -1,4 +1,5 @@
-//! Council's heartbeat: every few minutes (Settings → Workers), Council itself looks at each project
+//! Every 30 seconds Council checks follow-ups and, when enabled, the global worker queue.
+//! Every few minutes (Settings → Workers), Council also looks at each project
 //! with a coordinator. It needs no model for that. It only wakes the coordinator when there is
 //! something to say:
 //! * a running worker has made no progress for the stall time;
@@ -36,7 +37,7 @@ pub fn start(st: Arc<AppState>) {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let every = st.settings().heartbeat_minutes;
-            // Follow-ups are checked every 30 s so they arrive on time; the rest on the heartbeat.
+            // Only the slower project housekeeping depends on this interval.
             let full = every > 0 && last.elapsed() >= Duration::from_secs(every as u64 * 60);
             if full {
                 last = std::time::Instant::now();
@@ -80,8 +81,8 @@ pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minut
 
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     let s = st.settings();
-    // Queue recovery is independent of chat seats, scheduled notes and GitHub.
-    if full && s.heartbeat_minutes > 0 {
+    // One global pass per enabled tick, even without a seat or pending notes.
+    if s.heartbeat_minutes > 0 {
         super::queue::catch_up(st, sink).await;
     }
     let Ok(projects) = st.store.projects() else { return };
