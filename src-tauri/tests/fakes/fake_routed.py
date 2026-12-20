@@ -17,7 +17,8 @@ def send(**fields):
 
 
 if args[:2] == ["exec", "--cloud"]:
-    assert args == ["exec", "--cloud", "--json", "--env", "fake-env", "-m", "fixture-codex", "cloud probe"]
+    assert args[:-1] == ["exec", "--cloud", "--json", "--env", "fake-env", "-m", "fixture-codex"]
+    assert args[-1] == "cloud probe" or args[-1].endswith("Task:\nMCP cloud probe")
     send(type="thread.started", thread_id="cloud-session")
     send(type="turn.completed")
 elif args[0] == "exec":
