@@ -17,12 +17,23 @@ pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) {
     drain(st, sink, true).await;
 }
 
-pub(super) fn stage(st: &AppState, t: &Thread) {
-    // The authorized thread is already durable. Never report failure to
-    // mirror it to MCP as a reason to create a second job.
-    if admission::stage(st, t).is_err() {
-        eprintln!("council: could not stage queued worker, retaining original queue entry");
+pub(super) fn stage(st: &AppState, sink: &Sink, t: &Thread) -> anyhow::Result<bool> {
+    // Never let a rejected new assignment fall through to legacy admission.
+    // Return the saved thread to MCP even on failure so it keeps its identity.
+    if admission::stage(st, t).is_ok() {
+        return Ok(true);
     }
+    let msg = "Could not validate this queue entry. Check the task and its prerequisites.";
+    if st.store.fail_queued_setup(&t.id, msg)? {
+        super::status_changed(st, &t.id, "queued", "failed");
+        worker::emit(
+            sink,
+            &t.id,
+            "status",
+            json!({"status":"failed","error":msg,"generation":0,"project_id":t.project_id}),
+        );
+    }
+    Ok(false)
 }
 
 pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
@@ -62,10 +73,15 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
         return;
     };
     let mut remaining = STARTS;
-    *cursor = None;
+    // Ordinary release scans revisit the head for FIFO, but must not erase
+    // the heartbeat's progress through a long prefix of held assignments.
+    let advance = heartbeat || cursor.is_none();
+    if advance {
+        *cursor = None;
+    }
     let has_more = page.len() == PAGE as usize;
     for (row, t) in page {
-        if enabled && has_more {
+        if advance && enabled && has_more {
             *cursor = Some((t.updated_at.unwrap_or_default(), row));
         }
         // Replan after every reservation, including those made by another
@@ -74,6 +90,9 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             // Preserve T208's definitive local preflight failure path. No
             // external launch is possible on a rejected route.
             if !t.cloud && enabled {
+                if !matches!(admission::can_preflight(st, &t), Ok(true)) {
+                    continue;
+                }
                 let Some(a) = t
                     .account_id
                     .as_deref()
@@ -108,7 +127,9 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             remaining = remaining.saturating_sub(1);
             if enabled && remaining == 0 {
                 // New capacity could make an older skipped row eligible.
-                *cursor = None;
+                if advance {
+                    *cursor = None;
+                }
                 break;
             }
         }

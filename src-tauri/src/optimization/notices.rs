@@ -74,10 +74,15 @@ fn identity(tx: &Transaction<'_>, t: &Thread) -> Result<(String, i64)> {
         )
         .optional()?;
     let revision = admission::revision(t, &serde_json::from_str(facts.as_deref().unwrap_or("{}"))?);
-    let attempt = tx.query_row(
-        "SELECT attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=? AND revision=?",
-        params![t.project_id,t.id,t.generation,revision], |r| r.get(0),
-    ).optional()?.unwrap_or(0);
+    let attempt = tx
+        .query_row(
+            "SELECT attempt FROM optimization_dispatch WHERE project=?1 AND id=?2 AND revision=?4
+         AND (generation=?3 OR (?5='queued' AND generation=?3+1))",
+            params![t.project_id, t.id, t.generation, revision, t.status],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
     Ok((revision, attempt))
 }
 
@@ -104,6 +109,31 @@ pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> R
     {
         return Ok(());
     }
+    append(tx, t, turn)
+}
+
+pub(super) fn interrupted(
+    db: &mut rusqlite::Connection,
+    a: &super::work_queue::Attempt,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let t = Store::thread_in(&tx, &a.id)?;
+    if t.project_id == a.project
+        && matches!(t.status.as_str(), "queued" | "stopped" | "failed")
+        && identity(&tx, &t)? == (a.input_revision.clone(), a.generation)
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM optimization_notice WHERE worker=? AND current=1)",
+            [&a.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        append(&tx, &t, None)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn append(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
     let Some(owner) = t.account_id.as_deref() else {
         return Ok(());
     };
@@ -209,7 +239,7 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             status: &status,
             cloud: t.cloud,
             profile: &t.profile,
-            available: true,
+            available: !matches!(status.as_str(), "queued" | "stopped"),
             verified_completion: None,
             latest_review: None,
         };
@@ -228,6 +258,9 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             h::Transition::TurnFinished => "finished a turn. Check its result with read_worker",
             h::Transition::Failed => {
                 "failed. Check delivery and partial work before deciding what to do"
+            }
+            h::Transition::Blocked(h::Block::Unavailable) => {
+                "has uncertain delivery. Verify it with the owner before any retry"
             }
             h::Transition::Blocked(_) => {
                 "is blocked. Check its status and leave owner holds in place"

@@ -171,15 +171,10 @@ impl queue::Host for Host {
             // A T208 integration joins the assignment's inputs, not every
             // historical task in this project. The existing planner validates
             // its complete closure at admission and again at registration.
-            let mut rows: Vec<_> = tasks
+            let rows: Vec<_> = tasks
                 .into_iter()
                 .filter(|v| v["id"] == self.worker.id)
                 .collect();
-            if let Some(row) = rows.first_mut() {
-                if row["task_kind"] == "integration" {
-                    row["task_kind"] = Value::Null;
-                }
-            }
             return planner::plan(&json!({"tasks":rows}));
         };
         let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
@@ -252,7 +247,7 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
          JOIN threads t ON t.id=q.id AND t.project_id=q.project
          WHERE q.phase NOT IN ('queued','done') AND
            ((t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-            OR (t.cloud=1 AND q.phase IN ('launch_unknown','worker_missing') AND t.status IN ('failed','stopped')))
+            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped')))
          LIMIT ?"
     )?.query_map([queue::MAX_CONTEXT + 1], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Host {
@@ -262,6 +257,13 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
         free_slots,
         unregistered,
     })
+}
+
+// A billing change after a crash must never turn uncertain delivery into
+// a definitive setup failure. The actual claim repeats this check.
+pub(crate) fn can_preflight(st: &AppState, t: &Thread) -> Result<bool> {
+    Ok(queue::lookup(&st.store.conn(), &t.project_id, &t.id)?
+        .is_none_or(|entry| entry.phase == queue::Phase::Queued))
 }
 
 /// Called under queue_lock. A disabled host may still run ordinary T208
@@ -361,14 +363,22 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
     let mut c = st.store.conn();
     let pending = c.prepare(
         "SELECT q.project,q.id,json_extract(q.definition,'$.input_revision'),q.generation,q.phase
-         FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
-         WHERE t.status='queued' AND q.phase IN ('unsent','uncertain') ORDER BY q.seq LIMIT 32"
+         FROM optimization_work_queue q INDEXED BY optimization_work_reserved
+         JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE q.phase NOT IN ('queued','done') AND (
+           (t.status='queued' AND q.phase IN ('unsent','uncertain'))
+           OR (t.cloud=1 AND t.status IN ('failed','stopped') AND q.phase IN ('uncertain','running')
+               AND coalesce(json_extract(t.cloud_monitor,'$.state'),'')!='failed'))
+         ORDER BY q.seq LIMIT 32"
     )?.query_map([], |r| Ok((Attempt {project:r.get(0)?,id:r.get(1)?,input_revision:r.get(2)?,generation:r.get(3)?},r.get::<_,String>(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (attempt, phase) in pending {
         let observation = if phase == "unsent" {
             Observation::AbandonedUnsent
         } else {
+            // The interruption sweep runs before AppState exists. Save the
+            // judgment request before advancing out of the recoverable phase.
+            super::notices::interrupted(&mut c, &attempt)?;
             Observation::Missing
         };
         queue::reconcile(&mut c, &attempt, observation)?;

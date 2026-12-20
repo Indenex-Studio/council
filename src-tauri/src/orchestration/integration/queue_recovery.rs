@@ -21,12 +21,18 @@ fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
 }
 
 async fn dependent(st: &Arc<AppState>, parent: &Thread) -> String {
+    let child = submit(st, parent).await;
+    assert_eq!(child["status"], "queued");
+    child["id"].as_str().unwrap().into()
+}
+
+async fn submit(st: &Arc<AppState>, parent: &Thread) -> Value {
     let grant = Grant {
         owner: Owner::Coordinator,
         project_id: parent.project_id.clone(),
         thread_id: "caller".into(),
     };
-    let child = spawn_via_mcp(
+    spawn_via_mcp(
         st,
         &grant,
         json!({"title":"Dependent","task":"probe","provider":"claude",
@@ -34,9 +40,7 @@ async fn dependent(st: &Arc<AppState>, parent: &Thread) -> String {
             "dependencies":[parent.id]}),
     )
     .await
-    .unwrap();
-    assert_eq!(child["status"], "queued");
-    child["id"].as_str().unwrap().into()
+    .unwrap()
 }
 
 #[tokio::test]
@@ -95,7 +99,7 @@ async fn heartbeat_continues_past_held_page() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
     let blocked = worker_row(&st, &projects[0], &account);
-    for _ in 0..32 {
+    for _ in 0..64 {
         dependent(&st, &blocked).await;
     }
     let parent = worker_row(&st, &projects[1], &account);
@@ -106,8 +110,12 @@ async fn heartbeat_continues_past_held_page() {
     coordinator::start_queued(&st, &st.sink()).await;
     assert_eq!(st.store.thread(&id).unwrap().status, "queued");
     heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    // An ordinary release always checks the oldest waiters first.
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert_eq!(st.store.thread(&id).unwrap().status, "queued");
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
     wait_session(&st, &id, "claude-session").await;
-    assert_eq!(st.store.queued_threads().unwrap().len(), 32);
+    assert_eq!(st.store.queued_threads().unwrap().len(), 64);
     projects::stop(&st, &id).await.unwrap();
 }
 
@@ -167,6 +175,8 @@ async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
 async fn crash_after_send_right_is_never_a_retry() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
     let parent = worker_row(&st, &projects[0], &account);
     let id = dependent(&st, &parent).await;
     st.store
@@ -184,11 +194,23 @@ async fn crash_after_send_right_is_never_a_retry() {
     drop(st);
     restarted.store.mark_threads_interrupted().unwrap();
     admission::recover(&restarted).unwrap();
+    admission::recover(&restarted).unwrap();
+    let batch = notices::take(&restarted, &restarted.sink(), &c).unwrap();
+    assert!(batch.contains("uncertain delivery"));
+    assert!(!notices::pending(&restarted, &projects[0]));
+    subscription::set(
+        &restarted.store,
+        &json!({"account_id":account.id,"provider":"claude",
+        "model":"fixture-claude","action":"revoke","transport":"local"}),
+    )
+    .unwrap();
     coordinator::start_queued(&restarted, &restarted.sink()).await;
     heartbeat::tick(&restarted, &restarted.sink(), crate::store::now_ms(), true).await;
     restarted.settings.write().unwrap().heartbeat_minutes = 0;
     coordinator::start_queued(&restarted, &restarted.sink()).await;
     assert_eq!(restarted.store.thread(&id).unwrap().generation, 0);
+    assert_eq!(restarted.store.thread(&id).unwrap().status, "queued");
+    assert!(!notices::pending(&restarted, &projects[0]));
     assert!(!projects::is_running(&restarted, &id).await);
     let phase: String = restarted
         .store
@@ -351,6 +373,22 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
     st.store
         .set_run_status(&c.id, c.generation, "idle", None)
         .unwrap();
+    let recipient = c.account_id.clone().unwrap();
+    st.limits.lock().unwrap().insert(
+        recipient.clone(),
+        crate::chats::AccountLimit {
+            account_id: recipient.clone(),
+            limited: true,
+            resets_at: None,
+            used_pct: None,
+            usage_resets_at: None,
+            checked_at: None,
+        },
+    );
+    coordinator::wake(&st, &st.sink(), &c).await;
+    assert!(messages.try_recv().is_err());
+    assert!(notices::pending(&st, &projects[0]));
+    st.limits.lock().unwrap().remove(&recipient);
     notices::startup(&st).unwrap();
     notices::startup(&st).unwrap();
     let Some(worker::Cmd::Send(batch)) =
@@ -372,6 +410,57 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
     assert_eq!(st.store.items(&c.id, None).unwrap().len(), 1);
     assert!(st.store.items(&other.id, None).unwrap().is_empty());
     assert!(!notices::pending(&st, &projects[0]));
+    // A second report for the same failed turn can carry more detail.
+    st.store
+        .set_turn_status(&failed.id, 0, "failed", Some("detail"), Some("turn-2"))
+        .unwrap();
+    assert!(!notices::pending(&st, &projects[0]));
+}
+
+#[tokio::test]
+async fn disabled_from_start_is_inert() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::in_memory().unwrap();
+    let initial = store.change_count();
+    let st = Arc::new(AppState::new(
+        Paths::under(root.path()),
+        store,
+        Settings {
+            heartbeat_minutes: 0,
+            ..Default::default()
+        },
+    ));
+    admission::recover(&st).unwrap();
+    notices::startup(&st).unwrap();
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    assert_eq!(st.store.change_count(), initial);
+    assert_eq!(
+        st.store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'optimization_%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn failed_stage_cannot_dispatch_as_legacy_work() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    st.store.conn().execute_batch(
+        "CREATE TRIGGER reject_queue BEFORE INSERT ON optimization_work_queue BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    let t = submit(&st, &parent).await;
+    assert_eq!(t["status"], "failed");
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    let current = st.store.thread(t["id"].as_str().unwrap()).unwrap();
+    assert_eq!(current.status, "failed");
+    assert_eq!(current.generation, 0);
 }
 
 #[tokio::test]
@@ -480,13 +569,10 @@ async fn same_session_reconnect_keeps_the_original_attempt() {
     projects::stop(&st, &child).await.unwrap();
 }
 
-#[tokio::test]
-async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
-    let root = tempfile::tempdir().unwrap();
-    let (st, projects, account) = host(root.path());
-    let mut config = projects::project_input(&st.store.project(&projects[0]).unwrap());
+fn queued_web(st: &AppState, project: &str, account: &Account, branch: &str) -> Thread {
+    let mut config = projects::project_input(&st.store.project(project).unwrap());
     config.github_repo = Some("fixture/repo".into());
-    let p = st.store.update_project(&projects[0], &config).unwrap();
+    let p = st.store.update_project(project, &config).unwrap();
     let web = st
         .store
         .insert_thread(
@@ -503,10 +589,49 @@ async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
         )
         .unwrap();
     st.store
-        .queue_cloud_launch(&web, &p, "fixture/web", "main", None, "fixture")
+        .queue_cloud_launch(&web, &p, branch, "main", None, "fixture")
         .unwrap();
     let t = st.store.thread(&web.id).unwrap();
-    admission::stage(&st, &t).unwrap();
+    admission::stage(st, &t).unwrap();
+    t
+}
+
+#[tokio::test]
+async fn interrupted_cloud_keeps_conflicting_work_reserved() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+    let first = queued_web(&st, &projects[0], &account, "fixture/first");
+    let conflict = queued_web(&st, &projects[0], &account, "fixture/second");
+    assert!(admission::claim(&st, &first).unwrap());
+    st.store.claim_cloud_queue(&first.id).unwrap().unwrap();
+    st.store
+        .set_thread_cloud(
+            &first.id,
+            Some("fixture/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "fixture/first",
+            "main",
+        )
+        .unwrap();
+    st.store.begin_cloud_dispatch(&first.id).unwrap();
+    st.store.mark_threads_interrupted().unwrap();
+    assert_eq!(st.store.thread(&first.id).unwrap().status, "failed");
+    assert!(!admission::claim(&st, &conflict).unwrap());
+    admission::recover(&st).unwrap();
+    admission::recover(&st).unwrap();
+    assert!(!admission::claim(&st, &conflict).unwrap());
+    let batch = notices::take(&st, &st.sink(), &c).unwrap();
+    assert_eq!(batch.matches("failed").count(), 1);
+    assert!(!notices::pending(&st, &projects[0]));
+    assert_eq!(st.store.thread(&conflict.id).unwrap().status, "queued");
+}
+
+#[tokio::test]
+async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let t = queued_web(&st, &projects[0], &account, "fixture/web");
     let child = dependent(&st, &t).await;
     assert!(admission::claim(&st, &t).unwrap());
     st.store.claim_cloud_queue(&t.id).unwrap().unwrap();

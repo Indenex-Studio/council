@@ -825,6 +825,15 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn fail_queued_setup(&self, id: &str, message: &str) -> Result<bool> {
+        Ok(self.status_write(id, None, |c| c.execute(
+            "UPDATE threads SET status='failed',error=?2,updated_at=?3
+             WHERE id=?1 AND generation=0 AND status='queued' AND kind='worker'
+               AND session_id IS NULL AND (cloud=0 OR cloud_phase='pending')",
+            params![id, message, now_ms()],
+        ))? == 1)
+    }
+
     pub(crate) fn fail_local_start(&self, t: &Thread, message: &str) -> Result<bool> {
         Ok(self.status_write(&t.id, None, |c| c.execute(
             "UPDATE threads SET status='failed',error=?4,last_activity=NULL,updated_at=?5
@@ -875,10 +884,12 @@ impl Store {
             return Ok(write(&c)?);
         }
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx.query_row("SELECT status FROM threads WHERE id=? AND kind='worker'",
+            [id], |r| r.get(0)).optional()?;
         let n = write(&tx)?;
-        if n == 1 {
+        if n == 1 && old.is_some() {
             let t = Self::thread_in(&tx, id)?;
-            if t.kind == "worker" {
+            if old.as_deref() != Some(&t.status) {
                 crate::optimization::notices::capture(&tx, &t, turn)?;
             }
         }
