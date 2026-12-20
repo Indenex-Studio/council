@@ -18,6 +18,12 @@ from types import MappingProxyType
 ROOT = Path(__file__).resolve().parents[3]
 FILES = {"rust": ("Cargo.toml", "Cargo.lock"), "npm": ("package.json", "package-lock.json")}
 TOOLS = {"rust": {"cargo", "rustc", "cc"}, "npm": {"node", "npm"}}
+REQUIRED = {"rust": {"--frozen"}, "npm": {"--offline", "--ignore-scripts"}}
+OPTIONAL = {
+    "rust": {"--lib", "--offline", "--locked", "--no-run", "--no-default-features",
+             "--all-features", "-j2", "--message-format=json-render-diagnostics"},
+    "npm": {"--no-audit", "--no-fund", "--include=dev"},
+}
 MIB = 1 << 20
 MAX_OBJECT = 32 * MIB
 MAX_TOTAL = 256 * MIB
@@ -53,7 +59,7 @@ def parse_json(data):
 
 def absolute(path):
     path = Path(path)
-    require(path.anchor == "/" and ".." not in path.parts, "unsafe_path")
+    require(path.anchor == "/" and ".." not in path.parts and "\0" not in str(path), "unsafe_path")
     return path
 
 
@@ -114,7 +120,7 @@ def crates(manifest, lock):
     root = tomllib.loads(manifest.decode())["package"]
     doc = tomllib.loads(lock.decode())
     packages = doc["package"]
-    require(doc["version"] in (3, 4) and isinstance(packages, list)
+    require(type(doc["version"]) is int and doc["version"] in (3, 4) and isinstance(packages, list)
             and 2 <= len(packages) <= MAX_PACKAGES + 1, "unsupported_lock")
     roots = 0
     seen = set()
@@ -140,7 +146,8 @@ def crates(manifest, lock):
 def tarballs(manifest, lock):
     root, doc = parse_json(manifest), parse_json(lock)
     packages = doc["packages"]
-    require(doc["lockfileVersion"] == 3 and isinstance(packages, dict)
+    require(type(doc["lockfileVersion"]) is int and doc["lockfileVersion"] == 3
+            and isinstance(packages, dict)
             and 2 <= len(packages) <= MAX_PACKAGES + 1, "unsupported_lock")
     locked = packages[""]
     require((root["name"], root["version"]) == (locked["name"], locked["version"]),
@@ -150,11 +157,12 @@ def tarballs(manifest, lock):
     for location, package in packages.items():
         if not location:
             continue
-        name = location.rsplit("node_modules/", 1)[-1]
-        require(matches(r"(?:node_modules/(?:@[\w-][\w.-]*/)?[\w-][\w.-]*/)*"
-                        r"node_modules/(?:@[\w-][\w.-]*/)?[\w-][\w.-]*", location)
+        parts = location.removeprefix("node_modules/").split("/node_modules/")
+        require(location.startswith("node_modules/")
+                and all(matches(r"(?:@[\w-][\w.-]*/)?[\w-][\w.-]*", part) for part in parts)
                 and matches(VERSION, package["version"]) and not package.get("link"),
                 "invalid_package")
+        name = parts[-1]
         filename = name.split("/")[-1] + "-" + package["version"] + ".tgz"
         require(package.get("resolved") == f"https://registry.npmjs.org/{name}/-/{filename}",
                 "unsupported_source")
@@ -179,3 +187,144 @@ def inventory(kind, workspace):
     pins = {"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
             "lock_sha256": hashlib.sha256(lock).hexdigest()}
     return pins, refs
+
+
+def verify_tool(tool, workspace, archives):
+    require(isinstance(tool, dict) and tool.keys() == {"path", "version", "sha256"}
+            and matches(VERSION, tool["version"]) and matches(HEX, tool["sha256"]), "invalid_tool")
+    path = absolute(tool["path"])
+    require(not path.is_relative_to(workspace) and not path.is_relative_to(archives), "unsafe_tool")
+    # The trusted runner supplies the version-to-executable binding. Never run a
+    # version command, a rustup shim, a package manager or a workspace executable.
+    with opened(path, "tool") as (stream, info):
+        require(0 < info.st_size <= 256 * MIB and info.st_mode & 0o111, "invalid_tool")
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, MIB))
+            require(chunk, "changed_tool")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        require(identity(info) == identity(os.fstat(stream.fileno())), "changed_tool")
+        require(digest.hexdigest() == tool["sha256"], "tool_mismatch")
+
+
+def environment(kind, workspace, pins, profile_path):
+    require(profile_path is not None, "missing_profile")
+    require(not absolute(profile_path).is_relative_to(workspace), "unsafe_profile")
+    profile = parse_json(read_small(profile_path, "profile", 64 * 1024))
+    fields = {"kind", "workspace", "archives", "runner", "project", "trust_domain", "target",
+              "policy_sha256", "runner_image_sha256", "tools", "flags", *pins}
+    require(isinstance(profile, dict) and profile.keys() == fields, "invalid_profile")
+    require(profile["kind"] == kind and profile["workspace"] == str(workspace), "workspace_mismatch")
+    for label in ("project", "runner", "trust_domain", "target"):
+        require(matches(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", profile[label]), "invalid_scope")
+    for label in ("policy_sha256", "runner_image_sha256"):
+        require(matches(HEX, profile[label]), "invalid_profile")
+    for field, value in pins.items():
+        require(profile[field] == value, field.removesuffix("_sha256") + "_mismatch")
+    archives = absolute(profile["archives"])
+    require(not archives.is_relative_to(workspace) and not workspace.is_relative_to(archives),
+            "unsafe_archives")
+    flags = profile["flags"]
+    require(isinstance(flags, list) and all(isinstance(f, str) for f in flags)
+            and len(flags) == len(set(flags))
+            and REQUIRED[kind] <= set(flags) <= REQUIRED[kind] | OPTIONAL[kind], "invalid_flags")
+    tools = profile["tools"]
+    require(isinstance(tools, dict) and tools.keys() == TOOLS[kind], "invalid_tools")
+    for name in sorted(tools):
+        verify_tool(tools[name], workspace, archives)
+    encoded = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(b"council/offline-archives/v1\0" + encoded).hexdigest(), archives
+
+
+class Batch:
+    """One in-process pool. Only the last complete scope can supply bytes."""
+
+    def __init__(self):
+        self._clear()
+
+    def _clear(self):
+        self._fingerprint = None
+        self._identities = {}
+        self._inputs = MappingProxyType({})
+
+    @property
+    def inputs(self):
+        return self._inputs
+
+    def prepare(self, kind, workspace, profile_path=None, *, details=False):
+        previous_key, previous, identities = self._fingerprint, self.inputs, self._identities
+        self._clear()
+        report = {"eligible": False, "kind": kind, "verified_bytes": 0, "reused_bytes": 0}
+        try:
+            workspace = absolute(workspace)
+            pins, refs = inventory(kind, workspace)
+            report.update(**pins, references=refs.total(), unique=len(refs))
+            if details:
+                report["objects"] = {a.key: {"references": n, "status": "unchecked"}
+                                     for a, n in refs.items()}
+            key, archives = environment(kind, workspace, pins, profile_path)
+            report["fingerprint"] = key
+            inputs = {}
+            statuses = Counter()
+            total = 0
+            for archive in refs:
+                try:
+                    with opened(archives / archive.relative, "archive") as (stream, info):
+                        require(not info.st_mode & 0o222, "writable_archive")
+                        require(0 < info.st_size <= MAX_OBJECT, "invalid_archive_size")
+                        total += info.st_size
+                        require(total <= MAX_TOTAL, "batch_too_large")
+                        # The stat check can only invalidate a hit. The value
+                        # reused is immutable, never a path or a reopened file.
+                        if key == previous_key and identity(info) == identities[archive.key]:
+                            data = previous[archive.key]
+                            status = "reused"
+                        else:
+                            data = read_checked(stream, info, "archive")
+                            digest = hashlib.new(archive.algorithm, data).hexdigest()
+                            require(digest == archive.digest, "corrupt_archive")
+                            status = "verified"
+                        inputs[archive.key] = data
+                        self._identities[archive.key] = identity(info)
+                        report[status + "_bytes"] += len(data)
+                except Blocked as error:
+                    status = str(error)
+                    report.setdefault("reason", status)
+                statuses[status] += 1
+                if details:
+                    report["objects"][archive.key]["status"] = status
+            report["counts"] = dict(statuses)
+            if "reason" not in report:
+                self._inputs = MappingProxyType(inputs)
+                self._fingerprint = key
+                report["eligible"] = True
+        except Blocked as error:
+            report["reason"] = str(error)
+        except (ValueError, TypeError, RecursionError, OSError):
+            report["reason"] = "invalid_profile"
+        return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=FILES)
+    parser.add_argument("--workspace", type=Path, help="directory containing the manifest and lock")
+    parser.add_argument("--profile", type=Path, action="append",
+                        help="trusted host profile, repeat for adjacent worker requests")
+    parser.add_argument("--details", action="store_true", help="include digest-level status")
+    args = parser.parse_args()
+    workspace = args.workspace or (ROOT / "src-tauri" if args.kind == "rust" else ROOT)
+    profiles = args.profile or []
+    if len(profiles) > 16:
+        parser.error("at most 16 requests")
+    batch = Batch()
+    reports = [batch.prepare(args.kind, workspace.absolute(), path.absolute() if path else None,
+                             details=args.details) for path in profiles or [None]]
+    print(json.dumps({"requests": reports}, sort_keys=True))
+    return 0 if all(report["eligible"] for report in reports) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
