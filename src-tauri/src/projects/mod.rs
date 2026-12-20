@@ -1356,6 +1356,9 @@ pub async fn approve_waiting(st: &Arc<AppState>) {
 
 /// Stop a worker before its files or record are removed. A failed Stop can mean that
 /// it is still exiting, so only its absence from the registry confirms shutdown.
+/// How long a lifecycle change waits for a worker to exit before refusing (as `stop_and_wait` did).
+const STOP_CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn confirm_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
     let _ = command(st, thread_id, Cmd::Stop).await;
     let deadline = tokio::time::Instant::now() + limit;
@@ -1447,7 +1450,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     if target.account_id != before.account_id { target.session_id=None; }
     dispatch::require_ready(&st, &target)?;
     let spec=worker_spec(&st,&target).await?;
-    stop_and_wait(&st, thread_id).await;
+    confirm_stopped(&st, thread_id, STOP_CONFIRM).await?;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
     if before.generation != thread.generation {
@@ -1510,7 +1513,8 @@ pub fn handoff_summary(st: &AppState, thread: &Thread, old: &str) -> Result<Stri
 }
 
 pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Result<()> {
-    stop_and_wait(st, thread_id).await;
+    // Its reservations and files are released below: only once the process is confirmed gone.
+    confirm_stopped(st, thread_id, STOP_CONFIRM).await?;
     // Launches register under this lock, so none can start before the cleanup has moved the old files.
     let workers = st.workers.lock().await;
     let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
@@ -1558,7 +1562,7 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
         st.store.set_thread_extra_allow(thread_id, &thread.extra_allow)?;
     }
     st.store.update_item(item_id, None, None, Some("approved"))?;
-    stop_and_wait(&st, thread_id).await;
+    confirm_stopped(&st, thread_id, STOP_CONFIRM).await?;
     let what = cmd.unwrap_or(tool);
     resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
 }

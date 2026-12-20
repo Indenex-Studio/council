@@ -53,7 +53,7 @@ const QUEUE: &str = "
     SELECT q.id, q.generation,
         CASE
           WHEN q.phase IN ('unsent','uncertain','launch_unknown','worker_missing','worker_died')
-            OR (q.phase = 'running' AND t.cloud = 1 AND t.status IN ('failed','stopped'))
+            OR (q.phase = 'running' AND t.cloud = 1 AND t.status IN ('failed','stopped','done'))
             THEN 'reserved'
           WHEN q.phase IN ('running','done') THEN 'skip'
           WHEN q.phase = 'queued' AND t.kind = 'worker' AND t.status = 'queued'

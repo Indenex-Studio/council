@@ -105,6 +105,27 @@ async fn a_removed_workers_hold_waits_for_one_explicit_acknowledgement() {
     assert!(admission::claim(&st, &conflict).unwrap());
 }
 
+/// T262: marking an unconfirmed cloud worker done must not release its files. Completion is
+/// declined (no verified outcome), the reservation stays, and so must the overlap protection.
+#[tokio::test]
+async fn an_unconfirmed_cloud_worker_marked_done_keeps_its_files() {
+    for status in ["done", "failed", "stopped"] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let first = unconfirmed(&st, &projects[0], &account, "fixture/first");
+        let conflict = queued_web(&st, &projects[0], &account, "fixture/second");
+        // Mark done (or fail/stop) without any verified completion.
+        st.store.set_thread_status(&first.id, status, None).unwrap();
+        for _ in 0..3 {
+            admission::recover(&st).unwrap();
+            admission::repair(&st).unwrap();
+        }
+        assert!(phase(&st, &first.id).is_some(), "{status}: the reservation is still outstanding");
+        assert!(refused(&st, &conflict), "{status}: another worker entered the same files");
+        assert_eq!(count(&st, "optimization_result"), 0, "{status}: no completion was manufactured");
+    }
+}
+
 #[tokio::test]
 async fn a_listed_workers_acknowledgement_is_not_a_result() {
     for status in ["failed", "stopped", "done"] {

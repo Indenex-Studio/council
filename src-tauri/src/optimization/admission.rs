@@ -347,7 +347,7 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
     let reservations = st.store.conn().prepare(
         "SELECT q.id, coalesce(t.cloud,1),
            t.id IS NULL OR (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped'))
+            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped','done'))
          FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
          WHERE q.phase NOT IN ('queued','done') AND NOT (q.project=? AND q.id=?)
