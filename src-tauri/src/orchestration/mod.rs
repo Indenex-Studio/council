@@ -1,6 +1,9 @@
 //! Local routing and dispatch. CLI defaults remain authoritative without opt-in.
 pub mod dispatch;
 pub mod events;
+#[cfg(test)]
+mod integration;
+pub mod ipc;
 mod routing;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
