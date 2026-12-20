@@ -16,6 +16,9 @@ TARGET = {
     "source_revision": T229, "integration_candidate": T229,
     "git_tree": TREE, "fixture_revision": None,
 }
+# This adapter revision establishes applicability only for the historical
+# PR #4 pairs. A changed response cannot establish a new rule for T229.
+CODEQL_APPLICABILITY = "unknown"
 CONTROLS = ("policy_revision", "environment", "toolchain", "dependencies")
 REQUEST = json.dumps({"contract": CONTRACT, **TARGET, "t219": []}).encode()
 MAX_BYTES = 1 << 20
@@ -83,7 +86,7 @@ def consume(raw, code, pins):
                          "required_checks", "selection_reasons", "required_external_gates",
                          "evidence", "fallback"}
                 or doc["contract"] != CONTRACT or doc["shadow_only"] is not True
-                or doc["target"] != TARGET or doc["verified_tree"] != TREE
+                or doc["target"] != TARGET or doc["verified_tree"] != TARGET["git_tree"]
                 or doc["fallback"] != {"required": True, "authority": "existing_ci_and_review"}
                 or doc["fallback"]["required"] is not True):
             return Observation()
@@ -100,14 +103,16 @@ def consume(raw, code, pins):
         expected = [{"check_id": key, "applicability": "required", "verdict": "unknown"}
                     for key in checks if key in ("security.review", "release.verify")]
         expected.append({"check_id": "security.codeql", "app": "github-advanced-security",
-                         "name": "CodeQL", "applicability": applicability, "verdict": "unknown"})
+                         "name": "CodeQL", "applicability": CODEQL_APPLICABILITY, "verdict": "unknown"})
         outstanding = [*checks, "security.codeql"]
         if (gates != expected or applicability not in ("unknown", "required")
                 or doc["evidence"] != {"authenticated": [], "missing": outstanding, "synthetic": []}):
             return Observation()
         missing = tuple(k for k in CONTROLS if k not in pins)
         plan = doc["plan"]
-        if (doc["missing_pins"] != list(missing) or doc["invalid_pins"] != []
+        if (bool(missing) != (code == 2)
+                or doc["reason"] != ("Missing or invalid host inputs." if missing else None)
+                or doc["missing_pins"] != list(missing) or doc["invalid_pins"] != []
                 or doc["deferred"] is not (code == 2) or (plan is None) != (code == 2)):
             return Observation()
         info = Observation(None, True, missing, len(checks), len(outstanding), applicability)
@@ -115,7 +120,7 @@ def consume(raw, code, pins):
                 or any(not re.fullmatch(r"sha256:[0-9a-f]{64}", v) or not int(v[7:], 16)
                        for v in pins.values())):
             return info
-        if (doc["reason"] is not None or not isinstance(plan, dict)
+        if (not isinstance(plan, dict)
                 or type(plan["schema_version"]) is not int or plan["schema_version"] != 1
                 or any(plan[key] != TARGET[key] for key in
                        ("repository", "source_revision", "base_revision", "integration_candidate"))
