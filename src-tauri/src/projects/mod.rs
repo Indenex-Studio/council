@@ -1,6 +1,7 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
 pub mod cloud;
+pub mod cloud_failure;
 pub mod claude_cloud;
 pub mod coordinator;
 pub mod files;
