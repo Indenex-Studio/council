@@ -33,31 +33,10 @@ use state::{AppState, Shared};
 use tauri::Manager;
 use std::sync::Arc;
 
-/// Settings at start-up, after bringing in a pending restore or newer synced data. Approval choices
-/// made on this computer come through unchanged (see backup::keep_local).
-fn startup_settings(paths: &paths::Paths) -> settings::Settings {
-    let settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
-        eprintln!("council: settings unreadable ({e}); using defaults");
-        settings::Settings::default()
-    });
-    match backup::apply_pending(paths) {
-        Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
-        Ok(None) => {
-            // Bring in newer data from the other computer, if syncing.
-            if let Err(e) = backup::sync_on_start(paths, &settings) {
-                eprintln!("council: sync at start-up skipped ({e:#})");
-            }
-        }
-        Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
-    }
-    // A restore or sync may have brought in settings.
-    settings::Settings::load(&paths.settings_file()).unwrap_or(settings)
-}
-
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
     paths.ensure().expect("creating Council's data folders");
-    let settings = startup_settings(&paths);
+    let settings = backup::startup_settings(&paths);
     devices::set(&settings.devices, &paths.runtime);
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
