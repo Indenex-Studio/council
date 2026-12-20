@@ -41,3 +41,38 @@ pub fn set_state(st: &AppState, input: Value) -> Result<Value> {
 pub fn preview_state(st: &AppState, input: Value) -> Result<Value> {
     preview(&st.store, &st.settings(), &destination(st, input)?)
 }
+
+/// Artifact pop-outs share the app's invoke handler, so check the calling
+/// window here. Only the project ID comes from the caller.
+pub fn migration_preview_state(st: &AppState, window: &str, project_id: &str) -> Result<Value> {
+    ensure!(window == "main", "Migration preview is only available in the main window");
+    migration_preview::preview(st, project_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_preview_is_main_window_only_and_read_only() -> Result<()> {
+        let store = Store::in_memory()?;
+        let p = store.create_project(&crate::store::ProjectInput {
+            name: "Offline".into(),
+            short: "of".into(),
+            ..Default::default()
+        })?;
+        let root = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");
+        let st = AppState::new(crate::paths::Paths::under(root), store, Settings::default());
+        st.store.conn().execute_batch("PRAGMA query_only = ON")?;
+        let before = st.store.change_count();
+        for window in ["popout-0123456789ab", "", "main2"] {
+            assert!(migration_preview_state(&st, window, &p.id).is_err());
+        }
+        let report = migration_preview_state(&st, "main", &p.id)?;
+        assert_eq!(report["status"], "preview");
+        assert_eq!(report["project_id"], p.id);
+        assert_eq!(migration_preview_state(&st, "main", "gone")?["status"], "unknown");
+        assert_eq!(before, st.store.change_count());
+        Ok(())
+    }
+}

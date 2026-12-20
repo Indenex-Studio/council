@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app } from "./state.svelte";
+  import MigrationPreview from "./MigrationPreview.svelte";
   import SubscriptionEvidence from "./SubscriptionEvidence.svelte";
   import RoutingEditor from "./RoutingEditor.svelte";
   import { nativeRouting, type Provider, type RoutingTarget, type Scope } from "./orchestration";
@@ -25,6 +26,7 @@
 {:else}
   {#if settings}
     <SubscriptionEvidence changed={() => revision++} />
+    <MigrationPreview />
   {/if}
   <div class="scope row">
     {#if target}

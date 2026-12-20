@@ -14,6 +14,8 @@ it("keeps coverage controls and writes off paired browsers", async () => {
     expect(isRemote).toBe(true);
     expect(target.textContent).toContain("desktop app");
     expect(target.querySelector('[aria-label="Coverage account"]')).toBeNull();
+    expect(target.querySelector('[aria-label="Migration project"]')).toBeNull();
+    await expect(api.orchestrationMigrationPreview("project")).rejects.toContain("only works");
     await expect(api.orchestrationSubscription({ account_id: "fixture", provider: "codex",
       model: "fixture", transport: "local", action: "confirm", subscription_only: true,
       expires_at_ms: Date.now() + 60000 })).rejects.toContain("only works");

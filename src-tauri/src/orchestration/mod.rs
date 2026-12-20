@@ -7,6 +7,7 @@ pub mod ipc;
 mod review_handoff;
 pub(crate) mod review_outbox;
 pub(crate) mod review_host;
+pub mod migration_preview;
 mod routing;
 pub mod subscription;
 use crate::{backends::BackendKind, settings::Settings, store::Store};

@@ -791,6 +791,33 @@ export interface DispatchHold {
   files: string[] | null;
 }
 
+export interface MigrationRoute {
+  role: string;
+  status: string;
+  reason: string;
+  assignment: "candidate" | "saved";
+  account_id: string | null;
+  thread_id: string | null;
+  stored_account_id: string | null;
+  stored_model: string | null;
+  transport: "local" | "cloud" | null;
+  model: string | null;
+  effort: string | null;
+  model_source?: string;
+  coverage: string;
+  allowance: string;
+}
+export interface MigrationChoice { status: string; account_id: string | null; provider: Provider | null; reason: string }
+export interface MigrationPreview {
+  project_id: string;
+  status: "preview" | "unknown";
+  reason?: string;
+  legacy?: Record<string, unknown>;
+  delegation?: Record<"default" | Provider, MigrationChoice>;
+  overrides: { scope: string; id: string; provider: string; policy: OrchestrationPolicy }[];
+  routes: MigrationRoute[];
+}
+
 export const api = {
   orchestrationHolds: (after: number | null) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<{ total: number; holds: DispatchHold[]; next: number | null }>("orchestration_holds", { after }),
@@ -799,6 +826,8 @@ export const api = {
   optimizationSnapshot: () => inTauri
     ? tauriInvoke<import("./optimization/types").OptimizationSnapshot | null>("optimization_snapshot")
     : Promise.reject(DESKTOP_ONLY),
+  orchestrationMigrationPreview: (projectId: string) =>
+    inTauri ? tauriInvoke<MigrationPreview>("orchestration_migration_preview", { projectId }) : Promise.reject(DESKTOP_ONLY),
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),

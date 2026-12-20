@@ -1792,3 +1792,9 @@ pub async fn orchestration_hold_acknowledge(st: State<'_, Shared>, input: serde_
 pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
     crate::orchestration::ipc::preview_state(&st, input).map_err(err)
 }
+
+/// Read-only. Shows how one project's saved choices route today.
+#[tauri::command]
+pub fn orchestration_migration_preview(window: tauri::WebviewWindow, st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    crate::orchestration::ipc::migration_preview_state(&st, window.label(), &project_id).map_err(err)
+}
