@@ -64,9 +64,7 @@ pub fn validate(d: &DeviceConfig) -> Result<()> {
         bail!("Council's path on the device may only use letters, digits and . _ / ~ -");
     }
     for p in d.repos.values() {
-        if !(p.starts_with('/') || p.starts_with("~/")) || p.contains('\n') {
-            bail!("Repo folders on a device are full paths (or start with ~/)");
-        }
+        crate::projects::workspace::check_path(p).context("invalid device repository folder")?;
     }
     Ok(())
 }

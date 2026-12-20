@@ -5,6 +5,7 @@ pub mod claude_cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
+pub(crate) mod workspace;
 pub mod heartbeat;
 mod publication;
 pub use publication::{open_pr, review_gate};
@@ -570,14 +571,15 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
                 let dir = worktree_dir(&st, &project.id, &branch);
-                let start = match &n.start_from {
-                    Some(b) => {
-                        let _ = git::git(Path::new(repo), &["fetch", "-q", "origin", b]);
-                        format!("origin/{b}")
-                    }
-                    None => base.clone(),
-                };
-                git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
+                if let Some(source) = &n.start_from {
+                    workspace::check_branch(source)?;
+                    workspace::add_from_commit(Path::new(repo), &dir, &branch, |root| {
+                        let _ = workspace::git(root, &["--git-dir=.git", "fetch", "-q", "origin", source]);
+                        Ok(format!("origin/{source}"))
+                    })?;
+                } else {
+                    git::add_worktree(Path::new(repo), &dir, &branch, base)?;
+                }
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
