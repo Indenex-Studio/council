@@ -794,7 +794,7 @@ async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Opti
 
 async fn start_codex_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>, create: bool) -> Result<()> {
     let project = st.store.project(&thread.project_id)?;
-    st.store.check_branch_owner(&project, &thread.id, thread.branch.as_deref().context("Missing cloud branch")?)?;
+    cloud::check_branch(st, &project, thread)?;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
     if thread.backend != "codex" || account.kind != BackendKind::Codex { bail!("Cloud account mismatch"); }
@@ -944,10 +944,13 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 }
 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
-    let target = st.store.thread(thread_id)?;
+    let mut target = st.store.thread(thread_id)?;
     if target.codex_history_only() { bail!("Read-only Codex history has no running worker"); }
     if claude_cloud::applies(&target) {
         bail!("Stop or interrupt Claude manually at https://claude.ai/code. Council cannot cancel web sessions.");
+    }
+    if matches!(&cmd, Cmd::Send(_)) {
+        crate::github::reservation::verify(st, &mut target).await?;
     }
     let w = st.workers.lock().await;
     let entry = w.get(thread_id).context("This worker isn't running")?;
@@ -1063,7 +1066,7 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 }
 
 pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>) -> Result<()> {
-    let thread = st.store.thread(thread_id)?;
+    let mut thread = st.store.thread(thread_id)?;
     if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
         bail!("Worker account changed. Check the recipient before attaching images again.");
     }
@@ -1072,6 +1075,7 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
     }
     if thread.cloud { cloud::check_profile(&thread.profile)?; }
     let mut prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
+    crate::github::reservation::verify(&st, &mut thread).await?;
     if !thread.cloud && thread.kind == "worker" && thread.branch.is_some() { st.store.check_worker_target(&thread, None)?; }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
@@ -1161,7 +1165,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         r.push(thread_id.to_string());
     }
     let _guard = Guard(thread_id.to_string());
-    let thread = st.store.thread(thread_id)?;
+    let mut thread = st.store.thread(thread_id)?;
     if thread.codex_history_only() && message.is_none() {
         // Refresh only the retained view. No registration, account lookup,
         // launcher preparation, status transition or coordinator wakeup.
@@ -1172,9 +1176,12 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
             "project_id":thread.project_id, "account_id":thread.account_id}));
         return Ok(());
     }
+    crate::github::reservation::verify(&st, &mut thread).await?;
     if thread.cloud {
         cloud::check_profile(&thread.profile)?;
         st.store.require_cloud_session(&thread)?;
+    } else if thread.kind == "worker" && thread.branch.is_some() {
+        st.store.check_worker_target(&thread, None)?;
     }
     let msg = message.filter(|m| !m.trim().is_empty());
     if thread.cloud && thread.backend == "codex" {

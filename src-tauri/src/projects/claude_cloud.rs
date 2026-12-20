@@ -147,7 +147,7 @@ fn pinned<'a>(p: &Project, t: &'a Thread) -> Result<&'a str> {
         .and_then(|v| v.split_once('@'))
         .context("No verified Claude launch base")?;
     ensure!(
-        repo == saved && sha(base),
+        t.original_repo(repo).unwrap_or(repo) == saved && sha(base),
         "Project differs from Claude's launch repository"
     );
     ensure!(
@@ -296,7 +296,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
 pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<String>> {
     let base = pinned(p, t)?;
     let (repo, _, branch) = target(p, t)?;
-    st.store.check_branch_owner(p, &t.id, branch)?;
+    cloud::check_branch(st, p, t)?;
     let Some(head) = github::branch_head(st, repo, branch).await? else {
         return Ok(None);
     };

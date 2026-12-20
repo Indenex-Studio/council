@@ -547,8 +547,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         // Reservation and process creation run in different tasks. Recheck
         // policy and time-limited evidence for every attempt, including retries.
-        let current = st.store.thread(&thread_id)?;
+        let mut current = st.store.thread(&thread_id)?;
         if current.generation != generation { bail!("Stale launch"); }
+        crate::github::reservation::verify(&st, &mut current).await?;
         verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
         if attempt == 0 {
             events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
@@ -579,7 +580,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
                 bail!("Worker worktree changed before launch");
             }
             if t.cloud || t.generation != generation { bail!("Local worker changed before launch"); }
-            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
+            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&current, None)?; }
             verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         drop(pin);
@@ -713,8 +714,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Prompt) -> Result<()> {
-    let t = ctx.st.store.thread(&ctx.thread_id)?;
+    let mut t = ctx.st.store.thread(&ctx.thread_id)?;
     if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
+    crate::github::reservation::verify(&ctx.st, &mut t).await?;
+    if t.owner_rename.is_some() && (t.account_id.as_ref() != Some(&ctx.account_id)
+        || t.backend != ctx.kind.as_str() || (ctx.codex_thread.is_some() && t.session_id != ctx.codex_thread)) {
+        bail!("Running worker changed during repository recovery");
+    }
     if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)?).await?,
@@ -855,6 +861,12 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
                     if ctx.resuming {
+                        // A rename can continue the reserved session, never
+                        // authorize a fallback to a fresh local thread.
+                        let t = ctx.st.store.thread(&ctx.thread_id)?;
+                        if t.kind == "worker" && t.branch.is_some() {
+                            ctx.st.store.check_worker_target(&t, None)?;
+                        }
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
                         ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
@@ -957,7 +969,7 @@ impl CloudLaunch {
 
 /// Create a task once, restore a local observer, or queue an explicit follow-up.
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
-    let thread = st.store.thread(&thread_id)?;
+    let mut thread = st.store.thread(&thread_id)?;
     super::cloud::check_profile(&thread.profile)?;
     if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
         || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
@@ -966,7 +978,10 @@ pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expec
     if create && first.as_deref().is_none_or(|m| m.trim().is_empty()) {
         bail!("A new Codex cloud task needs a brief");
     }
-    let run = if create { Run::CreateCloud } else { Run::Monitor(&thread) };
+    let run = if create { Run::CreateCloud } else {
+        crate::github::reservation::verify(&st, &mut thread).await?;
+        Run::Monitor(&thread)
+    };
     let (tx, rx) = mpsc::unbounded_channel();
     let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, tx, Some(Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None }), run).await?;
     let generation = thread.generation;
@@ -1340,9 +1355,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     };
     let stop_guard = || stopped.lock().unwrap_or_else(|e| e.into_inner());
     if *stop_guard() { return Ok(None); }
-    let current = ctx.st.store.thread(&ctx.thread_id)?;
+    let mut current = ctx.st.store.thread(&ctx.thread_id)?;
     if current.generation != ctx.generation { bail!("Stale cloud launch"); }
     let resume = ctx.codex_thread.is_some();
+    if resume {
+        crate::github::reservation::verify(&ctx.st, &mut current).await?;
+        if *stop_guard() { return Ok(None); }
+    }
     let spec = Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None };
     // Reject withdrawn coverage before even starting a capability probe.
     // Recheck after any awaits and on every OS spawn attempt below.
@@ -1358,6 +1377,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     publish(ctx, monitor)?;
     let project = ctx.st.store.project(&current.project_id)?;
     let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    // A monitor registered before the rename still owns its original clone.
+    // Require that exact directory AND origin. Never rewrite the live launcher.
+    let base = project.base_branch.as_deref().unwrap_or("main");
+    let launcher_repo = current.original_repo(repo).filter(|old|
+        launch.cwd == super::cloud::launcher_dir(&ctx.st, &project.id, old, base)
+    ).unwrap_or(repo);
     let check_target = || {
         // Recheck on every invocation, including queued messages, stream recovery,
         // busy retries and ETXTBSY retries. Bind to the actual argv session.
@@ -1372,13 +1397,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
         }
         verify_route(&ctx.st, &t, &spec, false)?;
-        ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
+        ctx.st.store.check_cloud_turn(&current, ctx.codex_thread.is_none())
     };
     // Older installations used a different clone path. Passive restore never
     // prepares a launcher. Only an explicit follow-up may need a new clone.
     if resume && !launch.cwd.join(".git").exists() {
         check_target()?;
-        let base = project.base_branch.as_deref().unwrap_or("main");
         if launch.cwd != super::cloud::launcher_dir(&ctx.st, &project.id, repo, base) {
             bail!("Cloud launcher destination changed before dispatch");
         }
@@ -1393,7 +1417,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     }
     let mut child = match plan.spawn_checked(|| {
         // Keep the database guard adjacent to spawn, after the local git process.
-        let origin = super::cloud::check_launcher(&launch.cwd, repo);
+        let origin = super::cloud::check_launcher(&launch.cwd, launcher_repo);
         check_target()?;
         if let Some(it) = item {
             let head = ctx.st.store.cloud_head(&ctx.thread_id)?.context("Missing cloud follow-up")?;

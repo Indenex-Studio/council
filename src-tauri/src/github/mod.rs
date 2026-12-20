@@ -4,6 +4,7 @@
 
 pub mod board;
 pub(crate) mod publication;
+pub(crate) mod reservation;
 
 pub mod review;
 

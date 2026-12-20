@@ -106,6 +106,17 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     Ok(s)
 }
 
+pub(super) fn check_branch(st: &AppState, project: &Project, thread: &Thread) -> Result<()> {
+    let branch = thread.branch.as_deref().context("Missing cloud branch")?;
+    if thread.owner_rename.is_some() {
+        let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+        thread.original_repo(repo).context("Cloud repository changed during recovery")?;
+        // Includes exclusive ownership under both names in a single snapshot.
+        return st.store.require_cloud_session(thread);
+    }
+    st.store.check_branch_owner(project, &thread.id, branch)
+}
+
 /// The branch's latest commit on GitHub (None if it isn't there yet).
 pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> Result<Option<String>> {
     if super::claude_cloud::applies(thread) {

@@ -190,6 +190,9 @@ impl CloudMonitor {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
+    /// Per-operation evidence only. Never saved, returned to clients or restored.
+    #[serde(skip)]
+    pub(crate) owner_rename: Option<crate::github::reservation::VerifiedRename>,
     pub cloud_monitor: Option<CloudMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud_status: Option<CloudStatus>,
@@ -229,6 +232,10 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn original_repo(&self, current: &str) -> Option<&str> {
+        self.owner_rename.as_ref()?.original_for(self, current)
+    }
+
     pub(crate) fn codex_history_only(&self) -> bool {
         self.kind == "worker" && self.cloud && self.backend == "codex" && self.profile == "read_only"
     }
@@ -378,6 +385,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     let plan: Option<String> = r.get(21)?;
     let extra: String = r.get(22)?;
     Ok(Thread {
+        owner_rename: None,
         id: r.get(0)?,
         project_id: r.get(1)?,
         number: r.get(2)?,
@@ -802,26 +810,29 @@ impl Store {
         Ok(())
     }
 
+    /// Only a previously established session can be considered for continuity.
+    /// These names select the GitHub lookups, never authorize a destination.
+    pub(crate) fn worker_owner_change(&self, t: &Thread) -> Result<Option<(String, String)>> {
+        if t.kind != "worker" || t.branch.is_none() || t.session_id.is_none() || t.codex_history_only() {
+            return Ok(None);
+        }
+        Ok(self.conn().query_row(
+            "SELECT w.reserved_repo, p.github_repo FROM threads w JOIN projects p ON p.id=w.project_id
+             WHERE w.id=?1 AND w.project_id=?2 AND w.kind='worker' AND w.branch=?3 AND w.base=?4
+               AND w.account_id=?5 AND length(trim(w.account_id))>0 AND w.backend=?6 AND w.cloud=?7
+               AND w.session_id=?8 AND length(trim(w.session_id))>0 AND w.generation=?9
+               AND (w.cloud=0 OR w.cloud_phase='sent') AND w.cloud_env IS ?10
+               AND w.reserved_path IS p.repo_path AND coalesce(p.base_branch,'main')=w.base
+               AND w.reserved_repo != p.github_repo COLLATE NOCASE",
+            params![t.id, t.project_id, t.branch, t.base, t.account_id, t.backend, t.cloud,
+                t.session_id, t.generation, t.cloud_env], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
+    }
+
     /// Match the saved reservation, including absent fields, and reject collisions
     /// in the same SQLite snapshot. Never infer a worker's destination from edits.
     pub(crate) fn check_worker_target(&self, t: &Thread, repo: Option<&str>) -> Result<()> {
-        let project = self.project(&t.project_id)?;
-        if repo.is_some() && repo != project.github_repo.as_deref() {
-            bail!("Worker reservation no longer matches the requested repository");
-        }
-        let valid: bool = self.conn().query_row(
-            &format!("SELECT (SELECT count(*) FROM ({BRANCH_OWNER}))=1 AND EXISTS(
-                SELECT 1 FROM threads w JOIN projects p ON p.id=w.project_id
-                WHERE w.id=?5 AND w.project_id=?2 AND w.kind='worker' AND w.branch=?1
-                AND w.reserved_repo IS ?3 COLLATE NOCASE AND w.reserved_path IS ?4
-                AND p.github_repo IS ?3 COLLATE NOCASE AND p.repo_path IS ?4
-                AND w.base=?6 AND coalesce(p.base_branch,'main')=w.base
-                AND w.backend=?7 AND w.issue IS ?8 AND w.cloud=?9 AND w.account_id IS ?10)"),
-            params![t.branch, t.project_id, project.github_repo, project.repo_path, t.id,
-                t.base, t.backend, t.issue, t.cloud, t.account_id], |r| r.get(0),
-        )?;
-        if !valid { bail!("Worker reservation no longer matches this destination"); }
-        Ok(())
+        self.check_reservation(t, repo, None)
     }
 
     pub(crate) fn require_cloud_session(&self, t: &Thread) -> Result<()> {
@@ -829,19 +840,60 @@ impl Store {
     }
 
     pub(crate) fn check_cloud_turn(&self, t: &Thread, initial: bool) -> Result<()> {
-        self.check_worker_target(t, None)?;
-        let valid: bool = self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
-             WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
-               AND t.profile IN ('edit_in_worktree','edit_and_push')
-               AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
-               AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
-               AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
-               AND t.cloud_env IS ?4 AND p.repo_path IS t.reserved_path AND p.github_repo=t.reserved_repo COLLATE NOCASE
-               AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
-            params![t.id, t.backend, t.session_id, t.cloud_env, initial, t.generation], |r| r.get(0),
+        self.check_reservation(t, None, Some(initial))
+    }
+
+    fn check_reservation(&self, t: &Thread, repo: Option<&str>, cloud_initial: Option<bool>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
+        if repo.is_some() && repo != project.github_repo.as_deref() {
+            bail!("Worker reservation no longer matches the requested repository");
+        }
+        // Issue writes and first dispatches still require the exact saved name.
+        let original = if t.owner_rename.is_some() && repo.is_none() && cloud_initial != Some(true) {
+            Some(project.github_repo.as_deref().and_then(|current| t.original_repo(current))
+                .context("Worker reservation no longer matches this destination")?)
+        } else { None };
+        let valid: bool = tx.query_row(
+            &format!("SELECT (SELECT count(*) FROM ({BRANCH_OWNER}))=1 AND EXISTS(
+                SELECT 1 FROM threads w JOIN projects p ON p.id=w.project_id
+                WHERE w.id=?5 AND w.project_id=?2 AND w.kind='worker' AND w.branch=?1
+                AND w.reserved_repo IS ?3 COLLATE NOCASE AND w.reserved_path IS ?4
+                AND p.github_repo IS ?11 COLLATE NOCASE AND p.repo_path IS ?4
+                AND w.base=?6 AND coalesce(p.base_branch,'main')=w.base
+                AND w.backend=?7 AND w.issue IS ?8 AND w.cloud=?9 AND w.account_id IS ?10
+                AND (?12 IS NULL OR (w.session_id=?12 AND w.generation=?13
+                    AND w.cloud_env IS ?14 AND (w.cloud=0 OR w.cloud_phase='sent'))))"),
+            params![t.branch, t.project_id, original.or(project.github_repo.as_deref()), project.repo_path, t.id,
+                t.base, t.backend, t.issue, t.cloud, t.account_id, project.github_repo,
+                original.and(t.session_id.as_deref()), t.generation, t.cloud_env], |r| r.get(0),
         )?;
-        if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
+        if !valid { bail!("Worker reservation no longer matches this destination"); }
+        if original.is_some() {
+            // A cloud-only reservation may have no path and thus won't appear
+            // under the new slug. No *other* worker may own either name.
+            let collision: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM ({BRANCH_OWNER}) WHERE id<>?5)"),
+                params![t.branch, t.project_id, project.github_repo, project.repo_path, t.id], |r| r.get(0),
+            )?;
+            if collision { bail!("Worker reservation no longer matches this destination"); }
+        }
+        // The project, branch and reservation above are in this same snapshot.
+        if let Some(initial) = cloud_initial {
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads t
+                 WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
+                   AND t.profile IN ('edit_in_worktree','edit_and_push')
+                   AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
+                   AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
+                   AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
+                   AND t.cloud_env IS ?4 AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
+                params![t.id, t.backend, t.session_id, t.cloud_env, initial, t.generation], |r| r.get(0),
+            )?;
+            if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
+        }
+        tx.commit()?;
         Ok(())
     }
 
