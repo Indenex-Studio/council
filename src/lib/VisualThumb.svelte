@@ -1,14 +1,37 @@
 <script lang="ts">
   // A shared image, video or 3D model: a thumbnail that opens full size (models open in the viewer).
   import { api, visualUrl } from "./api.svelte";
+  import ChatImage from "./ChatImage.svelte";
+  import { validImageId, type ImageScope } from "./chatImage";
   import ModelViewer from "./ModelViewer.svelte";
 
-  let { id, caption = "", size = 160, mime = null }: { id: string; caption?: string; size?: number; mime?: string | null } = $props();
+  let { id, caption = "", size = 160, mime = null, scope }: {
+    id: string; caption?: string; size?: number; mime?: string | null; scope?: Exclude<ImageScope, { kind: "chat" }>;
+  } = $props();
   let open = $state(false);
   let type = $state<string | null>(null);
+  let failed = $state(false);
+  let retry = $state(0);
+  const project = $derived(scope?.projectId);
+  const thread = $derived(scope?.kind === "item" ? scope.threadId : undefined);
+  const identity = $derived(JSON.stringify([id, scope, mime, retry]));
   $effect(() => {
-    type = mime;
-    if (!mime) api.visualGet(id).then((v) => (type = v.mime)).catch(() => (type = "image/png"));
+    identity;
+    open = false;
+    failed = false;
+    type = null;
+    if (!validImageId(id) || (mime != null && typeof mime !== "string")) { failed = true; return; }
+    if (mime && (project === undefined || mime.startsWith("image/"))) { type = mime; return; }
+    // Decisions and older shares lack MIME. Never guess on a failed lookup,
+    // or route an image through the gallery based on stale media metadata.
+    let active = true;
+    api.visualGet(id).then(v => {
+      if (!active) return;
+      if (v.id !== id || !v.mime || (project !== undefined && v.project_id !== project) ||
+          (thread !== undefined && v.thread_id !== thread)) failed = true;
+      else type = v.mime;
+    }).catch(() => { if (active) failed = true; });
+    return () => { active = false; };
   });
   const kind = $derived(type?.startsWith("video/") ? "video" : type?.startsWith("model/") ? "model" : "image");
   // WebKitGTK won't play media straight from a custom scheme, so videos play from a blob in memory.
@@ -26,7 +49,7 @@
         url = URL.createObjectURL(b);
         videoUrl = url;
       })
-      .catch((e) => (videoErr = String(e)));
+      .catch((e) => { if (!cancelled) videoErr = String(e); });
     return () => {
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
@@ -35,7 +58,12 @@
   });
 </script>
 
-<button class="thumb" style="--s: {size}px" onclick={() => (open = true)} title={caption || "Open full size"}>
+{#if failed}
+  <span class="small muted" role="status">Media unavailable. <button class="ghost small" onclick={() => retry++}>Retry media</button></span>
+{:else if scope && type && kind === "image"}
+  {#key identity}<ChatImage {id} {scope} {caption} {size} />{/key}
+{:else}
+<button class="thumb" style="--s: {size}px" disabled={!type} onclick={() => (open = true)} title={caption || "Open full size"}>
   {#if !type}
     <span class="ph"></span>
   {:else if kind === "video"}
@@ -65,6 +93,7 @@
     {/if}
     {#if caption}<div class="cap">{caption}</div>{/if}
   </div>
+{/if}
 {/if}
 <svelte:window onkeydown={(e) => open && e.key === "Escape" && (open = false)} />
 

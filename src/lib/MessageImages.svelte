@@ -1,15 +1,15 @@
 <script lang="ts">
-  import { visualUrl } from "./api.svelte";
-  let { ids }: { ids?: string[] } = $props();
+  import ChatImage from "./ChatImage.svelte";
+  import type { ImageScope } from "./chatImage";
+  let { ids, scope }: { ids?: string[]; scope: ImageScope } = $props();
 </script>
-{#if ids?.length}
+{#if Array.isArray(ids) && ids.length}
   <div class="imgs">
-    {#each ids as id}
-      <a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>
+    {#each ids as id, i (JSON.stringify([scope, id, i]))}
+      <ChatImage {id} {scope} />
     {/each}
   </div>
 {/if}
 <style>
   .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
-  .imgs img { max-height: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
 </style>

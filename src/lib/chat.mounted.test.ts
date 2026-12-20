@@ -824,9 +824,24 @@ it.each([false, true])("moves the mounted sidebar group A to B across a relink b
   }
 });
 
+const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4AWN8DQQMQAAAF/ADrvmDcqsAAAAASUVORK5CYII=";
+const pngBytes = Uint8Array.from(atob(pngData), c => c.charCodeAt(0));
+const historical = "12345678-0000-4000-8000-000000000001";
+const shared = "12345678-0000-4000-8000-000000000002";
+
+// jsdom has no object URL store or image decoder. Supply the store and send
+// DOM load/error events explicitly, checking which actual src they belong to.
+function imageUrls() {
+  const { createObjectURL, revokeObjectURL } = URL;
+  const blobs: Blob[] = [];
+  URL.createObjectURL = b => `blob:fixture-${blobs.push(b as Blob)}`;
+  const revoke = URL.revokeObjectURL = vi.fn();
+  return { blobs, revoke, restore() { Object.assign(URL, { createObjectURL, revokeObjectURL }); } };
+}
+
 function pasteFixture(mode: "files" | "items" | "both" | "text", text = "") {
   const event = new Event("paste", { bubbles: true, cancelable: true });
-  const png = () => new File(["fixture"], "shot.png", { type: "image/png" });
+  const png = () => new File([pngBytes], "shot.png", { type: "image/png" });
   Object.defineProperty(event, "clipboardData", { value: {
     files: mode === "files" || mode === "both" ? [png()] : [],
     items: mode === "items" || mode === "both" ? [{ kind: "file", type: "image/png", getAsFile: png }] : [],
@@ -841,18 +856,22 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
   app.accounts = [{ id: "a", kind: "claude", name: "Test" } as typeof accounts[number]];
   const project = { id: "P", coordinator_account_id: "a", reviewer_account_id: null } as Project;
   const projectId = kind === "project group" ? "P" : null;
-  const history = { id: "original", chat_id: "G", text: "", speaker: "user", kind: "user", label: "You", exchange: 0, images: ["original"], data: { images: ["original"] } };
+  const history = { id: "original", chat_id: "G", text: "", speaker: "user", kind: "user", label: "You", exchange: 0, images: [historical], data: { images: [historical] } };
+  const media = { id: "media", kind: "image", label: "Seat", text: "Progress", data: { visual: shared, mime: "image/png" } };
+  const items = (thread_id: string) => [{ ...history, thread_id }, { ...media, thread_id }];
   vi.spyOn(api, "projectChat").mockResolvedValue({
-    coordinator: { id: "C", project_id: "P", account_id: "a", status: "idle" }, items: [{ ...history, thread_id: "C" }], decisions: [],
+    coordinator: { id: "C", project_id: "P", account_id: "a", status: "idle" }, items: items("C"), decisions: [],
   } as unknown as ProjectChat);
   vi.spyOn(api, "threadGet").mockResolvedValue({
     thread: { id: "W", project_id: "P", account_id: "a", status: "working", backend: "claude" },
-    items: [{ ...history, thread_id: "W" }], decisions: [], running: true,
+    items: items("W"), decisions: [], running: true,
   } as unknown as ThreadView);
   vi.spyOn(api, "chatGet").mockResolvedValue({
     chat: { id: "G", project_id: projectId, kind: kind === "ask" ? "ask" : "group", association_generation: 3 },
     seats: [], messages: [history], running_group: false,
   } as unknown as ChatView);
+  const urls = imageUrls();
+  const read = vi.spyOn(api, "chatImageRead").mockResolvedValue(new Blob([pngBytes], { type: "image/png" }));
   const upload = vi.spyOn(api, "chatImageAdd").mockResolvedValue("shot");
   const ask = vi.spyOn(api, "askSend").mockResolvedValue({ chat_id: "G" });
   const group = vi.spyOn(api, "groupPost").mockResolvedValue(undefined);
@@ -868,13 +887,25 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
   const preview = () => target.querySelector('img[alt="To send"]');
   try {
     await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>(".attach")?.disabled).toBe(false));
-    expect(target.querySelector('img[alt="Pasted"]')).toBeTruthy();
+    const threadId = kind === "worker" ? "W" : kind === "coordinator" ? "C" : null;
+    await vi.waitFor(() => expect(target.querySelectorAll('img[src^="blob:fixture-"]')).toHaveLength(threadId ? 2 : 1));
+    expect(read).toHaveBeenCalledWith(historical, threadId
+      ? { kind: "item", projectId: "P", threadId, itemId: "original" }
+      : { kind: "chat", chatId: "G", messageId: "original", projectId, generation: 3 }, expect.any(AbortSignal));
+    if (threadId) expect(read).toHaveBeenCalledWith(shared,
+      { kind: "item", projectId: "P", threadId, itemId: "media" }, expect.any(AbortSignal));
+    const pasted = target.querySelector<HTMLImageElement>('img[alt="Pasted"]')!;
+    expect(pasted.src).toMatch(/^blob:fixture-/);
+    pasted.dispatchEvent(new Event("load"));
+    await tick();
+    expect(pasted.closest("button")?.disabled).toBe(false);
     const field = target.querySelector("textarea")!;
     field.focus();
     expect(pasteFixture("text", "hello")).toBe(false);
     expect(upload).not.toHaveBeenCalled();
     expect(pasteFixture("both")).toBe(true);
     await vi.waitFor(() => expect(preview()).toBeTruthy());
+    expect(preview()?.getAttribute("src")).toBe("data:image/png;base64," + pngData);
     expect(upload).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(field);
     target.querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!.click();
@@ -898,6 +929,64 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
     await unmount(component);
     target.remove();
     app.accounts = accounts;
+    urls.restore();
+    expect(urls.revoke).toHaveBeenCalledTimes(urls.blobs.length);
+  }
+});
+
+it("drops delayed history images on switch, retries failed reads and decodes, and revalidates on return", async () => {
+  const view = (id: string) => ({
+    chat: { id, project_id: null, association_generation: 0, kind: "ask" }, seats: [], revision: id,
+    messages: [{ id: "row-" + id, chat_id: id, speaker: "user", exchange: 0, text: "", images: [historical] }],
+  } as unknown as ChatView);
+  const get = vi.spyOn(api, "chatGet").mockImplementation(async id => view(id));
+  const image = new Blob([pngBytes], { type: "image/png" });
+  const late = deferred<Blob>();
+  const read = vi.spyOn(api, "chatImageRead").mockResolvedValue(image)
+    .mockReturnValueOnce(late.promise).mockRejectedValueOnce(Error("private diagnostic"));
+  const urls = imageUrls();
+  const img = () => target.querySelector<HTMLImageElement>('img[alt="Pasted"]');
+  await chat.open("A");
+  const component = mount(Ask, { target });
+  try {
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    draftFor("ask:A").pending.push({ id: "unsent", url: "data:image/png;base64," + pngData });
+    const signal = read.mock.calls[0][2];
+    await chat.open("B");
+    await vi.waitFor(() => expect(action("Retry image")).toBeTruthy());
+    expect(signal.aborted).toBe(true);
+    expect(target.textContent).not.toContain("private diagnostic");
+    late.resolve(image);
+    await tick();
+    expect(img()).toBeNull();
+    expect(urls.blobs).toHaveLength(0);
+    action("Retry image").click();
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-1"));
+    img()!.dispatchEvent(new Event("error"));
+    await tick();
+    expect(urls.revoke).toHaveBeenCalledWith("blob:fixture-1");
+    action("Retry image").click();
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-2"));
+    img()!.dispatchEvent(new Event("load"));
+    await tick();
+    expect(img()!.closest("button")?.disabled).toBe(false);
+
+    const verifying = deferred<ChatView>();
+    get.mockReturnValueOnce(verifying.promise);
+    const back = chat.open("A");
+    await tick();
+    expect(img()).toBeNull();
+    expect(target.querySelector('img[alt="To send"]')).toBeNull();
+    expect(urls.revoke).toHaveBeenCalledWith("blob:fixture-2");
+    expect(read).toHaveBeenCalledTimes(4);
+    verifying.resolve({ ...view("A"), messages: [], unchanged: true });
+    await back;
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-3"));
+    expect(target.querySelector('img[alt="To send"]')?.getAttribute("src")).toBe("data:image/png;base64," + pngData);
+    expect(read.mock.calls.map(([, scope]) => scope.kind === "chat" && scope.chatId)).toEqual(["A", "B", "B", "B", "A"]);
+  } finally {
+    await unmount(component);
+    urls.restore();
   }
 });
 

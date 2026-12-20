@@ -1,12 +1,19 @@
 <script lang="ts">
   import type { ImageDraft } from "./images.svelte";
-  let { draft }: { draft: ImageDraft } = $props();
+  let { draft, canAttach }: { draft: ImageDraft; canAttach: boolean } = $props();
 </script>
 
-{#if draft.pending.length || draft.adding || draft.imageError}
+{#if (canAttach && draft.pending.length) || draft.adding || draft.imageError}
   <div class="pending">
-    {#each draft.pending as p (p.id)}
-      <span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => draft.pending = draft.pending.filter(x => x !== p)} aria-label="Remove image" title="Remove">×</button></span>
+    {#each canAttach ? draft.pending : [] as p (p.id)}
+      <span class="thumb">
+        {#if p.failed}
+          <button class="ghost small" onclick={() => p.failed = false}>Retry preview</button>
+        {:else}
+          <img src={p.url} alt="To send" onerror={() => p.failed = true} />
+        {/if}
+        <button class="ghost x" onclick={() => draft.pending = draft.pending.filter(x => x !== p)} aria-label="Remove image" title="Remove">×</button>
+      </span>
     {/each}
     {#if draft.adding}<button class="ghost small" onclick={() => draft.cancelImages()}>Adding… Cancel</button>{/if}
     {#if draft.imageError}<div class="error-box small" role="alert">{draft.imageError} <button class="ghost" onclick={() => draft.imageError = ""}>Dismiss</button></div>{/if}
