@@ -935,6 +935,12 @@ async fn t197_refresh_releases_only_expired_account_hold() {
         &json!({"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":now+86400}}),
     )
     .unwrap();
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"secondary":{"usedPercent":10,"windowDurationMins":10080}}),
+    )
+    .unwrap();
     chats::set_usage(&st, &st.sink(), &a.id, 20., Some(now + 60));
     assert!(pick().is_err());
     chats::refresh_codex_usage(&st).await;

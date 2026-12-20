@@ -20,6 +20,11 @@ pub mod policy;
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS orchestration_subscription(account TEXT REFERENCES accounts(id) ON DELETE CASCADE,provider TEXT,model TEXT,transport TEXT,confirmed INTEGER,expires INTEGER,current_generation INTEGER,PRIMARY KEY(account,provider,model,transport));
+ CREATE TABLE IF NOT EXISTS orchestration_capabilities(
+ account TEXT,provider TEXT,model TEXT,transport TEXT,body TEXT NOT NULL,
+ PRIMARY KEY(account,provider,model,transport),
+ FOREIGN KEY(account,provider,model,transport) REFERENCES orchestration_subscription(account,provider,model,transport) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS orchestration_managed(id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
  CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
  CREATE TABLE IF NOT EXISTS orchestration_tasks (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);

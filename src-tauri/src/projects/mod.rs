@@ -299,6 +299,8 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
+    // Reject a stale queued selection before CLI capability probes.
+    crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
     let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
     let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
@@ -510,7 +512,7 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
     if n.cloud && choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
-    let thread = st.store.create_configured_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by,"worker",&task,&options)?;
+    let thread = st.store.create_configured_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by,"worker",&task,&options,true)?;
     Ok(thread)
 }
 

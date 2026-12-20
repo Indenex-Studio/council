@@ -345,10 +345,10 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
-        self.create_configured_thread(project_id,title,task,backend,account_id,model,profile,created_by,kind,&serde_json::json!({}),&serde_json::json!({}))
+        self.create_configured_thread(project_id,title,task,backend,account_id,model,profile,created_by,kind,&serde_json::json!({}),&serde_json::json!({}),false)
     }
 
-    pub fn create_configured_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, facts: &serde_json::Value, policy: &serde_json::Value) -> Result<Thread> {
+    pub fn create_configured_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, facts: &serde_json::Value, policy: &serde_json::Value, managed: bool) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -372,6 +372,11 @@ impl Store {
             "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
             params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
         )?;
+        // Persist provenance before this worker can enter the queue. A later
+        // status change, policy removal or failed start cannot confer legacy rights.
+        if managed {
+            c.execute("INSERT INTO orchestration_managed(id) VALUES(?)", [&id])?;
+        }
         if facts != &serde_json::json!({}) {
             c.execute("INSERT INTO orchestration_tasks(id,body) VALUES(?,?)", params![id,facts.to_string()])?;
         }
@@ -451,6 +456,10 @@ impl Store {
         let mut c = self.conn();
         let tx = c.transaction()?;
         if let Some(target)=switch {
+            tx.execute("INSERT OR IGNORE INTO orchestration_managed(id)
+                SELECT id FROM threads WHERE id=?1 AND ?4 IS NOT NULL AND
+                (backend IS NOT ?2 OR account_id IS NOT ?3 OR model IS NOT ?4)",
+                params![id,target.backend,account,target.model])?;
             if tx.execute("UPDATE threads SET session_id=CASE WHEN backend=?2 AND account_id=?3 THEN session_id END,
                 backend=?2,account_id=?3,model=?4,plan=NULL WHERE id=?1 AND generation=?5",
                 params![id,target.backend,account,target.model,generation])? != 1 {

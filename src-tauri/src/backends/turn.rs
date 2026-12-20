@@ -150,7 +150,7 @@ impl Acc {
                     }
                     self.limited |= *limited;
                     if *limited {
-                        self.resets_at = *resets_at;
+                        self.resets_at = self.resets_at.max(*resets_at);
                     }
                 }
                 _ => {}

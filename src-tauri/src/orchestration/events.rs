@@ -112,6 +112,18 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
     let entries = result["data"].as_array().context("No model list")?;
     let mut c = store.conn();
     let tx = c.transaction()?;
+    // A refresh re-lists IDs and efforts, but cannot enlarge or erase a
+    // measured context limit for the same account and retained model.
+    let mut contexts = std::collections::HashMap::new();
+    {
+        let mut q=tx.prepare("SELECT model,json_extract(body,'$.context_window') FROM orchestration_models WHERE account=? AND json_extract(body,'$.context_source')='codex:tokenUsage'")?;
+        for r in q.query_map([account], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+        })? {
+            let (model, size) = r?;
+            contexts.insert(model, size);
+        }
+    }
     // Only replace the cache after receiving a complete list.
     if result["nextCursor"].is_null() {
         tx.execute(
@@ -125,6 +137,10 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
         };
         let mut v = row(account, "codex", id);
         v["source"] = json!("codex:model/list");
+        if let Some(size) = contexts.get(id) {
+            v["context_window"] = json!(size);
+            v["context_source"] = json!("codex:tokenUsage");
+        }
         v["superseded"] = json!(!entry["upgrade"].is_null());
         v["account_available"] = json!(entry["hidden"] != true && entry["available"] != false);
         // Visibility alone (including successful init) is not a billing attestation.
@@ -216,7 +232,11 @@ fn usage(v: &Value) -> Option<Value> {
                     window(
                         weekly,
                         w["utilization"].as_f64().map(|n| n * 100.0),
-                        w["resetsAt"].as_i64(),
+                        w["resetsAt"].as_i64().or_else(|| {
+                            (i["rateLimitType"] == name)
+                                .then(|| i["resetsAt"].as_i64())
+                                .flatten()
+                        }),
                     )
                 } else if i["rateLimitType"] == name {
                     window(weekly, None, i["resetsAt"].as_i64())
@@ -267,7 +287,7 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         _ => None,
     };
     let sample = usage(v);
-    if model.is_none() && sample.is_none() {
+    if model.is_none() && sample.is_none() && !v["modelUsage"].is_object() {
         return Ok(());
     }
     let c = store.conn();
@@ -275,9 +295,19 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
     let Some((account, provider, body)) = run else {
         return Ok(());
     };
+    let mut body: Value = serde_json::from_str(&body)?;
     if let Some(m) = model.filter(|m| !m.is_empty()) {
-        let mut body: Value = serde_json::from_str(&body)?;
+        ensure!(
+            (provider == "claude") == (v["type"] == "system" && v["subtype"] == "init"),
+            "Unexpected model evidence provider"
+        );
         body["confirmed_model"] = json!(m);
+        if provider == "codex" {
+            body["provider_thread_id"] = v["result"]["thread"]["id"]
+                .as_str()
+                .or(v["params"]["thread"]["id"].as_str())
+                .map_or(Value::Null, |s| json!(s));
+        }
         let mismatch = body["requested_model"]
             .as_str()
             .is_some_and(|wanted| wanted != m);
@@ -312,6 +342,31 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         }
         if mismatch && !resolved_alias {
             bail!("{provider} reported a different model than requested")
+        }
+    }
+    // Only attach a context size to a confirmed run of the exact model.
+    if let Some(id) = body["confirmed_model"].as_str() {
+        let observed = match provider.as_str() {
+            "claude" if v["type"] == "result" => Some((
+                "claude:modelUsage",
+                v["modelUsage"][id]["contextWindow"].as_u64(),
+            )),
+            "codex"
+                if v["method"] == "thread/tokenUsage/updated"
+                    && body["provider_thread_id"].is_string()
+                    && body["provider_thread_id"] == v["params"]["threadId"] =>
+            {
+                Some((
+                    "codex:tokenUsage",
+                    v["params"]["tokenUsage"]["modelContextWindow"].as_u64(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((source, Some(n))) =
+            observed.filter(|(_, n)| n.is_some_and(|v| v > 0 && v <= 9007199254740991))
+        {
+            c.execute("UPDATE orchestration_models SET body=json_set(body,'$.context_window',?1,'$.context_source',?2) WHERE account=?3 AND model=?4 AND json_extract(body,'$.provider')=?5",params![n,source,account,id,provider])?;
         }
     }
     if let Some(mut u) = sample {

@@ -719,7 +719,7 @@ export interface OrchestrationState {
   supported_policy_fields?: string[];
   benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
   policy: OrchestrationPolicy;
-  models: (Runner & { id: string; can_confirm?: boolean; superseded?: boolean; source?: string; observed_at_ms?: number; billing_source?: string; generation_source?: string; expires_at_ms?: number; transport?: "local" | "cloud"; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
+  models: (Runner & { id: string; capability_sources?: Record<string, string>; effort_source?: string; context_source?: string; evidence_ref?: string; can_confirm?: boolean; superseded?: boolean; source?: string; observed_at_ms?: number; billing_source?: string; generation_source?: string; expires_at_ms?: number; transport?: "local" | "cloud"; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
   usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
   agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
 }
@@ -735,8 +735,8 @@ export interface OrchestrationPreview {
 }
 
 export const api = {
-  orchestrationSubscription: (input: { account_id: string; provider: "codex"; model: string; transport: "local" | "cloud" } &
-    ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean } | { action: "revoke" })) =>
+  orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
+    ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
   orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
   orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),

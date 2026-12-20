@@ -39,6 +39,11 @@ export interface Model {
   efforts: string[];
   speeds: string[];
   capabilities?: string[];
+  capability_sources?: Record<string, string>;
+  effort_source?: string;
+  context_window?: number | null;
+  context_source?: string;
+  evidence_ref?: string;
   source?: string;
   transport?: "local" | "cloud";
   billing_source?: string;

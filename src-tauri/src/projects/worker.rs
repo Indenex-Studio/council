@@ -62,6 +62,18 @@ struct Prepared<'a>{
     effort:Option<&'a str>,
 }
 
+fn verify_route(st: &AppState, candidate: &Thread, spec: &Prepared<'_>, local: bool) -> Result<()> {
+    if candidate.backend != spec.account.kind.as_str() || candidate.account_id.as_deref() != Some(spec.account.id.as_str()) {
+        bail!("Adapter does not match assigned provider and account");
+    }
+    let route = crate::orchestration::launch(&st.store, &st.settings(), spec.account, Some(&candidate.project_id), Some(&candidate.id), candidate.model.as_deref(), None)?;
+    let (model, effort) = if local { (route.model, route.effort) } else { (events::cloud_model(&st.store, candidate, route)?, None) };
+    if spec.model != model.as_deref() || spec.effort != effort.as_deref() {
+        bail!("Route changed before dispatch");
+    }
+    Ok(())
+}
+
 async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>, prepared:Option<Prepared<'_>>,switch:Option<&Thread>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
@@ -81,16 +93,7 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         crate::orchestration::dispatch::check(plan, &candidate)?;
     }
     if let Some(spec)=prepared {
-        if candidate.backend!=spec.account.kind.as_str() || candidate.account_id.as_deref()!=Some(account) {
-            bail!("Adapter does not match assigned provider and account");
-        }
-        // Recheck after asynchronous discovery under the same lock as capacity
-        // reservation. A denied or stale route consumes no generation or slot.
-        let route=crate::orchestration::launch(&st.store,&st.settings(),spec.account,Some(&candidate.project_id),Some(id),candidate.model.as_deref(),None)?;
-        let (model,effort)=if local {(route.model,route.effort)} else {(events::cloud_model(&st.store,&candidate,route)?,None)};
-        if spec.model!=model.as_deref() || spec.effort!=effort.as_deref(){
-            bail!("Route changed before dispatch");
-        }
+        verify_route(st, &candidate, &spec, local)?;
     }
     if planned.is_some(){
         st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
@@ -472,10 +475,17 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     let thread_id = thread.id.clone();
     let generation = thread.generation;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for _attempt in 0..8 {
+    for attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
+        // Reservation and process creation run in different tasks. Recheck
+        // policy and time-limited evidence for every attempt, including retries.
+        let current = st.store.thread(&thread_id)?;
+        if current.generation != generation { bail!("Stale launch"); }
+        verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
+        if attempt == 0 {
+            events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
+        }
         let plan = crate::backends::plan(&spec);
         let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
@@ -1025,6 +1035,9 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+    let current = ctx.st.store.thread(&ctx.thread_id)?;
+    if current.generation != ctx.generation { bail!("Stale cloud launch"); }
+    verify_route(&ctx.st, &current, &Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None }, false)?;
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
     let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
@@ -1186,6 +1199,34 @@ mod worker_tests {
         let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Claude, name: "fixture".into(), folder: None };
         let spec = LaunchSpec::chat_seat(dir.join("unused"), account, dir.to_owned());
         (AppState::new(paths, store, Default::default()), thread, spec)
+    }
+
+    #[tokio::test]
+    async fn t197_followup_dated_limit_survives_failed_turn() {
+        let (state, _, mut spec) = fixture();
+        let st = Arc::new(state);
+        let account = st.store.add_account(BackendKind::Claude, "offline", None).unwrap();
+        let project = st.store.projects().unwrap().remove(0);
+        let thread = st.store.create_thread(&project.id, "probe", "test", "claude", &account.id, None, "read_only", "user").unwrap();
+        spec.account = account.clone();
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &account, &spec);
+        let g = events::begin_spec(&st.store, &thread.id, Some(&project.id), Some(thread.generation), &spec).unwrap();
+        let mut apply = |v: Value| {
+            events::observe(&st.store, &thread.id, g, &v).unwrap();
+            for e in claude::parse_line(&v.to_string()) { ctx.apply(e); }
+        };
+        let now = crate::store::now_ms()/1000;
+        let limit = || crate::chats::limits(&st).into_iter().find(|l|l.account_id == account.id).unwrap();
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":now-1,"unifiedWindows":{"five_hour":{"utilization":1.0,"resetsAt":now-1}}}}));
+        apply(json!({"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached","permission_denials":[]}));
+        assert_eq!(limit().resets_at, Some(now-1));
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now+900,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":now+900}}}}));
+        assert!(!limit().limited);
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":now+3600,"unifiedWindows":{"seven_day":{"utilization":1.0,"resetsAt":now+3600}}}}));
+        apply(json!({"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached","permission_denials":[]}));
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now+7200,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":now+7200}}}}));
+        assert!(limit().limited);
+        assert_eq!(limit().resets_at, Some(now+3600));
     }
 
     #[tokio::test]

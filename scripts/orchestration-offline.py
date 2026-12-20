@@ -34,6 +34,7 @@ for line in (root / 'src/lib.rs').read_text().splitlines():
 source = (root / "src/commands.rs").read_text()
 code += """
 mod orchestration_commands {
+ #[cfg(test)] mod t197_followup { include!("../../src/orchestration/handler_tests.rs"); }
  use crate::{AppHandle, projects, chats, store::Thread, state::Shared};
  use serde::Deserialize;
  use serde_json::json;

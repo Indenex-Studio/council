@@ -211,8 +211,8 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
             }
         }
         let limited = out.status == TurnStatus::UsageLimit;
-        if limited || out.status == TurnStatus::Done {
-            set_limit(&st, &app, &account.id, limited, out.resets_at);
+        if limited {
+            set_limit(&st, &app, &account.id, true, out.resets_at);
         }
         if let Some(p) = out.used_pct {
             set_usage(&st, &app, &account.id, p, out.usage_resets_at);
@@ -245,13 +245,13 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
 
 pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
-    let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
     let prev = l.get(account_id).cloned();
     // A second window must never shorten an existing hold.
     let resets_at = match prev.as_ref().filter(|p| limited && p.limited) {
-        Some(p) => p.resets_at.zip(resets_at).map(|(a,b)| a.max(b)),
-        None => resets_at,
+        Some(p) => p.resets_at.max(resets_at.filter(|r| *r > 0)),
+        None => resets_at.filter(|r| *r > 0),
     };
+    let changed = prev.as_ref().map(|x| (x.limited, x.resets_at)) != Some((limited, resets_at));
     let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at) };
     l.insert(account_id.to_string(), info.clone());
     if changed {
@@ -348,7 +348,7 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
                 }
                 let windows: Vec<_> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| !w.is_null()).collect();
                 // A partial or invalid window cannot certify that the account recovered.
-                let complete = windows.iter().all(|w| w["usedPercent"].as_f64().is_some_and(|n| (0.0..=100.0).contains(&n))
+                let complete = r["spendControlReached"] != true && windows.iter().all(|w| w["usedPercent"].as_f64().is_some_and(|n| (0.0..=100.0).contains(&n))
                     && w["resetsAt"].as_i64().is_some_and(|t| t > 0)
                     && matches!(w["windowDurationMins"].as_i64(), Some(300 | 10080)));
                 let windows: Vec<_> = windows.into_iter().filter(|w| w["usedPercent"].is_number()).collect();

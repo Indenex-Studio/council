@@ -68,6 +68,15 @@ fn evidence(
 }
 
 fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<Vec<Value>> {
+    windows(c, provider, account, false)
+}
+
+fn windows(
+    c: &rusqlite::Connection,
+    provider: &str,
+    account: &str,
+    recovery: bool,
+) -> Result<Vec<Value>> {
     let mut usage = vec![];
     {
         // Token-only events and partial updates must not hide a fresh
@@ -85,7 +94,7 @@ fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<V
             if u["account_id"] != account
                 || u["provider"] != provider
                 || at > now
-                || at < now - 900_000
+                || (!recovery && at < now - 900_000)
             {
                 continue;
             }
@@ -93,6 +102,14 @@ fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<V
                 ("remaining_pct", "reset_at_ms"),
                 ("weekly_remaining_pct", "weekly_reset_at_ms"),
             ] {
+                // A missing or expired reset on a positive reading cannot
+                // release another window. Active dated holds can span days.
+                if recovery
+                    && u[pct].as_f64().is_some_and(|v| v > 0.)
+                    && !u[reset].as_i64().is_some_and(|r| r > now)
+                {
+                    continue;
+                }
                 if balance[pct].is_null() && u[pct].is_number() {
                     balance[pct] = u[pct].clone();
                     balance[reset] = u[reset].clone();
@@ -115,7 +132,7 @@ fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<V
 pub(crate) fn has_exhausted_window(store: &Store, account: &str) -> Result<bool> {
     let kind = store.account(account)?.kind;
     let now = crate::store::now_ms();
-    Ok(balances(&store.conn(), kind.as_str(), account)?
+    Ok(windows(&store.conn(), kind.as_str(), account, true)?
         .iter()
         .any(|u| {
             [
@@ -219,10 +236,12 @@ pub(super) fn select(
             && t.account_id.as_deref() == account
             && t.model.as_deref() == explicit
             && !t.cloud
-            && (t.session_id.is_some() || t.generation > 0 || t.status != "starting")
+            && t.session_id.as_deref().is_some_and(|s| !s.is_empty())
     });
     let previously_routed = existing && explicit.is_some() && store.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=? AND account=? AND json_extract(body,'$.requested_model')=? AND json_extract(body,'$.effort') IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM orchestration_managed WHERE id=?1)
+         OR EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1 AND
+           (account IS NOT ?2 OR json_extract(body,'$.requested_model') IS NOT ?3 OR json_extract(body,'$.effort') IS NOT NULL))",
         params![id,account,explicit],|r|r.get::<_,bool>(0))?;
     let mut enabled = facts.get("complexity").is_some()
         || facts.get("context_tokens").is_some()

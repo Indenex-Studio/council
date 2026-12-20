@@ -38,10 +38,14 @@ elif args[0] == "app-server":
                 "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": now + 7200},
                 "secondary": {"usedPercent": 30, "windowDurationMins": 10080, "resetsAt": now + 86400}}})
         elif method == "model/list":
-            send(id=request["id"], result={"data": []})
+            send(id=request["id"], result={"data": [{
+                "id": "fixture-discovered", "model": "fixture-discovered", "hidden": False,
+                "inputModalities": ["text"], "supportedReasoningEfforts": [
+                    {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]
+            }], "nextCursor": None})
         elif method in ("thread/start", "thread/resume"):
-            assert params["model"] == "fixture-codex"
-            assert params["config"]["model_reasoning_effort"] == "high"
+            expected = {"fixture-codex": "high", "fixture-discovered": "medium"}
+            assert params["config"]["model_reasoning_effort"] == expected[params["model"]]
             if method == "thread/resume":
                 assert params["threadId"] == "codex-session"
             send(id=request["id"], result={"thread": {"id": "codex-session"},
@@ -65,6 +69,6 @@ else:
     assert "--resume" not in args
     for line in sys.stdin:
         text = json.loads(line)["message"]["content"]
-        assert all(section in text for section in ("Task", "Decisions", "Files", "Tests", "Issues", "wire objective"))
+        assert text == "probe" or all(section in text for section in ("Task", "Decisions", "Files", "Tests", "Issues", "wire objective"))
         send(type="system", subtype="init", session_id="claude-session", model="fixture-claude")
         send(type="result", subtype="success", result="handoff accepted", usage={"input_tokens": 17})

@@ -97,7 +97,7 @@ it("discards stale catalog replies and clears attestations on scope changes", as
   await settle();
   choose("model", "fixture");
   expiry("2099-06-01T12:00");
-  target.querySelectorAll<HTMLInputElement>('details input[type="checkbox"]').forEach(b => b.click());
+  target.querySelector<HTMLInputElement>('details input[type="checkbox"]')!.click();
   await settle();
   expect(button("Confirm coverage").disabled).toBe(false);
   choose("account", "second");
@@ -134,4 +134,31 @@ it("withdraws expired coverage and invalidates pending previews without discardi
   expect(target.textContent).toContain("Coverage source · unknown");
   expect(target.textContent).not.toContain("stale coverage preview");
   expect(profile.value).toBe("quality");
+});
+
+it("limits Claude to observed local IDs and requires explicit sourced effort and task evidence", async () => {
+  await open();
+  app.accounts[1].kind = "claude";
+  ipc.mockResolvedValue({ ...data, models: [{ ...row, source: "claude:init", account_id: "second", provider: "claude", transport: "local", efforts: [] }] });
+  choose("account", "second");
+  await settle();
+  expect(field("transport").options[1].disabled).toBe(true);
+  choose("model", "fixture");
+  expiry("2099-06-01T12:00");
+  target.querySelector<HTMLInputElement>('details input[type="checkbox"]')!.click();
+  await settle();
+  expect(button("Confirm coverage").disabled).toBe(true);
+  for (const value of ["medium", "review"]) target.querySelector<HTMLInputElement>('details input[value="' + value + '"]')!.click();
+  await settle();
+  expect(button("Confirm coverage").disabled).toBe(true);
+  const ref = target.querySelector<HTMLInputElement>('[aria-label="Evidence reference"]')!;
+  ref.value = "offline report";
+  ref.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  button("Confirm coverage").click();
+  await settle();
+  expect(ipc).toHaveBeenCalledWith("orchestration_subscription", { input: expect.objectContaining({
+    account_id: "second", provider: "claude", transport: "local", capabilities: ["review"],
+    efforts: ["medium"], evidence_ref: "offline report", current_generation: false,
+  }) });
 });
