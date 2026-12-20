@@ -1,6 +1,6 @@
-//! In-memory harness for the unregistered module. To run in isolation, use
+//! In-memory harness for the observation module. To run in isolation, use
 //! a separate Rust 2021 test crate with `[lib]` path pointing to this folder's
-//! `mod.rs`, Council's serde (derive), serde_json, libc and sha2 dependencies,
+//! `mod.rs`, Council's serde (derive), serde_json, libc, rusqlite and sha2 dependencies,
 //! and a copy of its lockfile. Run `cargo test --lib -- --skip discovery::tests::`
 //! on that manifest. This excludes T200's filesystem suite. The bridge tests
 //! exercise refresh decisions with in-memory profiles only.

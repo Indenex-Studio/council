@@ -32,6 +32,27 @@ pub fn settings_get(st: State<'_, Shared>) -> Settings {
     st.settings()
 }
 
+/// No renderer arguments. Tauri supplies the caller and the local owner state.
+#[tauri::command]
+pub async fn optimization_snapshot(
+    window: tauri::WebviewWindow,
+    st: State<'_, Shared>,
+) -> R<Option<crate::optimization::OptimizationSnapshot>> {
+    use crate::optimization::{desktop, resources};
+    let label = window.label().to_owned();
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::capture(
+            &label,
+            || desktop::metadata(&state.store.conn(), projects::status::RUNNING),
+            resources::sample,
+            crate::store::now_ms,
+        )
+    })
+    .await
+    .map_err(|_| "Optimization snapshot unavailable.".to_string())?
+}
+
 #[tauri::command]
 pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     let mut s = settings;

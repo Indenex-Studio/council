@@ -1,0 +1,114 @@
+//! One read-only observation of the main desktop's project catalog. No
+//! renderer-supplied identifiers, repository access, dispatch or remote IPC.
+use super::bridge::{MAX_KEY, MAX_PROJECTS};
+use super::{snapshot, Host, OptimizationSnapshot, Project};
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+// Threads have no project/status index. Bound the input before joining or
+// filtering, and withhold counts if the inventory could be incomplete.
+const MAX_THREADS: usize = 8192;
+const FRESH_MS: u64 = 30_000;
+
+pub(crate) struct Counts {
+    running: Option<u32>,
+    queued: Option<u32>,
+}
+
+type Catalog = BTreeMap<String, Counts>;
+
+/// Same project scope as projects_list, with one consistent SELECT. The
+/// desktop catalog is authoritative, never an orphan thread's project_id.
+/// The thread status set comes from projects::status::RUNNING.
+pub(crate) fn metadata(db: &Connection, running: &[&str]) -> rusqlite::Result<Catalog> {
+    let mut query = db.prepare(
+        "WITH catalog AS MATERIALIZED (
+             SELECT id FROM projects ORDER BY id LIMIT ?1
+         ), inventory AS MATERIALIZED (
+             SELECT project_id, kind, status FROM threads ORDER BY rowid LIMIT ?2
+         )
+         SELECT CASE WHEN length(CAST(p.id AS BLOB)) <= ?3 THEN p.id END,
+                CASE WHEN length(CAST(t.status AS BLOB)) <= 32 THEN t.status END,
+                count(t.kind), (SELECT count(*) FROM inventory)
+         FROM catalog p LEFT JOIN inventory t ON t.project_id=p.id AND t.kind='worker'
+         GROUP BY p.id, t.status",
+    )?;
+    let mut rows = query.query(params![MAX_PROJECTS + 1, MAX_THREADS + 1, MAX_KEY])?;
+    let mut projects = Catalog::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let status: Option<String> = row.get(1)?;
+        let n: u32 = row.get(2)?;
+        let complete = row.get::<_, usize>(3)? <= MAX_THREADS;
+        let counts = projects.entry(id).or_insert(Counts {
+            running: complete.then_some(0),
+            queued: complete.then_some(0),
+        });
+        match status.as_deref() {
+            Some(s) if running.contains(&s) => counts.running = counts.running.map(|x| x + n),
+            Some("queued") => counts.queued = counts.queued.map(|x| x + n),
+            Some("cloud_pending") => counts.running = None,
+            Some("idle" | "done" | "failed" | "stopped" | "usage_limit") => (),
+            None if n == 0 => (), // Project with no workers.
+            _ => {
+                counts.running = None;
+                counts.queued = None;
+            }
+        }
+    }
+    Ok(projects)
+}
+
+// Stable across refreshes, renames and project insertion. The bridge rejects
+// ambiguous aliases, including a collision, instead of merging two projects.
+fn alias(id: &str) -> u32 {
+    let digest = Sha256::digest(id.as_bytes());
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// The window label is injected by Tauri. Defer *all* reads until after
+/// authorization. The database guard is released before the one local sample.
+pub(crate) fn capture(
+    window: &str,
+    read: impl FnOnce() -> rusqlite::Result<Catalog>,
+    sample: impl FnOnce() -> Value,
+    clock: impl FnOnce() -> i64,
+) -> Result<Option<OptimizationSnapshot>, String> {
+    if window != "main" {
+        return Err("Open Optimization in the main desktop window.".into());
+    }
+    let rows = read().map_err(|_| "Project observations unavailable.".to_string())?;
+    if rows.len() > MAX_PROJECTS {
+        return Ok(None);
+    }
+    let projects: Vec<_> = rows
+        .iter()
+        .map(|(key, counts)| Project {
+            key,
+            alias: alias(key),
+            running: counts.running,
+            queued: counts.queued,
+            ..Project::default()
+        })
+        .collect();
+    let local = sample();
+    let now_ms = clock().max(0) as u64;
+    Ok(snapshot(&Host {
+        now_ms,
+        captured_at_ms: Some(now_ms),
+        fresh_for_ms: FRESH_MS,
+        projects: &projects,
+        local_resources: local.is_object().then_some(&local),
+        devices: None,
+        providers: None,
+        verification: None,
+        job_observations: None,
+        simulation: None,
+    }))
+}
+
+#[cfg(test)]
+#[path = "desktop_tests.rs"]
+mod tests;

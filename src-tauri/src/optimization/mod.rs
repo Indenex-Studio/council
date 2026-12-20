@@ -28,6 +28,7 @@ mod assessment;
 mod bridge;
 pub mod catalog;
 mod comparisons;
+pub(crate) mod desktop;
 /// T200 host API. The observation bridge uses only its pure refresh decision.
 pub mod discovery;
 /// T202 trust types and pure evaluator. Approval belongs to the host authority.
