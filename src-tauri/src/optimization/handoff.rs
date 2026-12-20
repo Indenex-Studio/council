@@ -1,6 +1,6 @@
 //! Coordinator handoff proposals. Pure, bounded and independent of Tauri.
 //!
-//! Integration contract for Studio c3c98b56 and T208
+//! Integration contract for Studio c3c98b56, T208 c81fa71 and T222 e3d4375f
 //!
 //! * Capture the queue owner, project and task at the write site, and the
 //!   target worker's Thread and Ctx::stream_turn. Use the registered generation
@@ -14,7 +14,7 @@
 //!   projects::start_thread's set_thread_kind_status_queued, finish_cloud_launch
 //!   and coordinator::start_queued's failure. Some bypass status_changed.
 //!   Use projects::mark_done's successful Store::mark_worker_done for "done".
-//!   Only that observation suggests rechecking dependents in the T208 planner.
+//!   T226 moves queued start failures to queue::start_local/fail_local_start.
 //! * worker::report_branch supplies system Item.data.branch_head. Claude web
 //!   delivery from claude_cloud::delivery can be a checkpoint. Recheck
 //!   Store::check_worker_target, check_branch_owner, cloud session where
@@ -22,21 +22,29 @@
 //!   Task.key.sha. A receipt, PR URL or monitor state cannot supply a SHA.
 //! * Project the TARGET of mcp::tools::call("record_review") and the latest
 //!   review Item. On publication::invalidate journal the stale item and a
-//!   Reconcile for the current target. Keep review_gate,
-//!   independent reviewer, signoff and publication checks in Council.
-//! * work_queue.rs owns the durable claim. Append compact observations with
+//!   Reconcile for the current target. Keep review_gate, independent
+//!   reviewer, signoff and publication checks in Council.
+//! * Bind work_queue::Entry::attempt() at reservation, retaining task.owner.
+//!   Only RecordCompletion proposes work_queue::record_completion. Pass the
+//!   saved Attempt and freshly verified INPUT revision, never the output SHA.
+//!   RecheckDependents requests a fresh inspect of the queue. Failed and
+//!   Unavailable require host reconciliation before WorkerDied or Missing.
+//!   work_queue.rs owns reconcile, claim_next and begin_launch.
+//! * The host must supply a change journal and cursor. T222 seq is mutable
+//!   FIFO order and cannot track updates. Append compact observations with
 //!   the source mutation, deduplicated by source identity, with a dense
 //!   increasing sequence per Scope. Item timestamps, raw per-thread events,
 //!   pending_notes and status_tx cannot serve as this journal. Include a
 //!   Reconcile observation when a task loses its next action, its verified
 //!   head changes, or a worker becomes unavailable. On startup also check
-//!   pending rows in bounded pages with inspect, including preflight requests
+//!   a stable snapshot of work_queue::entries in pages of PAGE_SIZE with
+//!   inspect(task, task.key, Signal::Reconcile), plus preflight requests
 //!   rejected by cloud::check_profile before a Thread exists.
 //! * On commit notification, startup, coordinator idle or explicit refresh,
 //!   read a page after the saved cursor and its high water mark together.
 //!   Atomically compare the old cursor and task versions, persist proposals
-//!   keyed by (scope, sequence) and save the returned cursor including wake
-//!   debt. On conflict discard the page and reread. Revalidate owner, worker,
+//!   keyed by (scope, sequence) and save the returned cursor and pending
+//!   wake together. On conflict discard the page and reread. Revalidate owner, worker,
 //!   version and verified SHA again at claim. Never act on a stale proposal.
 //!   Signal only after commit. At restart/idle recover pending() even with no
 //!   new rows. Acknowledge only after durable consumption, never on send.
@@ -67,6 +75,10 @@ pub struct Worker<'a> {
 pub struct Key<'a> {
     pub scope: Scope<'a>,
     pub task_id: &'a str,
+    /// T222 Attempt.generation, independent of Thread.generation.
+    pub attempt_generation: i64,
+    /// Immutable T222 input, a Git object ID or a 64-digit content digest.
+    pub input_revision: &'a str,
     /// Absent only for a queue request with no assigned worker.
     pub worker: Option<Worker<'a>>,
     /// Full output commit when known. None never matches a known revision.
@@ -77,8 +89,8 @@ fn token(s: &str) -> bool {
     (1..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn sha(s: &str) -> bool {
-    s.len() == 40
+fn revision(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
         && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && s.bytes().any(|b| b != b'0')
 }
@@ -93,6 +105,8 @@ impl Key<'_> {
     fn valid(self) -> bool {
         self.scope.valid()
             && token(self.task_id)
+            && self.attempt_generation >= 0
+            && revision(self.input_revision)
             && self.worker.map_or(true, |w| {
                 token(w.thread_id)
                     && token(w.account_id)
@@ -101,7 +115,7 @@ impl Key<'_> {
                     && w.branch.map_or(true, token)
             })
             && self.sha.map_or(true, |s| {
-                sha(s) && self.worker.and_then(|w| w.branch).is_some()
+                s.len() == 40 && revision(s) && self.worker.and_then(|w| w.branch).is_some()
             })
     }
 }
@@ -114,8 +128,21 @@ pub enum Work<'a> {
     /// Only a live, task-linked action for this step qualifies. Exclude
     /// expired claims, generic project reminders and in-memory notes.
     Pending {
-        next_action: Option<Key<'a>>,
+        next_action: Option<&'a Key<'a>>,
     },
+}
+
+impl<'a> Work<'a> {
+    /// Check T222 next_action or a subsequent step without retaining the text.
+    /// An initial objective does not cover a later review or delivery step.
+    pub fn pending(key: &'a Key<'a>, action: &str) -> Self {
+        let valid = (1..=4096).contains(&action.len())
+            && action.trim() == action
+            && !action.chars().any(char::is_control);
+        Self::Pending {
+            next_action: valid.then_some(key),
+        }
+    }
 }
 
 /// Current authoritative queue projection. Version changes on every relevant
@@ -132,6 +159,9 @@ pub struct Task<'a> {
     /// False for a missing or unusable assignment (including an unavailable
     /// cloud monitor). A normally finished process need not still be running.
     pub available: bool,
+    /// Independent host confirmation for the original attempt, current input
+    /// and verified result. No worker event or reviewer can supply this.
+    pub verified_completion: Option<&'a Key<'a>>,
     /// Latest target review's (item.id, current status), including updates.
     pub latest_review: Option<(&'a str, &'a str)>,
 }
@@ -174,6 +204,7 @@ pub enum Block {
 pub enum Transition {
     TurnFinished,
     RecheckDependents,
+    RecordCompletion,
     Failed,
     Queued,
     CheckOutput,
@@ -218,7 +249,7 @@ impl<'a> Task<'a> {
     }
 
     fn missing_next_action(self) -> bool {
-        matches!(self.work, Work::Pending { next_action } if next_action != Some(self.key))
+        matches!(self.work, Work::Pending { next_action } if next_action != Some(&self.key))
     }
 
     fn output(self) -> Option<Transition> {
@@ -235,7 +266,23 @@ impl<'a> Task<'a> {
         use Transition::*;
         let worker = self.key.worker?;
         match signal {
-            Signal::Status("done") if self.status == "done" => Some(RecheckDependents),
+            Signal::Status("done") | Signal::Reconcile if self.status == "done" => {
+                if self.work == Work::Closed {
+                    return Some(RecheckDependents);
+                }
+                match self.latest_review {
+                    Some((_, "failed")) => Some(ReviewFailed),
+                    Some((_, "stale")) => Some(ReviewStale),
+                    None | Some((_, "passed"))
+                        if self.key.attempt_generation > 0
+                            && self.key.sha.is_some()
+                            && self.verified_completion == Some(&self.key) =>
+                    {
+                        Some(RecordCompletion)
+                    }
+                    _ => Some(CheckOutput),
+                }
+            }
             Signal::Status(s) if token(s) && s == self.status => status_change(s),
             Signal::TurnDone {
                 ok,
@@ -452,6 +499,8 @@ mod tests {
             key: Key {
                 scope: COUNCIL,
                 task_id: id,
+                attempt_generation: 2,
+                input_revision: MAIN,
                 worker: Some(Worker {
                     thread_id: id,
                     account_id: "account",
@@ -467,6 +516,7 @@ mod tests {
             cloud: true,
             profile: "edit_in_worktree",
             available: true,
+            verified_completion: None,
             latest_review: None,
         }
     }
@@ -564,6 +614,7 @@ mod tests {
         let mut parent = task("parent", "done");
         parent.work = Work::Closed;
         let mut child = task("child", "queued");
+        child.key.attempt_generation = 0;
         child.key.worker.as_mut().unwrap().generation = 0;
         child.key.worker.as_mut().unwrap().turn_id = None;
         let rows = [
@@ -622,6 +673,72 @@ mod tests {
                 Some(Blocked(reason))
             );
         }
+    }
+
+    #[test]
+    fn verified_completion_matches_t222_attempt_and_worker_independently() {
+        let mut t = task("T208", "done");
+        t.key.sha = Some(T208);
+        let done = Signal::Status("done");
+        assert_eq!(change(t, done), Some(CheckOutput));
+        let proof = t.key;
+        assert_eq!(proof.input_revision, MAIN);
+        assert_ne!(proof.attempt_generation, proof.worker.unwrap().generation);
+        t.verified_completion = Some(&proof);
+        assert_eq!(change(t, done), Some(RecordCompletion));
+        assert_eq!(change(t, Signal::Reconcile), Some(RecordCompletion));
+        // Provider completion, checkpoint and review do not consume a claim.
+        assert_eq!(change(t, FINISHED), None);
+        assert_eq!(change(t, Signal::BranchHead), Some(CheckOutput));
+        for old in [
+            Key {
+                attempt_generation: 1,
+                ..proof
+            },
+            Key {
+                input_revision: T208,
+                ..proof
+            },
+            Key {
+                sha: Some(MAIN),
+                ..proof
+            },
+        ] {
+            assert_eq!(inspect(t, old, done), None);
+            let wrong = Task {
+                verified_completion: Some(&old),
+                ..t
+            };
+            assert_eq!(change(wrong, done), Some(CheckOutput));
+        }
+        t.latest_review = Some(("latest", "failed"));
+        assert_eq!(change(t, done), Some(ReviewFailed));
+        t.latest_review = Some(("latest", "stale"));
+        assert_eq!(change(t, done), Some(ReviewStale));
+        t.latest_review = None;
+        t.status = "working";
+        assert_eq!(change(t, Signal::Reconcile), Some(ReconcileStatus));
+        assert_eq!(change(t, done), None);
+    }
+
+    #[test]
+    fn content_digest_is_valid_only_as_input_and_unsent_work_cannot_complete() {
+        let digest = "a".repeat(64);
+        let mut t = task("T208", "done");
+        t.key.input_revision = &digest;
+        t.key.sha = Some(T208);
+        let proof = t.key;
+        t.verified_completion = Some(&proof);
+        assert_eq!(change(t, Signal::Reconcile), Some(RecordCompletion));
+        t.key.attempt_generation = 0;
+        let unclaimed = t.key;
+        t.verified_completion = Some(&unclaimed);
+        assert_eq!(change(t, Signal::Reconcile), Some(CheckOutput));
+        t.key.sha = Some(&digest);
+        assert_eq!(change(t, Signal::Reconcile), None);
+        t.key.sha = None;
+        t.key.input_revision = &MAIN[..8];
+        assert_eq!(change(t, Signal::Reconcile), None);
     }
 
     #[test]
@@ -702,6 +819,13 @@ mod tests {
     fn detect_missing_actions_per_exact_task_even_without_a_status_event() {
         let mut t = task("a", "idle");
         assert_eq!(change(t, Signal::Reconcile), Some(MissingFollowUp));
+        for text in ["", "  ", "invalid\naction"] {
+            let pending = Task {
+                work: Work::pending(&t.key, text),
+                ..t
+            };
+            assert_eq!(change(pending, Signal::Reconcile), Some(MissingFollowUp));
+        }
         for other in [
             Key {
                 task_id: "b",
@@ -712,14 +836,14 @@ mod tests {
                 ..t.key
             },
         ] {
-            t.work = Work::Pending {
-                next_action: Some(other),
+            let pending = Task {
+                work: Work::pending(&other, "Review"),
+                ..t
             };
-            assert_eq!(change(t, Signal::Reconcile), Some(MissingFollowUp));
+            assert_eq!(change(pending, Signal::Reconcile), Some(MissingFollowUp));
         }
-        t.work = Work::Pending {
-            next_action: Some(t.key),
-        };
+        let linked = t.key;
+        t.work = Work::pending(&linked, "Review");
         assert_eq!(change(t, Signal::Reconcile), None);
         assert!(!inspect(t, t.key, FINISHED).unwrap().missing_next_action);
         t.work = Work::Active;
@@ -807,9 +931,8 @@ mod tests {
         t.latest_review = Some(("review-item", "stale"));
         let old = t.key;
         t.key.sha = Some(MAIN);
-        t.work = Work::Pending {
-            next_action: Some(t.key),
-        };
+        let linked = t.key;
+        t.work = Work::pending(&linked, "Review");
         assert_eq!(inspect(t, old, pass), None);
         assert_eq!(change(t, Signal::Reconcile), Some(ReviewStale));
         t.key = old;
